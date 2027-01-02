@@ -1669,8 +1669,10 @@ fn add_zone(
                 if !(run_on > EDGE_TOL && width > 0.0 && run_on < width + EDGE_TOL) {
                     continue;
                 }
-                // What the bend keeps beside a relief stays material: no corner that it takes.
-                if narrow(relief, run_on) && !goes(end_no, relief, run_on) {
+                // What the bend keeps there (see `goes`) the band leaves, as it ends below: no corner
+                // of its.
+                let out_dir = if end_no == 0 { -1.0 } else { 1.0 };
+                if narrow(relief, run_on) && !goes(end_no, relief, run_on) && supported(relief, u, out_dir) {
                     continue;
                 }
                 let stretch = |from: f64, to: f64| {
