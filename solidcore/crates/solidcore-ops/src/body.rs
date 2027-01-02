@@ -1378,13 +1378,25 @@ pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
-    /// The input is a solid that passes the validity check at level 2, so the result must
-    /// too ([`Expect::with_valid`]).
-    valid: bool,
+    /// What the validity check at level 2 says of the input ([`Expect::with_valid`]).
+    input_check: InputCheck,
     /// Who judges that the result passes the check `valid` asks for: the caller's
     /// [`FinishJudge`] where it gave one ([`Expect::judged_by`]), else the level-2 check of
     /// the result.
     judge: Option<FinishJudge>,
+}
+
+/// What the validity check at level 2 says of an operation's input ([`Expect::with_valid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputCheck {
+    /// Nothing: not asked, or not run (an input that is no solid, or one the check cannot be
+    /// run on, [`level2`]).
+    Unasked,
+    /// The input is a solid that passes it, so the result must too.
+    Passes,
+    /// The input is a solid that fails it: the result is not checked here, and its vertices
+    /// cover their gaps to the ends of their edges all the same ([`invalid_as_held`]).
+    Fails,
 }
 
 impl Expect {
@@ -1421,7 +1433,7 @@ impl Expect {
             return Ok(Expect {
                 solid,
                 touching: false,
-                valid: false,
+                input_check: InputCheck::Unasked,
                 judge: None,
             });
         }
@@ -1433,7 +1445,7 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
-            valid: false,
+            input_check: InputCheck::Unasked,
             judge: None,
         })
     }
@@ -1467,7 +1479,7 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
-            valid: false,
+            input_check: InputCheck::Unasked,
             judge: None,
         })
     }
@@ -1488,7 +1500,7 @@ impl Expect {
             Contract::Closed => Ok(Expect {
                 solid: is_manifold_solid(input)?,
                 touching: false,
-                valid: false,
+                input_check: InputCheck::Unasked,
                 judge: None,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
@@ -1518,7 +1530,7 @@ impl Expect {
                 Ok(Expect {
                     solid,
                     touching: false,
-                    valid: false,
+                    input_check: InputCheck::Unasked,
                     judge: None,
                 })
             }
@@ -1535,7 +1547,9 @@ impl Expect {
     }
 
     /// `self`, and a blend's result held to `input`'s validity: where `input` is a solid that
-    /// passes the validity check at level 2, the result must pass it too ([`finish_under`]).
+    /// passes the validity check at level 2, the result must pass it too ([`finish_under`]);
+    /// where the check fails it, that is noted, and the result covers its vertices' gaps to the
+    /// ends of their edges ([`invalid_as_held`]).
     /// The fillet sessions' own guards are what decide a blend's construction; without this,
     /// under [`Contract::Closed`], a result one of them let through wrongly (an edge or a
     /// vertex off its faces past its tolerance) would be returned as made. An input that
@@ -1551,15 +1565,26 @@ impl Expect {
     pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
         #[cfg(test)]
         INPUT_CHECKS.with(|c| c.set(c.get() + 1));
-        let valid = self.solid && level2(k, input)?.is_some_and(|c| c.is_valid());
-        Ok(Expect { valid, ..self })
+        let input_check = match self.solid.then(|| level2(k, input)).transpose()?.flatten() {
+            Some(check) if check.is_valid() => InputCheck::Passes,
+            Some(_) => InputCheck::Fails,
+            None => InputCheck::Unasked,
+        };
+        Ok(Expect {
+            input_check,
+            ..self
+        })
     }
 
     /// [`Expect::with_valid`] of an input whose level-2 check its caller already passed
     /// (`crate::BlendOptions::input_checked`): what `with_valid` gives a passing input.
     pub(crate) fn checked_valid(self) -> Expect {
         Expect {
-            valid: self.solid,
+            input_check: if self.solid {
+                InputCheck::Passes
+            } else {
+                InputCheck::Unasked
+            },
             ..self
         }
     }
@@ -1571,7 +1596,7 @@ impl Expect {
     /// volume sign is negative or undecided passes the check without it ([`finish_proved`]).
     pub(crate) fn valid_as(self, held: Expect) -> Expect {
         Expect {
-            valid: held.valid,
+            input_check: held.input_check,
             judge: held.judge,
             ..self
         }
@@ -1587,7 +1612,7 @@ impl Expect {
     pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
-        valid: false,
+        input_check: InputCheck::Unasked,
         judge: None,
     };
 
@@ -1595,7 +1620,7 @@ impl Expect {
     pub(crate) const FACES: Expect = Expect {
         solid: false,
         touching: false,
-        valid: false,
+        input_check: InputCheck::Unasked,
         judge: None,
     };
 
@@ -1829,22 +1854,66 @@ fn judged_apart(
     })
 }
 
+/// The test a result fails, with the point of [`failing_edge_point`].
+type FailedTest = (SolidTest, Option<[f64; 3]>);
+
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
 /// of the level-2 check that `b` fails: [`SolidTest::PointersInvalid`] where the pointer check
 /// fails (and `AssertValid` does not run), else [`SolidTest::Invalid`]. `None` where `b`
 /// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked. With
 /// a judge ([`Expect::judged_by`]), a result it passes passes without the check.
 ///
+/// A result that fails has its vertices cover their gaps to the ends of the edges they bound
+/// where each edge ends at its vertex within their two tolerances
+/// ([`cover_vertex_edge_gaps`](solidcore::topology::brep::validation::cover_vertex_edge_gaps)),
+/// and is checked again: a blend that cuts back an edge whose curve lies off its faces (an
+/// imported one, its tolerance raised over the file's gap) puts its new vertex on the faces,
+/// off that curve by the edge's own gap there. A result that passes keeps its tolerances, and
+/// so does the result of a blend's first try that left a corner or a trace short: refused, it
+/// is tried again with them grown and closed, as before
+/// ([`first_try_left_short`](crate::blend::first_try_left_short)). The result of an input
+/// that already fails the check ([`Expect::with_valid`]) is not checked here and covers its
+/// gaps all the same: what holds it is the application's check, which refuses a failure its
+/// input does not have.
+///
 /// # Errors
-/// The kernel's, from the check and the judge's copy.
+/// The kernel's, from the check, the judge's copy and the gap measurement.
 fn invalid_as_held(
     k: &mut Kernel,
     b: &mut Brep,
     expect: Expect,
-) -> solidcore::Result<Option<(SolidTest, Option<[f64; 3]>)>> {
-    if !expect.valid {
-        return Ok(None);
+) -> solidcore::Result<Option<FailedTest>> {
+    match expect.input_check {
+        InputCheck::Passes => {}
+        InputCheck::Fails => {
+            solidcore::topology::brep::validation::cover_vertex_edge_gaps(k, b)?;
+            return Ok(None);
+        }
+        InputCheck::Unasked => return Ok(None),
     }
+    let mut failed = held_check(k, b, expect)?;
+    if failed.is_some()
+        && !crate::blend::first_try_left_short(k)
+        && solidcore::topology::brep::validation::cover_vertex_edge_gaps(k, b)?
+    {
+        failed = held_check(k, b, expect)?;
+    }
+    Ok(failed.map(|(test, lines)| {
+        crate::session::keep_findings(&lines);
+        test
+    }))
+}
+
+/// The check [`invalid_as_held`] holds `b` to, its judge's where it has one: the test it fails,
+/// with the check's lines; `None` where it passes or cannot be run.
+///
+/// # Errors
+/// The kernel's, from the check and the judge's copy.
+fn held_check(
+    k: &mut Kernel,
+    b: &mut Brep,
+    expect: Expect,
+) -> solidcore::Result<Option<(FailedTest, Vec<String>)>> {
     // (only where the check runs on `b`: a body that records no naming scheme passes as before)
     if let Some(judge) = expect.judge.filter(|_| b.naming() != NamingScheme::Unknown) {
         if judged(k, b, judge)? == Some(true) {
@@ -1857,13 +1926,13 @@ fn invalid_as_held(
     if c.is_valid() {
         return Ok(None);
     }
-    crate::session::keep_findings(&c.lines());
     let test = if !c.pointers.is_passed() || c.assert_valid.is_none() {
         SolidTest::PointersInvalid
     } else {
         SolidTest::Invalid
     };
-    Ok(Some((test, failing_edge_point(k, b, &c))))
+    let at = failing_edge_point(k, b, &c);
+    Ok(Some(((test, at), c.lines())))
 }
 
 /// The middle of the first edge that `c`, the check of `b`, names in a failure (the edge, one

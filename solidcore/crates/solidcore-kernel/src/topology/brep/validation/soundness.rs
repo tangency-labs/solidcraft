@@ -198,6 +198,49 @@ pub fn cover_rounding_gaps(k: &Kernel, b: &mut Brep) -> Result<bool> {
     Ok(grew)
 }
 
+/// (not upstream) Covers each vertex of `b` whose gap to the end of an edge it bounds lies past
+/// half the vertex's tolerance but within the edge's and the vertex's tolerances together: the
+/// vertex grows to [`vertex_tol_covering_gap`](crate::geom::tol::vertex_tol_covering_gap) of
+/// that gap. Within the two tolerances the edge ends at its vertex (Edge tests 16 and 17); the
+/// tolerance pass reads the same gap against half the vertex's tolerance alone, so the end lies
+/// in the vertex's ball only once the vertex is twice the gap. A gap past the two tolerances is
+/// left as it is, for the check to report. The gaps are measured afresh and not cached on `b`.
+/// Returns whether any grew.
+///
+/// # Errors
+///
+/// Those of the topology queries and the gap measurement; cancellation.
+pub fn cover_vertex_edge_gaps(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let mut grew = false;
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        k.check_cancelled("topology::brep::validation::soundness::cover_vertex_edge_gaps")?;
+        let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+            continue;
+        };
+        for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+            for side in [Some(eu), eu1::mate(b, eu)?].into_iter().flatten() {
+                let (Some(vu), Some(e)) = (eu1::vertexuse(b, side)?, eu1::edge(b, side)?) else {
+                    continue;
+                };
+                let Some(v) = tvu::vertex(b, vu)? else {
+                    continue;
+                };
+                let Some(gap) = tvu::calc_vertex_edge_gap(k, b, vu, true, false)?.map(|g| g.gap_3d)
+                else {
+                    continue;
+                };
+                let (at, tolerance) = (b.vertex(v)?.point, b.vertex(v)?.tolerance);
+                if gap > tolerance / 2.0 && gap <= b.edge(e)?.tolerance + tolerance {
+                    let cover = tol::vertex_tol_covering_gap(gap, at);
+                    crate::topology::vertex::set_tolerance(b, v, cover, true, true)?;
+                    grew = true;
+                }
+            }
+        }
+    }
+    Ok(grew)
+}
+
 /// Whether an operation that held a manifold solid lost it: `Some(NotManifoldSolid)` when
 /// the result is no manifold solid and the input was one. An input that was no solid is not
 /// blamed on the operation. The one rule of the local operation's final gate
