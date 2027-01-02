@@ -1817,6 +1817,28 @@ fn edit_joint_runs_edit_and_limits() {
     assert!((j.offset - 2.0).abs() < 1e-12);
 }
 
+/// OK in Edit Joint with a new offset and new limits runs two commands and is one Undo step.
+#[test]
+fn edit_joint_ok_with_an_offset_and_limits_is_one_undo_step() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.create", json!({"type": "slider", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}}))
+        .unwrap();
+    let mut d = edit_joint(&app, app.session.doc.assembly.joints[0].id).unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        f.limits[0] = (true, "0 mm".into(), "15 mm".into());
+        f.offset[2] = "2 mm".into();
+    }
+    let (before, undo) = (app.session.doc.to_json(), app.session.undo.len());
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.undo.len(), undo + 1, "one undo step");
+    let after = app.session.doc.to_json();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before, "one Undo takes both back");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), after, "one Redo brings both back");
+}
+
 /// Edit Joint's Name shows the automatic name of the type picked, and OK gives it to the joint; a
 /// name typed in the field, or given to the joint before, stays (#36080).
 #[test]
