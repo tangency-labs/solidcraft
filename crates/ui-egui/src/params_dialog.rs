@@ -1407,9 +1407,19 @@ fn band_at(
 /// Mirror the edit being typed into the dialog's drafts, then apply one gesture's edits as one
 /// undo step: expressions in one `parameters.change` (or held for Apply), then units, comments,
 /// renames and pasted new rows.
-fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, out: ui_kit::GridOutput) {
+fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, mut out: ui_kit::GridOutput) {
     let find = |name: &str| rows.iter().copied().find(|r| r.name == name);
     let typing_here = d.typing.as_ref().is_some_and(|(s, ..)| s == salt);
+    // A draft refused before and typed again is no new edit: a save gives it to the design all the
+    // same, since only the change itself tells whether it is still refused (`width * 2` in `width`).
+    if out.editing.is_none()
+        && out.edits.is_empty()
+        && ui_kit::typed_left(ctx)
+        && let Some(r) = d.typing.as_ref().filter(|(s, _, col, _)| s == salt && *col == EXPRESSION).and_then(|(_, name, ..)| find(name))
+        && let Some(draft) = d.editing.get(&r.name).filter(|draft| **draft != r.expression && d.applying.get(&r.name) != Some(*draft))
+    {
+        out.edits.push(ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(r.name.clone()), col: EXPRESSION, text: draft.clone() });
+    }
     match &out.editing {
         Some((name, col, _)) if matches!(*col, EXPRESSION | COMMENT) => {
             let same = d.typing.as_ref().is_some_and(|(s, n, c, _)| s == salt && n == name && c == col);
@@ -1528,6 +1538,9 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                 }
             }
         }
+    }
+    if let Some(error) = &held_error {
+        ui_kit::refuse_typed(ctx, error);
     }
     let applied: Vec<String> = changes.keys().cloned().collect();
     // Expressions by their names as they are now, so they go before the renames.
@@ -2049,6 +2062,15 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && (clicked_outside || (left && !ui.memory(|m| row_ids.iter().any(|id| m.has_focus(*id))) && !clicked.is_some_and(inside_row)));
     let abandoned = d.new_name.trim().is_empty() && clicked_outside;
+    if left_row
+        && !blank
+        && let Err(error) = &live
+    {
+        ui_kit::refuse_typed(ui.ctx(), error);
+    } else if left_row && has_draft(d) && (blank || d.new_name.trim().is_empty()) {
+        // Not a parameter yet: a save would leave out what is typed.
+        ui_kit::refuse_typed(ui.ctx(), tr!("parameters.grid_new_needs"));
+    }
     if discard || abandoned {
         d.clear_add();
     } else if submit || (left_row && valid) {
@@ -2081,6 +2103,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                 d.focus_new = submit;
             }
             Err(error) => {
+                ui_kit::refuse_typed(ui.ctx(), &error);
                 refuse_add(app, d, error);
                 // Enter stays in the field that was submitted. A click into another cell
                 // has to keep that cell, or an invalid name cannot be corrected (#3965).

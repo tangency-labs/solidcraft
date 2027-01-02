@@ -3890,6 +3890,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
+    // An Unstitch given names, or of another body, names its pieces anew.
+    if set.get("body_names").is_some() || nf.kind != f.kind {
+        nf.pieces_by_face.clear();
+    }
     // Names the edit gives are those of the picks it gives.
     if f.names_by_pick && set.get("body_names").is_none() && !nf.keeps_places_of_picks(&f) {
         s.flush_deferred_edits();
@@ -8633,6 +8637,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             && slot.body_names.len() == old_bodies.len()
         {
             slot.keep_pattern_names_with_sources(old_bodies);
+        }
+        if names_given || old.kind != slot.kind {
+            slot.pieces_by_face.clear();
         }
         if matches!(by_profile, NamesByProfile::Move { .. }) {
             // The names are those of the bodies there are, one after another.
