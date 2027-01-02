@@ -791,43 +791,44 @@ impl CopiedModel {
             }
         }
         let mut external_feature_bodies: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-        for f in &session.doc.features {
-            if let Some(r) = session.model.result(f.id)
-                && !r.skipped
-                && r.error.is_none()
-            {
-                let before = session.model.state_before(f.id);
-                if Arc::ptr_eq(&before, &r.state) {
-                    continue;
+        let empty = solidcraft_doc::ModelState::default();
+        let mut apart = bodies_apart::BodiesApart::default();
+        let mut before = &empty;
+        for r in session.model.results.iter().filter(|r| !r.skipped) {
+            let left_alone = std::ptr::eq(before, &*r.state);
+            let (was, now) = apart.step(before, &r.state);
+            before = &r.state;
+            let Some(component) = feature_components.get(&r.id).filter(|_| r.error.is_none() && !left_alone) else { continue };
+            // A copied component some feature outside it changes: that component's copy holds what
+            // the feature made of its bodies.
+            let outside = |comp: u64| selected_sets.iter().filter(move |s| s.contains(&comp) && !s.contains(component));
+            let mut before_by_name: HashMap<&str, &solidcraft_doc::ModelBody> = HashMap::new();
+            for b in &was {
+                before_by_name.entry(&b.name).or_insert(b);
+            }
+            let mut after_by_name: HashMap<&str, &solidcraft_doc::ModelBody> = HashMap::new();
+            for b in &now {
+                after_by_name.entry(&b.name).or_insert(b);
+            }
+            let mut changed = BTreeSet::new();
+            for b_after in &now {
+                let comp = body_comp(b_after);
+                if outside(comp).next().is_some()
+                    && before_by_name.get(b_after.name.as_str()).is_none_or(|prev| !prev.body.same(&b_after.body) || body_comp(prev) != comp)
+                {
+                    changed.insert(b_after.name.clone());
                 }
-                let before_by_name = before.bodies_by_name();
-                let after_by_name = r.state.bodies_by_name();
-                let mut changed = BTreeSet::new();
-                for b_after in &r.state.bodies {
-                    let comp = body_comp(b_after);
-                    if !selected_all.contains(&comp) || !selected_sets.iter().any(|s| s.contains(&comp) && !s.contains(&f.component)) {
-                        continue;
-                    }
-                    let b_before = before_by_name.get(b_after.name.as_str()).copied();
-                    if b_before.is_none_or(|prev| !prev.body.same(&b_after.body) || body_comp(prev) != comp) {
-                        changed.insert(b_after.name.clone());
-                    }
+            }
+            for b_before in &was {
+                let after_comp = after_by_name.get(b_before.name.as_str()).map(|b| body_comp(b));
+                if outside(body_comp(b_before)).any(|s| after_comp.is_none_or(|ac| !s.contains(&ac))) {
+                    changed.insert(b_before.name.clone());
                 }
-                for b_before in &before.bodies {
-                    let comp = body_comp(b_before);
-                    if !selected_all.contains(&comp) {
-                        continue;
-                    }
-                    let after_comp = after_by_name.get(b_before.name.as_str()).map(|b| body_comp(b));
-                    if selected_sets.iter().any(|s| s.contains(&comp) && !s.contains(&f.component) && after_comp.is_none_or(|ac| !s.contains(&ac))) {
-                        changed.insert(b_before.name.clone());
-                    }
-                }
-                if !changed.is_empty() {
-                    external_body_names.extend(changed.iter().cloned());
-                    if !owned_all.contains(&f.id) {
-                        external_feature_bodies.insert(f.id, changed);
-                    }
+            }
+            if !changed.is_empty() {
+                external_body_names.extend(changed.iter().cloned());
+                if !owned_all.contains(&r.id) {
+                    external_feature_bodies.insert(r.id, changed);
                 }
             }
         }

@@ -22,8 +22,8 @@ impl<'a> BodiesApart<'a> {
     /// same in everything, and no body given here has its name. Where a state has two bodies of
     /// one name that can't be said, and every body of both is given.
     pub(crate) fn step(&mut self, before: &'a ModelState, after: &'a ModelState) -> (Vec<&'a ModelBody>, Vec<&'a ModelBody>) {
-        let was: Vec<_> = before.bodies.apart_from(&after.bodies).map(|(_, b)| b).collect();
-        let now: Vec<_> = after.bodies.apart_from(&before.bodies).map(|(_, b)| b).collect();
+        let mut was: Vec<_> = before.bodies.apart_from(&after.bodies).map(|(_, b)| b).collect();
+        let mut now: Vec<_> = after.bodies.apart_from(&before.bodies).map(|(_, b)| b).collect();
         let doubled_before = self.doubled > 0;
         for b in &was {
             if let Some(n) = self.named.get_mut(b.name.as_str()) {
@@ -36,9 +36,21 @@ impl<'a> BodiesApart<'a> {
             *n += 1;
             self.doubled += usize::from(*n == 2);
         }
+        #[cfg(test)]
+        let doubled_before = doubled_before || EVERY_BODY.with(std::cell::Cell::get);
         if doubled_before || self.doubled > 0 {
-            return (before.bodies.iter().collect(), after.bodies.iter().collect());
+            (was, now) = (before.bodies.iter().collect(), after.bodies.iter().collect());
         }
+        #[cfg(test)]
+        BODIES_GIVEN.with(|n| n.set(n.get() + was.len() + now.len()));
         (was, now)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Gives every body of both states, as following the timeline did before, for a comparison.
+    pub(crate) static EVERY_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many bodies the steps gave.
+    pub(crate) static BODIES_GIVEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
