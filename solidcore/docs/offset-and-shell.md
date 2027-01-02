@@ -1795,7 +1795,9 @@ wall below is split there too and the next piece of each is open: nothing past i
 
 The shell with such a rim is asked for by the caller that checks it (`session::settling_split_rims`),
 and made in up to four ways (`kernel::SplitRim`), the next where one is refused, by the kernel, by
-that check, or for want of the rim once the seams are turned:
+that check, or for want of the rim once the seams are turned. Each way is all of the tries above: with
+the pieces joined, joined before the seams are turned, and apart, but that no piece is taken apart
+where the next way places the dome:
 
 1. without, where a try at the shell holds every rim as before any was kept: the seams of the side and
    of the dome, and which pieces are joined, differ from try to try, and with them what is in a rim's

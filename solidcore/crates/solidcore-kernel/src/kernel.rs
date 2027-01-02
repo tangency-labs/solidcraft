@@ -2046,6 +2046,7 @@ pub struct SplitRims {
     way: Cell<SplitRim>,
     met: Cell<bool>,
     kept: Cell<bool>,
+    joined: Cell<bool>,
     leans: Cell<bool>,
     next: Cell<Option<SplitRim>>,
 }
@@ -2080,6 +2081,7 @@ impl SplitRims {
         self.way.set(way);
         self.met.set(false);
         self.kept.set(false);
+        self.joined.set(false);
         self.leans.set(false);
     }
 
@@ -2108,7 +2110,14 @@ impl SplitRims {
 
     /// Starts the next try at the shell.
     pub fn next_try(&self) {
-        self.kept.set(false);
+        self.kept.set(self.joined.get());
+    }
+
+    /// Whether the tries from here on are at a body whose open pieces were made one face before its
+    /// seams were turned (solidcraft#46240). The rim that join kept, noted just before this
+    /// ([`Self::keep`]), is then kept in each of them: no try joins the pieces again.
+    pub fn joined_first(&self, joined: bool) {
+        self.joined.set(joined && self.kept.get());
     }
 
     /// Whether the try at hand keeps none, where the shell is made to keep one. What it makes is no

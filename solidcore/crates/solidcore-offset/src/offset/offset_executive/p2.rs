@@ -6939,11 +6939,19 @@ fn shell_joined_or_apart(
         // where even finding them fails, it fails the join too
         Ok(true) | Err(_) => {}
     }
+    // (solidcraft#46125) what the join itself keeps, and no try before it, goes for each try after
+    kernel.split_rims.next_try();
     if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
         let of_whole = OpenSplits::Of(original, faces);
-        match shell_trying_clearances(kernel, &whole, options, &open, of_whole) {
+        kernel.split_rims.joined_first(true);
+        let made = shell_trying_clearances(kernel, &whole, options, &open, of_whole);
+        kernel.split_rims.joined_first(false);
+        match made {
             Err(e) if !e.is_cancelled() => {}
             r => return r,
+        }
+        if places_a_dome_next(kernel) {
+            return Err(refused);
         }
     }
     match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {

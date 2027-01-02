@@ -99,6 +99,29 @@ fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
     }
 }
 
+/// The open pieces of a dome are joined once before the tries at the joined body
+/// (tangency-labs/solidcraft#46240). A rim that join kept is kept in each of them, so that none is
+/// given up for want of it, and in no try after them (tangency-labs/solidcraft#46125).
+#[test]
+fn a_rim_kept_by_a_join_is_kept_in_each_try_at_the_joined_body() {
+    let rims = solidcore::kernel::SplitRims::default();
+    rims.begin(SplitRim::AsItLies);
+    for kept in [true, false] {
+        rims.next_try();
+        if kept {
+            rims.keep();
+        }
+        rims.joined_first(true);
+        for _ in 0..2 {
+            rims.next_try();
+            assert_eq!(rims.given_up(), !kept);
+        }
+        rims.joined_first(false);
+        rims.next_try();
+        assert!(rims.given_up());
+    }
+}
+
 /// After a panic the kernel is replaced (a mark the panicking call left on it is gone, and the
 /// tolerance it changed is the default again) and its fixes are the application's.
 #[test]
