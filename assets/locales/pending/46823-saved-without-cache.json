@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.design_saved_without_cache": "Design saved. {detail}"
+  },
+  "ar": {
+    "ui.design_saved_without_cache": "تم حفظ التصميم. {detail}"
+  },
+  "de": {
+    "ui.design_saved_without_cache": "Entwurf gespeichert. {detail}"
+  },
+  "he": {
+    "ui.design_saved_without_cache": "התכן נשמר. {detail}"
+  },
+  "ja": {
+    "ui.design_saved_without_cache": "設計を保存しました。{detail}"
+  },
+  "ko": {
+    "ui.design_saved_without_cache": "설계를 저장했습니다. {detail}"
+  },
+  "vi": {
+    "ui.design_saved_without_cache": "Đã lưu thiết kế. {detail}"
+  },
+  "zh": {
+    "ui.design_saved_without_cache": "设计已保存。{detail}"
+  }
+}
