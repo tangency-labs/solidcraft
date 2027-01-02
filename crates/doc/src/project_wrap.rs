@@ -811,8 +811,8 @@ pub fn same_spot(a: Vec3, b: Vec3) -> bool {
 /// Where the picks a wrap keeps are now, for a window that shows them.
 #[derive(Clone, Debug)]
 pub struct WrapShown {
-    /// The face's body, and a point of the face; none when the name finds nothing.
-    pub face: Option<(String, Vec3)>,
+    /// The face's body, a point of the face and its index; none when the name finds nothing.
+    pub face: Option<(String, Vec3, usize)>,
     /// What it is placed by, its point where it is now. None where it has no anchor, or lost it.
     pub anchor: Option<LinkSource>,
     /// It has an anchor whose name finds nothing, or an edge that gives no place on the face.
@@ -825,13 +825,15 @@ pub fn wrap_shown(st: &ModelState, link: &Link) -> Option<WrapShown> {
     let LinkSource::WrappedOnFace { body, at, place, .. } = &link.source else { return None };
     let names = WrapNames::of(link);
     let round = named_face(st, body, names.face.as_deref(), place.sense.inward).ok();
-    let face = round.as_ref().map(|round| {
+    let face = round.as_ref().and_then(|round| {
         // Where it was picked while the face is still there, else inside the face.
         let query = Query::of(&round.target.body);
         let near = tolerance(round.target).max(1e-6);
         let first = round.faces.first().and_then(|face| crate::kernel::face_surface(&round.target.body, *face));
         let kept = first.map_or(Some(*at), |on| on.nearest(*at)).filter(|p| round.faces.iter().any(|face| query.face_contains(*face, *p, near)));
-        (round.target.name.clone(), kept.unwrap_or(round.outward.0))
+        let at = kept.unwrap_or(round.outward.0);
+        let holds = round.faces.iter().find(|face| query.face_contains(**face, at, near)).or(round.faces.first());
+        Some((round.target.name.clone(), at, *holds?))
     });
     let anchor = place.anchor.as_deref();
     // Without the face it is still there to keep, for the face picked next.

@@ -210,7 +210,11 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Wrap
         let p = shown_at(p);
         [p.x, p.y, p.z]
     };
-    let face = shown.face.and_then(|(body, p)| crate::dialogs::face_sel_on(&app.session, Some(&body), shown_at(p)));
+    // A point of a spline face can lie further from its drawn facets than a pick may: it is told by its index.
+    let face = shown.face.map(|(body, p, index)| {
+        let point = shown_at(p);
+        crate::dialogs::face_sel_on(&app.session, Some(&body), point).unwrap_or(Sel::Face { body, index, point })
+    });
     let anchor = shown.anchor.and_then(|now| match now {
         LinkSource::Vertex { body, at } => Some(Sel::Vertex { body, point: shown_at(at) }),
         LinkSource::Edge { body, at } => crate::dialogs::edge_sel_on(&app.session, Some(&body), shown_at(at)),

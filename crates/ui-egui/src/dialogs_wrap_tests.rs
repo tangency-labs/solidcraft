@@ -211,7 +211,15 @@ fn a_spline_face_asks_for_a_place_and_takes_an_edge() {
     run(&mut h, "sketch.create", json!({"plane": "XY", "name": "On the wall"}));
     h.app.start(COMMAND);
     settle(&mut h);
-    let side = crate::dialogs::face_sel_on(&h.app.session, Some("Wall"), Vec3::new(120.0, 8.0, 20.0)).unwrap();
+    // A click lands on the drawn facets.
+    let click = {
+        let st = h.app.session.model.state();
+        let mesh = st.body("Wall").unwrap().mesh();
+        let middles = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).map(|[a, b, c]| (a + b + c) * (1.0 / 3.0));
+        let top = Vec3::new(120.0, 8.0, 20.0);
+        middles.min_by(|a, b| a.dist(top).total_cmp(&b.dist(top))).unwrap()
+    };
+    let side = crate::dialogs::face_sel_on(&h.app.session, Some("Wall"), click).unwrap();
     let edge = crate::dialogs::edge_sel_on(&h.app.session, Some("Wall"), Vec3::new(170.0, 15.0, 20.0)).unwrap();
     let curve = drawn(&h, 0);
     pick(&mut h, CURVES, vec![curve]);
@@ -229,8 +237,17 @@ fn a_spline_face_asks_for_a_place_and_takes_an_edge() {
     press(&mut h, "dialog:ok");
     assert!(h.app.dialog.is_none());
     let made = wraps(&h);
-    let [(_, _, place)] = &made[..] else { panic!("one wrap") };
+    let [(link, _, place)] = &made[..] else { panic!("one wrap") };
     assert!(matches!(place.anchor.as_deref(), Some(LinkSource::Edge { .. })), "{:?}", place.anchor);
+
+    // Reopened, it shows the face and the edge.
+    assert!(edit(&mut h.app, link));
+    settle(&mut h);
+    for label in [FACE, ANCHOR] {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs.iter().find(|i| i.label == label).unwrap().items.len(), 1, "{label}");
+    }
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
 }
 
 /// Curves of two sketches, or of the sketch being edited, are no wrap.

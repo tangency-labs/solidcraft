@@ -172,7 +172,13 @@ fn a_wrap_on_a_wall_turns_and_flips() {
 fn a_wrap_follows_a_wall_that_changes() {
     for (anchor, height) in [(json!({"vertex": [40, 40, 30]}), [30.0, 50.0]), (json!({"edge": [40, 40, 17]}), [12.0, 12.0])] {
         let mut s = crate::session();
-        wall(&mut s, &PLAIN);
+        // With a short side at each end of the back, so that the wall's two ends differ by name.
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let third = 40.0 / 3.0;
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[-40, 40], [-third, -third], [third, -third], [40, 40]]}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 40], [40, 45], [-40, 45], [-40, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "profiles": [0], "distance": 30, "name": "Wall", "body_name": "W"}));
         drawn(&mut s, &PLAIN, &[[0.0, 0.0], [-5.0, -3.0]], false);
         let r = run(&mut s, WRAP, json!({"source": "Flat", "face": [0, 0, 15], "anchor": anchor}));
         let w = wires(&r)[0].clone();
@@ -435,13 +441,15 @@ fn text_with_a_hole_keeps_its_area_on_a_wall() {
     let letter = |s: &mut Session| {
         run(s, "sketch.text", json!({"text": "O", "at": [3, 0], "height": 10}));
     };
-    let mut flat_one = crate::session();
-    run(&mut flat_one, "solid.box", json!({"length": 60, "width": 60, "height": 5, "center": [0, 0, 2.5], "body_name": "F"}));
-    run(&mut flat_one, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Marks"}));
-    letter(&mut flat_one);
-    split(&mut flat_one, "F", [-20.0, -20.0, 5.0]);
-    let mut want = areas(&mut flat_one, "F");
-    want.sort_by(f64::total_cmp);
+    // The ring and the counter as flat areas: each extruded by 1.
+    let want = [0, 1].map(|profile| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        letter(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Flat", "profiles": [profile], "distance": 1}));
+        s.model.state().bodies[0].volume().unwrap()
+    });
 
     let mut s = crate::session();
     wall(&mut s, &PLAIN);
@@ -450,8 +458,8 @@ fn text_with_a_hole_keeps_its_area_on_a_wall() {
     split(&mut s, "W", [-10.0, 2.5, 15.0]);
     let all = areas(&mut s, "W");
     assert_eq!(all.len(), 6, "the wall, the ring, the counter, the back and the two ends: {all:?}");
-    for a in &want[..2] {
-        has_area(&all, *a, 2e-3);
+    for a in want {
+        has_area(&all, a, 1e-5);
     }
 }
 
