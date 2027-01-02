@@ -264,7 +264,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             Some((start, dir)) => (start, Some(dir)),
             None => (at, normal),
         },
-        Kind::Sheet(_) => (at, crate::dialogs_sheet::arrow(app, d).or(normal)),
+        Kind::Sheet(_) => (crate::dialogs_sheet::handle_at(app, d).unwrap_or(at), crate::dialogs_sheet::arrow(app, d).or(normal)),
         Kind::Plastic(_) => (at, normal),
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
         // The arrow starts where the walls do, at the start offset.
@@ -595,7 +595,7 @@ fn anchor_item(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 }
 
 /// The point of the polyline `pts` nearest `p`.
-fn nearest_on_polyline(pts: &[Vec3], p: Vec3) -> Option<Vec3> {
+pub(crate) fn nearest_on_polyline(pts: &[Vec3], p: Vec3) -> Option<Vec3> {
     let on = |a: Vec3, b: Vec3| {
         let ab = b - a;
         let len2 = ab.dot(ab);

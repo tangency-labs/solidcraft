@@ -3305,6 +3305,15 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     Some(side * turn.det_sin() + end * turn.det_cos())
 }
 
+/// Where the dialog's first picked edge carries its handle: the place on the edge nearest the
+/// picked point, which an edited feature may have kept from beside a sheet that has since got
+/// shorter (#46911). The stored point stays as it is.
+pub(crate) fn handle_at(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
+    let Sel::Edge { body, index, point } = d.inputs.first()?.items.first()? else { return None };
+    let st = crate::open_meshing::session_world(&app.session);
+    crate::canvas::nearest_on_polyline(st.body(body)?.mesh().edges.get(*index)?, *point)
+}
+
 /// The sheet at the dialog's first picked edge: the unit normal of the larger neighbouring face
 /// (out of the sheet), the unit normal of the other neighbour (the edge's end face, pointing away
 /// from the sheet), and the sheet's thickness along the first.
@@ -3348,13 +3357,13 @@ fn edge_frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3, f64)> {
 /// taken from the dialog when it holds a number; otherwise the layer sits flat against the sheet.
 pub fn hem_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Sheet(Sm::Hem { gap, flip, .. }) = &d.kind else { return None };
-    let Sel::Edge { point, .. } = d.inputs.first()?.items.first()? else { return None };
+    let point = handle_at(app, d)?;
     let (n, end, thickness) = edge_frame(app, d)?;
     let gap = app.session.doc.eval(gap, ValueKind::Length).ok().filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(0.0);
     // The hem's side of the sheet, as a unit vector along the larger face's normal, and the
     // distance of the layer's centre line from the face the edge lies on.
     let (side, depth) = if *flip { (n, gap + thickness / 2.0) } else { (-n, thickness + gap + thickness / 2.0) };
-    let start = *point + end * (thickness + gap) + side * depth;
+    let start = point + end * (thickness + gap) + side * depth;
     Some((start, -end))
 }
 

@@ -16887,7 +16887,10 @@ pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     let st = crate::open_meshing::session_world(s);
     let frames = stored_frames(s);
     let exact_world = only.is_some_and(|n| st.bodies.iter().any(|b| b.name == n));
-    let mut best: Option<(f64, Sel)> = None;
+    // How far the point is from the edge, then from the line the edge runs along there. Past the
+    // end of an edge the edges that meet at that corner are equally near; a point a feature kept
+    // after its sheet got shorter still lies on the line of its own edge (#46911).
+    let mut best: Option<(f64, f64, Sel)> = None;
     for b in st.bodies.iter().filter(|b| match only {
         None => true,
         Some(n) if exact_world => b.name == n,
@@ -16896,14 +16899,27 @@ pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
         let p = stored_on(&frames, &b.name, p0);
         let m = b.mesh();
         for (i, e) in m.edges.iter().enumerate() {
-            let d = e.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-            if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
-                best = Some((d, Sel::Edge { body: b.name.clone(), index: i, point: p }));
+            let (mut d, mut off) = (f64::INFINITY, f64::INFINITY);
+            for w in e.windows(2) {
+                let &[u, v] = w else { continue };
+                let to_segment = p.dist_to_segment(u, v);
+                let to_line = (v - u).normalized().map_or(to_segment, |t| (p - u).cross(t).len());
+                if to_segment < d - SAME_DISTANCE || (to_segment <= d + SAME_DISTANCE && to_line < off) {
+                    (d, off) = (d.min(to_segment), to_line);
+                }
+            }
+            let nearer =
+                best.as_ref().is_none_or(|(bd, boff, _)| d < *bd - SAME_DISTANCE || (d <= *bd + SAME_DISTANCE && off < *boff - SAME_DISTANCE));
+            if d.is_finite() && nearer {
+                best = Some((d, off, Sel::Edge { body: b.name.clone(), index: i, point: p }));
             }
         }
     }
-    best.map(|x| x.1)
+    best.map(|x| x.2)
 }
+
+/// Two distances from a point to edges that differ by no more than this are the same one.
+const SAME_DISTANCE: f64 = 1e-6;
 
 #[cfg(test)]
 thread_local! {
