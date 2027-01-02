@@ -3,7 +3,7 @@
 //! row it is set in.
 
 use solidcraft_ui_intent::NodeId;
-use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route, Visit};
+use solidcraft_ui_intent::form::registration::{Input, Registration, Route, Visit};
 use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickOutcome};
 
 /// What a face picked from a list of faces may be written as.
