@@ -60,6 +60,10 @@ pub struct ScriptTypesParams {
     /// runtime's own. Left out: every command a script can call (large: over a megabyte).
     #[serde(default)]
     pub commands: Option<Vec<String>>,
+    /// When true, omit JSDoc comments and verbose return-object shapes, keeping only parameter
+    /// names, types and required flags. Default: false.
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 /// What `engine.script_types` returns.
@@ -987,6 +991,9 @@ pub struct DocumentInspectParams {
     /// does), in place of its feature. Default: false.
     #[serde(default)]
     pub measure: Option<bool>,
+    /// Include the design's sketch list (default true). False leaves `sketches` out.
+    #[serde(default)]
+    pub sketches: Option<bool>,
     /// Give each sketch also its plane and its number of points and constraints. Default: false.
     #[serde(default)]
     pub sketch_counts: Option<bool>,
@@ -1155,8 +1162,9 @@ pub struct DocumentInspectResult {
     /// `limit` or `offset` is given and at least one of those lists is included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
-    /// Its sketches.
-    pub sketches: Vec<DocumentSketch>,
+    /// Its sketches; left out with `sketches: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketches: Option<Vec<DocumentSketch>>,
     /// What is selected, each as the selection commands take it.
     #[schemars(with = "Vec<Map<String, Value>>")]
     pub selection: Value,

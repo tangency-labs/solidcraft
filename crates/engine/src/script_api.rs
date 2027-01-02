@@ -264,6 +264,12 @@ struct Node {
 /// one of `only` (all of them when `only` is empty), with its input schema as the parameter type
 /// and its output schema as the result type. The text depends only on the build.
 pub fn declarations(only: &[&str]) -> String {
+    declarations_with(only, false)
+}
+
+/// Like [`declarations`], with `compact: true` omitting JSDoc comments and full return-object
+/// shapes so callers get only parameter names, types and required flags.
+pub fn declarations_with(only: &[&str], compact: bool) -> String {
     let mut out = format!(
         "// SolidCraft {} code mode: the globals of a run_script script. Generated from the command registry.\n\n",
         env!("CARGO_PKG_VERSION")
@@ -271,25 +277,38 @@ pub fn declarations(only: &[&str]) -> String {
     for (_, alias, ty) in ALIASES {
         let _ = writeln!(out, "type {alias} = {ty};");
     }
-    out.push_str(HEADER);
+    if !compact {
+        out.push_str(HEADER);
+    } else {
+        out.push('\n');
+    }
     let mut roots: BTreeMap<String, Node> = BTreeMap::new();
     for id in selected(only) {
         let Some(spec) = crate::find_command(id) else { continue };
         let input = spec.contract.map(|c| c.input_schema().to_value());
-        let output = spec.output.map(|f| crate::schema::published_output_schema(spec.id, f));
         let params = match &input {
-            Some(s) if s.is_object() => object(s, &s["$defs"], 2),
+            Some(s) if s.is_object() => object(s, &s["$defs"], 2, compact),
             _ => "Record<string, unknown>".into(),
         };
-        let result = match &output {
-            Some(s) if s.is_object() => annotation(s, &s["$defs"], 2),
-            _ => "any".into(),
+        let result = if compact {
+            "any".into()
+        } else {
+            let output = spec.output.map(|f| crate::schema::published_output_schema(spec.id, f));
+            match &output {
+                Some(s) if s.is_object() => annotation(s, &s["$defs"], 2, false),
+                _ => "any".into(),
+            }
         };
-        let prose = input.as_ref().and_then(|s| s["description"].as_str()).unwrap_or_default();
-        let doc = if prose.is_empty() { spec.label.to_string() } else { format!("{}. {prose}", spec.label) };
+        let doc = if compact {
+            String::new()
+        } else {
+            let prose = input.as_ref().and_then(|s| s["description"].as_str()).unwrap_or_default();
+            if prose.is_empty() { spec.label.to_string() } else { format!("{}. {prose}", spec.label) }
+        };
         let required = input.as_ref().and_then(|s| s["required"].as_array()).is_some_and(|r| !r.is_empty());
         let q = if required { "" } else { "?" };
-        let sig = format!("(params{q}: {params}, options?: StepOptions): {result}");
+        let sig =
+            if compact { format!("(params{q}: {params}): {result}") } else { format!("(params{q}: {params}, options?: StepOptions): {result}") };
         let mut parts = id.split('.');
         let Some(root) = parts.next() else { continue };
         let mut node = roots.entry(root.to_string()).or_default();
@@ -357,17 +376,28 @@ fn key(name: &str) -> String {
 }
 
 /// The object type of a schema with `properties`.
-fn object(s: &Value, defs: &Value, depth: u32) -> String {
+fn object(s: &Value, defs: &Value, depth: u32, compact: bool) -> String {
     let Some(props) = s["properties"].as_object() else {
         return "Record<string, unknown>".into();
     };
     let required: BTreeSet<&str> = s["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if compact {
+        let mut fields: Vec<String> = Vec::with_capacity(props.len() + 1);
+        for (name, p) in props {
+            let opt = if required.contains(name.as_str()) { "" } else { "?" };
+            fields.push(format!("{}{opt}: {}", key(name), annotation(p, defs, depth + 1, true)));
+        }
+        if s["additionalProperties"] != Value::Bool(false) {
+            fields.push("[key: string]: unknown".into());
+        }
+        return if fields.is_empty() { "{}".into() } else { format!("{{ {} }}", fields.join("; ")) };
+    }
     let pad = "  ".repeat(depth as usize + 1);
     let mut out = String::from("{\n");
     for (name, p) in props {
         let opt = if required.contains(name.as_str()) { "" } else { "?" };
         out.push_str(&jsdoc(p["description"].as_str().unwrap_or_default(), &pad));
-        let _ = writeln!(out, "{pad}{}{opt}: {};", key(name), annotation(p, defs, depth + 1));
+        let _ = writeln!(out, "{pad}{}{opt}: {};", key(name), annotation(p, defs, depth + 1, false));
     }
     if s["additionalProperties"] != Value::Bool(false) {
         let _ = writeln!(out, "{pad}[key: string]: unknown;");
@@ -379,8 +409,9 @@ fn object(s: &Value, defs: &Value, depth: u32) -> String {
 
 /// The TypeScript type of a JSON Schema, read against `defs`; `unknown` past a few levels (the
 /// engine checks parameters; the types are for authors and editors).
-fn annotation(s: &Value, defs: &Value, depth: u32) -> String {
-    if depth > 7 {
+fn annotation(s: &Value, defs: &Value, depth: u32, compact: bool) -> String {
+    let max_depth = if compact { 4 } else { 7 };
+    if depth > max_depth {
         return "unknown".into();
     }
     if let Some(r) = s["$ref"].as_str() {
@@ -388,7 +419,7 @@ fn annotation(s: &Value, defs: &Value, depth: u32) -> String {
         if let Some((_, alias, _)) = ALIASES.iter().find(|(def, _, _)| *def == name) {
             return (*alias).into();
         }
-        return annotation(&defs[name], defs, depth + 1);
+        return annotation(&defs[name], defs, depth + 1, compact);
     }
     if let Some(c) = s.get("const") {
         return serde_json::to_string(c).unwrap_or_else(|_| "unknown".into());
@@ -400,29 +431,29 @@ fn annotation(s: &Value, defs: &Value, depth: u32) -> String {
     for k in ["anyOf", "oneOf"] {
         if let Some(alts) = s[k].as_array() {
             if s["properties"].is_object() {
-                return object(s, defs, depth);
+                return object(s, defs, depth, compact);
             }
-            return union(alts.iter().map(|a| annotation(a, defs, depth + 1)));
+            return union(alts.iter().map(|a| annotation(a, defs, depth + 1, compact)));
         }
     }
     match &s["type"] {
-        Value::String(t) => typed(t, s, defs, depth),
-        Value::Array(ts) => union(ts.iter().filter_map(Value::as_str).map(|t| typed(t, s, defs, depth))),
-        _ if s["properties"].is_object() => object(s, defs, depth),
+        Value::String(t) => typed(t, s, defs, depth, compact),
+        Value::Array(ts) => union(ts.iter().filter_map(Value::as_str).map(|t| typed(t, s, defs, depth, compact))),
+        _ if s["properties"].is_object() => object(s, defs, depth, compact),
         _ => "unknown".into(),
     }
 }
 
-fn typed(t: &str, s: &Value, defs: &Value, depth: u32) -> String {
+fn typed(t: &str, s: &Value, defs: &Value, depth: u32, compact: bool) -> String {
     match t {
         "string" => "string".into(),
         "number" | "integer" => "number".into(),
         "boolean" => "boolean".into(),
         "null" => "null".into(),
-        "object" => object(s, defs, depth),
+        "object" => object(s, defs, depth, compact),
         "array" => match s.get("items") {
             Some(items) if items.is_object() => {
-                let inner = annotation(items, defs, depth + 1);
+                let inner = annotation(items, defs, depth + 1, compact);
                 let (min, max) = (s["minItems"].as_u64(), s["maxItems"].as_u64());
                 match (min, max) {
                     (Some(a), Some(b)) if a == b && (2..=4).contains(&a) => format!("[{}]", vec![inner; a as usize].join(", ")),
