@@ -3567,6 +3567,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             }
         }
     }
+    // Lines and circles a free-form curve parts where they only touch ([`curve_through`]).
+    let mut parted: Vec<usize> = Vec::new();
+    // The cuts of lines and circles where another line or circle crosses them, not only touches.
+    let mut crossed: std::collections::BTreeSet<(usize, u64)> = std::collections::BTreeSet::new();
     if crossings {
         for i in 0..shapes.len() {
             for &j in partners.get(i).map(Vec::as_slice).unwrap_or(&[]) {
@@ -3601,10 +3605,27 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     pts.retain(|p| p.dist(on) <= tol * 100.0);
                 }
                 // A tangent touch gives two nearly equal roots: one point.
+                let mut crosses = analytic(*ci) && analytic(*cj);
                 if let [p, q] = pts[..]
                     && p.dist(q) < tol * 100.0
                 {
-                    pts = vec![(p + q) * 0.5];
+                    crosses = false;
+                    let one = (p + q) * 0.5;
+                    pts = vec![one];
+                    // Lines and circles that only touch where a free-form curve runs between
+                    // them, off its chords, meet nothing there: a node would stick out past the
+                    // chords without joining them, and the walk would run the regions together
+                    // (#45478).
+                    if p.dist(q) <= tol
+                        && analytic(*ci)
+                        && analytic(*cj)
+                        && let Some(off_chords) = curve_through(one, (&shapes, &tags), &exact, tol)
+                    {
+                        parted.extend([i, j]);
+                        if off_chords {
+                            pts.clear();
+                        }
+                    }
                 }
                 // A drawn chord cuts the circle at two points. A second chord can cross it
                 // close to either point and still close a strip with the first chord.
@@ -3668,12 +3689,18 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                             && let Some(c) = cuts.get_mut(i)
                         {
                             c.push((tx, kind));
+                            if crosses {
+                                crossed.insert((i, tx.to_bits()));
+                            }
                         }
                         if let Some(kind) = cut(y, x)
                             && y.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(j)
                         {
                             c.push((ty, kind));
+                            if crosses {
+                                crossed.insert((j, ty.to_bits()));
+                            }
                         }
                         if !already && (gi, gj) != (i, j) {
                             anchors.push(p);
@@ -3681,6 +3708,34 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     }
                 }
             }
+        }
+    }
+    // A whole circle is not cut where a chord of a free-form curve happens to end within reach of
+    // it when it really touches the curve further along: from outside the bend, or, between the
+    // curve and another line or circle (`parted`), from either side (#45478). A line or circle
+    // that crosses it there still cuts it: without that cut the regions on both sides are lost.
+    for (k, (_, shape)) in shapes.iter().enumerate() {
+        if let (&Shape::Round { c, r, sweep, .. }, Some(ts)) = (shape, cuts.get_mut(k))
+            && sweep >= TAU - 1e-12
+        {
+            let parted = parted.contains(&k);
+            ts.retain(|&(t, _)| {
+                let p = shape.point(t);
+                if crossed.contains(&(k, t.to_bits())) || curve_ends.iter().any(|e| e.dist(p) <= tol) {
+                    return true;
+                }
+                // The free-form curves with a chord near `p`: only those can pass through it.
+                let reach = solidcraft_geom::Aabb2 { min: p, max: p }.inflated(2.0 * SAMPLE_TOL);
+                let cells = grid.cells(&reach).unwrap_or_default();
+                let near: std::collections::BTreeSet<usize> = cells
+                    .iter()
+                    .flat_map(|c| shape_cells.get(c).map(Vec::as_slice).unwrap_or(&[]))
+                    .chain(&global)
+                    .filter(|&&j| boxes.get(j).is_some_and(|b| b.meets(&reach)))
+                    .filter_map(|&j| tags.get(j).copied().flatten().map(|(ci, ..)| ci))
+                    .collect();
+                !near.iter().filter_map(|ci| exact.get(ci)).any(|segs| cad_geom::profile::touches_further_along(p, (c, r), segs, parted, tol))
+            });
         }
     }
     // Pieces → edges between merged nodes.
@@ -4412,6 +4467,29 @@ fn without_lobes_of_no_area(segs: &[Seg2], edge_nodes: &[(usize, usize)], at_end
 fn area_about_start(segs: &[Seg2]) -> f64 {
     let Some(o) = segs.first().map(Seg2::start) else { return 0.0 };
     segs.iter().map(|s| s.area_term() - 0.5 * o.cross(s.end() - s.start())).sum()
+}
+
+/// Whether a free-form curve runs through `p`, and if so whether it does where none of its chords
+/// does: they stray from it by up to [`SAMPLE_TOL`].
+fn curve_through(
+    p: Vec2,
+    (shapes, tags): (&[(usize, Shape)], &[Option<Piece>]),
+    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+    tol: f64,
+) -> Option<bool> {
+    let mut through: Vec<usize> = Vec::new();
+    let mut met: Vec<usize> = Vec::new();
+    for ((_, shape), tag) in shapes.iter().zip(tags) {
+        let (Shape::Line { a, b }, Some((ci, k, _, _))) = (*shape, *tag) else { continue };
+        let off = Seg2::Line { a, b }.distance_to(p);
+        if off <= tol {
+            met.push(ci);
+        }
+        if off <= 2.0 * SAMPLE_TOL && exact.get(&ci).and_then(|segs| segs.get(k)).is_some_and(|seg| seg.distance_to(p) <= tol) {
+            through.push(ci);
+        }
+    }
+    (!through.is_empty()).then(|| through.iter().any(|ci| !met.contains(ci)))
 }
 
 /// Chord tolerance of the polylines free-form curves take part in the profile graph as.
@@ -7086,6 +7164,96 @@ mod tests {
             assert!(segs.iter().filter(|s| matches!(s, Seg2::Line { .. })).count() <= 2, "{segs:?}");
             assert!(p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9), "{segs:?}");
         }
+    }
+
+    /// Circles touching an ellipse from outside and inside, a hair apart along it, lose no
+    /// region (#45478): where a circle comes within reach of the other, or of a joint of the
+    /// ellipse's chords, the chords are not there to meet it.
+    #[test]
+    fn circles_touching_an_ellipse_a_hair_apart_keep_every_region() {
+        let pi = std::f64::consts::PI;
+        // The inner circle touches the ellipse at `t0`; the outer one `gap` further along. At a
+        // quarter turn `t0` is a quadrant, where two of the ellipse's chords meet.
+        for t0 in [std::f64::consts::FRAC_PI_2, 1.0] {
+            for gap in [0.0, 0.0005, 0.0015, 0.0073, 0.0095, 0.012, 0.02, 0.05, 0.146] {
+                for side in [1.0, -1.0] {
+                    let on = |t: f64, out: f64| {
+                        let normal = Vec2::new(t.det_cos() / 5.0, t.det_sin() / 4.0);
+                        Vec2::new(5.0 * t.det_cos(), 4.0 * t.det_sin()) + normal * (out / normal.len())
+                    };
+                    let (inner, outer) = (on(t0, -2.5), on(t0 + side * gap / 4.5, 2.0));
+                    for order in [&[0, 1, 2][..], &[0, 2, 1], &[1, 0, 2], &[1, 2, 0], &[2, 0, 1], &[2, 1, 0], &[0, 2], &[2, 0]] {
+                        let mut sk = Sketch::new();
+                        for &curve in order {
+                            match curve {
+                                0 => {
+                                    let o = sk.add_point(Vec2::ZERO, None).unwrap();
+                                    let m = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+                                    sk.add_curve(CurveKind::Ellipse { c: o, m, r: 4.0 }, None).unwrap();
+                                }
+                                1 => drop(sk.add_circle(inner, 2.5, None, None).unwrap()),
+                                _ => drop(sk.add_circle(outer, 2.0, None, None).unwrap()),
+                            }
+                        }
+                        let want = if order.contains(&1) { vec![4.0 * pi, 6.25 * pi, 20.0 * pi - 6.25 * pi] } else { vec![4.0 * pi, 20.0 * pi] };
+                        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.region.area()).collect();
+                        areas.sort_by(f64::total_cmp);
+                        let right = areas.len() == want.len() && areas.iter().zip(&want).all(|(a, w)| (a - w).abs() < 2e-3);
+                        assert!(right, "t0 {t0} gap {gap} side {side} order {order:?}: {areas:?}, not {want:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A line that crosses an ellipse and a circle touching it from outside, a hair beside where
+    /// they touch, cuts each in two: four regions, together the area of both.
+    #[test]
+    fn a_line_beside_where_a_circle_touches_an_ellipse_cuts_both() {
+        let pi = std::f64::consts::PI;
+        let mut wrong = Vec::new();
+        for t in [std::f64::consts::FRAC_PI_2, 0.6, 4.0] {
+            for beside in [0.0, 2e-5, 3e-4, 1e-3, 3e-3, 6e-3, 2e-2] {
+                // Beside the top by 0.0003 mm the line leaves two of the regions run together, with
+                // and without this change: #45943.
+                if t == std::f64::consts::FRAC_PI_2 && beside == 3e-4 {
+                    continue;
+                }
+                for (side, lean) in [(1.0, 0.25), (-1.0, 0.25), (1.0, -0.4), (-1.0, -0.4)] {
+                    let normal = Vec2::new(t.det_cos() / 5.0, t.det_sin() / 4.0);
+                    let out = normal * (1.0 / normal.len());
+                    let touch = Vec2::new(5.0 * t.det_cos(), 4.0 * t.det_sin());
+                    let along = Vec2::new(-out.y, out.x);
+                    let (at, way) = (touch + along * (side * beside), (out + along * lean) * 40.0);
+                    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+                        let mut sk = Sketch::new();
+                        for curve in order {
+                            match curve {
+                                0 => {
+                                    let o = sk.add_point(Vec2::ZERO, None).unwrap();
+                                    let m = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+                                    let _ = sk.add_curve(CurveKind::Ellipse { c: o, m, r: 4.0 }, None).unwrap();
+                                }
+                                1 => drop(sk.add_circle(touch + out * 3.3, 3.3, None, None).unwrap()),
+                                _ => {
+                                    let [a, b] = [at - way, at + way].map(|p| sk.add_point(p, None).unwrap());
+                                    let _ = sk.add_line_pts(a, b, None).unwrap();
+                                }
+                            }
+                        }
+                        // What the line, the circle and the ellipse bound outside both is under
+                        // 0.02^3 / 6 (1 / 3.3 + 5 / 16) = 8.2e-7.
+                        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.region.area()).filter(|a| *a > 2e-6).collect();
+                        let want = 20.0 * pi + 3.3 * 3.3 * pi;
+                        let right = areas.len() == 4 && (areas.iter().sum::<f64>() - want).abs() < 2e-3;
+                        if !right {
+                            wrong.push((t, beside, side, lean, order, areas));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of 240 (t, beside, side, lean, order, areas) are not four: {wrong:?}", wrong.len());
     }
 
     /// A closed contour with a micro-step between MERGE_TOL (1e-6) and the node-merge tolerance

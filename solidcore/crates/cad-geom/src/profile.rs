@@ -443,6 +443,38 @@ pub fn winds_round<'a>(p: Vec2, segs: impl IntoIterator<Item = &'a Seg2>) -> boo
     (segs.into_iter().map(wound).sum::<f64>() / TAU).abs() > 0.5
 }
 
+/// Whether the circle at `center` of radius `radius` meets the curve of `segs` at `p` only because
+/// the two run within `tol` of each other from there to where they really touch: the touch is the
+/// curve's closest point to the centre, farther than `tol` from `p`, and the curve stays on the
+/// circle to within `tol` halfway there. A circle on the inner side of the curve's bend hugs it,
+/// and is taken only when `inside`.
+pub fn touches_further_along(
+    p: Vec2,
+    (center, radius): (Vec2, f64),
+    segs: &[Seg2],
+    inside: bool,
+    tol: f64,
+) -> bool {
+    let nearest = |q: Vec2| {
+        segs.iter().map(|s| (s, s.closest_param(q))).min_by(|a, b| {
+            a.0.point_at(a.1)
+                .dist(q)
+                .total_cmp(&b.0.point_at(b.1).dist(q))
+        })
+    };
+    let (Some((seg, s)), Some(at)) = (nearest(center), nearest(p).map(|(seg, s)| seg.point_at(s)))
+    else {
+        return false;
+    };
+    let touch = seg.point_at(s);
+    let on = |q: Vec2| (q.dist(center) - radius).abs() <= tol;
+    (inside || seg.bends_away_from(s, center))
+        && touch.dist(p) > tol
+        && at.dist(p) <= tol
+        && on(touch)
+        && nearest((at + touch) * 0.5).is_some_and(|(seg, s)| on(seg.point_at(s)))
+}
+
 /// The edge index and parameter on each side of a crossing, and its point.
 type Crossing = (usize, f64, usize, f64, Vec2);
 
@@ -648,6 +680,25 @@ pub trait Seg2Geom {
     /// refined from every dip in the sampled distance, since the lowest sample can sit on the wrong
     /// part of the curve; the ends count, so a closed segment is searched from both.
     fn closest_param(&self, p: Vec2) -> f64;
+    /// Whether `p` lies on the outer side of the segment's bend at parameter `t`: across the
+    /// segment from the side it curves toward. False for a straight segment. Where the curvature
+    /// at `t` is zero, as at the end of a natural spline, the bend is taken just inside the segment.
+    fn bends_away_from(&self, t: f64, p: Vec2) -> bool {
+        const STEP: f64 = 1e-3;
+        // The least turn of the tangent, in radians for each unit of parameter, that is not noise.
+        const TURN: f64 = 1e-9;
+        if let Some(d) = self.derivatives(t, 2)
+            && let [velocity, acceleration] = d[..]
+        {
+            let turn = velocity.cross(acceleration);
+            if turn.abs() > TURN * velocity.dot(velocity) {
+                return turn * velocity.cross(p - self.point_at(t)) < 0.0;
+            }
+        }
+        let m = STEP + t * (1.0 - 2.0 * STEP);
+        let chord_middle = (self.point_at(m - STEP) + self.point_at(m + STEP)) * 0.5;
+        (chord_middle - self.point_at(m)).dot(p - self.point_at(t)) < 0.0
+    }
     /// How far `p` is from the segment as drawn, not from the rest of its line or circle: the
     /// distance to its closest point ([`Seg2Geom::closest_param`]).
     fn distance_to(&self, p: Vec2) -> f64 {
@@ -4067,6 +4118,92 @@ mod tests {
             (0.0, 1.0)
         );
         assert_eq!(quarter.reversed().closest_param(v(3.0, -0.1)), 1.0);
+    }
+
+    #[test]
+    fn bends_away_from_tells_the_two_sides_of_a_bend_apart() {
+        let v = Vec2::new;
+        let arc = Seg2::Arc {
+            center: v(0.0, 0.0),
+            radius: 2.0,
+            start: 0.0,
+            sweep: 3.0,
+        };
+        // An ellipse's quarter, from the end of one half axis to the end of the other.
+        let conic = Seg2::Conic {
+            a: v(5.0, 0.0),
+            apex: v(5.0, 4.0),
+            b: v(0.0, 4.0),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        for seg in [arc, conic] {
+            for t in [0.0, 0.3, 1.0] {
+                let on = seg.point_at(t);
+                assert!(seg.bends_away_from(t, on * 1.5), "{seg:?} at {t}");
+                assert!(!seg.bends_away_from(t, on * 0.5), "{seg:?} at {t}");
+            }
+        }
+        let line = Seg2::Line {
+            a: v(0.0, 0.0),
+            b: v(4.0, 0.0),
+        };
+        for side in [1.0, -1.0] {
+            assert!(!line.bends_away_from(0.5, v(2.0, side)));
+        }
+    }
+
+    #[test]
+    fn bends_away_from_reads_the_bend_at_the_point_beside_an_inflection() {
+        // y = (x - a)³, which turns from bending down to bending up just inside its start.
+        let v = Vec2::new;
+        let a: f64 = 5e-4;
+        let c = -a * a * a;
+        let cubic = Seg2::Cubic {
+            p0: v(0.0, c),
+            p1: v(1.0 / 3.0, c + a * a),
+            p2: v(2.0 / 3.0, c + 2.0 * a * a - a),
+            p3: v(1.0, c + 3.0 * a * a - 3.0 * a + 1.0),
+        };
+        for (t, outer) in [(2e-4, 0.1), (1.2e-3, -0.1)] {
+            let on = cubic.point_at(t);
+            assert!(cubic.bends_away_from(t, on + v(0.0, outer)), "at {t}");
+            assert!(!cubic.bends_away_from(t, on - v(0.0, outer)), "at {t}");
+        }
+    }
+
+    #[test]
+    fn touches_further_along_tells_a_grazing_point_from_the_touch() {
+        use super::touches_further_along;
+        let v = Vec2::new;
+        // An ellipse's quarter (half axes 5 and 4) ending at its top.
+        let quarter = [Seg2::Conic {
+            a: v(5.0, 0.0),
+            apex: v(5.0, 4.0),
+            b: v(0.0, 4.0),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        }];
+        let tol = 1e-5;
+        // Circles touching it at the top, from outside and from inside, and the point of each
+        // 0.003 along: within `tol` of the ellipse, though they touch elsewhere.
+        for (center, r, side, outside) in [
+            (v(0.0, 7.3), 3.3, -1.0, true),
+            (v(0.0, 3.0), 1.0, 1.0, false),
+        ] {
+            let x: f64 = 3e-3;
+            let p = center + v(x, side * (r * r - x * x).sqrt());
+            assert!(touches_further_along(p, (center, r), &quarter, true, tol));
+            assert_eq!(
+                touches_further_along(p, (center, r), &quarter, false, tol),
+                outside
+            );
+            assert!(!touches_further_along(
+                v(0.0, 4.0),
+                (center, r),
+                &quarter,
+                true,
+                tol
+            ));
+        }
     }
 
     /// Two parts of a curve the same distance away: the answer stays the one found first, whatever
