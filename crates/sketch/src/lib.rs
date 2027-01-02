@@ -332,6 +332,7 @@ pub use solver::keep_point_order;
 pub use solver::keep_sides_at_zero;
 pub use solver::kind_residual;
 pub use solver::measure_dimension;
+pub use solver::meets_end_at_an_angle;
 pub use solver::move_line_towards;
 pub use solver::move_point_towards;
 pub use solver::point_along;

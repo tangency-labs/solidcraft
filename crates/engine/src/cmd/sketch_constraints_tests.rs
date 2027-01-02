@@ -6226,3 +6226,60 @@ fn a_plane_is_a_constraint_operand_for_the_line_where_it_cuts_the_sketch() {
     run(&mut s, "timeline.edit", json!({"feature": "Side", "set": {"plane.distance": "12"}}));
     assert!((at(&s, "l.start").x - 12.0).abs() < 1e-9);
 }
+
+/// A control-point spline through `points` and a level line at height `y`, both fixed, with circle
+/// `c1` drawn about `centre` and already tangent to the line. The spline's id.
+fn circle_on_a_line_beside_a_spline(s: &mut Session, points: [[f64; 2]; 4], y: f64, centre: [f64; 2], radius: f64) -> String {
+    let spline = ids(&run(s, "sketch.spline.control_point", json!({"points": points}))["curves"])[0].clone();
+    run(s, "sketch.constraint.fix", json!({"entity": spline}));
+    run(s, "sketch.line", json!({"points": [[-30, y], [150, y]], "ids": ["l1"]}));
+    run(s, "sketch.constraint.fix", json!({"entity": "l1"}));
+    run(s, "sketch.circle.center", json!({"center": centre, "radius": radius, "id": "c1"}));
+    run(s, "sketch.constraint.tangent", json!({"a": "c1", "b": "l1"}));
+    spline
+}
+
+/// A circle tangent to a line, made tangent to a spline too, was refused as a conflict when the solve
+/// from where it was drawn came to rest at a near miss, though it touches both elsewhere (#40754). The
+/// touch is measured here on points of the spline's own pieces: the gap is zero where it turns.
+#[test]
+fn a_circle_finds_its_touch_with_a_spline_away_from_where_it_was_drawn() {
+    for (points, y, centre, radius) in [
+        ([[0.0, 0.0], [12.18, 38.6], [39.73, 38.6], [62.65, 3.21]], 30.63, [36.86, -23.15], 4.0),
+        ([[0.0, 0.0], [24.4, 50.0], [87.49, 50.0], [108.23, -2.42]], 44.47, [60.42, 26.87], 20.0),
+    ] {
+        let mut s = new_sketch();
+        let spline = circle_on_a_line_beside_a_spline(&mut s, points, y, centre, radius);
+        let done = run(&mut s, "sketch.constraint.tangent", json!({"a": "c1", "b": spline}));
+        assert_eq!(done["sketch"]["solved"], true, "{done}");
+        let sk = sketch(&s);
+        let c = sk.curve_index("c1").unwrap();
+        let (at, r) = (sk.center(c).unwrap(), sk.radius(c).unwrap());
+        assert!((r - radius).abs() < 1e-6, "the circle keeps its size: {r}");
+        assert!(((at.y - y).abs() - r).abs() < 1e-6, "off the line: {at:?}");
+        let gaps: Vec<f64> = sk
+            .exact_segs(sk.curve_index(&spline).unwrap())
+            .unwrap()
+            .iter()
+            .flat_map(|seg| (0..=20_000).map(move |i| seg.point_at(f64::from(i) / 20_000.0)))
+            .map(|q| q.dist(at) - r)
+            .collect();
+        let miss = gaps.windows(3).filter(|w| (w[1] - w[0]) * (w[2] - w[1]) <= 0.0).map(|w| w[1].abs()).fold(f64::INFINITY, f64::min);
+        assert!(miss < 1e-5, "{miss} mm from touching, centre {at:?}");
+    }
+}
+
+/// With no touch to find, the Tangent is still refused and the sketch stays as it was. The circle's
+/// centre stays 4 below the spline's start; the spline's normals, as long as its radius 6, reach no
+/// lower than 1.81 below it, so the circle can meet the spline only by passing through an end (#40754).
+#[test]
+fn a_circle_that_can_only_pass_through_a_splines_end_is_not_made_tangent() {
+    let mut s = new_sketch();
+    let points = [[0.0, 0.0], [12.18, 38.6], [39.73, 38.6], [62.65, 3.21]];
+    let spline = circle_on_a_line_beside_a_spline(&mut s, points, -10.0, [90.0, -4.0], 6.0);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": 12}));
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.constraint.tangent", &json!({"a": "c1", "b": spline})).unwrap_err().to_string();
+    assert!(refused.contains("conflicts with the sketch") && refused.contains("Tangent on `c1` and `l1`"), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+}

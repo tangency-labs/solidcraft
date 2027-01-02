@@ -3636,6 +3636,19 @@ pub(crate) fn direction_at(sk: &Sketch, c: usize, p: usize) -> Option<Vec2> {
     State { sk, lay: &as_it_stands(sk), x: &[] }.tangent_at(c, p)
 }
 
+/// Whether line, circle or arc `other` only passes through an end of open free-form curve `curve`, at
+/// an angle to it: the two meet there, but are not tangent.
+pub fn meets_end_at_an_angle(sk: &Sketch, curve: usize, other: usize) -> bool {
+    let partner = match sk.curves.get(other).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => sk.point(*a).zip(sk.point(*b)).map(|(a, b)| Partner::Line(a, b)),
+        _ => sk.center(other).zip(sk.radius(other)).map(|(c, r)| Partner::Round(c, r)),
+    };
+    let (Some(partner), Some((a, b))) = (partner, sk.curves.get(curve).and_then(|c| c.kind.ends())) else { return false };
+    [a, b].into_iter().any(|p| {
+        sk.point(p).zip(direction_at(sk, curve, p)).is_some_and(|(end, along)| cad_geom::touch_starts::passes_through_end(end, along, partner))
+    })
+}
+
 /// The layout that reads every point and radius of `sk` where it is, with no variables.
 fn as_it_stands(sk: &Sketch) -> Layout {
     Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() }
