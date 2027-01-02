@@ -20325,7 +20325,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 let frame = changed_body_frame(s, &f, first_face_body(&d, body.as_deref()));
                 refill_plane_input_in(s, &mut d, (f.component, &frame), target, 1, "target");
             } else if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = plane_sel(s, target).into_iter().collect();
+                // A face that is followed is picked where it is now, not where it was picked.
+                let followed = match target {
+                    PlaneRef::Face { at, name: Some(name), .. } => named_refill(s, None, name, *at, false),
+                    _ => None,
+                };
+                inp.items = followed.or_else(|| plane_sel(s, target)).into_iter().collect();
             }
             if let Some(b) = body {
                 d.extra.insert("body".into(), json!(b));
