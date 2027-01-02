@@ -811,27 +811,39 @@ const API_TEST: &str = r#"(async () => {
             opened();
             return allowWrite.then(() => createWritable.apply(this, args));
         };
-        await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
         const saving = app.execute('file.save_as', {path: sharedPath});
         try {
             await Promise.race([opening, saving.then(() => { throw new Error('save completed before storage opened'); })]);
-            await app.execute('parameters.export', {path: sharedPath, format: 'json'});
+            // Only a design is still exported onto a design's name (#43643): this one, changed since.
+            await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
+            await app.execute('file.export', {path: sharedPath});
             finish();
             await saving;
         } finally {
             finish();
             handle.createWritable = createWritable;
         }
+        // Closed first: opening the file of an open design shows that design, not the file.
+        await app.execute('document.close', {discard: true});
+        await app.execute('doc.open', {path: sharedPath});
+        // With no design left the start page came up.
+        await app.request('ui.home', {open: false});
+        await waitForUi(ui => !ui.file_busy && !ui.home, 'the design saved twice opens again');
+        const shown = (await app.execute('document.list')).documents.find(d => d.active);
+        check(shown?.path === sharedPath && (await app.inspect()).bodies.length === 1, 'the design saved twice is open');
+        const {parameters} = await app.execute('parameters.list');
+        check(parameters.some(p => p.name === 'newer_value'), 'save completion preserves the newer virtual file');
         await app.execute('parameters.delete', {name: 'newer_value'});
-        const imported = await app.execute('parameters.import', {path: sharedPath});
-        check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
     }
     // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
     await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // No command writes over the files the app keeps for itself in browser storage (#35267).
-    for (const name of ['recovery.sc', 'recovery.json', 'keep-p1-a1.sc']) {
-        await rejects(() => app.execute('parameters.export', {path: '/opfs/' + name, format: 'json'}), 'keeps for its own files');
+    // An export in another format is refused onto any design's name before that (#43643), so the
+    // two designs are asked for as a design.
+    for (const [command, name] of [['file.export', 'recovery.sc'], ['parameters.export', 'recovery.json'], ['file.export', 'keep-p1-a1.sc']]) {
+        await rejects(() => app.execute(command, {path: '/opfs/' + name}), 'keeps for its own files');
     }
+    await rejects(() => app.execute('parameters.export', {path: '/opfs/recovery.sc'}), 'which this export would replace');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
     await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');

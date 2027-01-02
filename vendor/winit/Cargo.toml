@@ -100,7 +100,6 @@ wayland = [
     "wayland-client",
     "wayland-backend",
     "wayland-protocols",
-    "wayland-protocols-plasma",
     "sctk",
     "ahash",
     "memmap2",
@@ -236,16 +235,16 @@ default-features = false
 version = "0.31.10"
 optional = true
 
+[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.tracing]
+version = "0.1.40"
+features = ["log"]
+default-features = false
+
 [target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.wayland-protocols]
 version = "0.32.8"
 # SolidCraft: also enable the unstable protocols, for the trackpad pinch
 # and rotation gestures of `zwp_pointer_gestures_v1` (wayland/seat/pointer/pointer_gesture.rs).
 features = ["staging", "unstable"]
-optional = true
-
-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.wayland-protocols-plasma]
-version = "0.3.8"
-features = ["client"]
 optional = true
 
 [target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.x11-dl]

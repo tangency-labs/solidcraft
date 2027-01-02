@@ -16,7 +16,7 @@
   "nav.creo.help": "Arrastrar con botón central orbita, Shift+central desplaza, Ctrl+arrastrar verticalmente hace zoom (abajo acerca); rueda para zoom",
   "nav.drag_keeps_mode.help": "Al arrastrar con el botón central o derecho se sigue orbitando, desplazando o ampliando como al principio hasta soltar el botón, independientemente de las teclas que se pulsen o se suelten mientras tanto. Desactivado: las teclas pulsadas deciden en cada momento del arrastre.",
   "nav.drag_keeps_mode.label": "El arrastre mantiene la navegación con la que empezó",
-  "nav.free_orbit.snap_help": "El ratón y el ratón 3D giran a través de ambos polos y conservan el alabeo. Mantén Mayús durante un arrastre de órbita para ajustar la dirección y el alabeo de la vista.",
+  "nav.free_orbit.snap_help": "El ratón gira a través de ambos polos y conserva el alabeo. El ratón 3D sigue este ajuste, salvo que elijas otro estilo de órbita en su propia página. Mantén Mayús durante un arrastre de órbita para ajustar la dirección y el alabeo de la vista.",
   "nav.free_orbit_key.help": "Mantén pulsada esta tecla cuando empiece un arrastre de órbita y ese arrastre sea una órbita libre, o una órbita de mesa giratoria si se ha elegido libre arriba. El arrastre conserva su estilo hasta que se suelta el botón, cuando «Un arrastre mantiene la navegación con la que empezó» está activado; desactivado, la tecla mantenida en cada momento decide. Una tecla que el mapeo del ratón ya necesita para la órbita no hace nada.",
   "nav.free_orbit_key.label": "Órbita libre al mantener pulsado",
   "nav.free_orbit_upright.help": "Arrastrar el ratón de lado gira el modelo alrededor del eje vertical del mundo; arriba y abajo",

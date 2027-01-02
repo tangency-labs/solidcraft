@@ -1,1 +1,0 @@
-exchange: a STEP face whose curve on the surface was trimmed a rounding error outside its domain is imported (#43651)
