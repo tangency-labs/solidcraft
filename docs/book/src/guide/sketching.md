@@ -726,6 +726,12 @@ adds a Horizontal or Vertical constraint for each alignment the sketch does not 
 Undo removes these constraints with the shape. With **Line up with other sketch points while
 drawing** off, drawing lines up only with the previous point, one axis at a time.
 
+Dragging a sketch point snaps too: to other points, to midpoints and to curves, and to the corners,
+straight edges' midpoints and edges of the model under the pointer. Letting go there adds the
+Coincident or Midpoint constraint in the drag's undo step. What belongs to the model is projected
+into the sketch first, so the point follows when the model changes. Hold the snap-suppression keys
+to move the point without snapping.
+
 ### Move and copy about world axes
 
 Open **Move/Copy Sketch Entities** (M) and select the curves or points to move. Enable

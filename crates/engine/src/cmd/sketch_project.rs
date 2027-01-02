@@ -668,6 +668,11 @@ fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Resul
 /// Named picks go through `body_point`, which expects the owner's frame. A face sketch
 /// can remain attached to a different placement when the active occurrence changes.
 fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -> Result<()> {
+    check_snap(s, id, body, point, cmd, |body, at| LinkSource::Vertex { body, at })
+}
+
+/// [`check_vertex_snap`] for the source `link` makes of the body and the point in its frame.
+fn check_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str, link: impl Fn(String, Vec3) -> LinkSource) -> Result<()> {
     if s.sketch_restore_marker().is_some() || s.doc.features.last().is_some_and(|f| f.id == id) {
         return Ok(());
     }
@@ -677,8 +682,7 @@ fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -
         world_to_sketch(s, &s.doc, id)
     };
     let at = frame.map_or(point, |frame| solidcraft_doc::apply_point(&frame, point));
-    let src = LinkSource::Vertex { body: body.into(), at };
-    projection_body(s, id, &src, body, None, cmd)?;
+    projection_body(s, id, &link(body.into(), at), body, None, cmd)?;
     Ok(())
 }
 
@@ -689,6 +693,68 @@ impl Session {
         let Some(id) = self.active_sketch else { return true };
         check_vertex_snap(self, id, body, point, "sketch.project").is_ok()
     }
+
+    /// [`Self::can_link_sketch_vertex`] for the edge of `body` that `point` lies on.
+    pub fn can_link_sketch_edge(&self, body: &str, point: Vec3) -> bool {
+        let Some(id) = self.active_sketch else { return true };
+        check_snap(self, id, body, point, "sketch.project", |body, at| LinkSource::Edge { body, at }).is_ok()
+    }
+
+    /// The projected references of the open sketch, by id, that show the corner of `body` at `point`,
+    /// or with `edge` the edge of it there: that corner or edge itself, an edge that ends at the
+    /// corner, or a face it bounds. One of another body, or of another corner that only lies at the
+    /// same place on the sketch, is not among them: it would not follow this one.
+    pub fn sketch_links_to(&self, body: &str, point: Vec3, edge: bool) -> Vec<String> {
+        self.active_sketch.and_then(|id| links_to(self, id, body, point, edge)).unwrap_or_default()
+    }
+}
+
+fn links_to(s: &Session, id: u64, body: &str, point: Vec3, edge: bool) -> Option<Vec<String>> {
+    const CMD: &str = "sketch.project";
+    let mut sk = sketch_store::read(&s.doc, id).ok()?.clone();
+    refresh(s, &s.doc, id, &mut sk);
+    let at = world_to_sketch(s, &s.doc, id).map_or(point, |m| solidcraft_doc::apply_point(&m, point));
+    let picked = json!({ if edge { "edge" } else { "vertex" }: [at.x, at.y, at.z], "body": body });
+    let (src, placement) = pick(s, &s.doc, id, &sk, &picked, CMD, false, PickedIn::Sketch).ok()?;
+    let (LinkSource::Vertex { body: name, at } | LinkSource::Edge { body: name, at }) = &src else { return None };
+    let path = placement.as_ref().map(|p| p.source.as_slice());
+    let found = projection_body(s, id, &src, name, path, CMD).ok()?;
+    let before = s.model.state_before(id);
+    let shape = before.body(found.as_ref().map_or(name, |f| &f.own))?;
+    let out_of_world = match &found {
+        Some(f) => Some(solidcraft_doc::mat_inverse(&f.frame)?),
+        None => None,
+    };
+    // A reference read through a placement keeps its point in the body's own frame already.
+    let own = |at: Vec3| match &out_of_world {
+        Some(m) if path.is_none() => solidcraft_doc::apply_point(m, picked_world(s, &s.doc, id, at, PickedIn::Sketch)),
+        _ => at,
+    };
+    let topology = shape.body.topology();
+    let reach = solidcraft_doc::pick_reach(shape);
+    let vertex_at = |at: Vec3| solidcraft_doc::naming::vertex_index_at(shape, own(at));
+    let edge_at = |at: Vec3| solidcraft_kernel::comb_edge_near(&shape.body, own(at)).ok().flatten().filter(|(d, _)| *d <= reach).map(|(_, e)| e);
+    let ends = |e: usize, v: usize| topology.edge_vertices(e).is_some_and(|ends| ends.iter().any(|x| *x as usize == v));
+    let bounds = |e: usize, f: usize| topology.edge_uses(e).into_iter().flatten().any(|u| u.face as usize == f);
+    let (vertex, line) = if edge { (None, Some(edge_at(*at)?)) } else { (Some(vertex_at(*at)?), None) };
+    let shows = |source: &LinkSource| match source {
+        LinkSource::Vertex { body, at } => body == name && vertex.is_some() && vertex_at(*at) == vertex,
+        LinkSource::Edge { body, at } => {
+            body == name && edge_at(*at).is_some_and(|e| line.is_some_and(|l| l == e) || vertex.is_some_and(|v| ends(e, v)))
+        }
+        LinkSource::Face { body, at } => {
+            body == name
+                && shape.body.face_at(own(*at), reach).is_some_and(|f| match (vertex, line) {
+                    (Some(v), _) => (0..topology.edge_count()).any(|e| ends(e, v) && bounds(e, f)),
+                    (_, Some(e)) => bounds(e, f),
+                    _ => false,
+                })
+        }
+        _ => false,
+    };
+    let same_place = |l: &solidcraft_sketch::Link| l.placement.as_ref().map(|p| p.source.as_slice()) == path;
+    let linked = |l: &&solidcraft_sketch::Link| l.kind == LinkKind::Project && !l.frozen && !l.lost && same_place(l) && shows(&l.source);
+    Some(sk.links.iter().filter(linked).map(|l| l.id.clone()).collect())
 }
 
 /// What a reference picked for sketch `id` reads: the source, and for geometry of another
