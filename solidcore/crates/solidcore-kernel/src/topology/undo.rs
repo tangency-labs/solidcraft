@@ -10,7 +10,7 @@
 //! not compile. So the log's size is that of the edit, whatever the size of the body.
 //!
 //! The edge and edge use arenas may be shared with a live copy of the B-rep
-//! ([`super::Brep::clone_sharing_surface_caches`]), so that a write copies them first. Under a
+//! ([`super::Brep::clone_for_query`]), so that a write copies them first. Under a
 //! log that copy is exact ([`Shared::writable`]): the log knows the records written only.
 
 use core::marker::PhantomData;
@@ -645,18 +645,18 @@ mod tests {
         let before = owners(&b);
         assert!(before.iter().flatten().count() >= b.edge_list().len());
         for made in ["before the edit", "in the edit", "after its writes"] {
-            let mut sharing = (made == "before the edit").then(|| b.clone_sharing_surface_caches());
+            let mut sharing = (made == "before the edit").then(|| b.clone_for_query());
             let (r, _) = b.with_undo_log(
                 |b| {
                     if made == "in the edit" {
-                        sharing = Some(b.clone_sharing_surface_caches());
+                        sharing = Some(b.clone_for_query());
                     }
                     let e = b.edge_list()[0];
                     let eu = b.edge(e)?.edgeuses[0];
                     b.edge_mut(e)?.tolerance = 0.25;
                     b.edgeuse_mut(eu)?.uv_trim_curve = None;
                     if made == "after its writes" {
-                        sharing = Some(b.clone_sharing_surface_caches());
+                        sharing = Some(b.clone_for_query());
                     }
                     Ok(())
                 },
@@ -723,7 +723,7 @@ mod tests {
         let mut b = block();
         let (e, other) = (b.edge_list()[0], b.edge_list()[1]);
         let before = b.edges().write_count();
-        let sharing = b.clone_sharing_surface_caches();
+        let sharing = b.clone_for_query();
         let mut inside = 0;
         let (r, _) = b.with_undo_log(
             |b| {

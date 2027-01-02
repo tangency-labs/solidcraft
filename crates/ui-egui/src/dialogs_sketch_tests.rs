@@ -120,6 +120,12 @@ fn form(command: &str, labels: &[&str]) {
         let rect = scenario::rect_of(&format!("dialog:row:{label}")).unwrap_or_else(|| panic!("{command}: missing {label}"));
         assert_eq!(rect.height(), Tokens::get().control_height);
     }
+    // The value box in the view has its row too, which a message under the form leaves in view (#39149).
+    let d = h.app.dialog.as_mut().unwrap();
+    if let Some(label) = d.primary().map(|(label, ..)| label) {
+        let row = crate::dialogs::row_of_box(&d.kind, label);
+        assert!(scenario::rect_of(&format!("dialog:widget:{row}")).is_some(), "{command}: no row {row} for the box {label}");
+    }
     let spec = solidcraft_engine::find_command(command).unwrap();
     assert!(h.widget(spec.label).is_some(), "header uses command label");
     assert!(!spec.icon.is_empty());
@@ -1830,4 +1836,28 @@ fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
         hits_after.iter().any(|hit| matches!(hit, crate::viewport::Hit::SketchPoint3d { sketch, id, .. } if *sketch == dst && *id == want_3d)),
         "included 3D point wire must be pickable under default preferences: {hits_after:?}"
     );
+}
+
+/// The notes about a copied curve's unit and an old curve's angles are that curve's: a new
+/// Equation Curve window that recalls the last values shows neither.
+#[test]
+fn a_new_equation_window_does_not_recall_the_edited_curves_notes() {
+    let mut h = fixture();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { units, radians_trig, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("no equation window")
+    };
+    *units = "in".into();
+    *radians_trig = true;
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { units, radians_trig, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+        panic!("no equation window")
+    };
+    assert_eq!((units.as_str(), *radians_trig), ("", false));
 }

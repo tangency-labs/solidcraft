@@ -1310,6 +1310,16 @@ pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
 
+/// How near the pointer must be to an edge to pick it: the preference, or the usual distance when
+/// a saved value is outside the accepted range (a hand edit).
+pub fn selection_distance(p: &Prefs) -> f32 {
+    if accepted::selection_distance(p) { p.selection_distance } else { SELECTION_DISTANCE_DEFAULT }
+}
+
+/// The range of [`Prefs::selection_distance`], in pixels at 100% scaling, and its default.
+pub(crate) const SELECTION_DISTANCE: std::ops::RangeInclusive<f32> = 1.0..=20.0;
+pub(crate) const SELECTION_DISTANCE_DEFAULT: f32 = 6.0;
+
 /// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
 /// outside the accepted range (a hand edit).
 fn sketch_line_scale(p: &Prefs) -> f32 {
@@ -1867,6 +1877,9 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // Company joint rule sets change in the Fabrication Rules window, not here: Cancel keeps a
+        // set saved there meanwhile.
+        let joint_rule_sets = std::mem::take(&mut app.preferences.joint_rule_sets);
         // Saved thread sizes are saved from the Thread and Hole dialogs, not this one: Cancel
         // keeps a size saved while it was open.
         let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
@@ -1883,6 +1896,7 @@ impl Snapshot {
         let render_library_favorites = std::mem::take(&mut app.preferences.render_library_favorites);
         let render_library_recent = std::mem::take(&mut app.preferences.render_library_recent);
         app.preferences = self.prefs;
+        app.preferences.joint_rule_sets = joint_rule_sets;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
         app.preferences.plugin_grants = plugin_grants;
@@ -1999,6 +2013,7 @@ impl Snapshot {
             }
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.joint_rule_sets.clone_from(&app.preferences.joint_rule_sets);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held.own_finishes.clone_from(&app.preferences.own_finishes);
@@ -2092,6 +2107,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.joint_rule_sets.clone_from(&app.preferences.joint_rule_sets);
     prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.own_finishes.clone_from(&app.preferences.own_finishes);
@@ -5053,6 +5069,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::selection_distance(&p) {
+        p.selection_distance = SELECTION_DISTANCE_DEFAULT;
+    }
     if !accepted::sketch_line_scale(&p) {
         p.sketch_line_scale = Prefs::default().sketch_line_scale;
     }
@@ -5505,6 +5524,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::selection_distance(&new) {
+        return Err("`selection_distance` must be 1…20".into());
     }
     if !accepted::sketch_line_scale(&new) {
         return Err("`sketch_line_scale` must be 1…3".into());
@@ -8647,7 +8669,7 @@ mod tests {
                     let mut raw = [0_i16; 6];
                     raw[step.axis] = if step.positive { 300 } else { -300 };
                     hold(wizard, raw, 0.5);
-                    hold(wizard, [0; 6], 0.1);
+                    hold(wizard, [0; 6], 1.2);
                 }
                 assert!(matches!(wizard.result(), Some(Ok(_))), "the calibration reached its result screen");
             }
@@ -8666,6 +8688,51 @@ mod tests {
             windows.push(crate::scenario::rect_of("dialog:window").expect("the window is drawn"));
         }
         assert!(windows.windows(2).all(|pair| pair[0] == pair[1]), "the window changes with the readings: {windows:?}");
+    }
+
+    /// Between two motions the window says it waits (#32862), and the message changes nothing else:
+    /// the window is the same size with it and without, also where it is narrow.
+    #[test]
+    fn the_calibration_window_says_when_it_pauses_between_two_motions() {
+        for width in [360.0_f32, 900.0] {
+            let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.space_mouse.device = Some("hid 046d:c62b".into());
+            crate::space_mouse_calibration::start(&mut app);
+            let ctx = crate::fonts::test_context();
+            let hold = |app: &mut crate::SolveApp, reading: [i16; 6], seconds: f64| {
+                let wizard = &mut app.space_mouse.calibrating.as_mut().unwrap().1;
+                for _ in 0..(seconds / 0.02).round() as usize {
+                    wizard.feed(reading, 0.02);
+                }
+            };
+            let shown = |app: &mut crate::SolveApp| {
+                for _ in 0..4 {
+                    crate::scenario::clear_handles();
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
+                        focused: true,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| crate::space_mouse_calibration::show(app, ui.ctx()));
+                    output.textures_delta.clear();
+                }
+                let window = crate::scenario::rect_of("dialog:window").expect("the window is drawn");
+                (crate::scenario::rect_of("dialog:note:space_mouse_pause"), window)
+            };
+            app.space_mouse.calibrating.as_mut().unwrap().1.choose(solidcraft_space_mouse::Kind::ReturnToCenter);
+            hold(&mut app, [0; 6], 1.6);
+            hold(&mut app, [0; 6], 2.6);
+            assert_eq!(shown(&mut app).0, None, "width {width}: the first motion counts at once");
+            hold(&mut app, [300, 0, 0, 0, 0, 0], 0.5);
+            hold(&mut app, [0; 6], 0.1);
+            let (message, pausing) = shown(&mut app);
+            let message = message.expect("the window says it waits");
+            assert!(pausing.contains_rect(message), "width {width}: {message:?} leaves {pausing:?}");
+            hold(&mut app, [0; 6], solidcraft_space_mouse::PAUSE_SECONDS);
+            let (message, listening) = shown(&mut app);
+            assert_eq!(message, None, "width {width}: the pause is over");
+            assert_eq!(pausing, listening, "width {width}: the window changes with the message");
+        }
     }
 
     /// One button job this build can't read (a newer release's) costs that button, not the lot.
@@ -9134,6 +9201,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("panel_window_title_bar", json!(false), PAGE_LAYOUT),
             ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
@@ -9230,6 +9298,7 @@ mod tests {
             ("dimension_colour", json!([18, 52, 86]), PAGE_SKETCH),
             ("select_other_hidden", json!(false), PAGE_SKETCH),
             ("select_hidden_edges", json!(true), PAGE_SKETCH),
+            ("selection_distance", json!(3.0), PAGE_SKETCH),
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
@@ -17724,6 +17793,28 @@ mod perspective_fov_tests {
         assert!((cam["result"]["distance"].as_f64().unwrap() / distance - 1.0).abs() < 1e-9, "{cam}");
     }
 
+    /// Company joint rule sets saved in the Fabrication Rules window while Preferences is open
+    /// stay through its Cancel, and the held settings written meanwhile carry them (#21885).
+    #[test]
+    fn cancel_keeps_a_company_rule_set_saved_meanwhile() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Graphics"}));
+        let acme = solidcraft_engine::doc::joint_rules::Company {
+            name: "Acme".into(),
+            base: solidcraft_engine::doc::joint_rules::Set::Eurocode,
+            edge_factor: 1.1,
+            pitch_factor: 1.0,
+            bolts: Vec::new(),
+            thicknesses: Vec::new(),
+            punching: true,
+        };
+        h.app.preferences.joint_rule_sets.add(acme).unwrap();
+        let held = super::held_overlay(&h.app).unwrap();
+        assert_eq!(held["preferences"]["joint_rule_sets"].as_array().map(Vec::len), Some(1), "{held:?}");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.joint_rule_sets.sets().len(), 1);
+    }
+
     /// The angle is kept between runs.
     #[test]
     fn the_angle_is_kept_across_a_restart() {
@@ -18457,6 +18548,31 @@ mod settings_search_tests {
         h.step(&serde_json::json!({"text": "7"})).expect("type");
         h.frames(2);
         assert!(h.app.prefs_window.shell.filter.is_empty(), "typed `{}` into the search", h.app.prefs_window.shell.filter);
+    }
+
+    /// #42084: Ctrl+S in a Preferences number box saves the design, also when the box can't read
+    /// what is typed: its value is none of the design's.
+    #[test]
+    fn ctrl_s_in_a_preferences_number_box_saves_the_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("own.sc");
+        h.app.run("file.save_as", serde_json::json!({"path": path})).unwrap();
+        h.app.run("parameters.add", serde_json::json!({"name": "width", "expression": "10 mm"})).unwrap();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(2);
+        crate::prefs::reveal_preference(&mut h, "prefs:max_step_file_mb");
+        let field = crate::scenario::rect_of("prefs:max_step_file_mb").expect("STEP limit field");
+        h.step(&serde_json::json!({"click": [field.center().x, field.center().y]})).expect("click the field");
+        h.frames(2);
+        h.step(&serde_json::json!({"text": "abc"})).expect("type");
+        let limit = h.app.preferences.max_step_file_mb;
+        assert!(h.app.session.is_dirty());
+        h.step(&serde_json::json!({"key": "S", "cmd": true})).unwrap();
+        h.frames(6);
+        h.settle();
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.app.preferences.max_step_file_mb, limit, "the preference keeps its value");
     }
 
     /// The selected match is scrolled to when the arrows move it, not on every frame, so the

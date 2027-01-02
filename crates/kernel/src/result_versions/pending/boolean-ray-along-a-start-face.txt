@@ -1,1 +1,0 @@
-boolean: a hole whose ray runs along a flat face, or touches an edge, finds what it meets there (#44192)

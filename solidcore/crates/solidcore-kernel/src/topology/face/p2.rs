@@ -1639,7 +1639,7 @@ impl QueryBrep for &Brep {
         objects: &mut UvLineObjects<Self>,
     ) -> Result<Extent2d> {
         // the UV trim curves the call makes stay on a copy, as the classification's do
-        let mut copy = objects.b.clone_sharing_surface_caches();
+        let mut copy = objects.b.clone_for_query();
         calculate_uv_domain_from_uv_trim_curves(k, &mut copy, f)
     }
 
@@ -2638,11 +2638,16 @@ impl<'a> OdeIsoCurveLength<'a> {
             if self.face_thickness < EFF_ZERO {
                 // Do volumetric property
                 let dist_to_plane = pv[0][0].z;
-                let mut unit_norm = norm;
-                if unit_norm.length_squared() > EFF_ZERO_SQ {
-                    unit_norm = unit_norm.unitize()?;
-                }
-                let volume_delta = area_delta * dist_to_plane * unit_norm.z;
+                // The signed area projected onto XY is (Su × Sv).z. Keep
+                // the usual arithmetic where the normal can be unitized.
+                // On long knot intervals the cross product can be tiny:
+                // it already includes the Jacobian, so counting it again
+                // would discard this face's volume and moments.
+                let volume_delta = if norm.length_squared() > EFF_ZERO_SQ {
+                    area_delta * dist_to_plane * norm.unitize()?.z
+                } else {
+                    dist_to_plane * norm.z
+                };
                 if lay.volume != 0 {
                     put(dydx, lay.volume, volume_delta, true)?;
                 }
@@ -5094,6 +5099,26 @@ mod tests {
         let thick = OdeIsoCurveLength::new(&k, &p, 0.5, Vec3::ZERO, 0.1, &lay);
         thick.evaluate(0.25, &mut d).unwrap();
         assert_eq!(d[lay.area], 2.0);
+    }
+
+    #[test]
+    fn volume_integrand_counts_the_area_factor_once_on_long_intervals() {
+        // A 4 by 7 rectangle at z = 2 contributes 56 to the flux of z Z.
+        let span = 67_108_864.0;
+        let p = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(4.0 / span, 7.0 / span),
+            &Extent2d::from_bounds(0.0, 0.0, span, span),
+        ));
+        let lay = PrecisePropertyLayout::new(PPF_ALL);
+        let k = Kernel::default();
+        let e = OdeIsoCurveLength::new(&k, &p, span / 2.0, Vec3::ZERO, 0.0, &lay);
+        let mut d = vec![0.0; lay.num_components + 1];
+        e.evaluate(span / 2.0, &mut d).unwrap();
+        assert_eq!(d[lay.area] * span * span, 28.0);
+        assert_eq!(d[lay.volume] * span * span, 56.0);
     }
 
     #[test]

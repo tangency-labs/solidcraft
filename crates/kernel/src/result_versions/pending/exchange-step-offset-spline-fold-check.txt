@@ -1,1 +1,0 @@
-exchange: STEP OFFSET_SURFACE of a spline certifies regularity and refuses offsets that fold past curvature (#33611)
