@@ -4493,6 +4493,113 @@ fn scale_scales_the_dimensions_it_takes_with_it() {
     assert!(close(s.doc.eval(&radius, solidcraft_doc::expr::Kind::Length).unwrap(), 5.0), "one undo restores the radius");
 }
 
+/// A rectangular pattern set by an extent, a list of spacings or a spacing and an extent has no
+/// spacing dimension in that direction. Scaled whole, its copies go where the scale takes them,
+/// as those of a pattern set by count and spacing do, and its settings say the scaled lengths.
+#[test]
+fn a_pattern_set_by_an_extent_or_a_list_scales_whole() {
+    let lengths = |s: &Session| -> Vec<String> {
+        let sk = sketch(s);
+        sk.patterns[0].kind.row_expressions().chain(sk.patterns[0].expressions.values()).cloned().collect()
+    };
+    let places = |s: &Session| -> Vec<Vec2> {
+        let sk = sketch(s);
+        (0..sk.curves.len()).filter_map(|i| sk.center(i)).collect()
+    };
+    for (settings, before, after) in [
+        (json!({"count": 3, "spacing": "10"}), [5.0, 15.0, 25.0], vec![]),
+        (json!({"count": 3, "distance1": "count_extent", "extent1": "20"}), [5.0, 15.0, 25.0], vec!["40"]),
+        (json!({"count": 3, "distance1": "count_extent", "extent1": "2 cm"}), [5.0, 15.0, 25.0], vec!["4 cm"]),
+        (json!({"count": 3, "distance1": "count_extent", "extent1": "=w"}), [5.0, 15.0, 25.0], vec!["(w) * 2"]),
+        (json!({"count": 3, "distance1": "count_list", "spacing_list1": ["10", "4"]}), [5.0, 15.0, 19.0], vec!["20", "8"]),
+        (json!({"distance1": "spacing_extent", "spacing": "10", "extent1": "20"}), [5.0, 15.0, 25.0], vec!["40", "20"]),
+        (json!({"distance1": "spacing_extent", "spacing": 10, "extent1": "20"}), [5.0, 15.0, 25.0], vec!["40"]),
+    ] {
+        for (command, about) in [("sketch.scale", "base"), ("sketch.transform", "center")] {
+            let mut s = new_sketch();
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "20"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+            let mut pattern = settings.clone();
+            pattern["entities"] = json!(["c1"]);
+            run(&mut s, "sketch.pattern.rectangular", pattern);
+            let at = |xs: [f64; 3], k: f64| xs.map(|x| Vec2::new(x * k, 0.0)).to_vec();
+            let same = |a: &[Vec2], b: &[Vec2]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(*b) < 1e-6);
+            assert!(same(&places(&s), &at(before, 1.0)), "{settings}: {:?}", places(&s));
+            let mut scale = json!({"entities": ["c1", "c2", "c3"], "factor": 2});
+            scale[about] = json!([0, 0]);
+            run(&mut s, command, scale);
+            assert!(same(&places(&s), &at(before, 2.0)), "{command} {settings}: {:?}", places(&s));
+            let sk = sketch(&s);
+            assert!((0..sk.curves.len()).all(|i| close(sk.radius(i).unwrap(), 2.0)), "{command} {settings}");
+            if !after.is_empty() {
+                let lengths = lengths(&s);
+                assert!(after.iter().all(|e| lengths.iter().any(|l| l == e)), "{command} {settings}: {lengths:?}");
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert!(same(&places(&s), &at(before, 1.0)), "{command} {settings}, undone: {:?}", places(&s));
+        }
+    }
+}
+
+/// An extent that reads a dimension scaled with the pattern gets the factor once, and scaling the
+/// original alone leaves the extent, as it leaves a spacing.
+#[test]
+fn a_patterns_extent_scales_once_and_only_with_every_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [20, -10]], "ids": ["g"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["g"], "value": "20"}));
+    let width = sketch(&s).constraints.iter().find_map(|c| c.param.clone()).unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+    let pattern = json!({"entities": ["c1"], "count": 3, "distance1": "count_extent", "extent1": width, "count2": 2, "spacing2": "6"});
+    let made = run(&mut s, "sketch.pattern.rectangular", pattern);
+    let copies = ids(&made["curves"]);
+    let centres = |s: &Session| -> Vec<Vec2> {
+        let sk = sketch(s);
+        let mut at: Vec<Vec2> = (0..sk.curves.len()).filter_map(|i| sk.center(i)).collect();
+        at.sort_by(|a, b| (a.y.round(), a.x).partial_cmp(&(b.y.round(), b.x)).unwrap());
+        at
+    };
+    let grid = |x: f64, step: f64, rise: f64| -> Vec<Vec2> {
+        [0.0, rise].into_iter().flat_map(|y| [0.0, 1.0, 2.0].map(|i| Vec2::new(x + i * step, y))).collect()
+    };
+    let same = |a: &[Vec2], b: &[Vec2]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(*b) < 1e-6);
+    assert!(same(&centres(&s), &grid(5.0, 10.0, 6.0)), "{:?}", centres(&s));
+    run(&mut s, "sketch.scale", json!({"entities": ["c1"], "base": [0, 0], "factor": 2}));
+    assert!(same(&centres(&s), &grid(10.0, 10.0, 6.0)), "{:?}", centres(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let all: Vec<String> = ["g".to_string(), "c1".to_string()].into_iter().chain(copies).collect();
+    run(&mut s, "sketch.scale", json!({"entities": all, "base": [0, 0], "factor": 3}));
+    assert!(close(s.doc.eval(&width, solidcraft_doc::expr::Kind::Length).unwrap(), 60.0), "{:?}", s.doc.param(&width));
+    assert!(same(&centres(&s), &grid(15.0, 30.0, 18.0)), "{:?}", centres(&s));
+}
+
+/// An extent that reads a scaled dimension through another parameter: `w` is the dimension and is
+/// scaled with it, and `w5` is 5 mm longer, so it takes only a part of the factor.
+#[test]
+fn a_patterns_extent_through_a_parameter_scales_once() {
+    for (extent, before, after) in [("w", 20.0, 40.0), ("w / 2", 10.0, 20.0), ("w5", 25.0, 50.0), ("w5 + 5 mm", 30.0, 60.0), ("own", 30.0, 60.0)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, -10], [20, -10]], "ids": ["g"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["g"], "value": "20"}));
+        let width = sketch(&s).constraints.iter().find_map(|c| c.param.clone()).unwrap();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": width}));
+        run(&mut s, "parameters.add", json!({"name": "w5", "expression": "w + 5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "own", "expression": "30 mm"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+        let pattern = json!({"entities": ["c1"], "count": 3, "distance1": "count_extent", "extent1": extent});
+        let made = run(&mut s, "sketch.pattern.rectangular", pattern);
+        let last = |s: &Session| {
+            let sk = sketch(s);
+            (0..sk.curves.len()).filter_map(|i| sk.center(i)).map(|c| c.x).fold(f64::MIN, f64::max)
+        };
+        assert!(close(last(&s), 5.0 + before), "{extent}: {}", last(&s));
+        let all: Vec<String> = ["g".to_string(), "c1".to_string()].into_iter().chain(ids(&made["curves"])).collect();
+        run(&mut s, "sketch.scale", json!({"entities": all, "base": [0, 0], "factor": 2}));
+        assert!(close(last(&s), 10.0 + after), "{extent}: {} in {:?}", last(&s), sketch(&s).patterns[0].kind);
+        assert!(close(s.doc.eval("own", solidcraft_doc::expr::Kind::Length).unwrap(), 30.0), "a parameter of the user's own stays");
+    }
+}
+
 /// #16611: a filleted rectangle scaled about a base point other than the origin keeps its
 /// shape: the fillet's virtual corner left on the curves' extensions at the sketch origin is
 /// let go when the scale moves away from it, instead of the solver bending the profile back.
