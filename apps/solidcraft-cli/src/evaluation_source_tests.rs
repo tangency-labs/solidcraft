@@ -184,6 +184,7 @@ mod evaluation_scope {
         write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");
         write(&root, "crates/render/src/lib.rs", "pub fn look() {}\n");
         write(&root, "crates/io/src/design/native_cache.rs", "pub fn y() {}\n");
+        write(&root, "crates/io/src/design/repeats.rs", "pub fn z() {}\n");
         write(&root, ".cargo/config.toml", "[build]\n");
         write(&root, "solidcore/Cargo.toml", "[workspace]\n");
         write(&root, "solidcore/Cargo.lock", "version = 4\n");

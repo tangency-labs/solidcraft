@@ -172,6 +172,70 @@ fn a_rounded_outline_offers_its_tangent_corners_and_its_rounds_centres() {
     assert!(same(&of(&got, SnapKind::Middle), &middles, 1e-9), "{got:?}");
 }
 
+fn slot_plate(start: [i32; 2], end: [i32; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":50,"width":42,"height":3,"corner":[-12,-12,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":3}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0":start,"p1":end,"width":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":3,"direction":"negative","operation":"cut","profiles":"all"}));
+    s
+}
+
+#[test]
+fn joint_slot_middle_keeps_both_end_centres_and_takes_the_selected_rim_normal() {
+    let s = slot_plate([12, 16], [0, 0]);
+    for (z, normal) in [(0.0, -Vec3::Z), (3.0, Vec3::Z)] {
+        let rim = face(&s, |p| (p.z - z).abs() < 1e-9);
+        let ordinary = snap_points_from(&s, &rim);
+        let slots = crate::snap::joint_slot_points(&s, &rim, &ordinary);
+        let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+        for end in [Vec3::new(0.0, 0.0, z), Vec3::new(12.0, 16.0, z)] {
+            assert!(ordinary.iter().any(|(p, _)| p.kind == SnapKind::Centre && p.at.dist(end) < 1e-9));
+        }
+        let (p, source) = (&slot.point, &slot.source);
+        assert_eq!(p.kind, SnapKind::Middle);
+        assert!(p.at.dist(Vec3::new(6.0, 8.0, z)) < 1e-9, "{p:?}");
+        assert!(source.normal.unwrap().dist(normal) < 1e-9);
+        assert!(source.face.is_some() && source.edge.is_none());
+        assert_eq!(slot.sketch_point(&s, &[]).is_some(), z == 3.0, "only the top lies on the sketch");
+    }
+}
+
+#[test]
+fn joint_slot_middle_rejects_a_missing_wall_and_leaves_ordinary_points_fixed() {
+    let mut s = slot_plate([12, 16], [0, 0]);
+    let rim = face(&s, |p| p.z.abs() < 1e-9);
+    let slots = crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim));
+    let [slot] = slots.as_slice() else { panic!("{slots:?}") };
+    let names = slot.source.slot_names(&s, &slot.point.body).unwrap();
+    let mut origin = json!({"name":"Bottom","occurrence":0,"point":[6,8,0],"z":[0,0,-1]});
+    run(&mut s, "joint.origin", origin.clone());
+    let fixed = serde_json::to_value(&s.doc.assembly.origins[0].origin.snap).unwrap();
+    assert!(fixed.get("slot_faces").is_none(), "{fixed}");
+    origin["name"] = json!("Tracked");
+    origin["slot_faces"] = json!(names);
+    run(&mut s, "joint.origin", origin.clone());
+    let mut lost = s.doc.assembly.origins[1].origin.clone();
+    let solidcraft_doc::joints::Snap::Point { slot_faces: Some(faces), .. } = &mut lost.snap else { panic!("{lost:?}") };
+    faces[2] = faces[1].clone();
+    assert!(solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &lost).is_err());
+    origin["name"] = json!("Missing");
+    origin["slot_faces"][2] = json!("F999999:missing");
+    assert!(s.execute("joint.origin", &origin).is_err());
+    origin["slot_faces"] = json!(["only one"]);
+    assert!(s.execute("joint.origin", &origin).is_err());
+    assert_eq!(s.doc.assembly.origins.len(), 2);
+}
+
+#[test]
+fn joint_slot_middle_needs_one_closed_slot() {
+    for (s, z) in [(plate(), 10.0), (slot_plate([-20, 0], [20, 0]), 3.0)] {
+        let rim = face(&s, |p| (p.z - z).abs() < 1e-9);
+        assert!(crate::snap::joint_slot_points(&s, &rim, &snap_points_from(&s, &rim)).is_empty());
+    }
+}
+
 #[test]
 fn a_moved_parts_face_offers_its_points_where_the_part_stands() {
     let mut s = plate();
@@ -398,6 +462,24 @@ fn a_hovered_shape_is_the_measured_one() {
         assert!(shape_of(&s, &sel).is_some());
         assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "edge {index}");
     }
+}
+
+/// The bore is cut through ten millimetres of material, not the full 12 mm of the cutter.
+#[test]
+fn placement_snaps_use_the_trimmed_cylinders_axial_middle() {
+    let s = plate();
+    let wall = face(&s, |p| ((p - Vec3::new(15.0, 20.0, p.z)).len() - 3.0).abs() < 1e-3);
+    let found = crate::snap::placement_points_from(&s, &wall);
+    assert_eq!(found.len(), 3, "{found:?}");
+    let (mid, source) = found.iter().find(|(p, _)| p.kind == SnapKind::AxisMiddle).unwrap();
+    assert!(mid.at.dist(Vec3::new(15., 20., 5.)) < 1e-9);
+    assert!(source.normal.unwrap().z.abs() > 1.0 - 1e-9);
+    assert!(source.face.is_some() && source.edge.is_none());
+    assert_eq!(mid.body, "Body1");
+    let end_centres: Vec<_> = found.iter().filter(|(p, _)| p.kind == SnapKind::Centre).map(|(p, _)| p.at).collect();
+    assert!(same(&end_centres, &[Vec3::new(15., 20., 0.), Vec3::new(15., 20., 10.)], 1e-9));
+    let flat = face(&s, |p| (p.z - 10.0).abs() < 1e-9);
+    assert_eq!(crate::snap::placement_points_from(&s, &flat), snap_points_from(&s, &flat));
 }
 
 /// The points of a face need no edge's exact length: only a measurement shows a perimeter. The rims

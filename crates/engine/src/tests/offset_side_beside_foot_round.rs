@@ -397,6 +397,45 @@ fn moves_saved_wrong_open_as_saved_and_say_what_changed() {
     }
 }
 
+/// #44924: `plate-side-by-two-feet-refused-0.72.1.sc` opens with P kept as 0.72.1 saved it, its side
+/// moved, 11284.415251, as OffsetFace1 can't be rebuilt. Without that step the plate is as it was
+/// before the move (the second of `a_side_that_would_leave_its_corner_behind_is_refused`). Deleted or
+/// suppressed, the step leaves the kept body as it is: the reply says so and names Use Rebuilt Body,
+/// as the window does. Saved and opened again, the open says so too. Use Rebuilt Body then shows the
+/// plate before the move, and nothing is said of a kept body any more.
+#[test]
+fn a_plate_kept_as_saved_says_so_once_its_refused_step_is_taken_out() {
+    let round = |y| Boss { b: 7.449, h: 8.0, f: 0.453, x: 16.21, y, chamfer: false };
+    let unmoved = volume(&mut Plate { l: 49.14, w: 30.59, t: 6.29, c: 11.99, bosses: &[round(5.714), round(-5.714)] }.made());
+    let saved = 11_284.415_251;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-by-two-feet-refused-0.72.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.sc");
+    let said = |reply: &Value| reply["warnings"].to_string();
+    for (command, params) in
+        [("timeline.delete", json!({"feature": "OffsetFace1"})), ("timeline.suppress", json!({"feature": "OffsetFace1", "suppressed": true}))]
+    {
+        let mut s = Session::default();
+        let opened = said(&run(&mut s, "doc.open", json!({"path": path})));
+        assert!(opened.contains("OffsetFace1 can't be rebuilt") && opened.contains("Use Rebuilt Body"), "{opened}");
+        let taken_out = said(&run(&mut s, command, params));
+        assert!(taken_out.contains("P is kept as it was saved") && taken_out.contains("timeline.use_rebuilt"), "{command}: {taken_out}");
+        assert_eq!(s.take_ignored_edits(), ["P"], "{command}: the window is told");
+        assert!((volume(&mut s) - saved).abs() < 1e-5, "{command}: {}", volume(&mut s));
+        run(&mut s, "file.save_as", json!({"path": again}));
+
+        let mut s = Session::default();
+        let opened = said(&run(&mut s, "doc.open", json!({"path": again})));
+        assert!(opened.contains("The body as it was saved is kept") && opened.contains("Use Rebuilt Body"), "{command}, opened again: {opened}");
+        assert!((volume(&mut s) - saved).abs() < 1e-5, "{command}, opened again: {}", volume(&mut s));
+        let used = run(&mut s, "timeline.use_rebuilt", json!({}));
+        assert!(rel(volume(&mut s), unmoved) < 1e-7 && used.get("warnings").is_none(), "{command}: {} for {unmoved}, {used}", volume(&mut s));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let opened = run(&mut Session::default(), "doc.open", json!({"path": again}));
+        assert!(opened.get("warnings").is_none(), "{command}, rebuilt: {opened}");
+    }
+}
+
 /// #41440: a slot cuts through the plate's other corner before the side moves. That corner's round is
 /// in two pieces, none a round between the two sides any more, and the slot is no round hole that is
 /// filled for the move (#41724). The side moved without the round once the boss's foot round came
@@ -1047,4 +1086,113 @@ fn a_repeated_fillet_and_two_moves_are_refused_where_the_wall_that_holds_the_rou
     let want = 130.0 * 20.0 * 24.0 + 2.0 * 6.0 * 8.0 * 10.0 - 7.6 * 5.0 * (4.0 + 15.0) + (held + free) * 10.0;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "{got}, want {want}");
+}
+
+/// #42854: so it does with a Delete Face, a Combine or a Split Body after it that doesn't touch it. Each
+/// can bring an older face to a round, so the part as the fillet left it tells that this one was there.
+/// A Delete Face that takes the round away, with its rib, leaves the slot's wall free to move.
+#[test]
+fn a_round_on_a_slot_s_edge_is_refused_after_a_feature_that_could_bring_a_face_to_it() {
+    let part = RibBySlot { side: 1.0 };
+    let measured = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["P"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let slot = |by: f64| json!({"body": "P", "faces": [[5, -4, 5]], "distance": by});
+    for between in ["delete", "combine", "split"] {
+        let mut s = part.drawn(0.0, 0.0);
+        part.round(&mut s, 0.0);
+        match between {
+            "delete" => {
+                run(&mut s, "solid.fillet", json!({"body": "P", "radius": 2, "edges": [[-40, -20, 12]]}));
+                let k = 2.0 - 2.0_f64.sqrt();
+                run(&mut s, "face.delete", json!({"faces": [[k - 40.0, k - 20.0, 12.0]]}));
+                assert!(rel(measured(&mut s), RibBySlot::volume(0.0, 0.0)) < 1e-9);
+            }
+            "combine" => {
+                run(&mut s, "solid.box", json!({"corner": [20, -1, 15], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "T"}));
+                run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "join"}));
+                assert!(rel(measured(&mut s), RibBySlot::volume(0.0, 0.0) + 100.0) < 1e-9);
+            }
+            _ => {
+                let plane = json!({"origin": [-20, 0, 0], "normal": [1, 0, 0]});
+                run(&mut s, "solid.split_body", json!({"body": "P", "plane": plane, "keep_name_at": [0, -10, 20]}));
+                assert!(rel(measured(&mut s), RibBySlot::volume(0.0, 0.0) - 20.0 * 20.0 * 24.0) < 1e-9);
+            }
+        }
+        let before = measured(&mut s);
+        for by in [0.5, -0.5] {
+            for (command, params) in
+                [("solid.offset_face", slot(by)), ("solid.transform_face", json!({"body": "P", "face": [5, -4, 5], "translate": [by, 0, 0]}))]
+            {
+                let e = s.execute(command, &params).unwrap_err().to_string();
+                assert!(e.contains("move the face first, then make the fillet"), "{between}, {command} by {by}: {e}");
+                assert!(rel(measured(&mut s), before) < 1e-12, "{between}, {command} by {by}: unchanged");
+            }
+        }
+    }
+
+    // the round is about (6, sqrt(8)), from the rib at 180 degrees to the slot's edge at (5, 0)
+    let y = 8.0_f64.sqrt();
+    let mid = PI + 0.5 * y.det_atan2(1.0);
+    let on_round = [6.0 + FOOT * mid.det_cos(), y + FOOT * mid.det_sin(), 5.0];
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "face.delete", json!({"faces": [on_round, [3, 6, 5], [-3, 4, 5], [0, 8, 5], [0, 4, 10]]}));
+    for by in [0.5, -0.5] {
+        run(&mut s, "solid.offset_face", slot(by));
+        let (got, want) = (volume(&mut s), 80.0 * 20.0 * 24.0 - (8.0 - by) * 5.0 * 12.0);
+        assert!(rel(got, want) < 1e-9, "without the round, by {by}: {got}, want {want}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// #42854: the refusal after a Delete Face holds for a design opened from a file, where only the move
+/// is worked out, after an earlier feature is edited, and with a second component beside the part.
+#[test]
+fn a_round_on_a_slot_s_edge_is_refused_after_a_delete_face_in_an_opened_design_too() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-round-on-edge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rib.sc");
+    let part = RibBySlot { side: 1.0 };
+    let mut s = part.drawn(0.0, 0.0);
+    part.round(&mut s, 0.0);
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 2, "edges": [[-40, -20, 12]]}));
+    let k = 2.0 - 2.0_f64.sqrt();
+    run(&mut s, "face.delete", json!({"faces": [[k - 40.0, k - 20.0, 12.0]]}));
+    run(&mut s, "file.save", json!({"path": path}));
+    let slot = json!({"body": "P", "faces": [[5, -4, 5]], "distance": 0.5});
+    let refused = |s: &mut Session, what: &str| {
+        let e = s.execute("solid.offset_face", &slot).unwrap_err().to_string();
+        assert!(e.contains("move the face first, then make the fillet"), "{what}: {e}");
+    };
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    refused(&mut opened, "opened");
+    run(&mut opened, "timeline.edit", json!({"feature": "Box1", "set": {"height": 26}}));
+    let taller = RibBySlot::volume(0.0, 0.0) + 80.0 * 20.0 * 2.0;
+    assert!(rel(volume(&mut opened), taller) < 1e-9, "{}, want {taller}", volume(&mut opened));
+    refused(&mut opened, "an earlier feature edited");
+    run(&mut opened, "component.create", json!({"name": "Beside"}));
+    run(&mut opened, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "B"}));
+    refused(&mut opened, "a second component");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #42854: a Delete Face that brings an older wall up to a fillet, which ends there then: the wall
+/// still moves. [`CutFoot`]'s block with a lip 2 thick on a base that ends at x 2; the lip's end, its
+/// underside and the floor are deleted, and the base's wall goes up to the round, as the cut's does.
+#[test]
+fn a_wall_that_a_delete_face_brought_to_a_fillet_still_moves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-8, 0, -10], "length": 10, "width": 20, "height": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [-8, 0, -2], "length": 30, "width": 20, "height": 2, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.box", serde_json::from_str(CutFoot::BLOCK[1]).unwrap());
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 10, 0]], "radius": 4}));
+    run(&mut s, "face.delete", json!({"faces": [[22, 10, -1], [12, 10, -2], [15, 10, 0]]}));
+    let before = volume(&mut s);
+    assert!(rel(before, CutFoot::volume(2.0)) < 1e-9, "{before}, want {}", CutFoot::volume(2.0));
+    for d in [0.5, -0.5] {
+        run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[2, 10, -5]], "distance": d}));
+        let got = volume(&mut s);
+        assert!(rel(got, CutFoot::volume(2.0 + d)) < 1e-9, "by {d}: {got}, want {}", CutFoot::volume(2.0 + d));
+        run(&mut s, "edit.undo", json!({}));
+    }
 }

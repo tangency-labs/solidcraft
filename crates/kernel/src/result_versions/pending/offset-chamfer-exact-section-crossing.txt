@@ -1,1 +1,0 @@
-offset: chamfers and two-distance rounds on exact curved sections initialize the offset crossing from their requested contact distances, including bored-ball rims past the equator (#42464)

@@ -115,7 +115,7 @@ has the details.
 
 To build SolidCraft from source, install
 [rustup](https://rustup.rs/), which installs the Rust version the repository pins
-(`rust-toolchain.toml`, 1.99.1) the first time you run `cargo` in it:
+(`rust-toolchain.toml`, 1.100.1) the first time you run `cargo` in it:
 
 ```sh
 git clone https://github.com/tangency-labs/solidcraft && cd solidcraft

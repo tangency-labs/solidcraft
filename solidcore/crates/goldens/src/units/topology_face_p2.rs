@@ -2444,9 +2444,10 @@ mod tests {
     }
 
     /// extra00702 (WR-455's contact move, tangency-labs/solidcraft#17404): the internal
-    /// point of a rectangular-trimmed B-spline face over `[0, 1]^2` moves from the face's
-    /// constant-V line `v = 8/21` to its first one, `v = 1/21`: main's lines 1 to 7 met
-    /// the face's interior in no interval, the new row's first line does. PROVEN for both
+    /// point of a rectangular-trimmed B-spline face over `[0, 1]^2` moved from the face's
+    /// constant-V line `v = 8/21` to its first interior one, `v = 1/21`. Reprojecting
+    /// the sides shortened that line near the pole. The exact sides give the full
+    /// interval on the same line. PROVEN for all three
     /// points: the surface's `x` depends on `u` alone, strictly increasing (the net's `x`
     /// is `0.001 i`, so every derivative control point is positive), and its `y` is
     /// `(1 - N_0(u)) Y(v)` with `Y` strictly increasing (row 0 of the net is the origin,
@@ -2454,8 +2455,7 @@ mod tests {
     /// bisection finds the `u` with the point's `x`, then the `v` with its `y` there,
     /// and the surface point there is within 1e-15 of the point (far below the face's
     /// 1e-5 tolerance), at a `(u, v)` strictly inside the face, at least 0.01 from its
-    /// boundary. Class: equal (both are internal points; the new one is on the first line
-    /// `CalculateAnInternalPoint` tries).
+    /// boundary. All three are internal points.
     #[test]
     fn wr455_extra00702_internal_point_is_inside_the_face() {
         let case = crate::case::regression_case(&Runner, "extra00702");
@@ -2463,9 +2463,8 @@ mod tests {
         let state = run_rust(&i).unwrap().values["state"].clone();
         let now = Vec3::new(state[1], state[2], state[3]);
         assert_eq!(state[0], 0.0);
-        assert_eq!(
-            [now.x, now.y, now.z],
-            [5.997_856_171_225_904e-5, 5.011_072_986_310_686e-5, 6.674_095_540_413_089e-5]
+        let projected = Vec3::new(
+            5.997_856_171_225_904e-5, 5.011_072_986_310_686e-5, 6.674_095_540_413_089e-5,
         );
         let main = Vec3::new(8.501_171_443_409_645e-5, 1.955_087_294_908_429e-4, -2.533_443_274_855_833e-4);
 
@@ -2514,7 +2513,14 @@ mod tests {
             0.5 * (lo + hi)
         };
         let at = |u: f64, v: f64| s.evaluate_point(&k, Point2::new(u, v)).unwrap();
-        for (name, p, line) in [("new", now, 1.0 / 21.0), ("main", main, 8.0 / 21.0)] {
+        // The exact trims leave the entire first interior line, u in [0, 1].
+        // CalculateAnInternalPoint takes the point 45% along that interval.
+        assert_eq!(now, at(0.45, 1.0 / 21.0));
+        for (name, p, line) in [
+            ("exact", now, 1.0 / 21.0),
+            ("projected", projected, 1.0 / 21.0),
+            ("main", main, 8.0 / 21.0),
+        ] {
             let u = solve(&|u| at(u, 0.5).x, p.x);
             let v = solve(&|v| at(u, v).y, p.y);
             let d = at(u, v).distance(p);

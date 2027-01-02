@@ -1819,8 +1819,11 @@ fn create_uv_trim_curve_fitted(
                 // Sometimes the uv curve can actually come back longer, due to noise. In
                 // that case, trim the uv curve.
                 if uv_ivl.max() > edge_domain.max() {
-                    let mut new_ivl = Extent1d::from_min_max(uv_ivl.min(), edge_domain.max());
                     if let Some(c) = uv_curves.first_mut() {
+                        // From where the curve starts now: the trim at its start may have
+                        // moved that up to a knot, past `uv_ivl.min()` (#43651).
+                        let start = c.natural_interval().min();
+                        let mut new_ivl = Extent1d::from_min_max(start, edge_domain.max());
                         // may snap sIvl by tol to existing knots
                         c.trim(k, &mut new_ivl, TrimMode::Notify)?;
                     }
@@ -3030,6 +3033,17 @@ fn are_very_long(knots: &[usize]) -> bool {
 /// points (#39019, [`GapEnclosure::keeps_raise`]): `upstream` is the raise. A `B` could lower
 /// it by that rounding at most. A circle tilted against its plane by more is bisected.
 ///
+/// Nor is `B` bisected where the trim is sampled as far from the edge curve as `upstream`
+/// (`sampled_trim_gap`, #20170) and twice either distance is past the B-rep check's limit:
+/// `upstream` is the raise. Only past the record limit (below) is a `B` asked for there.
+/// Under that limit, where the trim is seen at samples as far off as `upstream`, up to the
+/// rounding of the points, and that rounding is at most half of `upstream` (`trim_seen_as_far`),
+/// `B` is bisected only until it is at most twice `upstream` (#43919): from there down to the
+/// distance seen, the raise is `upstream`. Pieces farther off than twice `upstream` are cut as
+/// before, so a larger `B` is the same one; but the bisection no longer runs out of pieces below a
+/// distance the trim is seen at, which left it with the loose bound of those still open and raised
+/// the edge to that.
+///
 /// [`GapEnclosure::keeps_raise`]: crate::query::curve_surface_gap::GapEnclosure::keeps_raise
 ///
 /// If the resulting raise would take a recordable edge past the record limit, keep its zone
@@ -3114,6 +3128,31 @@ pub fn trim_raise_distance(
     // edge's other flat face raised it), every bound leaves it between the two, which rounding
     // alone tells apart.
     let known = closed_trim_gap(k, b, eu, trim)?.filter(|gap| gap.keeps_raise(upstream));
+    // (#20170: where twice `upstream` is at the B-rep check's edge tolerance limit or past it, no
+    // bound raises the edge further, and one below `upstream` is all that could change the raise.
+    // Where the trim is seen as far from the curve as `upstream`, up to what the bisection
+    // resolves, and so far that a raise to it is past the limit too, there is none to find. A
+    // sample, no proof: it only keeps upstream's raise)
+    let seen = known.is_none()
+        && !within_edge_tolerance_limit(b, 2.0 * upstream)
+        && match sampled_trim_gap(k, b, eu, trim) {
+            Err(err) if err.is_cancelled() => return Err(err),
+            Ok(Some(gap)) => {
+                gap + TRIM_BOUND_FLOOR * fit >= upstream
+                    && !within_edge_tolerance_limit(b, 2.0 * gap)
+            }
+            // (not sampled, or an evaluation not ported: bounded as before)
+            Ok(None) | Err(_) => false,
+        };
+    // (#43919: under that limit, where the trim is seen as far from the curve as `upstream`, no
+    // bound lowers the raise either, and all it is asked is whether it is above twice `upstream`:
+    // a piece at most that is not cut. A sample, no proof: it only decides how far the bisection
+    // goes. What it returns is a bound either way, but where a `budget` runs out before a gap
+    // past twice `upstream` is met: nothing is enclosed then, and `upstream` is the raise)
+    let twice = known.is_none()
+        && within_edge_tolerance_limit(b, 2.0 * upstream)
+        && trim_seen_as_far(k, b, eu, trim, upstream)?;
+    let enough = if twice { 2.0 * upstream } else { 0.5 * tol };
     let bound_at = |enough| match trim.kind() {
         CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
         _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], budget),
@@ -3125,9 +3164,10 @@ pub fn trim_raise_distance(
             && other_trims_bound(k, b, eu, fit, zone)?.is_some_and(|gap| gap <= zone))
     };
 
-    let bound = match known {
-        Some(_) => None,
-        None => bound_at(0.5 * tol)?,
+    let bound = if known.is_some() || seen {
+        None
+    } else {
+        bound_at(enough)?
     };
     let distance = match bound.filter(|bound| bound.is_finite()) {
         Some(bound) if bound > 2.0 * upstream && within_edge_tolerance_limit(b, bound) => {
@@ -3325,9 +3365,10 @@ const TRIM_GAP_STEPS: usize = 6;
 /// same parameter reach within the interval (MEASURED, not a bound: at least the true distance
 /// at that sample, which each point of the curve bounds from above, and nothing between the
 /// samples), and the distance between the trim's image and the curve at the interval's two ends
-/// (an image that stops short of an end). For "Certify geometry" off: [`sampled_trim_raise_distance`] and
-/// `keep_trim_covered` (`topology::face::p2`). `None` without an edge, face, surface or curve,
-/// where the trim's interval does not hold the edge's, or where an evaluation fails.
+/// (an image that stops short of an end). For "Certify geometry" off ([`sampled_trim_raise_distance`]
+/// and `keep_trim_covered`, `topology::face::p2`), and for [`trim_raise_distance`] to tell that no
+/// bound lowers a raise, or how far to bisect ([`trim_seen_as_far`]). `None` without an edge, face,
+/// surface or curve, where the trim's interval does not hold the edge's, or where an evaluation fails.
 ///
 /// # Errors
 ///
@@ -3339,6 +3380,45 @@ pub(crate) fn sampled_trim_gap(
     trim: &Curve,
 ) -> Result<Option<f64>> {
     Ok(sampled_trim_gap_parts(k, b, eu, trim)?.map(|(along, ends)| along.max(ends)))
+}
+
+/// Not upstream: whether `trim`, a UV trim of `eu`, is seen ([`sampled_trim_gap`]) at least
+/// `distance` from its edge, up to the rounding of the points both are measured between
+/// ([`GAP_ROUNDING`] of the largest coordinate of the edge curve's two ends). A sample, no
+/// proof. False where the trim is not sampled, or an evaluation is not ported, and where
+/// `distance` is within twice that rounding: far from the origin, a trim on its edge would be
+/// seen that far off too.
+///
+/// [`GAP_ROUNDING`]: crate::query::curve_surface_gap::GAP_ROUNDING
+///
+/// # Errors
+///
+/// The kernel's cancelled status; [`SolidError::NotFound`] for a dangling id.
+fn trim_seen_as_far(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    distance: f64,
+) -> Result<bool> {
+    use crate::query::curve_surface_gap::GAP_ROUNDING;
+    let gap = match sampled_trim_gap(k, b, eu, trim) {
+        Ok(Some(gap)) => gap,
+        Err(err) if err.is_cancelled() => return Err(err),
+        Ok(None) | Err(_) => return Ok(false),
+    };
+    let Some(e) = edge(b, eu)? else {
+        return Ok(false);
+    };
+    let rec = b.edge(e)?;
+    let mut size = 0.0_f64;
+    for t in [rec.interval.min(), rec.interval.max()] {
+        if let Some(Ok(p)) = rec.curve.as_ref().map(|curve| curve.evaluate_point(k, t)) {
+            size = size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+        }
+    }
+    let rounding = GAP_ROUNDING * size;
+    Ok(distance >= 2.0 * rounding && gap + rounding >= distance)
 }
 
 /// Not upstream: [`sampled_trim_gap`] in its two parts: the largest distance seen along the
@@ -3507,18 +3587,10 @@ pub(crate) fn trim_seen_past(
     trim: &Curve,
     tol: f64,
 ) -> Result<bool> {
-    // (what a step gives, an error other than unported or cancelled being nothing seen)
-    fn seen<T>(r: Result<T>) -> Result<Option<T>> {
-        match r {
-            Ok(v) => Ok(Some(v)),
-            Err(err) if err.is_unported_or_cancelled() => Err(err),
-            Err(_) => Ok(None),
-        }
-    }
-    let Some(Some((e, surface))) = seen(trim_pair_surface(b, eu))? else {
+    let Some(Some((e, surface))) = ignored(trim_pair_surface(b, eu))? else {
         return Ok(false);
     };
-    let Some(rec) = seen(b.edge(e))? else {
+    let Some(rec) = ignored(b.edge(e))? else {
         return Ok(false);
     };
     let Some(curve) = rec.curve.as_ref() else {
@@ -3527,14 +3599,14 @@ pub(crate) fn trim_seen_past(
     let ivl = &rec.interval;
     let past = |d: Option<f64>| d.is_some_and(|d| d.is_finite() && d > tol);
     for t in [ivl.min(), ivl.max()] {
-        if past(seen(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
+        if past(ignored(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
             return Ok(true);
         }
     }
     for i in 0..=TRIM_GAP_SAMPLES {
         let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
         k.check_cancelled(OP)?;
-        if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
+        if past(ignored(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
             return Ok(true);
         }
     }
@@ -3696,6 +3768,27 @@ pub(crate) struct TrimsBeforeMove {
     edges: Vec<EdgeBeforeMove>,
 }
 
+impl TrimsBeforeMove {
+    /// These trims less those of the edge uses `uses`, which the caller proves apart. The other
+    /// trims of the same edges stay.
+    pub(crate) fn without(self, uses: &std::collections::BTreeSet<EdgeuseId>) -> Self {
+        self.kept(|t| !uses.contains(&t.eu))
+    }
+
+    /// The trims of these that are on the edge uses `uses`.
+    pub(crate) fn only(self, uses: &std::collections::BTreeSet<EdgeuseId>) -> Self {
+        self.kept(|t| uses.contains(&t.eu))
+    }
+
+    fn kept(mut self, keep: impl Fn(&TrimBeforeMove) -> bool) -> Self {
+        for edge in &mut self.edges {
+            edge.trims.retain(&keep);
+        }
+        self.edges.retain(|edge| !edge.trims.is_empty());
+        self
+    }
+}
+
 /// One edge of [`TrimsBeforeMove`]: its tolerance, a copy of its curve and interval, and its
 /// trims.
 struct EdgeBeforeMove {
@@ -3741,6 +3834,139 @@ pub(crate) fn trims_before_move(
         }
     }
     Ok(Some(TrimsBeforeMove { edges: out }))
+}
+
+/// Not upstream (tangency-labs/solidcraft#34228): copies of every UV trim of `b` with its edge's
+/// curve and its face's surface, for [`keep_mirrored_trims`]. As [`trims_before_move`], for a
+/// B-rep that only validates too: what is kept here is the trims, not a proof. A trim whose
+/// drop left a failure on record is not copied, so that it is made again and judged anew.
+///
+/// # Errors
+///
+/// As [`trims_before_move`].
+pub(crate) fn trims_before_mirror(b: &Brep, edges: &[EdgeId]) -> Result<TrimsBeforeMove> {
+    let mut out = Vec::new();
+    for &e in edges {
+        // (an edge that cannot be copied has its trims made again)
+        match edge_before_move(b, e) {
+            Ok(Some(mut edge)) => {
+                edge.trims.retain(|t| {
+                    b.edgeuse(t.eu).is_ok_and(|r| {
+                        r.drop_curve_fail
+                            .as_deref()
+                            .is_none_or(|f| f.outcome.stop().is_none())
+                    })
+                });
+                out.push(edge);
+            }
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(TrimsBeforeMove { edges: out })
+}
+
+/// Not upstream (#34228): gives the edge uses of `b`, whose vertices, curves and surfaces a
+/// mirror of matrix `m` has just replaced and whose UV trims it removed, their trims of
+/// `before` ([`trims_before_mirror`]) back.
+///
+/// A mirror keeps every distance, and the mirrored curve and surface keep their parameters, so
+/// each trim lies on the mirrored surface as far from the mirrored edge as it lay before.
+/// Making it again projects the edge onto the surface once more, for the same curve. That the
+/// data after is the image of the data before is checked for each trim and not assumed:
+/// [`moved_pair_image_room`] gives how far the curve and the surface lie from the exact
+/// image of the old ones, in the same knots and weights. The trim is given back where that
+/// room is within [`TRIM_BOUND_FLOOR`] of the edge's tolerance, the part of a tolerance the
+/// proofs of a move do not resolve either. Every other edge use is left without a trim, for the
+/// caller to make.
+///
+/// No tolerance changes here: the caller proves the kept trims covered over its whole move
+/// ([`cover_moved_trims`]).
+///
+/// [`moved_pair_image_room`]: crate::query::curve_surface_gap::moved_pair_image_room
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses (a trim whose check fails otherwise is not kept).
+pub(crate) fn keep_mirrored_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    before: &TrimsBeforeMove,
+    m: [[f64; 4]; 4],
+) -> Result<()> {
+    for edge in &before.edges {
+        for t in &edge.trims {
+            match mirrored_trim(k, b, edge, t, m) {
+                Ok(Some(trim)) => {
+                    // (no distance to raise the edge by: status ignored as at every trim set)
+                    crate::error::ignore_status(set_uv_trim_curve(
+                        b,
+                        t.eu,
+                        UvTrimCurveArg::New(Box::new(trim)),
+                        0.0,
+                        true,
+                        None,
+                    ))?;
+                }
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The edge uses of `edges` in `b` that have no UV trim, their own or their mate's.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub(crate) fn untrimmed_uses(
+    b: &Brep,
+    edges: &[EdgeId],
+) -> Result<std::collections::BTreeSet<EdgeuseId>> {
+    let mut out = std::collections::BTreeSet::new();
+    for &e in edges {
+        for &eu in &b.edge(e)?.edgeuses {
+            if uv_trim_curve(b, eu)?.0.is_none() {
+                out.insert(eu);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The trim `t` of `edge` where [`keep_mirrored_trims`] keeps it, else `None`.
+fn mirrored_trim(
+    k: &Kernel,
+    b: &Brep,
+    edge: &EdgeBeforeMove,
+    t: &TrimBeforeMove,
+    m: [[f64; 4]; 4],
+) -> Result<Option<Curve>> {
+    let rec = b.edge(edge.e)?;
+    let range = [rec.interval.min(), rec.interval.max()];
+    let Some(curve) = rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    if range != edge.range {
+        return Ok(None);
+    }
+    let Some((_, surface)) = trim_pair_surface_ref(b, t.eu)? else {
+        return Ok(None);
+    };
+    let room = crate::query::curve_surface_gap::moved_pair_image_room(
+        k,
+        (&t.surface, &edge.curve),
+        (surface, curve),
+        &t.trim,
+        range,
+        m,
+    )?;
+    if !room.is_some_and(|room| room <= TRIM_BOUND_FLOOR * edge.tolerance) {
+        return Ok(None);
+    }
+    t.trim.clone_for_evaluation().map(Some)
 }
 
 /// [`trims_before_move`] for one edge: `None` without a curve or a trim.
@@ -4894,7 +5120,7 @@ pub fn raised_trim_bound(
         }
         // (its only caller, `cover_raised_trims`, raises past `tol` alone: any bound at most
         // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
-        return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
+        return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true, None);
     };
     if within && tol.is_finite() && tol >= 0.0 {
         if let Some(bound) = plane_affine_line_bound_ref(b, eu, l, tol)? {
@@ -5080,13 +5306,22 @@ pub(crate) fn covered_trimless_faces(
 /// longer makes (gen1108 edges 6, 9 and 15), and an edge the join itself raised
 /// (`UpdateObjectTolerance`) but no face bound did had them covered nowhere. An edge a face
 /// bound raised is covered again here, on its final trims. An edge that is gone, or whose
-/// cover fails (other than unported or cancelled), is left as it stands.
+/// cover fails (other than unported or cancelled), is left as it stands. So is an edge of more
+/// than [`SEWN_EDGE_KNOTS`] knots while a file's import sews a part that
+/// [`has_very_long_edges`]: the import holds such an edge to its trims by their sampled distance
+/// when they are set ([`trim_raise_distance`]), because proving them took hours
+/// (tangency-labs/solidcraft#37409).
 ///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
 pub(crate) fn cover_joined_trims(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
     for &e in edges {
+        if k.caches.sample_long_trim_raise
+            && ignored(edge_knots(b, e))?.is_some_and(|knots| knots > SEWN_EDGE_KNOTS)
+        {
+            continue;
+        }
         ignored(cover_joined_edge_trims(k, b, e))?;
     }
     Ok(())
@@ -5293,7 +5528,7 @@ fn settle_face_bounds(k: &Kernel, b: &mut Brep, e: EdgeId, faces: &[(FaceId, f64
 /// # Errors
 ///
 /// Those of `curve_face_gap_bound_within`.
-fn edge_face_gap_bound(
+pub fn edge_face_gap_bound(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -5390,7 +5625,52 @@ pub fn trim_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true, false)
+    trim_deviation_bound_with(
+        k,
+        b,
+        eu,
+        trim,
+        fit,
+        [enough, over],
+        budget,
+        true,
+        false,
+        None,
+    )
+}
+
+/// Not upstream: [`trim_deviation_bound`] with `[enough, f64::INFINITY]` and a budget, for a
+/// caller that may have no use for a bound past `enough`: `needed` is asked once the trim is
+/// seen past it, and where it says no, the trim is not bounded further (`None`): a bound past
+/// `enough` is cut as far as the bisection goes. Where it says yes, the bound is the same number.
+///
+/// # Errors
+///
+/// Those of [`trim_deviation_bound`] and of `needed`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trim_deviation_bound_if_needed(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    enough: f64,
+    budget: usize,
+    needed: crate::query::curve_surface_gap::Needed<'_>,
+) -> Result<Option<f64>> {
+    let limits = [enough, f64::INFINITY];
+    trim_deviation_bound_with(
+        k,
+        b,
+        eu,
+        trim,
+        fit,
+        limits,
+        Some(budget),
+        true,
+        false,
+        Some(needed),
+    )
 }
 
 /// Not upstream: whether [`trim_deviation_bound`] with `[tol; 2]` and no budget is at most
@@ -5445,7 +5725,18 @@ fn trim_deviation_bound_exact(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false, false)
+    trim_deviation_bound_with(
+        k,
+        b,
+        eu,
+        trim,
+        fit,
+        [enough, over],
+        budget,
+        false,
+        false,
+        None,
+    )
 }
 
 fn trim_deviation_bound_with(
@@ -5458,6 +5749,7 @@ fn trim_deviation_bound_with(
     budget: Option<usize>,
     any_within_enough: bool,
     leap: bool,
+    needed: Option<crate::query::curve_surface_gap::Needed<'_>>,
 ) -> Result<Option<f64>> {
     if any_within_enough && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
         if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
@@ -5479,7 +5771,19 @@ fn trim_deviation_bound_with(
     // (below a thousandth of the fit tolerance a tighter bound changes nothing)
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
-    if any_within_enough {
+    if let (Some(needed), Some(budget)) = (needed, budget) {
+        crate::query::curve_surface_gap::trim_image_gap_bound_if_needed(
+            k,
+            &surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            floor,
+            enough,
+            budget,
+            needed,
+        )
+    } else if any_within_enough {
         crate::query::curve_surface_gap::trim_image_gap_bound_within_any(
             k,
             &surface,
@@ -7071,6 +7375,170 @@ mod tests {
         assert!(!are_very_long(&[256; 1_000]));
     }
 
+    /// A box edge of 20 spans with a corner in its derivative at each knot, arched off the plane
+    /// of one of its uses between them, the highest arch `height`: the kernel (remembering no
+    /// bound), the box, the edge, that use and its straight trim.
+    fn box_with_arched_edge(height: f64) -> (Kernel, Brep, EdgeId, EdgeuseId, Curve) {
+        use crate::nurbs::math::CPoint;
+        let (mut k, mut b, e, eu) = box_with_moved_trim(0.0);
+        k.memoize_curve_caches = false;
+        let f = crate::topology::edgeuse::p1::face(&b, eu).unwrap().unwrap();
+        let normal = {
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            let at = |u, v| surface.evaluate_point(&k, Point2::new(u, v)).unwrap();
+            let o = at(0.0, 0.0);
+            let n = (at(1.0, 0.0) - o).cross(at(0.0, 1.0) - o);
+            n * (1.0 / n.length())
+        };
+        let rec = b.edge(e).unwrap();
+        let (lo, hi) = (rec.interval.min(), rec.interval.max());
+        let [p, q] = [lo, hi].map(|t| rec.curve.as_ref().unwrap().evaluate_point(&k, t).unwrap());
+        let spans = 20_i32;
+        let (mut points, mut knots) = (vec![CPoint::new(p.x, p.y, p.z, 1.0)], vec![lo; 4]);
+        for i in 0..spans {
+            // (a cubic with both inner points `4/3 h` up is `h` up in the middle)
+            let h = height * (1.0 - 0.8 * f64::from((i - 8).abs()) / f64::from(spans));
+            for (j, up) in [(1, 4.0 * h / 3.0), (2, 4.0 * h / 3.0), (3, 0.0)] {
+                let s = f64::from(3 * i + j) / f64::from(3 * spans);
+                let c = p + (q - p) * s + normal * up;
+                points.push(CPoint::new(c.x, c.y, c.z, 1.0));
+            }
+            let end = lo + (hi - lo) * f64::from(i + 1) / f64::from(spans);
+            knots.extend([end; 3]);
+        }
+        knots.push(hi);
+        let (n, m) = (points.len() - 1, knots.len() - 1);
+        let arched = BSplineCurve::from_data(3, n, m, 3, &points, &knots).unwrap();
+        b.edge_mut(e).unwrap().curve = Some(Curve::from(arched));
+        let trim = b.edgeuse(eu).unwrap().uv_trim_curve.clone().unwrap();
+        (k, b, e, eu, trim)
+    }
+
+    /// #20170: past the B-rep check's edge tolerance limit a bound can only lower a raise. Where
+    /// the trim is seen as far off as the drop reports, to within what the bisection resolves, no
+    /// piece is cut; farther above the gap, and where the drop's raise or one to the gap is under
+    /// the limit, the trim is bisected as before (last: the drop's raise is under it and leaves the
+    /// gap uncovered, so the bound raises the edge further). The raise is the one the bisection
+    /// decides, bit for bit.
+    #[test]
+    fn a_raise_past_the_check_s_limit_is_not_bisected_where_the_gap_is_seen() {
+        let (k, mut b, e, _, _) = box_with_arched_edge(1e-3);
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        let floor = TRIM_BOUND_FLOOR * fit_tolerance(&k, &mut b, e).unwrap();
+        for (height, over, seen) in [
+            (0.8 * limit, 0.5 * floor, true),
+            (0.8 * limit, 2.0 * floor, false),
+            (0.8 * limit, 0.05 * limit, false),
+            (0.4 * limit, 0.5 * floor, false),
+            (0.5 * limit - 0.25 * floor, 0.5 * floor, false),
+            (0.9 * limit, -0.5 * limit, false),
+        ] {
+            let upstream = height + over;
+            let (k, mut b, _, eu, trim) = box_with_arched_edge(height);
+            let raise = trim_raise_distance(&k, &mut b, eu, &trim, upstream).unwrap();
+            let pieces = k.work_counters.trim_bisection_pieces();
+            assert_eq!(
+                pieces == 0,
+                seen,
+                "{height:e}, {upstream:e}: {pieces} pieces"
+            );
+            let bound = bisected(&k, &mut b, eu, &trim, upstream);
+            let expected = bisected_raise(&k, &mut b, eu, bound, upstream);
+            assert_eq!(
+                raise.to_bits(),
+                expected.to_bits(),
+                "{raise:e} {expected:e}"
+            );
+        }
+    }
+
+    /// The pieces the raise of an edge arched `height` off its trim cuts, and those the whole
+    /// bisection cuts, where the drop reported `upstream`. The raise is the one the whole
+    /// bisection decides, bit for bit.
+    fn arched_trim_pieces(height: f64, upstream: f64) -> (u64, u64) {
+        let (k, mut b, _, eu, trim) = box_with_arched_edge(height);
+        let raise = trim_raise_distance(&k, &mut b, eu, &trim, upstream).unwrap();
+        let pieces = k.work_counters.trim_bisection_pieces();
+        let bound = bisected(&k, &mut b, eu, &trim, upstream);
+        let whole = k.work_counters.trim_bisection_pieces() - pieces;
+        let expected = bisected_raise(&k, &mut b, eu, bound, upstream);
+        assert_eq!(
+            raise.to_bits(),
+            expected.to_bits(),
+            "{raise:e} {expected:e}"
+        );
+        (pieces, whole)
+    }
+
+    /// The B-rep check's edge tolerance limit of the box, and the distance below which the
+    /// bisection of its arched edge tells no two bounds apart.
+    fn arched_trim_scales() -> (f64, f64) {
+        let (k, mut b, e, _, _) = box_with_arched_edge(1e-3);
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        (
+            limit,
+            TRIM_BOUND_FLOOR * fit_tolerance(&k, &mut b, e).unwrap(),
+        )
+    }
+
+    /// #43919: where the trim is seen as far off as the drop reports, up to the rounding of the
+    /// points, the trim is cut only until each piece is shown at most twice that far off: no
+    /// bound below it changes the raise.
+    #[test]
+    fn a_trim_seen_as_far_off_as_the_drop_is_cut_only_as_far_as_its_raise_needs() {
+        let (limit, _) = arched_trim_scales();
+        for height in [0.4 * limit, 0.05 * limit] {
+            for upstream in [height, height + 4.0 * f64::EPSILON] {
+                let (pieces, whole) = arched_trim_pieces(height, upstream);
+                assert!(pieces < whole, "{upstream:e}: {pieces} of {whole} pieces");
+            }
+        }
+    }
+
+    /// #43919: where the drop reports a distance the trim is not seen at, be it by a ten-millionth
+    /// of it, a bound could lower the raise: the trim is cut as finely as the whole bisection
+    /// cuts it.
+    #[test]
+    fn a_trim_seen_nearer_than_the_drop_is_cut_as_finely_as_before() {
+        let (limit, floor) = arched_trim_scales();
+        for over in [0.4e-7 * limit, 2.0 * floor, 0.05 * limit] {
+            let (pieces, whole) = arched_trim_pieces(0.4 * limit, 0.4 * limit + over);
+            assert_eq!(pieces, whole, "{over:e}");
+        }
+    }
+
+    /// #43919: a distance within the rounding of the points is not seen: a trim on its edge would
+    /// pass for one that far off. One of four times the rounding is seen, where the trim is as
+    /// far off.
+    #[test]
+    fn a_trim_is_not_seen_as_far_off_as_the_rounding_of_its_points() {
+        use crate::query::curve_surface_gap::GAP_ROUNDING;
+        let (k, b, e, eu, on_it) = box_with_arched_edge(0.0);
+        let rec = b.edge(e).unwrap();
+        let mut size = 0.0_f64;
+        for t in [rec.interval.min(), rec.interval.max()] {
+            let p = rec.curve.as_ref().unwrap().evaluate_point(&k, t).unwrap();
+            size = size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+        }
+        let rounding = GAP_ROUNDING * size;
+        for times in [0.5, 1.0, 1.9, 4.0] {
+            let seen = trim_seen_as_far(&k, &b, eu, &on_it, times * rounding).unwrap();
+            assert!(!seen, "{times} times the rounding");
+        }
+        let (k, b, _, eu, off_it) = box_with_arched_edge(4.0 * rounding);
+        assert!(trim_seen_as_far(&k, &b, eu, &off_it, 4.0 * rounding).unwrap());
+    }
+
+    /// #43919: where the trim is more than twice as far off as the drop reports, the bound raises
+    /// the edge further. Only pieces shown within twice that distance are cut less: the farthest
+    /// one, and with it the raise, is worked out as finely as before.
+    #[test]
+    fn a_trim_farther_off_than_twice_the_drop_is_raised_to_the_same_bound() {
+        let (limit, _) = arched_trim_scales();
+        let (pieces, whole) = arched_trim_pieces(0.4 * limit, 0.15 * limit);
+        assert!(pieces < whole, "{pieces} of {whole} pieces");
+    }
+
     /// While a file's import sews its faces, only long edges are raised by a sampled
     /// distance: a sphere's edges are raised as the proof raises them, and the mode ends with
     /// the call.
@@ -8342,6 +8810,58 @@ mod tests {
         assert!(withheld >= 1, "no raise that would reach");
     }
 
+    /// While a file's import sews its faces ([`Kernel::with_long_trims_sampled`],
+    /// tangency-labs/solidcraft#37409), the trims of a joined edge of more than
+    /// [`SEWN_EDGE_KNOTS`] knots are not proved: the edge keeps its tolerance and no bound is
+    /// worked out. The box edge whose trim moved `1e-4`, given 300 knots on the same line, is
+    /// raised to its bound outside the import, and with its own few knots inside it too.
+    #[test]
+    fn a_long_joined_edge_is_not_proved_while_an_import_sews() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let cover = |long: bool, import: bool| {
+            let (mut k, mut b, e, _) = box_with_moved_trim(1e-4);
+            if long {
+                let iv = b.edge(e).unwrap().interval;
+                let line = b.edge(e).unwrap().curve.clone().unwrap();
+                let at: Vec<f64> = (0..300)
+                    .map(|i| iv.min() + (iv.max() - iv.min()) * f64::from(i) / 299.0)
+                    .collect();
+                let points = at
+                    .iter()
+                    .map(|&t| {
+                        let p = line.evaluate_point(&k, t).unwrap();
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .collect();
+                let mut knots = vec![iv.min()];
+                knots.extend(&at);
+                knots.push(iv.max());
+                let net = NlCurve::new(points, 1, knots).unwrap();
+                b.edge_mut(e).unwrap().curve =
+                    Some(Curve::from(BSplineCurve::from_nurb(net, 3, false)));
+            }
+            assert_eq!(edge_knots(&b, e).unwrap() > SEWN_EDGE_KNOTS, long);
+            let before = b.edge(e).unwrap().tolerance;
+            let bounds = k.work_counters.trim_deviation_bounds();
+            if import {
+                k.with_long_trims_sampled(|k| cover_joined_trims(k, &mut b, &[e]))
+            } else {
+                cover_joined_trims(&k, &mut b, &[e])
+            }
+            .unwrap();
+            let raised = b.edge(e).unwrap().tolerance;
+            let proved = k.work_counters.trim_deviation_bounds() - bounds;
+            (raised >= 1e-4 * (1.0 - 1e-9), raised == before, proved > 0)
+        };
+        for (long, import) in [(false, false), (false, true), (true, false)] {
+            let got = cover(long, import);
+            assert_eq!(got, (true, false, true), "long {long}, import {import}");
+        }
+        assert_eq!(cover(true, true), (false, true, false));
+    }
+
     /// #20373 review r4: an error once a joined edge may be raised returns with the edge's
     /// and its vertices' old tolerances put back, so no raise stays without its reach proof.
     /// The box edge whose trim moved `1e-4` (a raise that is kept when nothing fails) is run
@@ -9049,6 +9569,80 @@ mod tests {
                 let within = [0.0, 1e-4, 0.0, 0.0, 0.0, 0.0, 0.0];
                 assert_eq!(us(within), [0.0; 7], "{reversed}");
             }
+        }
+    }
+
+    /// A straight edge stored as a fitted cubic, its control points `wobble` off the line in turn, is covered on a flat face with
+    /// no search as one stored as a line is, and one off its trim by more than its tolerance is searched and raised as before
+    /// (#24180 W225). Counted in bisection pieces.
+    #[test]
+    fn a_fitted_straight_edge_on_a_flat_face_is_covered_without_a_search_w225() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_box;
+
+        let fitted = |k: &Kernel, line: &Curve, [a, b]: [f64; 2], wobble: f64| {
+            let long = b - a;
+            let knots: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0, 1.0]
+                .iter()
+                .map(|t| a + long * t)
+                .collect();
+            let points = (0..6)
+                .map(|i| {
+                    let p = line
+                        .evaluate_point(k, knots[i + 1..=i + 3].iter().sum::<f64>() / 3.0)
+                        .unwrap();
+                    let by = if i % 2 == 0 { wobble } else { -wobble };
+                    CPoint::new(p.x + by, p.y + by, p.z + by, NOW)
+                })
+                .collect();
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(points, 3, knots).unwrap(),
+                3,
+                false,
+            ))
+        };
+        for (wobble, raised) in [(1e-7, false), (4e-5, true)] {
+            let mut edges = 0;
+            for n in 0.. {
+                let mut k = Kernel::default();
+                let mut b = create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0).unwrap();
+                let Some(eu) = b.edgeuses().ids().nth(n) else {
+                    break;
+                };
+                let Some(e) = edge(&b, eu).unwrap() else {
+                    continue;
+                };
+                let _ = get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.clone() else {
+                    continue;
+                };
+                if !matches!(trim.kind(), CurveKind::Line(_)) {
+                    continue;
+                }
+                let rec = b.edge(e).unwrap();
+                let (tol, range) = (rec.tolerance, [rec.interval.min(), rec.interval.max()]);
+                let line = rec.curve.clone().unwrap();
+                assert!(tol > 1e-6 && tol < 4e-5, "{tol:e}");
+                b.edge_mut(e).unwrap().curve = Some(fitted(&k, &line, range, wobble));
+                k.work_counters.reset();
+                let bound = raised_trim_bound(&k, &b, eu, &trim, tol, true)
+                    .unwrap()
+                    .unwrap();
+                let pieces = k.work_counters.trim_bisection_pieces();
+                assert_eq!(bound > tol, raised, "{bound:e} at {tol:e}");
+                assert_eq!(pieces > 0, raised, "{wobble:e}: {pieces} pieces");
+                cover_joined_edge_trims(&k, &mut b, e).unwrap();
+                let after = b.edge(e).unwrap().tolerance;
+                if raised {
+                    assert!(after >= bound, "{after:e} under {bound:e}");
+                } else {
+                    // (its other face's trim may be a spline, which is searched still)
+                    assert_eq!(after, tol);
+                }
+                edges += 1;
+            }
+            assert!(edges >= 12, "{edges} edges with a straight trim");
         }
     }
 

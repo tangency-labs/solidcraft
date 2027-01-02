@@ -9,6 +9,7 @@ The script is TypeScript with the types stripped, not checked. It runs in a sand
 - **Commands are functions.** Each takes its parameters by name in one object and returns the command's result: `solid.box({length: 80, width: 50, height: 6})`, `sketch.create({plane: "XY", name: "Base"})`, `inspect.measure({})`. The parameters are those `find_commands` and `describe_command` show. `cmd("solid.box", {...})` reaches any command by its id.
 - **A failed command throws** a `CommandError` with `e.command` and `e.error.message`. Catch it to try something else. Uncaught, it ends the run with the script's line and column.
 - **The last expression is the reply's `value`.** `console.log(...)` goes to `output`.
+- **No top-level `await`.** Commands return at once, so none is needed. `async` functions and `then` callbacks do run, after the last statement; `main()` as the last expression gives what it resolves to, and a rejection nobody handles fails the run.
 - **Types:** `call_command engine.script_types {"commands": ["solid", "sketch.rectangle"]}` returns the `.d.ts` of those families: every parameter with its type and documentation, and each command's result type. Ask for the families you use; all of them is over a megabyte.
 
 ## Checked steps
@@ -19,7 +20,7 @@ Write down what the design must measure, and let SolidCraft check it as it build
 - **`expect({...})`** checks the design as it is, anywhere in the script, with the same keys. It returns what it measured.
 - **`check(ok, "what")`** fails the script with `check failed: what` when `ok` is false. Use it for your own numbers: hole positions, counts, walls.
 
-Each step that can change geometry is listed in the reply's `steps`, with its script `line`, its `command` and its `delta`: the bodies `added`, `removed` and `changed`, the design's `total` (bodies, volume and its change) and `valid`.
+Each step that can change geometry is listed in the reply's `steps`, with its script `line`, its `command` and its `delta`: the bodies `added`, `removed` and `changed`, the design's `total` (bodies, volume and its change) and `valid`. For a long script pass `steps: false`: every step is still checked (unless you also pass `deltas: false`), but only the ones with a problem or a warning are listed. A join that went through but made a separate body is not a problem to that check, so give such steps an `expect`, or keep the full list to compare with your plan.
 
 **The run stops at the first wrong step:**
 - a command error that the script does not catch;

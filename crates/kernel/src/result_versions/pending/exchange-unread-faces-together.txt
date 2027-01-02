@@ -1,1 +1,0 @@
-exchange: a body with many faces that cannot be read (such as faces with an edge on a curve the file's reader did not state) has them all left out in one read, so a CADIR body (Creo, FreeCAD, Rhino, OpenUSD) with more of them than reads comes in as its other faces, where it was refused

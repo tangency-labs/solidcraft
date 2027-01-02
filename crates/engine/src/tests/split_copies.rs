@@ -14,7 +14,7 @@ const BAR_PIECES: [f64; 3] = [90.0, 1530.0, 4200.0];
 /// and the wide leg's 10 x 10 x 10, which the slot cuts into 10 x 8.5 x 10 and 10 x 0.5 x 10.
 const U_PIECES: [f64; 4] = [50.0, 850.0, 1120.0, 3280.0];
 
-fn bar(s: &mut Session) {
+pub(super) fn bar(s: &mut Session) {
     run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1", "name": "Bar"}));
 }
 
@@ -23,7 +23,7 @@ fn split_bar(s: &mut Session) {
 }
 
 /// A U with a wide leg up to z = 70, its largest piece when it is split across both legs.
-fn u(s: &mut Session) {
+pub(super) fn u(s: &mut Session) {
     run(s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "U", "name": "Base"}));
     for (name, x, length, height) in [("Thin", 26, 4, 35), ("Wide", 0, 10, 65)] {
         let leg = json!({"length": length, "width": 10, "height": height, "corner": [x, 0, 5], "operation": "join", "targets": ["U"], "name": name});
@@ -36,19 +36,19 @@ fn split_u(s: &mut Session) {
 }
 
 /// The slot along x, 1 mm wide, through `body` alone.
-fn slot(s: &mut Session, body: &str) {
+pub(super) fn slot(s: &mut Session, body: &str) {
     let slot = json!({"length": 400, "width": 1, "height": 400, "corner": [-5, 0.5, -10], "operation": "cut", "targets": [body], "name": "Later"});
     run(s, "solid.box", slot);
 }
 
 /// Make another piece the largest: the bar's other end, or the U's base.
-fn resize(s: &mut Session, body: &str) {
+pub(super) fn resize(s: &mut Session, body: &str) {
     let (feature, set) = if body == "U" { ("Wide", json!({"height": 17})) } else { ("Bar", json!({"length": 60})) };
     run(s, "timeline.edit", json!({"feature": feature, "set": set}));
 }
 
 /// Each body's volume and centroid as the design shows it.
-fn shown(s: &Session) -> Vec<(f64, [f64; 3])> {
+pub(super) fn shown(s: &Session) -> Vec<(f64, [f64; 3])> {
     let world = s.world_state().unwrap();
     let of = |b: &solidcraft_doc::ModelBody| {
         let m = b.measure().unwrap();
@@ -57,12 +57,12 @@ fn shown(s: &Session) -> Vec<(f64, [f64; 3])> {
     world.bodies.iter().map(of).collect()
 }
 
-fn same(a: &[(f64, [f64; 3])], b: &[(f64, [f64; 3])]) -> bool {
+pub(super) fn same(a: &[(f64, [f64; 3])], b: &[(f64, [f64; 3])]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|((v, p), (w, q))| (v - w).abs() < 1e-5 && p.iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-5))
 }
 
 /// The design holds the pieces `want` and then, piece by piece, a copy of them moved by each of `moves`.
-fn check(s: &Session, want: &[f64], moves: &[[f64; 3]], what: &str) {
+pub(super) fn check(s: &Session, want: &[f64], moves: &[[f64; 3]], what: &str) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results.iter().find_map(|r| r.error.clone()));
     let bodies = shown(s);
     assert_eq!(bodies.len(), want.len() * (moves.len() + 1), "{what}: {bodies:?}");
@@ -86,12 +86,12 @@ fn records_name_their_bodies(s: &Session) {
 }
 
 /// Copy the features `names` and paste them moved by `y`; the names of the pasted ones.
-fn copy_features(s: &mut Session, names: &[String], y: f64) -> Vec<String> {
+pub(super) fn copy_features(s: &mut Session, names: &[String], y: f64) -> Vec<String> {
     run(s, "timeline.copy", json!({"features": names}));
     paste(s, y)
 }
 
-fn paste(s: &mut Session, y: f64) -> Vec<String> {
+pub(super) fn paste(s: &mut Session, y: f64) -> Vec<String> {
     let pasted = run(s, "timeline.paste", json!({"translate": [0, y, 0]}));
     pasted["pasted"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
 }
@@ -120,6 +120,35 @@ fn a_pasted_split_gives_the_name_to_the_piece_its_original_does() {
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(same(&shown(&reopened), &shown(&s)), "{body}: reopened");
     }
+}
+
+/// A pasted split reads the names of its pieces as its original does, by the faces' numbers in one
+/// from a long design saved by 0.74.0 (#42797). So does a cut pasted with the body it cut (#40688); one
+/// pasted alone chooses its pieces anew.
+#[test]
+fn a_pasted_split_reads_its_pieces_names_as_its_original_does() {
+    let mut s = Session::default();
+    bar(&mut s);
+    split_bar(&mut s);
+    slot(&mut s, "Body1");
+    for name in ["Split", "Later"] {
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
+    }
+    let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    let copy = copy_features(&mut s, &all, 90.0);
+    let marked = |name: &String| s.doc.find_feature(name).unwrap().numbered_piece_order;
+    assert_eq!(copy.iter().map(marked).collect::<Vec<_>>(), [false, true, true]);
+
+    let mut s = Session::default();
+    bar(&mut s);
+    let cut = json!({"length": 1, "width": 30, "height": 30, "corner": [17, -10, -10], "operation": "cut", "targets": ["Body1"], "name": "Part cut"});
+    let id = run(&mut s, "solid.box", cut)["feature"].as_u64().unwrap();
+    s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
+    run(&mut s, "timeline.copy", json!({"features": ["Part cut"]}));
+    let alone = run(&mut s, "timeline.paste", json!({"translate": [-15, 0, 0]}));
+    let alone = s.doc.find_feature(alone["pasted"][0]["name"].as_str().unwrap()).unwrap();
+    assert!(!alone.numbered_piece_order);
 }
 
 /// A split pasted back onto the body it cut, once the original is deleted, is the split it was.
@@ -288,4 +317,108 @@ fn break_link_keeps_the_names_of_a_split_linked_body() {
         records_name_their_bodies(&s);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #6422: one call splits several bodies with one tool, each by a feature of its own, all in one
+/// undo step. Two 20 x 10 x 10 boxes, 30 apart, cut at z = 4 leave 800 and 1200 each; the pieces
+/// take their own body's colour.
+#[test]
+fn one_split_cuts_several_bodies_in_one_undo_step() {
+    let mut s = Session::default();
+    for (name, x, color) in [("Left", 0, "#ff0000"), ("Right", 30, "#00ff00")] {
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+        run(&mut s, "appearance.assign", json!({"bodies": [name], "color": color}));
+    }
+    let boxes = s.doc.features.len();
+    let plane = json!({"origin": [0, 0, 4], "normal": [0, 0, 1]});
+    let reply = run(&mut s, "solid.split_body", json!({"body": "Left", "more_bodies": ["Right"], "plane": plane}));
+    let volumes = |s: &Session| {
+        let mut v: Vec<f64> = shown(s).iter().map(|(v, _)| *v).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let near = |got: Vec<f64>, want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(near(volumes(&s), &[800.0, 800.0, 1200.0, 1200.0]), "{:?}", volumes(&s));
+    assert_eq!(s.doc.features.len(), boxes + 2, "a split for each body");
+    assert_eq!(reply["created_bodies"], json!(["Left (1)", "Right (1)"]), "{reply}");
+    assert_eq!(reply["changed_bodies"], json!(["Left", "Right"]), "{reply}");
+    let look = |s: &Session, name: &str| s.doc.model_body_look(s.model.state().body(name).unwrap());
+    assert_eq!(look(&s, "Left (1)"), look(&s, "Left"));
+    assert_eq!(look(&s, "Right (1)"), look(&s, "Right"));
+    assert_ne!(look(&s, "Left (1)"), look(&s, "Right (1)"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(near(volumes(&s), &[2000.0, 2000.0]), "one undo takes all of it back: {:?}", volumes(&s));
+
+    // A face of one of the bodies is the tool, whichever of them is named first: the step at
+    // z = 6 of `Left` cuts both.
+    run(&mut s, "solid.box", json!({"length": 5, "width": 10, "height": 4, "corner": [0, 0, 6], "operation": "cut", "targets": ["Left"]}));
+    for (body, more) in [("Left", "Right"), ("Right", "Left")] {
+        let mut t = s.scratch();
+        let tool = json!({"body": "Left", "point": [2, 5, 6]});
+        run(&mut t, "solid.split_body", json!({"body": body, "more_bodies": [more], "tool": tool, "tool_plane": true}));
+        assert!(near(volumes(&t), &[600.0, 800.0, 1200.0, 1200.0]), "{body} first: {:?}", volumes(&t));
+    }
+}
+
+/// #6422: where the tool misses one of the bodies, or the call says of several bodies what can only
+/// be said of one, nothing is split and the message names the body or the key.
+#[test]
+fn a_split_of_several_bodies_is_all_or_nothing() {
+    let mut s = Session::default();
+    for (name, z) in [("Low", 0), ("High", 40)] {
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, z], "body_name": name}));
+    }
+    let (before, steps) = (s.doc.clone(), s.undo.len());
+    let plane = json!({"origin": [0, 0, 4], "normal": [0, 0, 1]});
+    for (extra, says) in [
+        (json!({"more_bodies": ["High"]}), "`High`"),
+        (json!({"more_bodies": ["Low"]}), "`Low` is named twice"),
+        (json!({"more_bodies": ["Gone"]}), "no body `Gone`"),
+        (json!({"more_bodies": ["High"], "keep_name_at": [1, 1, 1]}), "`keep_name_at`"),
+        (json!({"more_bodies": ["High"], "body_names": ["A"]}), "`body_names`"),
+    ] {
+        let mut p = json!({"body": "Low", "plane": plane});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        let e = s.execute("solid.split_body", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+        assert!(*s.doc == *before && s.undo.len() == steps, "{p} changed the design");
+    }
+    // A session that keeps a feature that fails (Allow acceptance of failed features) keeps that
+    // body's split as it keeps any other, and the reply says why it fails.
+    s.set_keep_failed_features(true);
+    let kept = run(&mut s, "solid.split_body", json!({"body": "Low", "more_bodies": ["High"], "plane": plane}));
+    assert!(kept["error"].is_string(), "{kept}");
+    assert_eq!(s.doc.features.len(), before.features.len() + 2);
+}
+
+/// #6422: the further bodies are named as the first is: with spaces around the name, or as a
+/// further placement shows it. The tool cuts each where it is shown: the plane z = 4 cuts `Left`,
+/// 20 x 10 x 10 from z = 0, into 800 and 1200, and the copy of `Bit`, the same size but 2 higher,
+/// into 400 and 1600, whichever of them comes first.
+#[test]
+fn a_split_of_several_bodies_takes_placed_copies_and_trims_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Left"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 30, 0], "body_name": "Bit"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 2]}));
+    let plane = json!({"origin": [0, 0, 4], "normal": [0, 0, 1]});
+    for (body, more, want) in [
+        ("Left", "Bit (Part:2)", [400.0, 800.0, 1200.0, 1600.0]),
+        ("Bit (Part:2)", "Left", [400.0, 800.0, 1200.0, 1600.0]),
+        ("Left", " Bit ", [800.0, 800.0, 1200.0, 1200.0]),
+    ] {
+        let mut t = s.scratch();
+        run(&mut t, "solid.split_body", json!({"body": body, "more_bodies": [more], "plane": plane}));
+        let mut got: Vec<f64> = t.model.state().bodies.iter().map(|b| b.measure().unwrap().volume).collect();
+        got.sort_by(f64::total_cmp);
+        assert!(got.len() == 4 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{body} and {more}: {got:?}");
+    }
+    let twice = json!({"body": "Bit", "more_bodies": ["Bit (Part:2)"], "plane": plane});
+    let e = s.execute("solid.split_body", &twice).unwrap_err().to_string();
+    assert!(e.contains("named twice"), "two placements are one body: {e}");
 }

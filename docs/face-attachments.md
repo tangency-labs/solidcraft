@@ -23,8 +23,10 @@ Every other flat face is attached by its exact history name (a `lineage` certifi
 has one: the persistent name the kernel's face history gives it, which says what made the face
 and follows it through every later feature. That covers a Cut's walls and floor
 (`F5:side:l1`, `F5:top`), a chamfer face (`F7:blend(…)`), each copy a pattern or mirror makes
-(`F4:top@F6.2`: the seed's face and the copy's instance), a side wall a Join merged from two
-features (named after the first, answering to the other), the pieces a later feature split
+(`F4:top@F6.2`: the seed's face and the copy's number, which its place in the pattern keeps
+when a count changes), a side wall a Join merged from two
+features (named after the first, answering to the other; when an edit parts the two walls again,
+the sketch stays on the first's, and says so where it was placed on the other's), the pieces a later feature split
 a face into (all pieces of one name on one oriented plane are that face), the face Split Body
 cuts with a plane (`F4:section` on each part: a construction plane, a sketch line or a plane given
 outright, so a sketch on it follows the plane when a parameter moves it), and the faces of a
@@ -50,7 +52,12 @@ keep the history of the body they go on and name their own faces by the part the
 (`F4:post:top`, `F5:rest:side:0`, `F6:arm:top`), so those take attachments too. A side an extrude grew to
 overlap a flush body before joining it (its neighbours lengthened past the sketch's corners) is
 still named by the sketch line it runs along, so a wall a Join merged from two extrudes' walls
-attaches by the first one's name and answers to the other's. A side drawn on several sketch
+attaches by the first one's name and answers to the other's. A
+sketch 0.30.1 saved on an extrude's end that its kernel had left apart from a flush neighbour
+keeps that end alone, closed by the line the two were drawn against, and warns when no such line
+closes it (#14525). That holds for a design opened straight from 0.30.1's format: one saved again
+in a format from 49 to 91 carries no `old_kernel_frame` mark, and its sketch takes the whole
+face without a warning. A side drawn on several sketch
 curves at once (two squares drawn edge to edge leave two coincident lines along the shared edge;
 several adjacent profiles extruded together leave one wall along collinear lines) is named by
 every curve it lies on, the first in the sketch's order its name and the others aliases: the set
