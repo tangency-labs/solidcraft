@@ -10490,7 +10490,7 @@ fn highlighting_and_dragging_match_membership_in_sheet_order() {
     let mut groups = Vec::new();
     for owner in [8, 0, 3, 9, u64::MAX, 3, 1] {
         for kind in [ObjectKind::Note, ObjectKind::ViewLabel] {
-            groups.push(GroupMarks { owner, kind, callout: false, marks: Vec::new(), roles: Vec::new(), points: 0 });
+            groups.push(GroupMarks { owner, kind, callout: false, marks: Vec::new(), inks: Vec::new(), points: 0 });
         }
     }
     let lists: &[&[u64]] = &[&[], &[3], &[0, 3, 3, 9, u64::MAX], &[9, 0, 3, 8, 3], &[7, 42]];
