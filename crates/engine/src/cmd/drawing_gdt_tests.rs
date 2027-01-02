@@ -5987,6 +5987,28 @@ fn a_negative_sketch_angles_tolerance_is_mirrored_with_its_sign_in_step() {
     }
 }
 
+/// #46904: a Ø on the outer edge of a hole's chamfer or round was left out of the STEP file, its edge's
+/// name read only as far as the first face. It is written on that chamfer's or round's face; one on the
+/// edge they share with the hole's wall, and one on the hole's other rim, on the wall alone.
+#[test]
+fn a_diameter_on_each_rim_of_a_chamfered_or_rounded_hole_is_in_step() {
+    for (command, size, surface) in [("solid.chamfer", "distance", "CONICAL_SURFACE"), ("solid.fillet", "radius", "TOROIDAL_SURFACE")] {
+        let wall = "CYLINDRICAL_SURFACE";
+        for (rim, on, diameter) in [([33, 0, 15], surface, 14.0), ([34, 1, 15], wall, 12.0), ([34, 40, 15], wall, 12.0)] {
+            let mut s = model_fixture();
+            run(&mut s, command, json!({"edges": [[34, 0, 15]], size: 1}));
+            let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+            let entities = json!([{"edge": rim, "body": "Box"}]);
+            let made = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [60, 30]}));
+            assert!((made["measured"].as_f64().unwrap() - diameter).abs() < 1e-6, "{command}, {rim:?}: {made}");
+            let (reply, written, _) = pmi_written(&mut s, json!({}));
+            let faces: Vec<&str> = written.iter().flat_map(|(_, faces)| faces).filter_map(|face| face.split(' ').next()).collect();
+            assert_eq!(faces, [on], "{command}, {rim:?}: {reply}");
+            assert!(reply["dimensions"] == 1 && reply.get("not_written").is_none(), "{command}, {rim:?}: {reply}");
+        }
+    }
+}
+
 /// A length of 0 (a bore in line with a step's wall) can't be a STEP dimension, whose length is above
 /// 0: it is listed in `not_written`, and the file is written with the bore's own size. The rounding a
 /// solve can leave of it is 0 too.
