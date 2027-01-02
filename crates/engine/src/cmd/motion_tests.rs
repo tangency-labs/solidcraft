@@ -2422,6 +2422,30 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An exploded view whose moving parts are hidden, suppressed or deleted says that nothing moves.
+#[test]
+fn an_exploded_view_that_moves_no_shown_part_says_its_frames_stand_still() {
+    let dir = out_dir("explode-still");
+    let still = |s: &Session, name: &str, back: bool| {
+        let path = dir.join(name).to_string_lossy().to_string();
+        let p = json!({"view": "Away", "back": back, "path": path, "samples": 3, "width": 40, "height": 30});
+        let r = super::animation::export_with(s, &p, Some(&cpu)).unwrap();
+        r["warning"].as_str().is_some_and(|w| w.contains("moves no part that is shown"))
+    };
+    let mut s = rail();
+    run(&mut s, "explode.create", json!({"name": "Away", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    assert!(!still(&s, "shown.gif", false), "B shows and moves");
+    assert!(!still(&s, "shown-back.gif", true), "B shows and moves there and back");
+    let body = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).next_back().unwrap();
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": [body]}));
+    assert!(still(&s, "hidden.gif", false), "the moved part is hidden");
+    assert!(still(&s, "hidden", true), "the same as PNG frames");
+    run(&mut s, "browser.visibility", json!({"visible": true, "items": [body]}));
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    assert!(still(&s, "deleted.apng", false), "the moved part is deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hostile_animation_params_are_refused() {
     let mut s = rail();

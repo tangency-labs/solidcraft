@@ -5,8 +5,8 @@
 //! edges' or faces' count and total length or area; the area inside edges that make a closed flat loop
 //! (#37717). A whole body, which the panel doesn't pick, gives its volume or its distance.
 //! Computed off the window thread from a copy of the session ([`measurement_rows::measure`]) whenever
-//! the selection or the design changes; nothing shows while it computes, or for a selection with
-//! nothing to measure. With the Measure tool open it shows what the panel measured, and asks for a pick
+//! the selection or the design changes, one at a time: the one before is told to stop first. Nothing
+//! shows while it computes, or for a selection with nothing to measure. With the Measure tool open it shows what the panel measured, and asks for a pick
 //! while there is none. A click copies the readout; on the distance between two points or centres it
 //! copies their X, Y and Z distances and opens or closes them (#24308), the Measure tool's ΔX, ΔY and
 //! ΔZ, drawn in the view as the Measure tool draws them.
@@ -17,6 +17,7 @@ use crate::dialogs::{Dialog, Kind};
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::Value;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::progress::{self, Progress};
 
 use crate::SolveApp;
 use crate::measured::Measured;
@@ -27,12 +28,33 @@ use crate::measurement_rows::{self, AXIS_OFFSETS, Row};
 pub struct QuickMeasure {
     /// The selection and design the measurement is for.
     key: Option<Key>,
-    job: Option<std::sync::mpsc::Receiver<Value>>,
+    job: Option<Job>,
+    /// The measurement before, told to stop and not ended yet: the next one waits for it.
+    ending: Option<Job>,
     result: Option<Value>,
     /// The X, Y and Z distances are open (a click on the readout of a distance opens them).
     details: bool,
     /// Where the open X, Y and Z labels in the view were dragged, as the Measure tool's are.
     pub(crate) labels: crate::canvas::MeasureLabels,
+}
+
+/// A measurement on its thread. Dropped, it is told to stop.
+struct Job {
+    done: std::sync::mpsc::Receiver<Value>,
+    progress: std::sync::Arc<Progress>,
+}
+
+impl Job {
+    /// Has its thread ended, whatever it measured?
+    fn ended(&self) -> bool {
+        !matches!(self.done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -46,6 +68,15 @@ struct Key {
 }
 
 impl QuickMeasure {
+    /// Forget the measurement, and tell one that still computes to stop.
+    fn clear(&mut self) {
+        let ending = self.job.take().or_else(|| self.ending.take()).filter(|job| !job.ended());
+        if let Some(job) = &ending {
+            job.progress.cancel();
+        }
+        *self = QuickMeasure { ending, ..QuickMeasure::default() };
+    }
+
     /// The readout as shown: each line a label and its value.
     #[cfg(test)]
     pub(crate) fn lines(&self, app: &SolveApp) -> Vec<(String, String)> {
@@ -138,7 +169,7 @@ fn measurable(sel: &Sel) -> bool {
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     let selection: Vec<Sel> = app.session.selection.iter().filter(|s| measurable(s)).cloned().collect();
     if !wanted(app) || measure_tool(app).is_some() || selection.is_empty() || selection.len() != app.session.selection.len() {
-        app.quick_measure = QuickMeasure::default();
+        app.quick_measure.clear();
         return;
     }
     let key = Key {
@@ -152,11 +183,17 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         // A cut face is measured once the view has found it ([`crate::cut_face::poll`]): while a
         // preview moves its part, not every frame starts a cut of its own.
         let found = !crate::cut_face::awaited(app, &key.selection);
-        let job = if found { start(app, &key) } else { None };
-        app.quick_measure = QuickMeasure { job, key: found.then_some(key), ..QuickMeasure::default() };
+        app.quick_measure.clear();
+        if app.quick_measure.ending.is_some() {
+            // Asked again next frame, for what is selected then.
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        } else if found {
+            app.quick_measure.job = start(app, &key);
+            app.quick_measure.key = Some(key);
+        }
     }
     if let Some(job) = &app.quick_measure.job {
-        match job.try_recv() {
+        match job.done.try_recv() {
             Ok(result) => {
                 app.quick_measure.result = Some(result);
                 app.quick_measure.job = None;
@@ -168,7 +205,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Measure the selection of `key` on a copy of the session, off the window thread.
-fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Value>> {
+fn start(app: &SolveApp, key: &Key) -> Option<Job> {
     let mut session = app.session.scratch();
     // A cut face is measured where the section on show cuts, on the parts where they show.
     if key.cuts.is_some() {
@@ -177,9 +214,11 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Value>> 
         session.drag_preview.clone_from(&app.session.drag_preview);
     }
     let selection = key.selection.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, done) = std::sync::mpsc::channel();
+    let progress = std::sync::Arc::new(Progress::default());
+    let watching = progress.clone();
     let measure = move || {
-        let _ = tx.send(measurement_rows::measure(&session, &selection));
+        let _ = tx.send(progress::watch(watching, || measurement_rows::measure(&session, &selection)));
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -187,7 +226,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Value>> 
     }
     #[cfg(target_arch = "wasm32")]
     measure();
-    Some(rx)
+    Some(Job { done, progress })
 }
 
 /// Edges and sketch curves alone, whose lengths add up.
@@ -290,4 +329,27 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
         app.set_status(tr!("measure.quick_copied"), false);
     }
     Some(r)
+}
+
+/// Stands a measurement that never ends by itself in for the one that computes: its signal, and
+/// what ends it.
+#[cfg(test)]
+pub(crate) fn hold(app: &mut SolveApp) -> (std::sync::Arc<Progress>, std::sync::mpsc::Sender<Value>) {
+    let (tx, done) = std::sync::mpsc::channel();
+    let progress = std::sync::Arc::new(Progress::default());
+    app.quick_measure.result = None;
+    app.quick_measure.job = Some(Job { done, progress: progress.clone() });
+    (progress, tx)
+}
+
+/// What `selection` measures on the calling thread, watched by `progress`.
+#[cfg(test)]
+pub(crate) fn measured(app: &SolveApp, selection: &[Sel], progress: std::sync::Arc<Progress>) -> Option<Value> {
+    let session = app.session.scratch();
+    Some(progress::watch(progress, || measurement_rows::measure(&session, selection)))
+}
+
+#[cfg(test)]
+pub(crate) fn computes(app: &SolveApp) -> bool {
+    app.quick_measure.job.is_some()
 }

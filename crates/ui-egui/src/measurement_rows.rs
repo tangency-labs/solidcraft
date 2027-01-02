@@ -4,6 +4,7 @@
 //! never goes by two names.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::progress;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::api::Vec3;
 
@@ -50,7 +51,8 @@ const MAX_SUMMED: usize = 200;
 /// faces or sketch regions, their `count` and `total_length_mm` or `total_area_mm2`. Picks the session doesn't measure together (three edges
 /// that make no loop, say) keep its reason in `error`, beside the total and what each measures alone.
 /// A whole circle picked as the pieces of its rim is one edge: alone it measures as that circle, among
-/// others it counts once.
+/// others it counts once. Told to stop, as quick measurement is when the selection changes, it measures
+/// no further pick and gives nothing worth showing.
 pub(crate) fn measure(session: &Session, picks: &[Sel]) -> Value {
     let mut r = session.measure_items(picks);
     let lengths = crate::quick_measure::length_selection(picks);
@@ -61,7 +63,7 @@ pub(crate) fn measure(session: &Session, picks: &[Sel]) -> Value {
     let alone = |pick: &Sel| session.measure_items(std::slice::from_ref(pick));
     let measured: Option<Vec<Value>> = match r["items"].as_array() {
         Some(items) if items.len() == picks.len() => Some(items.clone()),
-        _ => picks.iter().map(|pick| alone(pick)["items"].get(0).cloned()).collect(),
+        _ => picks.iter().map(|pick| if progress::cancelled() { None } else { alone(pick)["items"].get(0).cloned() }).collect(),
     };
     let mut each: Vec<(&Sel, Value)> = Vec::new();
     for pick in picks.iter().zip(measured.unwrap_or_default()) {

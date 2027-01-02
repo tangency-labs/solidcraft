@@ -223,12 +223,37 @@ pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::
 thread_local! {
     /// How far [`skip_wall_clock`] moved this test's wall clock on.
     static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// When [`stop_wall_clock`] stopped this test's wall clock, in ms.
+    static WALL_CLOCK_STOPPED_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
 /// loaded that `ms` go by between two frames.
 pub(crate) fn skip_wall_clock(ms: f64) {
     WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// The wall clock stands still for this test's thread while this is held.
+#[must_use = "the clock runs again when this is dropped"]
+pub(crate) struct StoppedWallClock(());
+
+/// Stop the wall clock ([`crate::now_ms`]) for this test's thread, so that a slow machine lets no
+/// time go by between two frames. [`skip_wall_clock`] still moves it on.
+pub(crate) fn stop_wall_clock() -> StoppedWallClock {
+    let now = crate::now_ms() - wall_clock_skipped_ms();
+    WALL_CLOCK_STOPPED_MS.with(|s| s.set(Some(now)));
+    StoppedWallClock(())
+}
+
+impl Drop for StoppedWallClock {
+    fn drop(&mut self) {
+        WALL_CLOCK_STOPPED_MS.with(|s| s.set(None));
+    }
+}
+
+/// When this test's wall clock was stopped, if it stands still.
+pub(crate) fn wall_clock_stopped_at() -> Option<f64> {
+    WALL_CLOCK_STOPPED_MS.with(std::cell::Cell::get)
 }
 
 /// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).

@@ -216,6 +216,10 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
     /// distance.
     CrossesOutline,
+    /// Of several trimmed edges moved together, one has nothing left between the edges moved
+    /// beside it, which run along it to its other end. A shorter distance may leave some of it.
+    /// Names no distance.
+    EdgeGone,
 }
 
 /// An extended surface and its certified bounds.
