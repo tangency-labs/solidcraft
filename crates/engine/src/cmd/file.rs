@@ -15287,7 +15287,7 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// A caller that goes on with the rebuild (the command line's `--in`) is told of the same
     /// differences `doc.open` finds, and keeps the rebuilt bodies: a body of another size with
-    /// both volumes, a moved hole (the same volume), and a body no longer built. Nothing is said of
+    /// both volumes, a moved hole (the same volume, so none), and a body no longer built. Nothing is said of
     /// a rebuild that matches, nor against a model saved while its checks ran (#36738).
     #[test]
     fn a_rebuild_used_as_it_is_says_how_it_differs_from_the_saved_model() {
@@ -15304,13 +15304,13 @@ Shape { geometry Box { size 2 2 2 } }",
         // 40 x 20 less the 3 mm hole, 20 and 10 mm tall: (800 - 9 pi) x height.
         let taller = said(&block(20.0, 10.0));
         let area = 800.0 - 9.0 * std::f64::consts::PI;
-        let volumes_said = |saved: f64| format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", saved * area, 10.0 * area);
+        let volumes_said = format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", 20.0 * area, 10.0 * area);
         let moved = said(&block(10.0, 15.0));
-        for (lines, saved) in [(&taller, 20.0), (&moved, 10.0)] {
+        for (lines, volumes) in [(&taller, 1), (&moved, 0)] {
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(lines[0].starts_with("Block came out differently") && lines[0].ends_with("the rebuilt body is used"), "{lines:?}");
-            assert_eq!(lines[0].matches(&volumes_said(saved)).count(), 1, "{lines:?}");
-            assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+            assert_eq!(lines[0].matches(&volumes_said).count(), volumes, "{lines:?}");
+            assert_eq!(lines[0].matches("volume").count(), volumes, "{lines:?}");
         }
 
         let mut extra = block(10.0, 10.0);

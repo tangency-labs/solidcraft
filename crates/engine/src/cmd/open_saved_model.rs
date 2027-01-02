@@ -180,7 +180,7 @@ fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> s
     let (ma, mb) = (solidcraft_kernel::measure_mass(a)?, solidcraft_kernel::measure_mass(b)?);
     let volume_tol = BASE_TOL * ma.area.max(mb.area) + 1e-9 * ma.volume.abs().max(mb.volume.abs());
     let differs = (ma.volume - mb.volume).abs() > volume_tol;
-    Ok(differs.then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume)))
+    Ok(differs.then(|| format!("{CHANGED_VOLUME}{}", both_sizes(ma.volume, mb.volume, "mm³"))))
 }
 
 /// Whether solids `a` and `b` are one shape whose surface is only divided into other faces.
@@ -494,7 +494,7 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         let around: f64 = left_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
         let area_tol = tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b);
         if (area_a - area_b).abs() > area_tol {
-            return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
+            return Some(format!("{CHANGED_AREA}{}", both_sizes(area_a, area_b, "mm²")));
         }
         Some(area_tol)
     };
@@ -509,7 +509,7 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     };
     let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
     if (ma.volume - mb.volume).abs() > volume_tol {
-        return Some(format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume));
+        return Some(format!("{CHANGED_VOLUME}{}", both_sizes(ma.volume, mb.volume, "mm³")));
     }
     let area_tol = area_tol?;
     let reach = ma.bbox.min.dist(ma.bbox.max).max(mb.bbox.min.dist(mb.bbox.max));
@@ -1021,9 +1021,26 @@ fn body_tolerance(body: &solidcraft_kernel::Body) -> f64 {
 /// `what` and, when the volumes differ, both of them.
 fn with_volume(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
     match (volume(saved), volume(rebuilt)) {
-        (Some(x), Some(y)) if (x - y).abs() > 1e-6 * x.abs().max(y.abs()).max(1.0) => format!("{what}; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
+        (Some(x), Some(y)) if volumes_differ(x, y) => format!("{what}; volume {}", both_sizes(x, y, "mm³")),
         _ => what,
     }
+}
+
+/// Whether two volumes (mm³) are worth telling: they differ by more than a millionth, or in the three
+/// decimals they are given with at least, as a large part's do that lost a small hole. Less than a
+/// billionth between them is rounding.
+fn volumes_differ(x: f64, y: f64) -> bool {
+    let (apart, size) = ((x - y).abs(), x.abs().max(y.abs()));
+    apart > 1e-6 * size.max(1.0) || (apart > 1e-9 * size && format!("{x:.3}") != format!("{y:.3}"))
+}
+
+/// The volume or area a body had `saved` and has `rebuilt`, in `unit`: with three decimals, or as many
+/// as it takes to tell the two apart (#46203). Less than a billionth between them is rounding.
+fn both_sizes(saved: f64, rebuilt: f64, unit: &str) -> String {
+    let apart = |&n: &usize| format!("{saved:.n$}") != format!("{rebuilt:.n$}");
+    let differ = (saved - rebuilt).abs() > 1e-9 * saved.abs().max(rebuilt.abs());
+    let n = if differ { (3..=9).find(apart).unwrap_or(3) } else { 3 };
+    format!("{saved:.n$} {unit} saved, {rebuilt:.n$} {unit} rebuilt")
 }
 
 /// How the bodies `pieces` the rebuild makes of the one body `saved` differ from it, in plain words:
@@ -1043,7 +1060,7 @@ fn in_pieces(saved: &ModelBody, pieces: &[&ModelBody]) -> String {
     }
     // Also where they are the same: that nothing is missing is what a body in pieces leaves open.
     if let (Some(x), Some(y)) = (volume(saved), pieces.iter().map(|piece| volume(piece)).sum::<Option<f64>>()) {
-        said.push_str(&format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"));
+        said.push_str(&format!("; volume {}", both_sizes(x, y, "mm³")));
     }
     said
 }
@@ -1062,7 +1079,25 @@ fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
         && (a.volume - b.volume).abs() <= 1e-9 * a.volume.abs().max(b.volume.abs()).max(1.0)
         && a.bbox.min.dist(b.bbox.min) <= tol
         && a.bbox.max.dist(b.bbox.max) <= tol;
-    (!same).then(|| format!("{} triangles saved, {} rebuilt; volume {:.3} mm³ saved, {:.3} mm³ rebuilt", a.faces, b.faces, a.volume, b.volume))
+    if same {
+        return None;
+    }
+    let mut said = format!("{} triangles saved, {} rebuilt", a.faces, b.faces);
+    // The volume where it changed. Where it did not and the triangles are as many as they were, what
+    // did: mostly the place (#46203).
+    let reach = |m: &solidcraft_kernel::BodyMeasure, n: usize| {
+        let (min, max) = (m.bbox.min, m.bbox.max);
+        format!("from ({:.n$}, {:.n$}, {:.n$}) to ({:.n$}, {:.n$}, {:.n$})", min.x, min.y, min.z, max.x, max.y, max.z)
+    };
+    if volumes_differ(a.volume, b.volume) {
+        said.push_str(&format!("; volume {}", both_sizes(a.volume, b.volume, "mm³")));
+    } else if a.faces == b.faces {
+        match (3..=6).find(|&n| reach(&a, n) != reach(&b, n)) {
+            Some(n) => said.push_str(&format!("; it reaches {} saved, {} rebuilt", reach(&a, n), reach(&b, n))),
+            None => said.push_str(&format!("; volume {}", both_sizes(a.volume, b.volume, "mm³"))),
+        }
+    }
+    Some(said)
 }
 
 /// A vertex of either body with none of the other's within their tolerances, said in plain words.
@@ -1177,7 +1212,7 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     }
     folded(on_a, on_b, (edges_a, edges_b), tol)
         .or_else(|| folded(on_b, on_a, (edges_b, edges_a), tol).map(|(rebuilt, saved)| (saved, rebuilt)))
-        .map(|(saved, rebuilt)| format!("{CHANGED_AREA}{saved:.3} mm² saved, {rebuilt:.3} mm² rebuilt"))
+        .map(|(saved, rebuilt)| format!("{CHANGED_AREA}{}", both_sizes(saved, rebuilt, "mm²")))
 }
 
 /// The areas of a spline face of `a` and the flat face of `b` it lies in, where they differ: the
@@ -1733,8 +1768,8 @@ impl Session {
     /// What came out differently in this design as this build rebuilt it, against `saved`, the
     /// model another build saved in its file, for a caller that goes on with the rebuild (the
     /// command line's `--in`), where `doc.open` keeps the saved bodies ([`keep_saved_model`]). To
-    /// be asked before anything changes the design. One line for each body, with its volumes also
-    /// when they are the same, one for each body the saved model does not have ([`new_bodies`]), one
+    /// be asked before anything changes the design. One line for each body, with its volumes where
+    /// they differ, one for each body the saved model does not have ([`new_bodies`]), one
     /// for each sheet's press-in hardware and one for each sketch; none when everything
     /// matches, or when `saved` was saved while its checks ran ([`SavedModel::is_unchecked`]),
     /// which no rebuild is compared with.
@@ -1765,7 +1800,7 @@ impl Session {
 /// is kept as saved.
 struct Otherwise {
     /// Each saved body that came out differently ([`differing`]): its name, how it differs with its
-    /// volumes (also where they are the same), and whether it is still built.
+    /// volumes where they do too, and whether it is still built.
     changed: Vec<(String, String, bool)>,
     /// What came out differently in the press-in hardware of the other bodies ([`hardware_differing`]).
     hardware: Vec<String>,
@@ -1788,11 +1823,11 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
             let why = why.as_deref().unwrap_or_default();
             let now = rebuilt.body(&body.name);
             let volumes = match (volume(body), now.and_then(volume)) {
-                // `why` has them where they differ, and always for a mesh.
+                // `why` mostly has them where they differ.
                 _ if why.contains(" mm³ rebuilt") || why.starts_with(IN_PIECES) => String::new(),
-                (Some(x), Some(y)) => format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
+                (Some(x), Some(y)) if volumes_differ(x, y) => format!("; volume {}", both_sizes(x, y, "mm³")),
                 (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
-                (None, _) => String::new(),
+                _ => String::new(),
             };
             (body.name.clone(), format!("{why}{volumes}"), now.is_some())
         })
@@ -6450,6 +6485,22 @@ mod tests {
         for (x, y) in [(was, lower), (lower, was)] {
             let why = difference(x, Some(y)).expect("a dome of another height");
             assert!(why.starts_with("its face through"), "{why}");
+        }
+    }
+
+    /// A volume or an area is told with three decimals, and with more where those show one number
+    /// twice (#46203). What is only rounding stays at three.
+    #[test]
+    fn two_sizes_are_told_with_the_decimals_that_tell_them_apart() {
+        for (saved, rebuilt, want) in [
+            (6000.0, 5991.415927, "6000.000 mm² saved, 5991.416 mm² rebuilt"),
+            (20.0, 19.999893, "20.0000 mm² saved, 19.9999 mm² rebuilt"),
+            (19.999893, 20.0, "19.9999 mm² saved, 20.0000 mm² rebuilt"),
+            (0.5, 0.500002, "0.500000 mm² saved, 0.500002 mm² rebuilt"),
+            (5600.0, 5600.0, "5600.000 mm² saved, 5600.000 mm² rebuilt"),
+            (5600.0, 5600.000001, "5600.000 mm² saved, 5600.000 mm² rebuilt"),
+        ] {
+            assert_eq!(super::both_sizes(saved, rebuilt, "mm²"), want);
         }
     }
 

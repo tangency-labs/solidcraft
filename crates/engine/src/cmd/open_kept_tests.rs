@@ -487,6 +487,83 @@ fn a_new_body_beside_two_of_one_step_is_no_piece_of_the_first() {
     }
 }
 
+/// A round so small that the block has the volume it had is told by its face alone: the one volume
+/// given twice read as a mistake (#46203). Where the volume did change, it is given with as many
+/// decimals as show that. A design in inches says the same, in mm³ like every such message.
+#[test]
+fn a_volume_is_told_where_it_changed_and_with_the_decimals_that_show_it() {
+    // A block of `size` (length, width, height) with one upright edge rounded by `radius`, or sharp.
+    let block = |units: &str, size: [f64; 3], radius: Option<f64>| {
+        let mut s = Session::default();
+        s.execute("document.units", &json!({"units": units})).unwrap();
+        let [length, width, height] = size.map(|d| format!("{d} {units}"));
+        s.execute("solid.box", &json!({"body_name": "Block", "corner": [0, 0, 0], "length": length, "width": width, "height": height})).unwrap();
+        if let Some(radius) = radius {
+            let mm = if units == "in" { 25.4 } else { 1.0 };
+            let edge = [size[0] * mm, size[1] * mm, size[2] * mm / 2.0];
+            s.execute("solid.fillet", &json!({"edges": [edge], "radius": format!("{radius} {units}")})).unwrap();
+        }
+        s
+    };
+    // Each round takes (1 - pi / 4) r² of its edge's length away.
+    for (units, size, radius, volumes) in [
+        // 6000 mm³ less 0.00014, which is as good as nothing
+        ("mm", [20.0, 30.0, 10.0], 0.008, ""),
+        // 1 x 1 x 0.5 in = 8193.532 mm³, less 0.00028
+        ("in", [1.0, 1.0, 0.5], 0.0004, ""),
+        // 20 mm³ less 0.00011, more than a millionth of it
+        ("mm", [2.0, 2.0, 5.0], 0.01, "; volume 20.0000 mm³ saved, 19.9999 mm³ rebuilt"),
+        // 0.1 x 0.1 x 0.2 in = 32.77413 mm³, less 0.00011
+        ("in", [0.1, 0.1, 0.2], 0.0004, "; volume 32.7741 mm³ saved, 32.7740 mm³ rebuilt"),
+        // 6000 mm³ less 8.584
+        ("mm", [20.0, 30.0, 10.0], 2.0, "; volume 6000.000 mm³ saved, 5991.416 mm³ rebuilt"),
+        // 100,000,000 mm³ less 85.841, not a millionth of it, and yet another number
+        ("mm", [1000.0, 1000.0, 100.0], 2.0, "; volume 100000000.000 mm³ saved, 99999914.159 mm³ rebuilt"),
+        // 8193.532 mm³ less 17.583 (2.54 mm round on a 12.7 mm edge)
+        ("in", [1.0, 1.0, 0.5], 0.1, "; volume 8193.532 mm³ saved, 8175.949 mm³ rebuilt"),
+    ] {
+        let (sharp, rounded) = (block(units, size, None), block(units, size, Some(radius)));
+        let lines = rounded.rebuilt_differently(&sharp.model.saved(&sharp.doc).unwrap());
+        let want = format!(
+            "Block came out differently when this version of SolidCraft rebuilt the design \
+             (6 faces saved, 7 rebuilt, 12 edges saved, 15 rebuilt, 8 vertices saved, 10 rebuilt{volumes}): the rebuilt body is used"
+        );
+        assert_eq!(lines, [want], "{size:?} {units}, {radius}");
+    }
+}
+
+/// A mesh of the volume and the triangles it had is told by where it lies, or by nothing but its
+/// triangles where those are others: the one volume given twice said nothing (#46203).
+#[test]
+fn a_mesh_that_only_moved_is_told_by_where_it_lies() {
+    let dir = tempfile::tempdir().unwrap();
+    // A block of 10 x 20 x 30 mm that starts at `x`, `height` high.
+    let block = |name: &str, x: f64, height: f64| {
+        let corners =
+            [0.0, height].map(|z| [[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 20.0], [x, 20.0]].map(|[x, y]| format!("v {x} {y} {z}\n")).concat());
+        let sides = "f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n";
+        let path = dir.path().join(format!("{name}.obj"));
+        std::fs::write(&path, format!("o Cast\n{}{sides}", corners.concat())).unwrap();
+        let mut s = Session::default();
+        s.execute("file.insert_mesh", &json!({"path": path})).unwrap();
+        s
+    };
+    let saved = block("saved", 0.0, 30.0);
+    let saved = saved.model.saved(&saved.doc).unwrap();
+    for (now, said) in [
+        (
+            block("moved", 25.0, 30.0),
+            "it reaches from (0.000, 0.000, 0.000) to (10.000, 20.000, 30.000) saved, from (25.000, 0.000, 0.000) to (35.000, 20.000, 30.000) rebuilt",
+        ),
+        (block("lower", 0.0, 29.0), "volume 6000.000 mm³ saved, 5800.000 mm³ rebuilt"),
+    ] {
+        let want = format!(
+            "Cast came out differently when this version of SolidCraft rebuilt the design (12 triangles saved, 12 rebuilt; {said}): the rebuilt body is used"
+        );
+        assert_eq!(now.rebuilt_differently(&saved), [want]);
+    }
+}
+
 /// The model another build saved for the design of `this_build`, where it made what `older` has:
 /// as many steps, with the results of `older`.
 fn saved_by_another_build(this_build: &Session, older: &Session) -> solidcraft_doc::SavedModel {
