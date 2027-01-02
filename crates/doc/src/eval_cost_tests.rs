@@ -4280,6 +4280,8 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             mode: ExtendMode::default(),
             angle: None,
             face: None,
+            corners: RuledCorners::Mitre,
+            direction: None,
             up_to: None,
             neighbours: true,
             stays_surface: true,

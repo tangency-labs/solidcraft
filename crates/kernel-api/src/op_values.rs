@@ -263,6 +263,13 @@ pub struct ExtendOptions<'a, B> {
     /// between two faces; `None` takes the face beside the most picked edges, as Surface › Ruled
     /// does. The other modes refuse it.
     pub face: Option<Vec3>,
+    /// How the law extension's strips meet at a sharp corner of a chain, as Surface › Ruled's do.
+    /// The other modes refuse round corners, and so does `direction`, whose strips meet at every
+    /// corner.
+    pub corners: RuledCorners,
+    /// The law extension's rulings along this fixed direction (its length is not read) instead of
+    /// at `angle` to the surface, which is then not read. The other modes refuse it.
+    pub direction: Option<Vec3>,
 }
 
 /// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run
@@ -306,7 +313,8 @@ pub enum ExtendNote {
     /// Said beside [`ExtendNote::StandsAlone`]: no reference face was given ([`ExtendOptions::face`])
     /// and the picked edges don't settle it, two faces lying beside equally many of them (one
     /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
-    /// would turn it another way.
+    /// would turn it another way. Not said along a fixed direction ([`ExtendOptions::direction`]),
+    /// which takes nothing from the face.
     ReferenceFaceTaken {
         /// A point on the face taken, clear of its edges, in the body's frame, and one on the
         /// other face: what `face` takes to use it instead. `None` where the kernel finds none.

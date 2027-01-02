@@ -2988,6 +2988,30 @@ fn refuse_chamfer_both_second_sizes(set: &Value, before: &Value, kind: &FeatureK
     Ok(())
 }
 
+/// An Angle strip leaves its edges at an `angle` or runs along a `direction`, as `surface.extend`
+/// takes it (#34043). Given beside a standing angle, the direction would be dropped without a word,
+/// so an edit that leaves both is refused; `null` takes the other away. A design that holds both
+/// already (an older release gave it its angle) is its angle's: every other edit of it goes through.
+fn refuse_strip_angle_and_direction(set: &Value, before: &Value, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    if !matches!(kind, FeatureKind::SurfaceExtend { .. }) {
+        return Ok(());
+    }
+    let some = |v: &&Value| !v.is_null();
+    let had = |key: &str| before.get(key).filter(some);
+    let stands = |key: &str| set.get(key).or_else(|| before.get(key)).filter(some);
+    let (Some(_), Some(direction)) = (stands("angle"), stands("direction")) else { return Ok(()) };
+    // By its numbers: sent back as [0, 0, 1], the saved [0.0, 0.0, 1.0] is the same direction.
+    let numbers = |v: &Value| v.as_array().and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>());
+    let kept = had("direction").is_some_and(|was| was == direction || numbers(was).is_some_and(|n| numbers(direction) == Some(n)));
+    if !kept || had("angle").is_none() {
+        return Err(bad(
+            cmd,
+            "an Angle extension takes `angle` or `direction`, not both: to change from one to the other, give the old one as null (`angle: null` with the new `direction`)",
+        ));
+    }
+    Ok(())
+}
+
 /// A hole made with length expressions keeps them in `at`; its `position` is the point they
 /// evaluate to. `solid.hole` calls both `position`, so an expression given as `position` here goes
 /// to `at`, where it is read and followed (#19632). Numbers alone stay in `position`.
@@ -3241,6 +3265,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     refuse_chamfer_both_second_sizes(&set, &before, &f.kind, cmd)?;
+    refuse_strip_angle_and_direction(&set, &before, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);

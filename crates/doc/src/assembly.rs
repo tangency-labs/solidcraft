@@ -1107,7 +1107,7 @@ impl FeatureKind {
                     }
                 }
             }
-            FeatureKind::SurfaceExtend { body, edges, face, up_to, picks_on_bodies: true, .. } => {
+            FeatureKind::SurfaceExtend { body, edges, face, direction, up_to, picks_on_bodies: true, .. } => {
                 let sheet = moved(body);
                 if let Some(d) = sheet {
                     for e in edges.iter_mut() {
@@ -1116,6 +1116,10 @@ impl FeatureKind {
                     // A law strip's reference face is kept with its edges (#35407).
                     if let Some(p) = face {
                         p.0 = apply_point(&d, p.0);
+                    }
+                    // So is the direction its strips run along (#34043).
+                    if let Some(v) = direction {
+                        v.0 = apply_vector(&d, v.0);
                     }
                 }
                 match up_to {

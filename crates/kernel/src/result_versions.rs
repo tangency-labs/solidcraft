@@ -344,6 +344,8 @@ mod tests {
             neighbours: false,
             angle: 0.0,
             face: None,
+            corners: crate::RuledCorners::Mitre,
+            direction: None,
         };
         let _ = crate::extend_surface(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
@@ -377,6 +379,8 @@ mod tests {
             neighbours: false,
             angle: 0.0,
             face: None,
+            corners: crate::RuledCorners::Mitre,
+            direction: None,
         };
         let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
