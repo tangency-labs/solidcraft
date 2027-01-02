@@ -27,7 +27,7 @@ use crate::cmd::{RefForm, ref_form};
 use crate::params;
 
 /// What a reference to model geometry may look like, for the descriptions.
-const REF_FORMS: &str = "a reference: `{\"edge\": [x, y, z], \"body\"?}` (the edge through that point), `{\"face\": [x, y, z], \"body\"?}` (the edges of the face), `{\"vertex\": [x, y, z], \"body\"?}`, `{\"body\": name}` (its silhouette or outline), `{\"sketch\": id or name, \"curve\": id}` or `{\"sketch\": id or name, \"point\": id}` (a curve or point of another sketch), `\"origin\"` or `{\"origin\": …}`, `{\"axis\": \"X\"|\"Y\"|\"Z\"|a construction axis's name|a component's origin axis, \"o:<ids>/origin/X\"}`, `{\"plane\": \"XY\"|\"XZ\"|\"YZ\"|a plane's name}`; text alone is `origin`, X, Y, Z (any case) or a body's name";
+const REF_FORMS: &str = "a reference: `{\"edge\": [x, y, z], \"body\"?}` (the edge through that point), `{\"face\": [x, y, z], \"body\"?}` (the edges of the face), `{\"vertex\": [x, y, z], \"body\"?}`, `{\"body\": name}` (its silhouette or outline), `{\"feature\": id or name}` (every live body of an upstream feature, tracked across rebuilds), `{\"sketch\": id or name, \"curve\": id}` or `{\"sketch\": id or name, \"point\": id}` (a curve or point of another sketch), `\"origin\"` or `{\"origin\": …}`, `{\"axis\": \"X\"|\"Y\"|\"Z\"|a construction axis's name|a component's origin axis, \"o:<ids>/origin/X\"}`, `{\"plane\": \"XY\"|\"XZ\"|\"YZ\"|a plane's name}`; text alone is `origin`, X, Y, Z (any case) or a body's name";
 
 /// The most references one `refs` takes into account: the handler reads no more.
 pub(crate) const MAX_REFS: usize = 1000;
@@ -95,6 +95,7 @@ impl JsonSchema for ProjectRef {
                     "required": ["sketch", "point"]
                 },
                 {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]},
+                {"type": "object", "properties": {"feature": {"type": ["number", "string"]}}, "required": ["feature"]},
                 {"type": "object", "properties": {"axis": {"type": "string"}}, "required": ["axis"]},
                 {"type": "object", "properties": {"plane": {"type": "string"}}, "required": ["plane"]},
                 {"type": "object", "required": ["origin"]}
@@ -479,7 +480,9 @@ pub struct ProjectToSurfaceParams {
     #[serde(default)]
     pub body: Option<String>,
     /// Which normal the curves are projected along: `sketch` (default), the active sketch's;
-    /// `curve`, that of the sketch each curve is drawn in.
+    /// `curve`, that of the sketch each curve is drawn in (refused for a 3D curve, which is drawn
+    /// in no plane); `face_normal`, the face's own, each point going to its nearest point on the
+    /// face's surface.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceDirectionParam")]
     pub direction: Option<SurfaceDirectionParam>,
@@ -490,17 +493,17 @@ pub struct ProjectToSurfaceParams {
     pub past_edge: Option<bool>,
 }
 
-/// `sketch.project_to_surface`'s `direction`: `sketch` or `curve`, any case.
+/// `sketch.project_to_surface`'s `direction`: `sketch`, `curve` or `face_normal`, any case.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceDirectionParam(pub Value);
 
 impl<'de> Deserialize<'de> for SurfaceDirectionParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        if matches!(&v, Value::String(d) if d.eq_ignore_ascii_case("sketch") || d.eq_ignore_ascii_case("curve")) {
+        if matches!(&v, Value::String(d) if ["sketch", "curve", "face_normal"].iter().any(|w| d.eq_ignore_ascii_case(w))) {
             Ok(SurfaceDirectionParam(v))
         } else {
-            Err(D::Error::custom(whole("`direction` must be sketch or curve")))
+            Err(D::Error::custom(whole("`direction` must be sketch, curve or face_normal")))
         }
     }
 }
@@ -511,9 +514,9 @@ impl JsonSchema for SurfaceDirectionParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in.",
+            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in; face_normal: square to the face, each point to its nearest point on the face's surface (a solid's or a surface's face).",
             "type": "string",
-            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$"
+            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE]|[fF][aA][cC][eE]_[nN][oO][rR][mM][aA][lL])$"
         })
     }
 }

@@ -9,6 +9,8 @@
 //! dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// The json! of the export tool's arguments is past the default of 128.
+#![recursion_limit = "256"]
 
 mod backend;
 mod batch_report;
@@ -24,6 +26,7 @@ mod plugin_tools;
 mod prompts;
 mod resources;
 mod server;
+mod shared_design;
 mod skill_reference;
 mod step_delta;
 mod step_log;
@@ -82,8 +85,8 @@ use std::path::PathBuf;
 
 use solidcraft_engine::io::vfs::{self, PathScope};
 
-/// The folders `solidcraft-cli mcp` lets its agent read, write and delete in by default: the
-/// app's own recovery folder, this server's private scratch folder (screenshots), and each
+/// The folders `solidcraft-cli mcp` limits its agent to when it is started with `--allow-path`
+/// (without it there is no limit): the app's own recovery folder, this server's private scratch folder (screenshots), and each
 /// `allowed` folder (`--allow-path`). The open design's folder joins on every call when it is a
 /// safe one (`vfs::design_folder_refusal`; the server adds it), and stays for the rest of the run
 /// like the folder of every design a call opens or saves (#7181). The working folder, the home
@@ -96,20 +99,12 @@ pub fn agent_scope(allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
 /// [`agent_scope`] with the recovery folder given (tests).
 pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
     let allowed: Vec<PathBuf> = allowed.into_iter().collect();
-    // Only a server started without any explicit `--allow-path` follows whichever design is open
+    // Only a scope without any explicit `--allow-path` follows whichever design is open
     // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
     let follow_open_design = allowed.is_empty();
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(d) = recovery
-        && std::fs::create_dir_all(&d).is_ok()
-    {
-        roots.push(d);
-    }
-    if let Some(d) = scratch_dir() {
-        roots.push(d);
-    }
-    roots.extend(allowed);
-    PathScope::new(roots).with_follow_open_design(follow_open_design)
+    let (work, named) = solidcraft_engine::recovery::own_and_named(allowed);
+    let own = recovery.filter(|d| std::fs::create_dir_all(d).is_ok()).into_iter().chain(scratch_dir()).chain(work);
+    PathScope::of_agent(own, named).with_follow_open_design(follow_open_design)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -122,6 +117,7 @@ static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::
 pub fn scratch_dir() -> Option<PathBuf> {
     SCRATCH_DIR
         .get_or_init(|| {
+            use solidcraft_engine::recovery::SCRATCH_PREFIX;
             let b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             let mut b = b;
@@ -129,7 +125,7 @@ pub fn scratch_dir() -> Option<PathBuf> {
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
             let made = (0..16u32).find_map(|i| {
-                let d = vfs::temp_dir().join(format!("solidcraft-mcp-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
+                let d = vfs::temp_dir().join(format!("{SCRATCH_PREFIX}{}-{:x}", std::process::id(), seed.wrapping_add(i)));
                 b.create(&d).ok().map(|()| d)
             });
             if let Some(d) = &made {
@@ -140,8 +136,8 @@ pub fn scratch_dir() -> Option<PathBuf> {
         .clone()
 }
 
-/// The scratch folder, held open until the process ends or [`cleanup_scratch_dir`] lets it go
-/// (Windows only).
+/// The scratch folder, held open until the process ends, [`cleanup_scratch_dir`] lets it go or a call
+/// names it ([`let_go_if_named`]) (Windows only).
 #[cfg(windows)]
 static SCRATCH_HOLD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
@@ -150,7 +146,8 @@ static SCRATCH_HOLD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex:
 /// lets [`cleanup_scratch_dir`] run, and each such run left an empty folder in the temp folder.
 /// The folder is held open with delete-on-close until the process ends; everyone may still read,
 /// write and delete in it, but Windows refuses to rename a file into it, which is how a file is
-/// saved whole (`vfs::write`): pictures go in folders inside it ([`ScratchPicture`]). Elsewhere
+/// saved whole (`vfs::write`): pictures go in folders inside it ([`ScratchPicture`]), and a call that
+/// names the folder has it let go first ([`let_go_if_named`]). Elsewhere
 /// [`cleanup_scratch_dir`] at shutdown is all there is.
 #[cfg(windows)]
 fn remove_at_exit(dir: &std::path::Path) {
@@ -185,6 +182,68 @@ fn let_go() {
 
 #[cfg(not(windows))]
 fn let_go() {}
+
+/// Let the scratch folder go when `args`, a call's arguments or a script file's steps, name it: an
+/// agent may save a file straight in it, which Windows refuses while it is held ([`remove_at_exit`],
+/// #42749). It stays let go for the rest of the run: [`cleanup_scratch_dir`] still removes it if it
+/// is empty at shutdown, but a server that is terminated then leaves it, empty or not.
+pub(crate) fn let_go_if_named(args: &serde_json::Value) {
+    if let Some(Some(dir)) = SCRATCH_DIR.get()
+        && is_held()
+        && names_folder(args, dir)
+    {
+        let_go_and_keep(dir);
+    }
+}
+
+#[cfg(windows)]
+fn is_held() -> bool {
+    SCRATCH_HOLD.lock().is_ok_and(|hold| hold.is_some())
+}
+
+#[cfg(not(windows))]
+fn is_held() -> bool {
+    false
+}
+
+/// Whether some text in `args` holds the name of the folder `dir`, in any case, as Windows reads it.
+fn names_folder(args: &serde_json::Value, dir: &std::path::Path) -> bool {
+    use serde_json::Value;
+    fn holds(v: &Value, name: &str) -> bool {
+        match v {
+            Value::String(s) => s.to_ascii_lowercase().contains(name),
+            Value::Array(a) => a.iter().any(|v| holds(v, name)),
+            Value::Object(o) => o.values().any(|v| holds(v, name)),
+            _ => false,
+        }
+    }
+    dir.file_name().is_some_and(|name| holds(args, &name.to_string_lossy().to_ascii_lowercase()))
+}
+
+/// Close the handle [`remove_at_exit`] keeps, but leave the folder there. Windows removes it as the
+/// handle closes only if it is empty, so a file stands in it for that moment.
+#[cfg(windows)]
+fn let_go_and_keep(dir: &std::path::Path) {
+    let Ok(mut hold) = SCRATCH_HOLD.lock() else { return };
+    if hold.is_none() {
+        return;
+    }
+    let stands_in = dir.join("in-use");
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&stands_in) {
+        Ok(file) => {
+            drop(file);
+            drop(hold.take());
+            let _ = std::fs::remove_file(&stands_in);
+        }
+        // A file of that name is there already: it keeps the folder as well.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => drop(hold.take()),
+        // Without one the folder would go with the handle: the call then says what Windows refused.
+        Err(_) => {}
+    }
+}
+
+#[cfg(not(windows))]
+fn let_go_and_keep(_dir: &std::path::Path) {}
 
 /// Best-effort cleanup at process shutdown, after all MCP activity has stopped. Only remove
 /// this process's empty scratch folder: saved files, other processes' folders and the recovery

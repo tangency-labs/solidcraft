@@ -172,6 +172,9 @@
 //! Upstream: none (SMLib has no loft along rails; SolidCraft's station map turned the station).
 
 use super::Affine;
+use crate::blend::fillet_section::interval::Ivl;
+use crate::error::Result;
+use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::sweep::stations::RailFit;
 
@@ -661,6 +664,112 @@ fn other(k: f64, fit: RailFit) -> f64 {
         RailFit::Scale => k,
         RailFit::Stretch => 1.0,
     }
+}
+
+/// Whether a quadratic guided chord loses a direction used by the kept map anywhere on a
+/// whole height interval. The quartic `a_i² - SPAN² |a_flat|²` is negative exactly inside
+/// the same directional cone that `decide_in` excludes at one station. Bernstein bounds in
+/// rounded intervals decide it; no station placement participates in the decision.
+///
+/// Directions compatible with an identically zero component, and undecided bounds, leave
+/// the old construction alone. This also keeps a chord lying wholly in one sizing plane.
+pub(super) fn chord_loses_direction(
+    k: &Kernel,
+    chord: &[[Ivl; 3]; 3],
+    planes: &[SidePlane],
+    dir: Vec3,
+) -> Result<bool> {
+    let Some((p, q)) = directions(planes) else {
+        return Ok(false);
+    };
+    let d = match q {
+        Some(q) => p.normal.cross(q.normal).unitize(),
+        None => (dir - p.normal * dir.dot(p.normal)).unitize(),
+    };
+    let Ok(d) = d else {
+        return Ok(false);
+    };
+    let e1 = p.normal.cross(d);
+    let e2 = q.map_or(p.normal, |q| q.normal.cross(d));
+    let (f1, f2) = (e2.cross(d), d.cross(e1));
+    let dot =
+        |[x, y, z]: [Ivl; 3], v: Vec3| x * Ivl::from(v.x) + y * Ivl::from(v.y) + z * Ivl::from(v.z);
+    let flat = chord.map(|[x, y, z]| {
+        let along = dot([x, y, z], d);
+        [
+            x - along * Ivl::from(d.x),
+            y - along * Ivl::from(d.y),
+            z - along * Ivl::from(d.z),
+        ]
+    });
+    for (f, n) in [(f1, e1.dot(f1)), (f2, e2.dot(f2))] {
+        if n.abs() <= ANGLE {
+            continue;
+        }
+        let part = chord.map(|a| dot(a, f) / Ivl::from(n));
+        if part.iter().all(|a| a.lo <= 0.0 && a.hi >= 0.0) {
+            continue;
+        }
+        let mut cone = vec![Ivl::from(0.0); 5];
+        let binomial2 = [1.0, 2.0, 1.0];
+        let binomial4 = [1.0, 4.0, 6.0, 4.0, 1.0];
+        for (i, (ai, wi)) in part.iter().zip(binomial2).enumerate() {
+            for (j, (aj, wj)) in part.iter().zip(binomial2).enumerate() {
+                let (Some(a), Some(b), Some(w), Some(c)) = (
+                    flat.get(i),
+                    flat.get(j),
+                    binomial4.get(i + j),
+                    cone.get_mut(i + j),
+                ) else {
+                    continue;
+                };
+                let squared = a
+                    .iter()
+                    .zip(b)
+                    .fold(Ivl::from(0.0), |v, (x, y)| v + *x * *y);
+                let threshold = Ivl::from(SPAN) * Ivl::from(SPAN);
+                let share = Ivl::from(wi) * Ivl::from(wj) / Ivl::from(*w);
+                *c = *c + (*ai * *aj - threshold * squared) * share;
+            }
+        }
+        if negative_somewhere(k, cone)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A bounded Bernstein sign proof. Exhaustion leaves the construction unchanged rather than
+/// inventing a refusal. Each subdivision is cancellable; endpoint signs are certified values,
+/// and a nonnegative control hull proves the whole piece nonnegative.
+fn negative_somewhere(k: &Kernel, c: Vec<Ivl>) -> Result<bool> {
+    let mut open = vec![c];
+    for _ in 0..4096 {
+        k.check_cancelled(super::OP)?;
+        let Some(c) = open.pop() else {
+            return Ok(false);
+        };
+        if c.iter().all(|v| v.lo >= 0.0) {
+            continue;
+        }
+        if c.first().is_some_and(|v| v.hi < 0.0) || c.last().is_some_and(|v| v.hi < 0.0) {
+            return Ok(true);
+        }
+        let (mut a, mut b, mut level) = (Vec::new(), Vec::new(), c);
+        while let (Some(&first), Some(&last)) = (level.first(), level.last()) {
+            a.push(first);
+            b.push(last);
+            level = level
+                .iter()
+                .zip(level.iter().skip(1))
+                .map(|(x, y)| (*x + *y) * Ivl::from(0.5))
+                .collect();
+        }
+        b.reverse();
+        open.push(b);
+        open.push(a);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

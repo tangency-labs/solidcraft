@@ -4,8 +4,10 @@ use super::{
     ModelBody, ModelState, Traced, body_world, construction_planes_in_frame, construction_state, half_space_traced, placed_plane,
     plane_reads_geometry, square_to_axes,
 };
-use crate::{DocError, Document, MAX_PLANE_TRIM_PLANES, PlaneTrim, PlaneTrimPiece, Position, Result, expr, lineage::Lineage};
+use crate::lineage::{Lineage, SplitCut, split_pick};
+use crate::{DocError, Document, Feature, MAX_PLANE_TRIM_PLANES, PlaneTrim, PlaneTrimPiece, Position, Result, expr};
 use cad_values::Vec3;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use std::collections::BTreeMap;
 
@@ -16,6 +18,7 @@ pub(super) struct Cell {
     parts: Vec<Traced>,
 }
 
+/// The parts of `body` between the planes of `trim`, and which way each plane looks in the frame of the body.
 pub(super) fn cells(
     doc: &Document,
     vals: &BTreeMap<String, expr::Value>,
@@ -23,7 +26,7 @@ pub(super) fn cells(
     component: u64,
     body: &ModelBody,
     trim: &PlaneTrim,
-) -> Result<Vec<Cell>> {
+) -> Result<(Vec<Cell>, Vec<Vec3>)> {
     if trim.planes.is_empty() || trim.planes.len() > MAX_PLANE_TRIM_PLANES {
         return Err(DocError::Invalid(format!("a plane trim needs between 1 and {MAX_PLANE_TRIM_PLANES} planes")));
     }
@@ -45,6 +48,7 @@ pub(super) fn cells(
         Some(crate::mat_mul(&inverse, &source))
     };
     let geometry = trim.planes.iter().any(plane_reads_geometry).then(|| construction_state(doc, st, component)).transpose()?;
+    let mut looks = Vec::with_capacity(trim.planes.len());
     let mut cells = vec![(Vec::new(), body.traced())];
     for (index, reference) in trim.planes.iter().enumerate() {
         let frame = if plane_reads_geometry(reference) { geometry.as_deref().unwrap_or(st) } else { st };
@@ -55,6 +59,7 @@ pub(super) fn cells(
             None => plane,
         };
         let plane = square_to_axes(&plane);
+        looks.push(plane.normal());
         let cap = format!("section-{}", index + 1);
         let mut next = Vec::new();
         for (sides, before) in cells {
@@ -76,7 +81,7 @@ pub(super) fn cells(
     }
 
     let mut count = 0;
-    cells
+    let cells = cells
         .into_iter()
         .filter(|(sides, _)| trim.keep_piece.as_ref().is_none_or(|piece| &piece.sides == sides))
         .map(|(sides, cell)| {
@@ -93,7 +98,8 @@ pub(super) fn cells(
             };
             Ok(Cell { sides, parts })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((cells, looks))
 }
 
 fn too_many_pieces() -> DocError {
@@ -113,18 +119,29 @@ pub(super) fn preview_pieces(cells: Vec<Cell>) -> Result<(Vec<Traced>, Vec<Plane
     Ok((parts, pieces))
 }
 
-pub(super) fn retain(cells: Vec<Cell>, piece: &PlaneTrimPiece) -> Result<Traced> {
-    if let Some(cell) = cells.into_iter().next() {
-        let index = match piece.at {
-            Some(at) => unique_piece_at(&cell.parts, at.0)?,
-            None if cell.parts.len() == 1 => Some(0),
-            None => None,
-        };
-        if let Some(part) = index.and_then(|i| cell.parts.into_iter().nth(i)) {
-            return Ok(part);
+/// The piece of `source` that Split Body `f` keeps, and what to store of it for later rebuilds. Of several
+/// pieces on the chosen sides it is the one picked by the saved point ([`crate::lineage::split_pick`]). Where
+/// nothing tells which one that is, the split fails: the others are cut away, so none is taken in its place.
+pub(super) fn retain(
+    cells: Vec<Cell>,
+    looks: Vec<Vec3>,
+    piece: &PlaneTrimPiece,
+    source: &ModelBody,
+    before: &ModelState,
+    f: &Feature,
+) -> Result<(Traced, Option<Vec<(u64, String)>>)> {
+    let lost = || DocError::Invalid("the selected trim piece can no longer be identified".into());
+    let cell = cells.into_iter().next().ok_or_else(lost)?;
+    let (index, record) = match piece.at {
+        Some(at) => {
+            let cut = SplitCut::by_planes(cell.parts.iter().map(|_| piece.sides.as_slice()), looks);
+            split_pick(&cell.parts, &cut, source, before, f, |_| unique_piece_at(&cell.parts, at.0)?.ok_or_else(lost))?
         }
-    }
-    Err(DocError::Invalid("the selected trim piece can no longer be identified".into()))
+        None if cell.parts.len() == 1 => (0, None),
+        None => return Err(lost()),
+    };
+    let part = cell.parts.into_iter().nth(index).ok_or_else(lost)?;
+    Ok((part, record))
 }
 
 /// Try the exact bounds' centre for a point clear of the boundary. An exact vertex is also

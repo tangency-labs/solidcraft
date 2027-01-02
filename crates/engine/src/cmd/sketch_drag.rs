@@ -16,7 +16,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Vec2, Vec3};
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
+use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
 
@@ -61,7 +61,8 @@ enum Path {
     Slide { pts: Vec<(usize, Vec2)>, d: Vec2 },
     /// A circle's radius or an ellipse's minor radius follows the cursor.
     Radius { c: usize, from: f64, to: f64 },
-    /// An arc's ends move along their rays from the centre `o` to the cursor's radius.
+    /// An arc's ends move along their rays from the centre `o` to the cursor's radius (a
+    /// curvature-continuous round's points along theirs from its corner).
     ArcRadius { o: Vec2, ends: Vec<(usize, Vec2)>, from: f64, to: f64 },
     /// A conic's `rho` follows the cursor, read off its position between the chord's midpoint
     /// and the apex (see [`solidcraft_sketch::conic_rho_from_point`]). `a`, `b` and `apex` stay
@@ -690,7 +691,8 @@ impl LineGrab {
 }
 
 /// The geometry a step changes (point positions; curves, for radii and the arc ends a solve
-/// may swap), kept to undo a step. Its buffers are reused from step to step.
+/// may swap) and what the driven dimensions read there ([`DrivenReadings`]), kept to undo a step.
+/// Its buffers are reused from step to step.
 #[derive(Default)]
 pub(in crate::cmd) struct Geometry {
     pub(super) pos: Vec<Vec2>,
@@ -698,6 +700,7 @@ pub(in crate::cmd) struct Geometry {
     /// Closed-group text/pattern metadata synced by `solve_inner`: captured only when groups carry
     /// texts or patterns so a rejected drag step restores them without leaving stale mutations.
     group_sync: Option<(Vec<solidcraft_sketch::SketchPattern>, Vec<solidcraft_sketch::Constraint>, Vec<solidcraft_sketch::Link>)>,
+    driven: DrivenReadings,
 }
 
 impl Geometry {
@@ -711,6 +714,7 @@ impl Geometry {
         } else {
             self.group_sync = None;
         }
+        self.driven.take(sk);
     }
 
     pub(super) fn restore(&self, sk: &mut Sketch) {
@@ -726,6 +730,7 @@ impl Geometry {
             sk.constraints.clone_from(constraints);
             sk.links.clone_from(links);
         }
+        self.driven.restore(sk);
     }
 
     /// Did the step press a line to (nearly) no length: under 1/1000 of what it had when this
@@ -932,6 +937,20 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
             let free = |q: &usize| !locked.get(*q).copied().unwrap_or(true);
             // A cursor on the centre leaves the radius as it is.
             let radius_to = |o: Vec2, r: f64| Some(o.dist(to)).filter(|x| *x > 1e-9).unwrap_or(r);
+            // A curvature-continuous round sizes as an arc does, about its corner: the point of it
+            // under the cursor stays there.
+            if let Some(round) = kind.lead_in() {
+                let o = sk.point(round.corner)?;
+                let reach = sk.point(round.ends()[0])?.dist(o);
+                let grabbed = from.dist(o);
+                if reach <= 1e-9 || grabbed <= 1e-9 {
+                    return None;
+                }
+                hold.points.extend(round.sides);
+                hold.points.push(round.corner);
+                let ends = round.sides.into_iter().filter(free).filter_map(|q| Some((q, (sk.point(q)? - o) * (1.0 / reach)))).collect();
+                return Some((Path::ArcRadius { o, ends, from: reach, to: reach * radius_to(o, grabbed) / grabbed }, hold));
+            }
             match kind {
                 CurveKind::Circle { c: cc, r } => {
                     let to_r = sk.point(cc).map_or(r, |o| radius_to(o, r));
@@ -1172,7 +1191,7 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
     };
     for k in sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind) {
         match *k {
-            ConstraintKind::Equal { a, b } => {
+            ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } => {
                 if let Some(v) = line_length(a).into_iter().chain(line_length(b)).reduce(f64::min) {
                     take(v, &|| in_group(&|| points(k), &[]));
                 }
