@@ -3,6 +3,9 @@
 //! Non-construction lines and arcs form a planar graph (end points within a small tolerance are
 //! merged). Dangling edges are pruned, then faces are traced with the "first clockwise turn"
 //! rule, which yields every bounded region counter-clockwise. Circles are loops of their own.
+//! Free-form curves take part as polylines of their exact segments, which pass through the ends
+//! of other curves on them and through their crossings with the lines, arcs and circles, found
+//! from the curves themselves; the loops get the exact segments back.
 //! A construction/centerline line joining two loose ends is tried as a closing side when
 //! no profile was found at all (see `search`): a revolve half-section closes on its
 //! centreline, and without that side the loop looks open. Linked curves never close.
@@ -12,6 +15,7 @@
 
 use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
+use cad_geom::segment_crossings;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
@@ -3270,6 +3274,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         .filter(|p| p.is_finite())
         .collect();
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    // The lines, arcs and circles the free-form curves' polylines pass through the crossings with.
+    let carriers = Carriers::new(sk, curves, &straight_conic, tol);
     for &ci in curves {
         let Some(c) = sk.curves.get(ci) else { continue };
         if c.construction || c.centerline || c.infinite {
@@ -3281,35 +3287,22 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             expected.insert(ci, vec![1]);
         }
         match c.kind {
-            CurveKind::Line { a, b } => {
-                if let (Some(a), Some(b)) = (sk.point(a), sk.point(b))
-                    && a.dist(b) > MERGE_TOL
-                {
-                    shapes.push((ci, Shape::Line { a, b }));
-                }
-            }
-            CurveKind::Circle { c, r } => {
-                if let Some(c) = sk.point(c) {
+            CurveKind::Line { .. } | CurveKind::Arc { .. } => shapes.extend(carrier_shape(sk, ci, false).map(|sh| (ci, sh))),
+            CurveKind::Circle { .. } => {
+                if let Some(sh) = carrier_shape(sk, ci, false) {
                     closed_curves.insert(ci);
-                    shapes.push((ci, Shape::Round { c, r, start: 0.0, sweep: TAU }));
-                }
-            }
-            CurveKind::Arc { .. } => {
-                if let Some(Seg2::Arc { center, radius, start, sweep }) = sk.segs(ci).into_iter().next() {
-                    shapes.push((ci, Shape::Round { c: center, r: radius, start, sweep }));
+                    shapes.push((ci, sh));
                 }
             }
             // A straight conic is one line, the chord. Sampled chords of it would run beside
             // that line (and beside a side drawn on it) without sharing its nodes, so the
             // outline there is lost (#28810).
-            CurveKind::Conic { a, b, .. } if straight_conic.get(ci).copied().unwrap_or(false) => {
-                if let (Some(a), Some(b)) = (sk.point(a), sk.point(b))
-                    && a.dist(b) > MERGE_TOL
-                {
+            CurveKind::Conic { .. } if straight_conic.get(ci).copied().unwrap_or(false) => {
+                if let Some(chord) = carrier_shape(sk, ci, true) {
                     if let Some(conic) = sk.exact_segs(ci).and_then(|v| v.into_iter().next()) {
                         straight_conic_segs.insert(ci, conic);
                     }
-                    shapes.push((ci, Shape::Line { a, b }));
+                    shapes.push((ci, chord));
                     shape_ranges.resize(shapes.len() - 1, None);
                     shape_ranges.push(Some([0.0, 1.0]));
                 }
@@ -3326,7 +3319,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let denom = ex.len() as f64;
                     let mut spans = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.iter().enumerate() {
-                        let (poly, at) = polyline_through(seg, &curve_ends, tol);
+                        let crossings = carriers.crossings(seg, &curve_ends, tol);
+                        let (poly, at) = polyline_through(seg, &curve_ends, &crossings, tol);
                         let n = poly.len().saturating_sub(1);
                         spans.push(n);
                         for (j, (w, u)) in poly.windows(2).zip(at.windows(2)).enumerate() {
@@ -3444,17 +3438,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
     }
     // Bounding boxes, and a uniform grid over them: only shapes sharing a cell can meet.
-    let boxes: Vec<solidcraft_geom::Aabb2> = shapes
-        .iter()
-        .map(|(_, sh)| match *sh {
-            Shape::Line { a, b } => {
-                solidcraft_geom::Aabb2 { min: Vec2::new(a.x.min(b.x), a.y.min(b.y)), max: Vec2::new(a.x.max(b.x), a.y.max(b.y)) }.inflated(tol)
-            }
-            Shape::Round { c, r, .. } => {
-                solidcraft_geom::Aabb2 { min: Vec2::new(c.x - r - tol, c.y - r - tol), max: Vec2::new(c.x + r + tol, c.y + r + tol) }
-            }
-        })
-        .collect();
+    let boxes: Vec<solidcraft_geom::Aabb2> = shapes.iter().map(|(_, sh)| shape_box(sh, tol)).collect();
     let overlap = |i: usize, j: usize| match (boxes.get(i), boxes.get(j)) {
         (Some(a), Some(b)) => a.meets(b),
         _ => false,
@@ -4417,14 +4401,126 @@ fn area_about_start(segs: &[Seg2]) -> f64 {
 /// Chord tolerance of the polylines free-form curves take part in the profile graph as.
 const SAMPLE_TOL: f64 = 1e-3;
 
+/// The points of the fewest even steps along `piece` that keep each chord within [`SAMPLE_TOL`] of
+/// it, one where one is enough, as many as a polyline takes at most.
+fn fewest_chords(piece: &Seg2) -> Vec<Vec2> {
+    let steps = (piece.chords(SAMPLE_TOL).ceil() as usize).clamp(1, 4096);
+    (0..=steps).map(|i| piece.point_at(i as f64 / steps as f64)).collect()
+}
+
+/// The line, arc or circle the curve `ci` is, as a shape; a `straight` conic is the line through
+/// its ends. `None` for a free-form curve, and for a line too short to be one.
+fn carrier_shape(sk: &Sketch, ci: usize, straight: bool) -> Option<Shape> {
+    let line = |a: usize, b: usize| {
+        let (a, b) = (sk.point(a)?, sk.point(b)?);
+        (a.dist(b) > MERGE_TOL).then_some(Shape::Line { a, b })
+    };
+    match sk.curves.get(ci)?.kind {
+        CurveKind::Line { a, b } => line(a, b),
+        CurveKind::Conic { a, b, .. } if straight => line(a, b),
+        CurveKind::Circle { c, r } => Some(Shape::Round { c: sk.point(c)?, r, start: 0.0, sweep: TAU }),
+        CurveKind::Arc { .. } => match sk.segs(ci).into_iter().next()? {
+            Seg2::Arc { center, radius, start, sweep } => Some(Shape::Round { c: center, r: radius, start, sweep }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The box round `sh`, a whole circle's for an arc, grown by `tol`.
+fn shape_box(sh: &Shape, tol: f64) -> Aabb2 {
+    match *sh {
+        Shape::Line { a, b } => Aabb2 { min: Vec2::new(a.x.min(b.x), a.y.min(b.y)), max: Vec2::new(a.x.max(b.x), a.y.max(b.y)) }.inflated(tol),
+        Shape::Round { c, r, .. } => Aabb2 { min: Vec2::new(c.x - r - tol, c.y - r - tol), max: Vec2::new(c.x + r + tol, c.y + r + tol) },
+    }
+}
+
+/// The lines, arcs and circles of an island, which the polylines of its free-form curves pass
+/// through their crossings with ([`Carriers::crossings`]).
+struct Carriers {
+    shapes: Vec<Shape>,
+    boxes: Vec<Aabb2>,
+    tree: Bvh,
+}
+
+impl Carriers {
+    /// Those of the drawn `curves`, a conic that is `straight` as the line through its ends. Left
+    /// empty where no curve is free-form: nothing asks for crossings then.
+    fn new(sk: &Sketch, curves: &[usize], straight: &[bool], tol: f64) -> Carriers {
+        let drawn = || curves.iter().copied().filter(|ci| sk.curves.get(*ci).is_some_and(|c| !c.construction && !c.centerline && !c.infinite));
+        let free_form = drawn().any(|ci| {
+            !straight.get(ci).copied().unwrap_or(false)
+                && sk.curves.get(ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
+        });
+        let shapes: Vec<Shape> =
+            if free_form { drawn().filter_map(|ci| carrier_shape(sk, ci, straight.get(ci).copied().unwrap_or(false))).collect() } else { Vec::new() };
+        let boxes: Vec<Aabb2> = shapes.iter().map(|sh| shape_box(sh, tol)).collect();
+        let flat = |b: &Aabb2| Aabb3 { min: Vec3::new(b.min.x, b.min.y, 0.0), max: Vec3::new(b.max.x, b.max.y, 0.0) };
+        let tree = Bvh::new(&boxes.iter().map(flat).collect::<Vec<_>>());
+        Carriers { shapes, boxes, tree }
+    }
+
+    /// Where the free-form segment `seg` crosses these lines, arcs and circles, found from the curves
+    /// themselves ([`segment_crossings`]), each with its parameter on `seg`, for its polyline to pass
+    /// through ([`polyline_through`]). The polyline's chords stray from the curve by up to
+    /// [`SAMPLE_TOL`]: a crossing they miss, as where a conic runs a few millionths inside a circle for
+    /// a few hundredths before it ends on it, left the curve joining the circle at its end only, while
+    /// the walk round the regions turned there by the curve's own course, inside the circle. The
+    /// regions on both sides of the circle were lost (#46551).
+    ///
+    /// Only crossings the cuts of [`island_loops`] keep apart are given, each a point of its own. One
+    /// within the reach of an end's cut (`100 * tol`) of an end that lies on both curves is the end's
+    /// cut there, as the search takes crossings next to ends. Two crossings of one curve within that
+    /// reach of each other are a touch, which the chords meet as before.
+    fn crossings(&self, seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<(f64, Vec2)> {
+        let mut out: Vec<(f64, Vec2)> = Vec::new();
+        if self.shapes.is_empty() {
+            return out;
+        }
+        let reach = tol * 100.0;
+        let around = seg.bounds().inflated(tol);
+        let meets = |c: &Aabb3| c.min.x <= around.max.x && around.min.x <= c.max.x && c.min.y <= around.max.y && around.min.y <= c.max.y;
+        let mut near: Vec<usize> = Vec::new();
+        self.tree.visit(meets, |i| near.push(i as usize));
+        near.sort_unstable();
+        for i in near {
+            let (Some(sh), Some(bi)) = (self.shapes.get(i), self.boxes.get(i)) else { continue };
+            if !bi.meets(&around) {
+                continue;
+            }
+            let on = |p: Vec2| sh.param_on(p, tol).is_some() || end_param(sh, p, tol).is_some();
+            let ts = match *sh {
+                Shape::Line { a, b } => segment_crossings::line_crossings(seg, a, b),
+                Shape::Round { c, r, .. } => segment_crossings::circle_crossings(seg, c, r),
+            };
+            // On the line or the arc as drawn, not on the rest of its line or circle.
+            let found: Vec<(f64, Vec2)> = ts.into_iter().map(|t| (t, seg.point_at(t))).filter(|(_, p)| p.is_finite() && on(*p)).collect();
+            let touch = |k: usize| {
+                let next = |j: usize| found.get(j).zip(found.get(k)).is_some_and(|(q, p)| q.1.dist(p.1) <= reach);
+                k.checked_sub(1).is_some_and(next) || next(k + 1)
+            };
+            let from = |x: f64| ends.partition_point(|e| e.x < x);
+            let at_end = |p: Vec2| {
+                let near_ends = ends.get(from(p.x - reach)..).unwrap_or(&[]).iter().take_while(|e| e.x <= p.x + reach);
+                [seg.start(), seg.end()].iter().chain(near_ends).any(|e| e.dist(p) <= reach && seg.distance_to(*e) <= tol && on(*e))
+            };
+            out.extend(found.iter().enumerate().filter(|(k, (_, p))| !touch(*k) && !at_end(*p)).map(|(_, c)| *c));
+        }
+        out
+    }
+}
+
 /// The polyline of a free-form segment, through every point of `ends` (sorted by x) lying on
 /// the segment within `tol`, away from its own ends. The chords stray from the curve by up to
 /// [`SAMPLE_TOL`], far more than `tol`: a curve ending on the segment between two samples, on
 /// the side away from the chord, ended short of the polyline and never met it, so the regions
 /// it closes were not found (#12324). Each such end is a sample of the polyline instead.
 ///
+/// So is each of the segment's `crossings` with the lines, arcs and circles ([`Carriers::crossings`]),
+/// given with its parameter on the segment.
+///
 /// With the parameter of each point on the segment.
-fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>) {
+fn polyline_through(seg: &Seg2, ends: &[Vec2], crossings: &[(f64, Vec2)], tol: f64) -> (Vec<Vec2>, Vec<f64>) {
     let poly = seg.polyline(SAMPLE_TOL);
     // The points of a piece from `lo` to `hi` are evenly spaced in its own parameter, which a
     // conic's split renormalises: a conic passes no point twice, so there the nearest place is it.
@@ -4455,7 +4551,8 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>
         return whole(poly);
     }
     let from = ends.partition_point(|p| p.x < bounds.min.x);
-    let mut on: Vec<(f64, Vec2)> = Vec::new();
+    // Each point with its parameter, and whether it is a crossing.
+    let mut on: Vec<(f64, Vec2, bool)> = Vec::new();
     for &e in ends.get(from..).unwrap_or(&[]) {
         if e.x > bounds.max.x {
             break;
@@ -4466,27 +4563,41 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>
         let s = seg.closest_param(e);
         let q = seg.point_at(s);
         if (1e-9..1.0 - 1e-9).contains(&s) && q.dist(e) <= tol && q.dist(seg.start()) > tol && q.dist(seg.end()) > tol {
-            on.push((s, e));
+            on.push((s, e, false));
         }
     }
+    let inside = |(s, q): &(f64, Vec2)| (1e-9..1.0 - 1e-9).contains(s) && q.dist(seg.start()) > tol && q.dist(seg.end()) > tol;
+    on.extend(crossings.iter().filter(|c| inside(c)).map(|&(s, q)| (s, q, true)));
     if on.is_empty() {
         return whole(poly);
     }
     on.sort_by(|a, b| a.0.total_cmp(&b.0));
-    on.dedup_by(|a, b| a.1.dist(b.1) <= tol);
+    on.dedup_by(|a, b| {
+        let same = a.1.dist(b.1) <= tol;
+        b.2 |= same && a.2;
+        same
+    });
+    // A piece that starts or ends at a crossing takes the fewest chords within the tolerance, one
+    // where one is enough. Next to where the curve meets the same curve again (its end lying on it,
+    // or another crossing), it can run within `tol` of that curve all along: a joint in its middle
+    // would meet it a third time, where the two don't meet, and the two would leave that joint the
+    // same way with the bends telling the sides wrong (#46551).
+    let sample = |piece: &Seg2, fewest: bool| if fewest { fewest_chords(piece) } else { piece.polyline(SAMPLE_TOL) };
+    let mut crossed = false;
     // Split the segment at each end in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
     let mut out: Vec<Vec2> = Vec::new();
     let mut at: Vec<f64> = Vec::new();
     let mut rest = *seg;
     let mut from = 0.0;
-    for (s, e) in on {
+    for (s, e, crossing) in on {
         let u = rest.closest_param(seg.point_at(s));
         if !(1e-9..1.0 - 1e-9).contains(&u) {
             continue;
         }
         let (left, right) = rest.split_at(u);
-        let piece = left.polyline(SAMPLE_TOL);
+        let piece = sample(&left, crossed || crossing);
+        crossed = crossing;
         let to = from + (1.0 - from) * u;
         if let Some((_, init)) = piece.split_last() {
             at.extend(along(&piece, from, to).iter().take(init.len()).skip(usize::from(!out.is_empty())));
@@ -4497,7 +4608,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>
         rest = right;
         from = to;
     }
-    let piece = rest.polyline(SAMPLE_TOL);
+    let piece = sample(&rest, crossed);
     at.extend(along(&piece, from, 1.0).iter().skip(usize::from(!out.is_empty())));
     out.extend(piece.iter().skip(usize::from(!out.is_empty())));
     (out, at)
@@ -6381,7 +6492,7 @@ mod tests {
             for on in [vec![], vec![0.4], vec![0.3, 0.55, 0.8]] {
                 let mut ends: Vec<Vec2> = on.iter().map(|t| seg.point_at(*t)).collect();
                 ends.sort_by(|a, b| a.x.total_cmp(&b.x));
-                let (points, at) = polyline_through(&seg, &ends, NODE_TOL);
+                let (points, at) = polyline_through(&seg, &ends, &[], NODE_TOL);
                 assert_eq!(points.len(), at.len());
                 assert_eq!((at.first(), at.last()), (Some(&0.0), Some(&1.0)));
                 assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");

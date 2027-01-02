@@ -1,0 +1,1 @@
+sketch: a free-form curve meets the lines, arcs and circles it crosses where it crosses them, so a region beside a conic that runs a hair inside a circle before it ends on it is found (#46551)
