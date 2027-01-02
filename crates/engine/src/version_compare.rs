@@ -513,6 +513,7 @@ fn piece(side: Side, body: &str, change: Change, tris: &[Tri]) -> Piece {
         corner_normals: Arc::from(Vec::new()),
         fan_diagonals: Arc::from(Vec::new()),
         color: None,
+        placement: None,
     };
     Piece { side, body: body.to_string(), change, mesh }
 }

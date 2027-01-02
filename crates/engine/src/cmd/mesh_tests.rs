@@ -51,6 +51,7 @@ fn mesh_session(solids: &[solidcraft_kernel::Body]) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -805,6 +806,7 @@ fn the_distance_to_a_tiny_mesh_is_not_to_the_plane_of_a_side_the_point_lies_past
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let mut doc = Document::default();
     doc.add_feature(FeatureKind::MeshImport { file: "tiny.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();

@@ -185,6 +185,7 @@ fn what_has_no_flat_face_there_is_refused_without_a_file() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![data] }, None).unwrap();
     let mut scan = Session::new(doc);

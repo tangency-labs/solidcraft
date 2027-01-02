@@ -287,6 +287,7 @@ fn mesh_data(p: &ProductMesh) -> MeshData {
         // These procedural meshes already supply triangles, not imported polygon fans.
         fan_diagonals: Default::default(),
         color: Some(p.color.map(|x| f32::from(x) / 255.)),
+        placement: None,
     }
 }
 fn stable_rows(v: &Value) -> R<BTreeMap<String, Value>> {

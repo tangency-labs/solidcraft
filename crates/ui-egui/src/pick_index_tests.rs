@@ -112,6 +112,7 @@ fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Scan")).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());

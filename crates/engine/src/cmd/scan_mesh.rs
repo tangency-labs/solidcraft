@@ -262,6 +262,7 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
             triangles: indices.into(),
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
             color: None,
         };
         // Release the working set before the normal feature evaluation creates the mesh body.

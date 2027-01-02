@@ -351,6 +351,7 @@ fn edits_share_an_imported_meshs_triangles_with_undo() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     })
     .unwrap();
     assert_eq!(saved, json!({"name":"M","positions":[1.5,2.0,3.0],"triangles":[0,0,0]}));
@@ -368,6 +369,7 @@ fn fan_diagonals_round_trip_and_an_older_design_has_none() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: vec![0, 2].into(),
+        placement: None,
     })
     .unwrap();
     assert_eq!(saved["fan_diagonals"], json!([0, 2]));
@@ -517,6 +519,7 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         None,
@@ -562,6 +565,7 @@ fn a_box_with_a_strip_of_zero_area_facets_converts_with_and_without_repair() {
                     color: None,
                     corner_normals: Default::default(),
                     fan_diagonals: Default::default(),
+                    placement: None,
                 }],
             },
             None,
@@ -602,6 +606,7 @@ fn mesh_of_facets(facets: &[[[f64; 3]; 3]]) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -792,6 +797,7 @@ fn damaged_box() -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -888,6 +894,7 @@ fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     doc.add_feature(FeatureKind::MeshImport { file: "public-safe-sheet.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
     let mut s = Session::new(doc);
@@ -1055,6 +1062,7 @@ fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -1366,6 +1374,7 @@ fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, 
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let mut doc = Document::default();
     doc.add_feature(FeatureKind::MeshImport { file: "part.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
@@ -2145,6 +2154,7 @@ fn open_in_easyprint_reports_a_host_that_cannot_start_and_a_model_over_the_limit
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -2279,6 +2289,7 @@ fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported bracket"),
@@ -2875,6 +2886,7 @@ fn needle_block(positions: Vec<f64>) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
@@ -3018,6 +3030,7 @@ fn two_cones() -> Session {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let mut doc = Document::default();
     doc.add_feature(FeatureKind::MeshImport { file: "two-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
@@ -3107,6 +3120,7 @@ fn reconstruct_takes_unevenly_turning_frusta_as_cones() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let mut doc = Document::default();
     doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
@@ -3170,6 +3184,7 @@ fn reconstruct_keeps_a_ball_with_a_short_last_row() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let mut doc = Document::default();
     doc.add_feature(FeatureKind::MeshImport { file: "cut-ball.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
@@ -3224,6 +3239,7 @@ fn reconstruct_keeps_a_ball_cap_closed_at_the_pole() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let mut doc = Document::default();
     doc.add_feature(FeatureKind::MeshImport { file: "cap.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
@@ -3335,6 +3351,7 @@ fn turned_part(rings: &[(f64, f64)], n: u32, upside_down: bool) -> MeshData {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     }
 }
 
@@ -3514,6 +3531,7 @@ fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             };
             let mut doc = Document::default();
             doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();

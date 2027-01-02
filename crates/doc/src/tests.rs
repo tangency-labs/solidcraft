@@ -7589,6 +7589,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         None,
@@ -7677,6 +7678,7 @@ fn reduced_and_converted_cube(triangle_count: usize, tolerance: &str) -> (Docume
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     doc.add_feature(FeatureKind::MeshImport { file: "cube.stl".into(), meshes: vec![mesh] }, None).unwrap();
     let reduce = doc
@@ -8000,6 +8002,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         None,

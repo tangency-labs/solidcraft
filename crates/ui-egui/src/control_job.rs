@@ -8353,6 +8353,7 @@ mod tests {
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         };
         let mut doc = Document::default();
         doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();

@@ -4150,6 +4150,7 @@ fn a_mesh_name_the_user_gave_is_kept_through_an_update() {
         corner_normals: Vec::new().into(),
         fan_diagonals: Vec::new().into(),
         color: None,
+        placement: None,
     };
     let meshes = |names: &[&str]| names.iter().map(|n| mesh(n)).collect::<Vec<_>>();
     for (stored, old, new, want) in [

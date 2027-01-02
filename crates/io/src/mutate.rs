@@ -245,6 +245,7 @@ fn designs_survive_mutation() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let preview = crate::DesignPreview { meshes: vec![mesh], ..Default::default() };
     let container = crate::write_design_container_with_preview(&doc, crate::DesignCompression::Fast, Some(&preview)).unwrap();
