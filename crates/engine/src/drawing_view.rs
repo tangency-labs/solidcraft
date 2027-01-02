@@ -905,17 +905,27 @@ impl<'a> ViewSessions<'a> {
 
 /// A copy of `placed` as a view drawing `choice` draws it ([`made_for`]), or why it can't be.
 ///
-/// With thread symbols it is made without the grooves from the start. Where that is refused, as when the row or
-/// a motion study's step needs a joint or a sketch that stands on a groove, its parts are placed with the
-/// grooves cut and then rebuilt without them (#46919). So is a copy of a design with joints whose modelled
-/// threads are all in other rows: a joint on such a groove is in error in the design already, so nothing would
-/// be refused, and its part would stay behind with nothing said.
+/// Thread symbols change its lines, not where its parts are (#46919). A joint can stand on a thread's groove, or
+/// on an end that the groove runs out of, and without the groove it is in error or elsewhere. So a design with
+/// joints has its parts placed with the grooves cut, and then rebuilt without them; any other is made without
+/// them from the start. The other way is taken where the first is refused, as by a sketch on a groove, or leaves
+/// more joints in error, as one on the side that a thread is cut into.
 pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCopy, Unmeasured> {
-    let on_grooves = choice.thread_symbols && !placed.doc.assembly.joints.is_empty() && !placed.doc.has_modelled_threads();
-    match made_for(placed, choice, on_grooves) {
-        Err(Unmeasured::NotConfigured | Unmeasured::NotPosed) if choice.thread_symbols && !on_grooves => made_for(placed, choice, true),
-        made => made,
+    let on_grooves = choice.thread_symbols && !placed.doc.assembly.joints.is_empty();
+    let made = made_for(placed, choice, on_grooves);
+    let in_error = match &made {
+        Ok((_, joints)) => *joints,
+        Err(Unmeasured::NotConfigured | Unmeasured::NotPosed) => usize::MAX,
+        Err(_) => 0,
+    };
+    if choice.thread_symbols
+        && in_error > 0
+        && let Ok((other, joints)) = made_for(placed, choice, !on_grooves)
+        && joints < in_error
+    {
+        return Ok(other);
     }
+    made.map(|(copy, _)| copy)
 }
 
 /// A copy of `placed` as a view drawing `choice` draws it: with thread symbols, its modelled threads
@@ -929,8 +939,9 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
 /// written into the copy's own design so every reader of where the parts are sees them. Or why it
 /// can't be: the row is no longer in the design (found before anything is evaluated) or can't be put
 /// on it, the exploded view is no longer in the design or moves a part out of range (a hostile file),
-/// or the joints can't be driven.
-fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result::Result<ViewCopy, Unmeasured> {
+/// or the joints can't be driven. And how many joints are in error where the row, the step or the position
+/// placed the parts again, which leaves theirs where they were.
+fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result::Result<(ViewCopy, usize), Unmeasured> {
     use crate::cmd::motion::{drive_with_contact, explode_moves, exploded_at, keyed, values_at};
     // From where the design places its parts: an occurrence move not captured yet is left out.
     let mut copy = placed.scratch();
@@ -978,6 +989,8 @@ fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result:
         model.evaluate(&doc);
         model
     });
+    let placed_again = choice.configuration.is_some() || choice.study_evaluates;
+    let mut in_error = if placed_again { copy.joint_issues().errors.len() } else { 0 };
     let joints = &copy.doc.assembly.joints;
     let want: Vec<(u64, Vec<f64>)> = want.into_iter().filter(|(joint, _)| joints.iter().any(|j| j.id == *joint)).collect();
     if !want.is_empty() {
@@ -985,7 +998,8 @@ fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result:
         if choice.evaluates() {
             copy.tie_welds_to_step();
         }
-        drive_with_contact(&mut copy, &want, &given).map_err(|_| Unmeasured::NotPosed)?;
+        let (_, solved) = drive_with_contact(&mut copy, &want, &given).map_err(|_| Unmeasured::NotPosed)?;
+        in_error = solved.errors.len();
     }
     if let Exploded::View(id) = choice.exploded {
         let view = copy.doc.assembly.exploded.iter().find(|v| v.id == id).ok_or(Unmeasured::NoExplodedView)?;
@@ -1009,7 +1023,7 @@ fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result:
     // symbols broke.
     let rebuilt = choice.thread_symbols || choice.configuration.is_some();
     let failing = if rebuilt { new_failures(&placed.model.results, &copy.model.results) } else { Vec::new() };
-    Ok(ViewCopy { session: copy, failing })
+    Ok((ViewCopy { session: copy, failing }, in_error))
 }
 
 /// Whether what saved view `view` of drawing `d` shows of its design, this one or a linked one that is read,
