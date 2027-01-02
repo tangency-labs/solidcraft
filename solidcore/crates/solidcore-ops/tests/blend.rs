@@ -60807,10 +60807,10 @@ mod beside_earlier_round {
 ///   rolls. The bands are [5,8], [18,21], [25,28], and [44,47.5].
 #[test]
 fn window_lips_round_together_whichever_of_them_roll_over_a_seam() {
-    rig_fixes();
     fn integral(r: f64, u: f64) -> f64 {
         0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
     }
+    rig_fixes();
     let stays = 80.0 * 9.0 * (1.0 - PI / 4.0);
     let c = 15.0 - 140.0_f64.sqrt();
     let rolls =
@@ -60869,15 +60869,16 @@ fn window_lips_round_together_whichever_of_them_roll_over_a_seam() {
 ///   Integrating the new lower arc above y=0 on [24,25], then above the old
 ///   lower arc on [25,27.5], gives area
 ///   `3.5c - F_3(0.5) + F_3(-3) - 15*2.5 + F_15(2.5)`.
+///
 /// The bands occupy [5,8] and [24,27.5], so their removals add. Reflection
 /// x -> 40-x preserves volume. Without R15, or below the 1 mm strip width,
 /// both sides remove ordinary quarter-square spandrels.
 #[test]
 fn separated_window_lips_round_together_across_a_tangent_seam() {
-    rig_fixes();
     fn integral(r: f64, u: f64) -> f64 {
         0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
     }
+    rig_fixes();
     let left = 80.0 * 9.0 * (1.0 - PI / 4.0);
     let c = 15.0 - 140.0_f64.sqrt();
     let right =
@@ -60965,10 +60966,10 @@ fn separated_window_lips_round_together_across_a_tangent_seam() {
 /// far round carried on). In one pick the pair is refused; it never removes another amount.
 #[test]
 fn a_window_lip_in_a_strip_narrower_than_its_round_is_never_carried_past_the_corner() {
-    rig_fixes();
     fn integral(r: f64, u: f64) -> f64 {
         0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
     }
+    rig_fixes();
     let (older, r) = (10.7517_f64, 3.6637_f64);
     let (s, a) = (3.0314, 18.0443);
     let (z0, z1) = (6.2632, 25.053);
@@ -61026,10 +61027,10 @@ fn a_window_lip_in_a_strip_narrower_than_its_round_is_never_carried_past_the_cor
 /// `separated_window_lips_round_together_across_a_tangent_seam`.
 #[test]
 fn window_lips_a_hair_wider_than_the_strip_beside_an_older_round_still_build_together() {
-    rig_fixes();
     fn integral(r: f64, u: f64) -> f64 {
         0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
     }
+    rig_fixes();
     let (older, seam, edge) = (15.0_f64, 25.0, 24.0);
     for r in [0.999, 1.0, 1.0 + 1e-5, 1.0001, 1.0005, 1.001, 1.2_f64] {
         let spandrel = r * r * (1.0 - PI / 4.0);
