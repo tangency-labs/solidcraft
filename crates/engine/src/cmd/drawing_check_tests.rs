@@ -2182,6 +2182,61 @@ fn a_thread_only_another_configuration_has_is_told_of_with_thread_symbols() {
     assert_eq!(copies, 1);
 }
 
+/// Two rods of [`rod_by_hand`], 24 mm long, with the threads T and U, and the drawing of [`drawn_twice`] of `One`,
+/// which suppresses T. In `Short` U is 12 mm long, in `Fade` it fades out over 18 mm instead of 1 mm, and in `Moved` its
+/// rod is further away.
+fn two_threaded_rods() -> (Session, [Value; 2], Value) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "24 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "100 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "1 mm"}));
+    for (name, base, x, length, fade) in [("T", json!(0), 0, "24 mm", "1 mm"), ("U", json!("x"), 100, "t", "r")] {
+        let rod = json!({"radius": 32, "height": 24, "base": [base, 0, 0], "operation": "new", "body_name": format!("Rod {name}")});
+        run(&mut s, "solid.cylinder", rod);
+        let (face, from) = ([x + 32, 0, 12], [x + 32, 0, 24]);
+        let thread = json!({"name": name, "face": face, "designation": "M64x6", "modeled": true, "length": length, "from": from, "ease_out": fade});
+        run(&mut s, "solid.thread", thread);
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Rod T", "Rod U"], "material": "Steel"}));
+    run(&mut s, "config.configure", json!({"params": ["t", "x", "r"], "features": ["T"]}));
+    run(&mut s, "config.row", json!({"name": "One", "values": {"suppress:T": true}}));
+    for (name, param, value) in [("Short", "t", "12 mm"), ("Fade", "r", "18 mm"), ("Moved", "x", "150 mm")] {
+        run(&mut s, "config.row", json!({"name": name, "values": {param: value}}));
+    }
+    drawn_twice(s, "One")
+}
+
+/// A configuration that suppresses one of two threads is told of also where its views have thread symbols (#43638),
+/// though with no thread cut it weighs what the design does.
+#[test]
+fn another_configuration_with_one_of_two_threads_is_told_of_with_thread_symbols() {
+    let (mut s, views, sheet) = two_threaded_rods();
+    show(&mut s, &views, "One", [true, true]);
+    let (told, _) = others_on(&s, &sheet);
+    let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+    assert!(block.starts_with("its mass is \"1.08 kg\", from the active configuration `Default`, "), "{block}");
+    assert!(list.starts_with("its mass in row 1 is \"1.08"), "{list}");
+}
+
+/// A configuration with other threads that weighs what the design does with none cut, as one of them is suppressed,
+/// shorter or fades out over more of its length, is read with them cut (#43638): what is told is what is told
+/// beside a view with them cut. One whose threads are only in another place isn't, and has nothing to list.
+#[test]
+fn another_configuration_with_other_threads_has_its_mass_given_with_thread_symbols() {
+    let (mut s, views, sheet) = two_threaded_rods();
+    for (shows, mass) in [("One", "1.15 kg"), ("Short", "1.11 kg"), ("Fade", "1.11 kg")] {
+        show(&mut s, &views, shows, [false, false]);
+        let (cut, copies) = others_on(&s, &sheet);
+        let why = format!("every view on the sheet shows `{shows}`, where it is \"{mass}\":");
+        assert!(cut.iter().all(Option::is_some) && cut[0].as_ref().is_some_and(|block| block.contains(&why)), "{cut:?}");
+        assert_eq!(copies, 1, "{shows}");
+        show(&mut s, &views, shows, [true, true]);
+        assert_eq!(others_on(&s, &sheet), (cut, 3), "{shows}: with the symbols, and then with its threads cut");
+    }
+    show(&mut s, &views, "Moved", [true, true]);
+    assert_eq!(others_on(&s, &sheet), ([None, None], 2), "no thread is cut for it");
+}
+
 /// A parts list that picks its rows by their mass is told of a quantity that is different in another configuration
 /// shown only with thread symbols (#43638): of two threaded bolts `One` has one, and the filter lets the bolt
 /// through with its thread cut and without.

@@ -59,7 +59,7 @@ pub enum FindingKind {
     DuplicateDatum,
     /// A title block's mass or material, or a parts list's quantity, mass or material, that is the active
     /// configuration's while every view on the sheet shows another one, where it differs. `why` gives both
-    /// values, but of a mass says only that it is different where the views of that configuration all draw
+    /// values, but of a mass can say only that it is different where the views of that configuration all draw
     /// its modelled threads as symbols.
     OtherConfiguration,
 }

@@ -20,7 +20,8 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
 use solidcraft_doc::drawing::table::{Corner, Kind, Place};
 use solidcraft_doc::drawing::{Drawing, Sheet};
-use solidcraft_doc::{ModelState, ids};
+use solidcraft_doc::expr::Kind as ValueKind;
+use solidcraft_doc::{Document, FeatureKind, ModelState, ThreadInfo, ThreadRunout, ids};
 use solidcraft_geom::cell::{Part, Source, Warning};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
@@ -735,8 +736,9 @@ fn printed(from: &Session, d: &Drawing, at: usize, uncut: bool) -> Vec<Printed> 
 /// What [`other_configuration`] finds on `sheets`, the pages `drawing.export` or `drawing.print`
 /// writes: as `drawing.check` lists it, in page order, then by the record each names. Only a sheet
 /// whose every view shows another configuration makes copies of the design to compare with, one for
-/// each and, where views show one only with thread symbols, one of the design itself; a
-/// sheet of the active configuration evaluates nothing here.
+/// each and, where views show one only with thread symbols, one of the design itself, and one with the
+/// threads cut where no other mass tells of other threads; a sheet of the active configuration evaluates
+/// nothing here.
 pub(super) fn other_configuration_on(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut found = other_configuration(s, &mut ViewSessions::new(s), d, sheets);
     in_order(&mut found, sheets);
@@ -767,6 +769,44 @@ fn is_of_mass(table: &Table, filter: &TextFilter) -> bool {
     !filter.contains.is_empty() && table.columns.iter().any(|column| column.name == filter.column && reads(column))
 }
 
+/// The threads the bodies of `from`'s design have, each by what its groove takes from a mass: where it is on
+/// its body isn't told. `from` has its modelled threads as symbols, which lists them with the others, and how
+/// long each fades out is its feature's.
+fn threads_of(from: &Session) -> Vec<String> {
+    let one = |t: &ThreadInfo| {
+        let sizes = [t.major_diameter, t.radius, t.pitch, (t.end - t.start).abs()].map(|mm| format!("{mm:.6}"));
+        format!("{:?} {} {:?} {} {} {sizes:?}", t.body, t.designation, t.class, t.internal, t.starts)
+    };
+    let values = from.doc.param_values().0;
+    let fades = from.doc.features.iter().filter(|f| !f.suppressed).filter_map(|f| match &f.kind {
+        FeatureKind::Thread { ease_out: Some(ThreadRunout::Length { length }), .. }
+        | FeatureKind::Hole { ease_out: Some(ThreadRunout::Length { length }), .. } => {
+            Some(format!("{} {:?}", f.id, Document::eval_in(&values, length.as_str(), ValueKind::Length).ok()))
+        }
+        _ => None,
+    });
+    let mut threads: Vec<String> = from.model.state().threads.iter().map(one).chain(fades).collect();
+    threads.sort_unstable();
+    threads
+}
+
+/// Whether a title block or a parts list has the same masses in `a` as in `b`, those with text typed over
+/// them left out.
+fn same_masses(a: &[Printed], b: &[Printed]) -> bool {
+    let masses = |printed: &[Printed]| {
+        let mut of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for place in printed {
+            for (_, text, _) in place.values.iter().filter(|(field, _, typed)| *field == "mass" && !typed) {
+                of.entry(place.object.id.clone()).or_default().push(text.clone());
+            }
+        }
+        of.values_mut().for_each(|masses| masses.sort_unstable());
+        of
+    };
+    let b = masses(b);
+    masses(a).iter().any(|(object, masses)| b.get(object) == Some(masses))
+}
+
 /// What the title blocks and parts lists on `sheets` print of the design as it is while every view on
 /// the sheet shows another configuration (#43638), where the number is none of those the views show:
 /// each cell, and each list once, by its first such row. A sheet with no view, or with one of the active
@@ -777,7 +817,8 @@ fn is_of_mass(table: &Table, filter: &TextFilter) -> bool {
 /// uncut threads, so they are compared with the design's own read the same way, and are told to be
 /// different, not given. Threads change no quantity and no material, but a list that picks its rows by
 /// their mass isn't told to lack one. A configuration that suppresses every modelled thread has nothing
-/// uncut: its masses are the ones it prints, and are given.
+/// uncut: its masses are the ones it prints, and are given. One with other threads than the design's that
+/// has the same masses while they are uncut is read with them cut.
 fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
@@ -824,6 +865,18 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
             && let Ok((own, _)) = sessions.drawing(&Choice::placed(None, true))
         {
             uncut = printed(own, d, at, true);
+            let threads = threads_of(own);
+            // With one of two threads suppressed, or a shorter one, a configuration has the design's masses while
+            // they are uncut. Only there it is read with them cut, which takes as long as cutting them does.
+            for (row, read) in rows.iter().zip(&mut there).filter(|(_, (_, symbols))| *symbols) {
+                let others = sessions.drawing(&Choice::placed(Some(*row), true)).is_ok_and(|(from, _)| threads_of(from) != threads);
+                if others
+                    && same_masses(&read.0, &uncut)
+                    && let Ok((from, _)) = sessions.drawing(&Choice::placed(Some(*row), false))
+                {
+                    *read = (printed(from, d, at, false), false);
+                }
+            }
         }
         // The lists that pick their rows by their mass.
         let by_mass = |table: &Table| table.filter.text.iter().any(|filter| is_of_mass(table, filter));
