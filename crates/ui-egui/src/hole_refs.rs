@@ -613,8 +613,17 @@ pub(crate) fn params(d: &Dialog) -> Vec<Value> {
 }
 
 /// Editing a hole (or a cylinder) with reference edges: the edges picked again where they are
-/// now, their distances, and the place where those distances put it now.
-pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference], names: &[String], decimals: u8) {
+/// now, their distances, and the place where those distances put it now. `frame` takes the saved
+/// points of the edges to where the dialog has its place.
+pub(crate) fn restore(
+    s: &Session,
+    d: &mut Dialog,
+    frame: &solidcraft_engine::doc::Mat,
+    references: &[HoleReference],
+    names: &[String],
+    decimals: u8,
+) {
+    use solidcraft_engine::doc::apply_point;
     if references.is_empty() {
         return;
     }
@@ -622,11 +631,12 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
     if let [r] = references
         && let Some(o) = &r.circle
     {
-        restore_circle(s, d, r.edge.0, o, names.first().map(String::as_str), decimals);
+        restore_circle(s, d, frame, r.edge.0, o, names.first().map(String::as_str), decimals);
         return;
     }
     let st = crate::open_meshing::session_world(s);
-    let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, names.get(k).map(String::as_str))).collect();
+    let edges: Vec<(Vec3, Option<&str>)> =
+        references.iter().enumerate().map(|(k, r)| (apply_point(frame, r.edge.0), names.get(k).map(String::as_str))).collect();
     let found = direction(s, d, at).and_then(|dir| reference_frame(&st, at, dir, &edges, false).ok());
     let mesh = found.as_ref().and_then(|f| st.body(&f.body)).map(|b| b.mesh());
     for (k, r) in references.iter().enumerate().take(REFERENCES.len()) {
@@ -636,7 +646,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
             let point = crate::selection::polyline_mid(m.edges.get(index)?);
             Some(Sel::Edge { body: f.body.clone(), index, point })
         });
-        let sel = sel.or_else(|| nearest_edge(s, at, r.edge.0));
+        let sel = sel.or_else(|| nearest_edge(s, at, apply_point(frame, r.edge.0)));
         if let (Some(label), Some(sel)) = (REFERENCES.get(k), sel)
             && let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == *label)
         {
@@ -728,9 +738,18 @@ pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: 
 }
 
 /// Editing a hole (or a cylinder) on a reference circle (#18047): the circle picked again where it
-/// is now, its offsets, and the place where they put it now.
-fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_engine::doc::CircleOffset, name: Option<&str>, decimals: u8) {
+/// is now, its offsets, and the place where they put it now. `frame` as for [`restore`].
+fn restore_circle(
+    s: &Session,
+    d: &mut Dialog,
+    frame: &solidcraft_engine::doc::Mat,
+    edge: Vec3,
+    offset: &solidcraft_engine::doc::CircleOffset,
+    name: Option<&str>,
+    decimals: u8,
+) {
     let Some(at) = place(d) else { return };
+    let edge = solidcraft_engine::doc::apply_point(frame, edge);
     let st = crate::open_meshing::session_world(s);
     let found = direction(s, d, at).and_then(|dir| circle_frame(&st, at, dir, (edge, name), false).ok());
     let sel = found.as_ref().and_then(|c| {
@@ -762,7 +781,10 @@ fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_e
             }
         }
     }
-    let to = found.as_ref().and_then(|c| offset_values(s, refs).and_then(|o| c.place(o).ok())).unwrap_or(at);
+    // The offset runs along the component's axes: in a turned one the world's differ, and the hole
+    // stays where it was saved.
+    let turned = [Vec3::X, Vec3::Y, Vec3::Z].iter().any(|a| solidcraft_engine::doc::apply_vector(frame, *a).dist(*a) > 1e-9);
+    let to = found.as_ref().zip(offset_values(s, refs)).filter(|(_, o)| !turned || *o == [0.0, 0.0]).and_then(|(c, o)| c.place(o).ok()).unwrap_or(at);
     if let Some(edge) = picked {
         refs.circled = None;
         refs.seen_circle = Some(SeenCircle { place: to, edge, offset: refs.offset.clone() });

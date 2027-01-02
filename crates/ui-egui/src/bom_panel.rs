@@ -516,40 +516,66 @@ fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut BomPanel, welds: &Value)
     };
     let labels = [tr!("bom.welds.weld"), tr!("ui.weld.section.type"), tr!("bom.welds.size"), tr!("bom.welds.length"), tr!("ui.weld.several.process")];
     let labels = labels.into_iter().chain([tr!("bom.welds.filler"), tr!("bom.welds.quality"), tr!("bom.welds.mass")]);
-    let columns: Vec<_> = labels.map(|label| ui_kit::Column::new(label, 0.0)).collect();
+    let own = welds["rows"].as_array().into_iter().flatten().map(|row| (None, row));
+    let linked = welds["linked"].as_array().into_iter().flatten();
+    let linked = linked.flat_map(|part| part["rows"].as_array().into_iter().flatten().map(move |row| (Some(part), row)));
+    let lines: Vec<_> = own
+        .chain(linked)
+        .map(|(of, row)| {
+            let name = if row["label"].is_null() { format!("W{}", row["number"]) } else { text(row, "label") };
+            let name = of.map_or_else(|| name.clone(), |part| format!("{} ▸ {name} ×{}", text(part, "design"), text(part, "quantity")));
+            let length = row["deposited_length_mm"].as_f64().map(|mm| format!("{} {unit}", shown(mm))).unwrap_or_default();
+            let mass = row["mass_kg"].as_f64().map(|kg| kilograms(&json!(kg * 1000.0))).unwrap_or_default();
+            let [process, filler, quality] = ["process", "filler", "quality"].map(|key| text(row, key));
+            (of, row, name, [named(&text(row, "weld_type")), sizes(row), length, process, filler, quality, mass])
+        })
+        .collect();
+    // Every column is as wide as its longest value. Only a filler and the name of a linked design's weld can be longer than there is
+    // room for: they get at most the share a part number has above, and the filler takes what is left over.
+    let available = ui.available_width();
+    let mut widths = [0.0_f32; 8];
+    for (of, _, name, cells) in &lines {
+        let name = if of.is_some() { ui_kit::ContentWidth::label(ui, name) } else { ui_kit::ContentWidth::button(ui, name) };
+        let cells = cells.iter().map(|value| ui_kit::ContentWidth::label(ui, value));
+        for (width, needed) in widths.iter_mut().zip(std::iter::once(name).chain(cells)) {
+            *width = width.max(needed);
+        }
+    }
+    let (weld, filler) = (tr!("bom.welds.weld"), tr!("bom.welds.filler"));
+    let column = |(label, width): (&'static str, f32)| {
+        let limited = width.min(available * 0.3).max(ui_kit::ContentWidth::label(ui, label));
+        if label == filler {
+            ui_kit::Column::new(label, 1.0).flex().min_content_width(limited)
+        } else {
+            ui_kit::Column::new(label, 0.0).min_content_width(if label == weld { limited } else { width })
+        }
+    };
+    let columns: Vec<_> = labels.zip(widths).map(column).collect();
     let mut clicked = None;
     ui.scope(|ui| {
         ui.set_max_width(ui.available_width().min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
         ui_kit::table_custom(ui, "bom-welds", &columns, tr!("manage.empty"), |ui, table| {
             table.headers(ui, |_, _| false);
-            let own = welds["rows"].as_array().into_iter().flatten().map(|row| (None, row));
-            let linked = welds["linked"].as_array().into_iter().flatten();
-            let linked = linked.flat_map(|part| part["rows"].as_array().into_iter().flatten().map(move |row| (Some(part), row)));
-            for (of, row) in own.chain(linked) {
-                let name = if row["label"].is_null() { format!("W{}", row["number"]) } else { text(row, "label") };
-                let name = of.map_or_else(|| name.clone(), |part| format!("{} ▸ {name} ×{}", text(part, "design"), text(part, "quantity")));
-                let length = row["deposited_length_mm"].as_f64().map(|mm| format!("{} {unit}", shown(mm))).unwrap_or_default();
-                let mass = row["mass_kg"].as_f64().map(|kg| kilograms(&json!(kg * 1000.0))).unwrap_or_default();
-                let [process, filler, quality] = ["process", "filler", "quality"].map(|key| text(row, key));
-                let cells = [named(&text(row, "weld_type")), sizes(row), length, process, filler, quality, mass];
+            for (of, row, name, cells) in &lines {
                 let id = row["id"].as_u64().filter(|_| of.is_none());
                 let picked = id.is_some() && id == d.weld;
                 let key = of.map_or_else(|| text(row, "id"), |part| format!("{}/{}", text(part, "design"), text(row, "id")));
                 table.row(ui, &key, picked, |line| {
                     line.cell(|ui| {
                         if of.is_some() {
-                            ui_kit::text(ui, &name, ui_kit::Text::Inline);
+                            ui_kit::text(ui, name, ui_kit::Text::Inline);
                             return;
                         }
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         let look = if picked { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-                        let response = ui_kit::button(ui, RichText::new(&name), look);
+                        let response = ui_kit::button(ui, RichText::new(name), look).backing_on_hover_text(name);
                         solidcraft_ui_registry::publish_target(&format!("dialog:weld:{}", text(row, "id")), response.rect);
                         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
                         if response.clicked() {
                             clicked = id;
                         }
                     });
-                    for value in &cells {
+                    for value in cells {
                         line.cell(|ui| {
                             ui_kit::text(ui, value, ui_kit::Text::Inline);
                         });
@@ -1174,6 +1200,58 @@ mod tests {
             }
             assert!(numbers >= 2, "the item numbers are painted at {width}, and quantities when not scrolled out");
             assert!(truncated_description, "the description is painted at {width}");
+        }
+    }
+
+    /// W221: the list of welds shows each value in full where there is room: two sizes a side, a mass, a linked weld's name. A
+    /// filler and a linked weld's name longer than their share are cut with an ellipsis, at most 30 % of the list wide. In a narrow
+    /// panel the list scrolls sideways.
+    #[test]
+    fn the_welds_values_are_shown_in_full_where_there_is_room_w221() {
+        let h = Harness::new();
+        let row = |id: u64, sizes: serde_json::Value, filler: &str| {
+            json!({"id": id, "number": id, "label": null, "weld_type": "fillet", "sizes": sizes, "deposited_length_mm": 1234.56,
+                "process": "135", "filler": filler, "quality": "ISO 13919-1-B", "mass_kg": 0.0079})
+        };
+        let long = "ISO 14341-A G 42 4 M21 3Si1 ".repeat(5);
+        let welds = json!({
+            "rows": [row(1, json!([{"z1": 5.25, "z2": 8.75}, {"a": 3.5}]), &long), row(2, json!([{"a": 4.0}]), "ER70S-6")],
+            "linked": [
+                {"design": "Base frame left", "quantity": 12, "rows": [row(3, json!([{"a": 4.0}]), "")]},
+                {"design": "Base frame ".repeat(9), "quantity": 2, "rows": [row(4, json!([{"a": 4.0}]), "")]}
+            ],
+            "parts_mass_g": 1000.0, "weld_mass_g": 7.9, "total_mass_g": 1007.9
+        });
+        for width in [1400.0, 420.0, 280.0] {
+            let mut painted = Vec::new();
+            for _ in 0..2 {
+                solidcraft_ui_registry::clear_handles();
+                painted = test_support::raw_frame(&h.ctx, egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    super::weld_rows(&h.app, ui, &mut super::BomPanel::default(), &welds);
+                })
+                .shapes;
+            }
+            let viewport = solidcraft_ui_registry::rect_of("dialog:table:bom-welds:viewport").unwrap();
+            let content = solidcraft_ui_registry::count_of("dialog:table:bom-welds:content_width").unwrap() as f32;
+            assert!(viewport.width() <= width, "the list stays inside the panel: {viewport:?}");
+            assert_eq!(content > viewport.width() + 1.0, width < 1000.0, "it scrolls sideways where it is too narrow: {width}, {content}");
+            let texts: Vec<_> = painted
+                .iter()
+                .filter_map(
+                    |shape| if let egui::Shape::Text(text) = &shape.shape { Some((text.galley.text().to_owned(), text.galley.elided)) } else { None },
+                )
+                .collect();
+            for (value, elided) in &texts {
+                let long = *value == long || value.starts_with("Base frame Base frame");
+                assert!(*elided == long || (width < 1000.0 && value.starts_with("Base frame left")), "{value:?} at {width}");
+            }
+            let column = |name: &str| solidcraft_ui_registry::rect_of(&format!("dialog:column:bom-welds:{name}")).map_or(0.0, |rect| rect.width());
+            assert!(column("Weld") <= (width * 0.3).max(60.0), "{} at {width}", column("Weld"));
+            // (what is scrolled out of a narrow panel is not painted)
+            for value in ["z1 5.25, z2 8.75 / a 3.5", "Base frame left ▸ W3 ×12", "1234.56 mm", "ISO 13919-1-B", "0.0079 kg", "ER70S-6"] {
+                assert!(width < 1000.0 || texts.iter().any(|(text, _)| text == value), "{value} is shown at {width}: {texts:?}");
+            }
         }
     }
 

@@ -38,6 +38,10 @@ use crate::math::{Vec2, Vec3};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::prism::profile::{Loop2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
+mod face_width;
+
+pub use face_width::{strip_length, FaceWidth};
+
 /// Most pieces an edge is cut into by [`Query::edge_points`].
 const MAX_EDGE_POINTS: usize = 4096;
 /// Most halvings of one piece of an edge in [`Query::edge_points`].
@@ -412,8 +416,7 @@ impl Query {
     /// turned where the face's shell uses the face against it.
     #[must_use]
     pub fn face_normal(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
-        let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
-        let n = su.cross(sv).normalized()?;
+        let n = self.surfaces.get(f)?.as_ref()?.natural_normal(uv)?;
         Some(if self.record.faces.get(f)?.forward? {
             n
         } else {
@@ -2204,16 +2207,20 @@ fn bezier_axial_extent(
     Some(within_tolerance)
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+/// Where the foot of `p` falls on the segment from `a` to `b`: 0 at `a`, 1 at `b`.
+fn foot_on_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     let ab = b - a;
     let l2 = ab.len2();
-    let t = if l2 > 0.0 {
+    if l2 > 0.0 {
         ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    p.dist(a + ab * t)
+    }
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    p.dist(a + (b - a) * foot_on_segment(p, a, b))
 }
 
 /// A Bézier piece `c` of a pcurve (homogeneous, its weights above 0) as a segment of a planar

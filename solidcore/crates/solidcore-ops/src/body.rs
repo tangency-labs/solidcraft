@@ -1760,8 +1760,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
-/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes, its "Certify geometry" and the memos
+/// of its own it may be on ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1796,7 +1796,9 @@ pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Opt
 }
 
 /// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
-/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+/// `fixes` and "Certify geometry" `certify`, and on this thread's memos where it has its own
+/// ([`crate::session::with_memos_of_its_own`]): `stop` counts the judge's polls too. `None` where
+/// it cannot say or its thread panicked.
 fn judged_apart(
     copy: Body,
     judge: FinishJudge,
@@ -1805,6 +1807,7 @@ fn judged_apart(
     certify: bool,
 ) -> Option<bool> {
     let fuel = crate::fuel::current();
+    let own_memos = crate::session::memos_of_its_own();
     std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
@@ -1813,7 +1816,9 @@ fn judged_apart(
                 let run = || {
                     crate::session::with_thread_fixes(Some(fixes), || {
                         crate::session::certifying(certify, || {
-                            crate::fuel::within(fuel, || (judge.0)(copy))
+                            crate::session::with_own_memos(own_memos, || {
+                                crate::fuel::within(fuel, || (judge.0)(copy))
+                            })
                         })
                     })
                 };
@@ -3444,10 +3449,11 @@ mod tests {
 
     /// A non-uniform scale is no similarity, so it covers the trims of a trusted body as it
     /// does any body's: its edges end at the tolerances the same body, not trusted, ends at.
-    /// The edges state far less than the rounding of the points moved 8e8 away, so the cover
-    /// raises them: a B-rep that only validates, which takes no cover, ends at others.
+    /// The edges lie 3e-5 off their trims and state far less, so the cover raises them: a B-rep
+    /// that only validates, which takes no cover, ends at others.
     #[test]
     fn a_trusted_body_keeps_its_trim_covers_under_a_non_uniform_scale() {
+        use solidcore::geom::axis2_placement::Axis2Placement;
         let mut k = Kernel::default();
         let src =
             Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
@@ -3458,11 +3464,19 @@ mod tests {
             [0.0, 0.0, 0.5, 0.0],
             [-4.23e8, -6.05e8, 4.46e8, 1.0],
         ];
+        #[allow(clippy::disallowed_methods)] // sets the test's edges aside, not ops geometry
+        let aside = Axis2Placement::new(Vec3::new(3.0e-5, 0.0, 0.0), Vec3::X, Vec3::Y);
         let moved = |trusted: bool, validate_only: bool| -> Vec<f64> {
             let (body, _) = Body::from_record(&rec, true).unwrap();
             let mut guard = body.lock();
             for e in guard.edge_list().to_vec() {
-                guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+                let edge = guard.edge_mut(e).unwrap();
+                edge.tolerance = 1.0e-9;
+                edge.curve
+                    .as_mut()
+                    .unwrap()
+                    .transform(&k, &aside, None)
+                    .unwrap();
             }
             guard.0.trusted_record = trusted;
             guard.set_validate_only(validate_only);
@@ -3480,6 +3494,32 @@ mod tests {
         let covered = moved(false, false);
         assert_ne!(covered, moved(false, true), "the scale raised no edge");
         assert_eq!(moved(true, false), covered);
+    }
+
+    /// #43919: a non-uniform scale raises no edge of a cylinder whose edges lie within 1e-9 of
+    /// their trims. A bisection that asks whether a trim 9e-10 off lies within 5e-10 runs out of
+    /// pieces, and the bound of the pieces it leaves open, 5.5e-5, raised the edge that far.
+    #[test]
+    fn a_non_uniform_scale_leaves_edges_on_their_trims_at_the_body_tolerance() {
+        let mut k = Kernel::default();
+        let body =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let mut guard = body.lock();
+        for e in guard.edge_list().to_vec() {
+            guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+        }
+        drop(guard);
+        let stretch = [
+            [1.2, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        body.transform(&stretch).unwrap();
+        let guard = body.lock();
+        for &e in guard.edge_list() {
+            assert_eq!(guard.edge(e).unwrap().tolerance, guard.tolerance());
+        }
     }
 
     #[test]

@@ -488,6 +488,7 @@ pub struct ContactReadings {
     /// Whether such a strip gets the edges it lacks ([`Self::with_strip_edges`]).
     strip_edges: bool,
     crossings: AddedCrossings,
+    far_planes: FarPlanes,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
     /// What [`CornerEnds::Measured`] gave ([`Self::other_corner_ends`]), apart from `given`:
@@ -577,6 +578,45 @@ impl ContactReadings {
     #[must_use]
     pub const fn glue_corners(&self) -> &GlueCorners {
         &self.glue_corners
+    }
+}
+
+/// Whether two parallel planes a hair apart, of faces that are far from each other, are left out of
+/// the features a boolean's tolerance is to resolve (`boolean::operand_tolerances`, not upstream),
+/// and whether some such pair was met. They bound no thin piece, but most operations stand at the
+/// finer tolerance they give, so they count at first; an operation refused then is done again with
+/// them left out, at the operands' own tolerances. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct FarPlanes {
+    left_out: bool,
+    met: Arc<AtomicBool>,
+}
+
+impl FarPlanes {
+    /// Such planes are left out.
+    #[must_use]
+    pub fn leaving_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such planes are left out.
+    #[must_use]
+    pub const fn left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Notes that some such pair was met.
+    pub fn note_met(&self) {
+        self.met.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some such pair was met.
+    #[must_use]
+    pub fn any_met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
     }
 }
 
@@ -904,6 +944,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, counting far planes or not as `far_planes` says and noting those met there.
+    #[must_use]
+    pub fn with_far_planes(self, far_planes: &FarPlanes) -> Self {
+        Self {
+            far_planes: far_planes.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with parallel planes a hair apart of faces far from each other.
+    #[must_use]
+    pub const fn far_planes(&self) -> &FarPlanes {
+        &self.far_planes
     }
 
     /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
@@ -2136,6 +2191,27 @@ impl ZoneCrossings {
     /// Cuts them from here on, or not. Whether one was left uncut since this was last called.
     pub fn set_cut(&self, cut: bool) -> bool {
         self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square where it runs
+/// smoothly into an open face, though the wall's inset is proved to cross that face further in: an
+/// edge of the face may run into the crossing. Only a shell asks for it: it then makes the hollow
+/// without the hole or cut in the way, and takes that out of it after.
+#[derive(Debug, Default)]
+pub struct FlatRims {
+    met: Cell<bool>,
+}
+
+impl FlatRims {
+    /// Notes that a wall was ended so.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was since this was last called.
+    pub fn take(&self) -> bool {
         self.met.replace(false)
     }
 }
@@ -4887,6 +4963,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
+    /// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square at an open
+    /// face that its inset crosses further in.
+    pub flat_rims: FlatRims,
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
@@ -5142,6 +5221,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
@@ -5353,6 +5433,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),

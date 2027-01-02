@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/rib-against-a-plate-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: a rib with a depth against a plate, saved with SolidCraft 0.79.0 | MIT OR Apache-2.0 |
