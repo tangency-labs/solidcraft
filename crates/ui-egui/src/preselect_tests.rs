@@ -5598,6 +5598,235 @@ fn extend_dialog_keeps_extend_the_target_as_it_was_set() {
     areas(&h, 24.0);
 }
 
+/// The Extend window opened on the edges of `Sheet` through `edges`, going up to an object.
+fn open_extend_to_object(h: &mut crate::scenario::Harness, edges: &[[f64; 3]]) {
+    h.app.session.selection = edges.iter().map(|&[x, y, z]| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, z)).expect("an edge")).collect();
+    h.app.start("surface.extend");
+    h.frames(2);
+    choose_in(h, "Extent Type", "ui.to_object");
+}
+
+/// What the open Extend window's To Object box holds.
+fn extend_target(h: &crate::scenario::Harness) -> Vec<Sel> {
+    h.app.dialog.as_ref().unwrap().inputs.iter().find(|i| i.label == "To Object").expect("the To Object box").items.clone()
+}
+
+/// OK on an extension opened for editing and left alone keeps it exactly as it was saved.
+fn ok_changes_nothing(h: &mut crate::scenario::Harness) {
+    let saved = last_extend(h);
+    edit_last(h);
+    press_ok(h);
+    assert_eq!(last_extend(h), saved, "OK without a change keeps the feature");
+}
+
+const X20: [f64; 3] = [20.0, 10.0, 0.0];
+
+/// To Object takes a point: a corner of a body goes out as that vertex, any other place (the
+/// middle of an edge, a point of no body, a construction point, a sketch's point) as the point. The sheet's edge
+/// x = 20 goes on to x = 40 (20 × 40 = 800 mm²) or x = 33 (660). Edited, the pick is in the box, OK
+/// keeps the feature as saved, and Distance drops the target for good.
+#[test]
+fn extend_dialog_goes_up_to_a_point() {
+    let vertex = |body: &str, x: f64, y: f64, z: f64| Sel::Vertex { body: body.into(), point: Vec3::new(x, y, z) };
+    for (target, up_to, area) in [
+        (vertex("Block", 40.0, -5.0, -5.0), json!({"body": "Block", "vertex": [40.0, -5.0, -5.0]}), 800.0),
+        (vertex("Block", 40.0, 10.0, 5.0), json!({"point": [40.0, 10.0, 5.0]}), 800.0),
+        (vertex("", 33.0, 4.0, 7.0), json!({"point": [33.0, 4.0, 7.0]}), 660.0),
+        (Sel::ConstructionPoint { name: "Peg".into(), feature: None }, json!({"point": [40.0, 25.0, 5.0]}), 800.0),
+        (Sel::ExternalSketchPoint { sketch: 0, id: "pt".into() }, json!({"point": [33.0, 4.0, 0.0]}), 660.0),
+    ] {
+        let mut h = sheet_and_wall();
+        for (command, params) in [
+            ("sketch.create", json!({"plane":"XY","name":"Marks"})),
+            ("sketch.point", json!({"point":[33, 4], "id":"pt"})),
+            ("sketch.finish", json!({})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let target = match target {
+            Sel::ExternalSketchPoint { id, .. } => Sel::ExternalSketchPoint { sketch: h.app.session.doc.features.last().unwrap().id, id },
+            other => other,
+        };
+        h.app.run("construct.point.vertex", json!({"point": {"vertex": [40, 25, 5]}, "name": "Peg"})).unwrap();
+        open_extend_to_object(&mut h, &[X20]);
+        let to_object = h.app.dialog.as_ref().unwrap().inputs.iter().find(|i| i.label == "To Object").expect("the To Object box");
+        assert!(to_object.accept & crate::selection::EXTERNAL_POINTS != 0, "a sketch's point can be picked");
+        extend_to(&mut h, target);
+        assert_picks_placed();
+        let sent = extend_sent(&h);
+        assert_eq!(sent["up_to"], up_to, "{sent}");
+        assert!(sent.get("distance").is_none() && sent.get("extend_target").is_none(), "{sent}");
+        press_ok(&mut h);
+        assert!((area_of(&h, "Sheet") - area).abs() < 1e-6, "{up_to}: {}", area_of(&h, "Sheet"));
+
+        edit_last(&mut h);
+        let shown = extend_target(&h);
+        assert!(matches!(shown.as_slice(), [Sel::Vertex { .. }]), "{shown:?}");
+        assert_eq!(extend_sent(&h)["up_to"], up_to);
+        press_ok(&mut h);
+        ok_changes_nothing(&mut h);
+
+        edit_last(&mut h);
+        choose_in(&mut h, "Extent Type", "ui.distance");
+        type_extend(&mut h, "5 mm", "0 deg");
+        press_ok(&mut h);
+        assert!((area_of(&h, "Sheet") - 500.0).abs() < 1e-6);
+        edit_last(&mut h);
+        assert!(!extend_values(&h).1, "it stays a distance");
+    }
+}
+
+/// A corner that has moved since the extension was saved shows where it is now: the block pushed
+/// from x = 40 to x = 45 takes the sheet along (20 × 45 = 900 mm²). OK keeps the feature as saved, and
+/// another corner picked instead goes out as that one.
+#[test]
+fn extend_dialog_shows_a_corner_where_it_has_moved_to() {
+    let mut h = sheet_and_wall();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[X20],"up_to":{"body":"Block","vertex":[40, -5, -5]},"name":"Reach"})).unwrap();
+    let block = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let moved = json!({"corner":[45,-5,-5],"length":5,"width":30,"height":10,"body_name":"Block"});
+    h.app.run("timeline.redefine", json!({"feature": block, "command":"solid.box", "params": moved})).unwrap();
+    h.frames(4);
+    assert!((area_of(&h, "Sheet") - 900.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+
+    edit_last(&mut h);
+    let shown = extend_target(&h);
+    assert!(
+        matches!(shown.as_slice(), [Sel::Vertex { body, point }] if body == "Block" && point.dist(Vec3::new(45.0, -5.0, -5.0)) < 1e-9),
+        "{shown:?}"
+    );
+    assert_eq!(extend_sent(&h)["up_to"], json!({"body": "Block", "vertex": [40.0, -5.0, -5.0]}), "as it was saved");
+    extend_to(&mut h, Sel::Vertex { body: "Block".into(), point: Vec3::new(50.0, -5.0, -5.0) });
+    let sent = extend_sent(&h);
+    assert_eq!(sent["up_to"], json!({"body": "Block", "vertex": [50.0, -5.0, -5.0]}));
+    assert!(sent.get("saved_extend_target").is_none(), "{sent}");
+}
+
+/// A saved vertex the body no longer has is not turned into a point: the window keeps it as saved
+/// until something else is picked.
+#[test]
+fn extend_dialog_keeps_a_vertex_that_is_gone() {
+    let mut h = sheet_and_wall();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[X20],"up_to":{"body":"Block","vertex":[40, -5, -5]},"name":"Reach"})).unwrap();
+    h.app.run("solid.fillet", json!({"body":"Block","edges":[[40, -5, 0]],"radius":1,"name":"Round"})).unwrap();
+    h.app.run("timeline.reorder", json!({"feature":"Round","before":"Reach","allow_errors":true})).unwrap();
+    h.frames(4);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": "Reach"}})).unwrap();
+    h.frames(4);
+    assert_eq!(extend_sent(&h)["up_to"], json!({"body": "Block", "vertex": [40.0, -5.0, -5.0]}));
+}
+
+/// [`sheet_and_wall`] with the sketch `Curve`: a line in two pieces from (25, 0) over (30, 10) to
+/// (25, 20), and a line of construction geometry at x = 50. The sketch's id with it.
+fn sheet_and_curve() -> (crate::scenario::Harness, u64) {
+    let mut h = sheet_and_wall();
+    for (command, params) in [
+        ("sketch.create", json!({"plane":"XY","name":"Curve"})),
+        ("sketch.line", json!({"points":[[25, 0], [30, 10], [25, 20]], "ids":["low", "high"]})),
+        ("sketch.line", json!({"points":[[50, 0], [50, 20]], "ids":["aid"], "construction":true})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    let sketch = h.app.session.doc.find_feature("Curve").expect("the sketch").id;
+    (h, sketch)
+}
+
+/// Picks `target` into the box that takes the next pick, as a click in the view does.
+fn pick_in_view(h: &mut crate::scenario::Harness, target: Sel) {
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, target);
+    h.frames(2);
+}
+
+/// To Object takes a sketch's curves: both pieces of a line make one, and the edge x = 20 goes on to
+/// it, x = 25 at its ends and 30 in the middle, 20 × 27.5 = 550 mm². A curve clicked again goes, and a
+/// plane takes the place of the curves, as a curve takes its. OK keeps the feature as saved, and
+/// Distance drops the curves for good (20 × 25 = 500).
+#[test]
+fn extend_dialog_goes_up_to_the_curves_of_a_sketch() {
+    let (mut h, sketch) = sheet_and_curve();
+    let curve = |id: &str| Sel::ExternalSketchCurve { sketch, id: id.into() };
+    let plane = Sel::Plane { name: "YZ".into(), feature: None };
+    open_extend_to_object(&mut h, &[X20]);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "nothing picked yet");
+    for (pick, held) in [
+        (curve("low"), vec![curve("low")]),
+        (curve("high"), vec![curve("low"), curve("high")]),
+        (curve("low"), vec![curve("high")]),
+        (plane.clone(), vec![plane.clone()]),
+        (plane.clone(), vec![plane]),
+        (curve("low"), vec![curve("low")]),
+        (curve("high"), vec![curve("low"), curve("high")]),
+    ] {
+        pick_in_view(&mut h, pick.clone());
+        assert_eq!(extend_target(&h), held, "after {pick:?}");
+    }
+    assert_picks_placed();
+    let both = json!({"sketch": sketch, "curves": ["low", "high"]});
+    let sent = extend_sent(&h);
+    assert_eq!(sent["up_to"], both, "{sent}");
+    assert!(sent.get("distance").is_none() && sent.get("extend_target").is_none() && sent.get("mode").is_none(), "{sent}");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 550.0).abs() < 1e-6, "{}", area_of(&h, "Sheet"));
+    ok_changes_nothing(&mut h);
+
+    edit_last(&mut h);
+    assert_eq!(extend_target(&h), [curve("low"), curve("high")]);
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    type_extend(&mut h, "5 mm", "0 deg");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 500.0).abs() < 1e-6);
+    edit_last(&mut h);
+    assert!(!extend_values(&h).1, "it stays a distance");
+}
+
+/// Up to a curve the surface is only continued, so Type goes and Continuity stays, as with Each
+/// Other. A Type chosen before waits, unsent, and is back with a plane.
+#[test]
+fn extend_dialog_has_no_type_up_to_a_curve() {
+    let (mut h, sketch) = sheet_and_curve();
+    open_extend_to_object(&mut h, &[X20]);
+    choose_in(&mut h, "Type", "ui.angle");
+    type_extend(&mut h, "5 mm", "30 deg");
+    pick_in_view(&mut h, Sel::ExternalSketchCurve { sketch, id: "low".into() });
+    assert!(!row_shown("Type") && !row_shown("Angle") && row_shown("Continuity"));
+    let sent = extend_sent(&h);
+    assert!(sent.get("mode").is_none() && sent.get("angle").is_none(), "{sent}");
+    choose_in(&mut h, "Continuity", "Tangent (G1)");
+    let sent = extend_sent(&h);
+    assert!(sent["mode"] == "tangent" && sent.get("angle").is_none(), "{sent}");
+    pick_in_view(&mut h, Sel::Plane { name: "YZ".into(), feature: None });
+    assert!(row_shown("Type") && row_shown("Angle") && !row_shown("Continuity"));
+    let sent = extend_sent(&h);
+    assert_eq!((&sent["mode"], &sent["angle"]), (&json!("law"), &json!("30 deg")), "{sent}");
+}
+
+/// A script's extension up to a whole sketch shows the curves it goes up to, without the construction
+/// geometry. OK keeps it up to the whole sketch; one curve taken out, it names the one left, whose
+/// straight run-on takes the edge from x = 25 at y = 0 to x = 35 at y = 20: 20 × 30 = 600 mm².
+#[test]
+fn extend_dialog_keeps_an_extension_up_to_a_whole_sketch() {
+    let (mut h, sketch) = sheet_and_curve();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[X20],"up_to":{"sketch":"Curve"}})).unwrap();
+    h.frames(4);
+    assert!((area_of(&h, "Sheet") - 550.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+
+    edit_last(&mut h);
+    assert_eq!(extend_target(&h).len(), 2, "without the construction line");
+    let sent = extend_sent(&h);
+    assert_eq!(sent["up_to"], json!({"sketch": sketch}));
+    assert!(sent.get("saved_extend_target").is_none(), "{sent}");
+    let at = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == "To Object").unwrap();
+    h.app.dialog.as_mut().unwrap().active = at;
+    pick_in_view(&mut h, Sel::ExternalSketchCurve { sketch, id: "high".into() });
+    assert_eq!(extend_sent(&h)["up_to"], json!({"sketch": sketch, "curves": ["low"]}));
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 600.0).abs() < 1e-6, "{}", area_of(&h, "Sheet"));
+}
+
 /// Values a script saved that the window has no row for go through OK unchanged: the neighbouring
 /// edges left as they are (`neighbours: false`), here with each extent the window sends.
 #[test]
