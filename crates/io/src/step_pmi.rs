@@ -191,7 +191,8 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
     // Where every face of the edge is a piece, the hole's parts are taken for holes of their own, as in two arms.
     let told_by_blend = |face: &FaceName| !rounds(face) && face.to_string().contains('|');
     let all_pieces = names.len() < 2 || names.iter().zip(&found).all(|(face, (faces, blend))| !blend && (faces.len() != 1 || told_by_blend(face)));
-    let piece = !all_pieces && (in_pieces || names.iter().any(told_by_blend));
+    let told_wall = names.iter().zip(&found).any(|(face, (faces, _))| told_by_blend(face) && faces.iter().any(|f| curved(*f)));
+    let piece = !all_pieces && (in_pieces || told_wall);
     let mut faces: Vec<PmiFace> =
         sized.into_iter().filter(|(_, blend)| !(on_wall && *blend)).map(|(face, _)| PmiFace { body: index, face }).collect();
     faces.sort();

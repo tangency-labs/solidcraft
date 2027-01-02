@@ -6062,21 +6062,25 @@ fn a_diameter_stays_on_the_wall_that_a_later_groove_parts() {
 /// A `2×` on one of two like holes, each with a chamfer at both ends, is on the two holes. Where a groove
 /// leaves one of them in two pieces, the pieces are two like holes to the kernel, and the `2×` is left out
 /// (#46904). Other holes may be in pieces: of one through two arms and one in the front arm only, all alike,
-/// a `3×` on the last is on the three.
+/// a `3×` on the last is on the three. And two through both arms are four, also where the front of the block is
+/// in two pieces, one of them told by its rounded corner.
 #[test]
 fn a_counted_diameter_does_not_take_the_pieces_of_one_hole_for_two() {
     let through = json!({"radius": 4, "height": 42, "base": [60, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
     let front = json!({"radius": 4, "height": 15, "base": [60, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
     let groove = ("solid.cylinder", json!({"radius": 6, "height": 4, "base": [20, 18, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     let slot = ("solid.box", json!({"corner": [-1, 10, 5], "length": 82, "width": 20, "height": 32, "operation": "cut", "targets": ["Box"]}));
+    let corner = ("solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5}));
+    let front_slot = ("solid.box", json!({"corner": [40, -1, -1], "length": 4, "width": 5, "height": 32, "operation": "cut", "targets": ["Box"]}));
     let both_ends = json!([[16, 0, 15], [56, 0, 15], [16, 40, 15], [56, 40, 15]]);
     for (second, chamfered, before, rim, count, after, written) in [
-        (&through, &both_ends, None, [16, 1, 15], 2, None, true),
-        (&through, &both_ends, None, [16, 1, 15], 2, Some(&groove), false),
-        (&through, &both_ends, Some(&groove), [16, 1, 15], 2, None, false),
-        (&through, &both_ends, Some(&groove), [16, 18, 15], 2, None, false),
-        (&through, &json!([]), None, [16, 0, 15], 2, Some(&groove), false),
-        (&front, &json!([[16, 0, 15], [16, 40, 15], [56, 0, 15]]), Some(&slot), [56, 1, 15], 3, None, true),
+        (&through, &both_ends, vec![], [16, 1, 15], 2, None, true),
+        (&through, &both_ends, vec![], [16, 1, 15], 2, Some(&groove), false),
+        (&through, &both_ends, vec![&groove], [16, 1, 15], 2, None, false),
+        (&through, &both_ends, vec![&groove], [16, 18, 15], 2, None, false),
+        (&through, &json!([]), vec![], [16, 0, 15], 2, Some(&groove), false),
+        (&front, &json!([[16, 0, 15], [16, 40, 15], [56, 0, 15]]), vec![&slot], [56, 1, 15], 3, None, true),
+        (&through, &json!([]), vec![&corner, &slot, &front_slot], [16, 0, 15], 4, None, true),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
@@ -6086,7 +6090,7 @@ fn a_counted_diameter_does_not_take_the_pieces_of_one_hole_for_two() {
         if chamfered.as_array().is_some_and(|edges| !edges.is_empty()) {
             run(&mut s, "solid.chamfer", json!({"edges": chamfered, "distance": 1}));
         }
-        if let Some((command, cut)) = before {
+        for (command, cut) in &before {
             run(&mut s, command, cut.clone());
         }
         let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
