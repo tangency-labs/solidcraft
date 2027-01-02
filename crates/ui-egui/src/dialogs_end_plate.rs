@@ -382,15 +382,19 @@ fn is_face(sel: &Sel, body: &str, index: usize) -> bool {
 /// point on that face.
 pub(crate) type LitEnd = (String, usize, [f64; 3]);
 
-/// The faces of an inspect reply's `fitting` ends that aren't picked: what the view lights.
-fn fitting_faces(inspect: &Value, picked: &[Sel]) -> Vec<LitEnd> {
+/// The faces of an inspect reply's `fitting` ends that aren't picked: what the view lights. The
+/// picks are numbered as the design numbers them, and the preview can give a free end of a member
+/// it rebuilt the number of the picked one: that end stays.
+fn fitting_faces(app: &SolveApp, inspect: &Value, picked: &[Sel]) -> Vec<LitEnd> {
     let fitting = inspect.get("fitting").and_then(Value::as_array).into_iter().flatten();
     fitting
         .filter_map(|f| {
             let point = [f["point"].get(0)?.as_f64()?, f["point"].get(1)?.as_f64()?, f["point"].get(2)?.as_f64()?];
             Some((f["body"].as_str()?.to_string(), usize::try_from(f["index"].as_u64()?).ok()?, point))
         })
-        .filter(|(body, index, _)| !picked.iter().any(|s| is_face(s, body, *index)))
+        .filter(|(body, index, at)| {
+            !picked.iter().any(|s| is_face(s, body, *index)) || design_face(app, body, *index, (*at).into()).is_some_and(|i| i != *index)
+        })
         .collect()
 }
 
@@ -398,7 +402,7 @@ fn fitting_faces(inspect: &Value, picked: &[Sel]) -> Vec<LitEnd> {
 /// lights them (`viewport::build_highlight`).
 pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
     match app.dialog.as_ref().map(|d| (&d.kind, &d.inputs)) {
-        Some((Kind::EndPlate(EndPlate { inspect: Some(inspect), .. }), inputs)) => fitting_faces(inspect, crate::selection::items(inputs, 0)),
+        Some((Kind::EndPlate(EndPlate { inspect: Some(inspect), .. }), inputs)) => fitting_faces(app, inspect, crate::selection::items(inputs, 0)),
         _ => Vec::new(),
     }
 }
@@ -474,7 +478,7 @@ fn ends_buttons(app: &SolveApp, host: &mut impl ToolBody, k: &EndPlate, inputs: 
     let lit: Vec<Sel> = k
         .inspect
         .as_ref()
-        .map(|i| fitting_faces(i, picked))
+        .map(|i| fitting_faces(app, i, picked))
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(body, index, [x, y, z])| {
@@ -963,8 +967,9 @@ mod tests {
             "fitting": [{"body": "Post", "index": 1, "point": [0, 0, 0]}, {"body": "Post2", "index": 4, "point": [200, 0, 0]}],
         });
         let picked = [Sel::Face { body: "Post2".into(), index: 4, point: solidcraft_kernel::api::Vec3::new(200.0, 0.0, 0.0) }];
-        assert_eq!(fitting_faces(&inspect, &picked), vec![("Post".to_string(), 1, [0.0, 0.0, 0.0])]);
-        assert_eq!(fitting_faces(&json!({}), &[]), vec![]);
+        let h = crate::scenario::Harness::new();
+        assert_eq!(fitting_faces(&h.app, &inspect, &picked), vec![("Post".to_string(), 1, [0.0, 0.0, 0.0])]);
+        assert_eq!(fitting_faces(&h.app, &json!({}), &[]), vec![]);
         assert_eq!(placed(&inspect), vec![("EP-1.1".to_string(), true), ("EP-1.3".to_string(), false)]);
     }
 
