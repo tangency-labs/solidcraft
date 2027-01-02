@@ -2874,9 +2874,8 @@ fn close_onto_touching_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let closing = v.intersector_mut().alloc_point(closing);
     match v.test_span_accuracy(k, last, closing, None) {
         Ok(found) if found.found_good_point => {}
-        Ok(_) => return Ok(false),
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
+        Ok(_) | Err(_) => return Ok(false),
     }
     let si = v.intersector_mut();
     si.through_points.retain(|&id| id != end_id);
