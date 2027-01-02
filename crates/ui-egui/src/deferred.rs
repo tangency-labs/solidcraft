@@ -632,7 +632,8 @@ impl SolveApp {
     }
 
     /// Whether the history's command `id` is computed whole now. While a sketch, a Form or a dialog is
-    /// open, it runs here as ever: those belong to this session, not to the copy it is computed on.
+    /// open, or a played motion study can still go back to the design it started from, it runs here as
+    /// ever: those belong to this session, not to the copy it is computed on.
     /// So it does in the browser, whose worker hands back the features alone.
     #[cfg(not(target_arch = "wasm32"))]
     fn takes_finished(&self, id: &str) -> bool {
@@ -643,6 +644,7 @@ impl SolveApp {
             && s.active_sketch.is_none()
             && s.active_sheet_sketch.is_none()
             && s.forms_prototype.is_none()
+            && !s.holds_study_start()
             && self.dialog.is_none()
             && self.applying.is_none()
             && self.pending_feature_edit.is_none()

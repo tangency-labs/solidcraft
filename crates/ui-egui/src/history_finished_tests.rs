@@ -263,11 +263,11 @@ fn a_save_right_after_has_it_and_a_file_operation_holds_it_back() {
         |_, ()| {},
     );
     drop(go);
-    for _ in 0..20 {
-        h.frames(1);
-        std::thread::sleep(Duration::from_millis(10));
+    while !h.app.deferred.as_mut().expect("it waits").finished() {
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(h.app.session.doc.marker, None, "held while the file dialog is open");
+    h.frames(3);
+    assert!(h.app.deferred.is_some() && h.app.session.doc.marker.is_none(), "done, and held while the file dialog is open");
     picked.store(true, std::sync::atomic::Ordering::Relaxed);
     settle(&mut h);
     assert_eq!(h.app.session.doc.marker, Some(1), "and done after");
@@ -290,4 +290,49 @@ fn cancelled_or_asked_for_in_a_sketch() {
     settle(&mut h);
     assert!(h.app.session.active_sketch.is_some(), "the sketch is still open");
     assert!(h.app.session.doc.params.iter().any(|p| p.name == "tall" && p.expr == "17 mm"));
+}
+
+/// A played study whose keys change a parameter keeps the design it started from in the session: a
+/// command that changes nothing leaves it there, and an earlier step is that design's again.
+#[test]
+fn a_command_that_changes_nothing_keeps_a_played_studys_start() {
+    let study = json!({"name": "Grow", "steps": 10, "params": [{"step": 5, "name": "tall", "value": "20 mm"}]});
+    let mut design = block();
+    design.push(("motion.study", study));
+    let round = json!(2);
+    for (id, p) in [
+        ("timeline.roll_to", json!({})),
+        ("timeline.suppress", json!({"feature": round, "suppressed": false})),
+        ("parameters.change", json!({"name": "r", "expression": "3 mm"})),
+    ] {
+        let (mut beside, mut here) = (harness(), harness());
+        for h in [&mut beside, &mut here] {
+            run(h, &design);
+        }
+        beside.app.apply_off_thread = Some(Duration::ZERO);
+        let mut tall = Vec::new();
+        for h in [&mut beside, &mut here] {
+            let value = |h: &Harness| h.app.session.doc.params.iter().find(|p| p.name == "tall").unwrap().expr.clone();
+            h.app.run("motion.play", json!({"study": "Grow", "step": 10})).unwrap();
+            assert_eq!(value(h), "20 mm");
+            h.app.run_heavy(id, p.clone()).unwrap();
+            settle(h);
+            h.app.run("motion.play", json!({"study": "Grow", "step": 0})).unwrap();
+            tall.push(value(h));
+        }
+        assert_eq!(tall[0], tall[1], "{id}");
+        if id == "timeline.roll_to" {
+            assert_eq!(tall[0], "10 mm", "step 0 is the design the study started from");
+        }
+        same(&beside, &here, id);
+    }
+
+    // Played while the command is computed.
+    let (mut h, go) = held(&design);
+    h.app.run_heavy("timeline.roll_to", json!({})).unwrap();
+    h.app.run("motion.play", json!({"study": "Grow", "step": 10})).unwrap();
+    drop(go);
+    settle(&mut h);
+    h.app.run("motion.play", json!({"study": "Grow", "step": 0})).unwrap();
+    assert!(h.app.session.doc.params.iter().any(|p| p.name == "tall" && p.expr == "10 mm"), "played meanwhile");
 }
