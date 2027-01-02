@@ -106,6 +106,7 @@ pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_joint_plate;
 pub mod dialogs_library;
+mod dialogs_linked_picks;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
@@ -3219,6 +3220,32 @@ impl SolveApp {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
                         let status = tr!(language, "ui.named_selection_skipped", name = &language.given_name(name), count = &skipped.to_string());
+                        self.set_localized_status(status, false);
+                    }
+                }
+                // The features that use a changed selection are rebuilt with it: what is wrong with
+                // them now. Those of a deleted one keep the edges as normal picks (#40203). A window
+                // that takes its picks from it goes the same way.
+                "named_selection.update" | "named_selection.rename" => {
+                    let was = params.and_then(|p| p.get("selection")).and_then(Value::as_str);
+                    if let (Some(d), Some(was), Some(name)) = (self.dialog.as_mut(), was, v.get("selection").and_then(Value::as_str)) {
+                        dialogs_linked_picks::changed(&self.session, d, was, name);
+                    }
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(w.to_string(), false);
+                    }
+                }
+                "named_selection.delete" => {
+                    if let Some(d) = self.dialog.as_mut().filter(|d| d.linked_picks.as_deref() == v.get("deleted").and_then(Value::as_str)) {
+                        dialogs_linked_picks::unlink(&self.session, d);
+                    }
+                    use i18n::LocaleNames as _;
+                    let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    let unlinked = v.get("unlinked").and_then(Value::as_array).into_iter().flatten();
+                    let features: Vec<String> =
+                        unlinked.filter_map(|f| f.get("name").and_then(Value::as_str)).map(|name| language.given_name(name)).collect();
+                    if let Some(name) = v.get("deleted").and_then(Value::as_str).filter(|_| !features.is_empty()) {
+                        let status = tr!(language, "ui.named_selection_unlinked", name = &language.given_name(name), features = &features.join(", "));
                         self.set_localized_status(status, false);
                     }
                 }

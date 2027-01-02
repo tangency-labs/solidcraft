@@ -4120,6 +4120,9 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
     let update = solidcraft_ui_text::tr("ui.named_selection_update");
     let names: Vec<String> = app.session.doc.named_selections.iter().map(|x| x.name.clone()).collect();
     for (i, name) in names.into_iter().enumerate() {
+        let users: Vec<&str> =
+            app.session.doc.features.iter().filter(|f| f.pick_selection.as_ref() == Some(&name)).map(|f| f.name.as_str()).collect();
+        let used_by = if users.is_empty() { String::new() } else { tr!("ui.named_selection_used_by", features = &users.join(", ")).to_string() };
         let row_key = format!("namedselection:{i}");
         let (select_target, update_target) = (format!("{row_key}:select"), format!("{row_key}:update"));
         let actions = [
@@ -4129,9 +4132,18 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
         let r = node_row(
             rows,
             Spec { key: &row_key, ..Default::default() },
-            Row { depth: depth + 1, icon: "select", label: &name, name: true, rename: true, actions: &actions, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                icon: "select",
+                label: &name,
+                name: true,
+                rename: true,
+                subtitle: &used_by,
+                actions: &actions,
+                ..Default::default()
+            },
         );
-        if r.actions.contains(&select_target) || (r.double && !r.slow_rename) {
+        if r.actions.contains(&select_target) || (r.double && !r.slow_rename && app.dialog.as_ref().is_none_or(|d| d.linked_picks.is_none())) {
             apply_named_selection(app, &name);
         } else if r.actions.contains(&update_target) {
             let _ = app.run("named_selection.update", json!({ "selection": name }));
@@ -4140,6 +4152,9 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
         }
         if r.clicked {
             app.tree.picked_named = Some(crate::context_menu::RenameWhat::Selection(name.clone()));
+            if let Some(d) = app.dialog.as_mut() {
+                crate::dialogs_linked_picks::clicked(&app.session, d, &name);
+            }
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
@@ -4304,11 +4319,15 @@ pub fn selection_savable(app: &SolveApp, target: &Target) -> bool {
 /// The menu of a named selection.
 pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let something = selection_savable(app, &Target::Viewport);
+    // An edge a feature using the selection has cut away can't be selected with the new ones.
+    let adds = something && app.session.doc.features.iter().any(|f| f.pick_selection.as_deref() == Some(name));
+    let update = vec![
+        Item::action("named_selection.update", tr!("ui.named_selection_replace"), "refresh").with(json!({ "selection": name })).on_if(something),
+        Item::action("named_selection.update", tr!("ui.named_selection_add"), "plus").with(json!({ "selection": name, "add": true })).on_if(adds),
+    ];
     vec![
         Item::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
-        Item::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
-            .with(json!({ "selection": name }))
-            .on_if(something),
+        Item::submenu("ui.updateNamedSelection", tr!("ui.named_selection_update"), "refresh", update),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "selection": name })),
         Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),

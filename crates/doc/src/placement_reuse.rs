@@ -1614,6 +1614,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         started_component,
         edge_refs,
         edge_names,
+        pick_selection,
         face_names,
         plain_face_names,
         piece_face_names,
@@ -1670,6 +1671,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *started_component == b.started_component
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
+        && pick_selection.is_some() == b.pick_selection.is_some() // Its name changes nothing built.
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names

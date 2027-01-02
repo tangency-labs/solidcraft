@@ -20,7 +20,7 @@ fn faces_required(schema: &mut Schema) {
 /// a hole or a boss is taken off; without, the gap stays open and the faces left are a surface
 /// body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_required)]
+#[schemars(deny_unknown_fields, transform = faces_required, transform = super::types::faces_or_selection)]
 pub struct DeleteFaceParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message; a `null` goes to `FaceRefs` (`present`), which refuses it the same way.
@@ -49,7 +49,7 @@ pub struct DeleteFaceParams {
 /// edge has to be deleted first and added again after. A round whose other wall is deleted is a face
 /// around it like any other: moved in, the face trims it and meets it at a crease. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_required)]
+#[schemars(deny_unknown_fields, transform = faces_required, transform = super::types::faces_or_selection)]
 pub struct OffsetFaceParams {
     // Required in the schema (`faces_required`), optional in the type, as Delete Face's.
     #[serde(default, deserialize_with = "present")]

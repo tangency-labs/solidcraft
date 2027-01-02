@@ -3206,6 +3206,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    super::linked_picks::refuse_link_in_edit(set, f.pick_selection.as_deref(), cmd)?;
     // Names the edit itself moves are followed before the feature is read, so its own expressions
     // follow too. An edit that gives none keeps each name with its input (`matching_input_names`).
     let f = match set.get("param_names").and_then(|names| serde_json::from_value::<Vec<String>>(names.clone()).ok()) {
@@ -3934,6 +3935,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         name_morph_references_on_their_new_bodies(s, &f, &mut nf, unbuilt_before)?;
+    }
+    // Picks sent for a feature that follows a named selection are picks from now on; without new
+    // ones, ending the link keeps those it has, by the names they have.
+    if f.pick_selection.is_some() {
+        if nf.kind.linkable_picks() != f.kind.linkable_picks() || super::linked_picks::repicks(&f, |path| sets_path(set, path)) {
+            nf.pick_selection = None;
+        } else if nf.pick_selection.is_none() {
+            s.flush_deferred_edits_checked()?;
+            nf.pick_selection.clone_from(&f.pick_selection);
+            nf = super::linked_picks::unlinked(super::linked_picks::with_every_feature(s).as_ref().unwrap_or(s), &nf);
+        }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
     // saved designs untouched when evaluated directly.
@@ -8655,6 +8667,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
+        slot.pick_selection = new.pick_selection;
         slot.face_names = new.face_names;
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;

@@ -24,7 +24,7 @@ impl<'de> Deserialize<'de> for AlongDir {
 
 /// Cut dogbone reliefs into inside corners. Give `edges`, `faces`, or both.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = super::types::edges_or_selection)]
 pub struct DogboneParams {
     /// The inside corner edges to relieve: a point on each, or `{body, index}`.
     #[serde(default)]

@@ -1206,6 +1206,9 @@ pub struct Dialog {
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
     pub(crate) missing_edges: Vec<Vec3>,
+    /// The named selection a Fillet or Chamfer takes its edges from (#40203); `inputs[0]` shows
+    /// those of them the model has.
+    pub(crate) linked_picks: Option<String>,
     /// The bodies an edited pattern or Mirror copies that no longer exist (#37850). Held as an
     /// edited Fillet's missing edges are: not in `inputs[0]`, never sent, first in the Objects list.
     pub(crate) missing_bodies: Vec<String>,
@@ -1820,6 +1823,7 @@ impl Dialog {
             picked_edges: Vec::new(),
             sheet_corners: false,
             missing_edges: Vec::new(),
+            linked_picks: None,
             missing_bodies: Vec::new(),
             left_out_bodies: std::collections::BTreeMap::new(),
             chain_applied,
@@ -4165,6 +4169,9 @@ impl Dialog {
         }
         self.awaiting_pick = false;
         self.pick_refused = None;
+        if crate::dialogs_linked_picks::refuses_pick(self) {
+            return;
+        }
         if section_box::by_plane(&self.kind) {
             section::pick(s, self, sel);
             return;
@@ -4506,6 +4513,9 @@ impl Dialog {
             // A marquee is not a click on one offered point.
             return;
         }
+        if crate::dialogs_linked_picks::refuses_pick(self) {
+            return;
+        }
         // A marquee over a frame takes only its corners into Corner Overrides.
         let mut sels = match &self.kind {
             Kind::Frame(m) if self.active == 2 => {
@@ -4687,6 +4697,27 @@ impl Dialog {
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
         self.rebuild_fillet_picks(s);
+    }
+
+    /// Take the edges or faces of the first row from the named selection `name` (#40203).
+    pub(crate) fn link_picks(&mut self, s: &Session, name: &str) {
+        self.linked_picks = Some(name.to_string());
+        self.missing_edges.clear();
+        self.pick_refused = None;
+        self.listed = None;
+        self.awaiting_pick = false;
+        if matches!(self.kind, Kind::Fillet { .. }) {
+            self.picked_edges = s.named_selection_picks(name);
+            self.extra.remove(KEPT_EDGE_RADII);
+            self.rebuild_fillet_picks(s);
+        } else if let Some(input) = self.inputs.first_mut() {
+            // The selection's own items, not the chains they are on.
+            input.chain = input.chain.map(|_| false);
+            input.chain_seeds.clear();
+            input.chain_written.clear();
+            input.items = s.named_selection_picks(name);
+            self.error = None;
+        }
     }
 
     fn set_sheet_corners(&mut self, s: &Session, enabled: bool) {
@@ -7683,12 +7714,17 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             surrender |= events.invert;
         }
         let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
-        let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
+        let mut text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
+        let linked = if i == 0 { crate::dialogs_linked_picks::shown(d, s) } else { None };
+        if let Some(name) = &linked {
+            text = PickText { filled: true, prompt: name.clone(), help: crate::dialogs_linked_picks::refusal(d).into(), clearable: true };
+        }
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
         // The saved picks that no longer exist: the first rows, in red.
         let missing = d.missing_rows(i);
-        let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
+        let expanded = (inp.multi && linked.is_none()).then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
+            && linked.is_none()
             && d.listed == Some(i)
             && (!inp.items.is_empty() || missing > 0)
             && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)
@@ -8054,6 +8090,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
         d.picked_edges.clear();
         d.missing_edges.clear();
         d.missing_bodies.clear();
+        d.linked_picks = None;
     }
     d.active = i;
     d.awaiting_pick = true;
@@ -10504,7 +10541,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
             let waited = std::mem::take(&mut d.awaiting_pick);
-            d.pick_refused = d.pick_refused.filter(|why| !waited && crate::cut_face::refused(why));
+            d.pick_refused = d.pick_refused.filter(|why| !waited && (crate::cut_face::refused(why) || crate::dialogs_linked_picks::refused(why)));
         }
     }
     d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
@@ -10812,6 +10849,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         d.picked_edges.clear();
         d.missing_edges.clear();
         d.missing_bodies.clear();
+        d.linked_picks = None;
         // The name typed went to the feature just applied (#18668).
         d.extra.remove("feature_edit_name");
         // Target Bodies follow the next feature's picks afresh: the box emptied here
@@ -13942,7 +13980,11 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
 }
 
 fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if let Some(why) = crate::dialogs_linked_picks::nothing_there(&app.session, d) {
+        return Err(why);
+    }
     let mut cmds = feature_commands(app, d, preview)?;
+    crate::dialogs_linked_picks::send_with(d, &mut cmds);
     if let Some((command, params)) = cmds.first_mut()
         && (command.starts_with("construct.plane.") || command == "sketch.create")
         && let Some(value) = d.attachment_value(app)?
@@ -14257,7 +14299,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("solid.fillet", p)
         }
         Kind::Fillet { radius, chamfer, ctype, distance2, angle, flip, setback, chain } => {
-            need(0, "edges")?;
+            // A named selection's edges can all be gone for now: the feature then changes nothing.
+            if d.linked_picks.is_none() {
+                need(0, "edges")?;
+            }
             // Tangent Chain unticked: the command rounds the picked edges alone, not their chains
             // (#15939). An edited feature's saved choice rides in `extra` until the box is changed.
             let lone_edges = !*chain && !d.extra.contains_key("tangent_chain");
@@ -16074,6 +16119,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+    }
+    if crate::dialogs_linked_picks::send(d, &mut params) {
+        return Ok(vec![(cmd.to_string(), params)]);
     }
     // Picks on two or more bodies: one command per body, with that body's edges and its name (#12453).
     let own_faces = d.extra.contains_key("between_faces") || d.extra.get("type").and_then(Value::as_str) == Some("full_round");
@@ -18107,6 +18155,7 @@ fn saved_path(s: &Session, component: u64, at: Vec3, name: &Option<String>) -> V
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     // The form is filled from the feature: nothing in it is the user's pick yet (#33362).
     let mut d = for_feature_filled(app, id, marker)?;
+    d.linked_picks = app.session.doc.feature(id).and_then(|f| f.pick_selection.clone()).filter(|name| !name.is_empty());
     d.profiles_picked_in.clear();
     d.default_material = app.session.doc.feature(id).map(|feature| default_material_of(app, feature)).unwrap_or_default();
     Some(d)
@@ -18497,6 +18546,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // red, with its point, and the list opens to show it (#26245).
             let lost = solidcraft_engine::doc::lost_blend_picks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
             d.missing_edges = lost.iter().filter_map(|i| edges.get(*i).map(|p| p.0)).collect();
+            // A named selection's edges that are gone are skipped, and found again if they return.
+            if f.pick_selection.as_ref().is_some_and(|name| !name.is_empty()) {
+                d.missing_edges.clear();
+            }
             if !d.missing_edges.is_empty() {
                 d.listed = Some(0);
             }

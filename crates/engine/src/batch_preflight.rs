@@ -97,7 +97,8 @@ fn contract_refusal(index: usize, id: &str, step: &Value) -> Option<Refusal> {
             error: crate::panels::commands::error_text(reason),
         });
     }
-    let first = crate::schema::issues(id, step.get("params").unwrap_or(&Value::Null)).into_iter().next()?;
+    let params = step.get("params").unwrap_or(&Value::Null);
+    let first = crate::schema::issues(id, params).into_iter().next()?;
     Some(Refusal { index, command: Some(id.to_string()), error: crate::params::bad(id, first.message).to_string() })
 }
 

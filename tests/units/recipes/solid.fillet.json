@@ -240,7 +240,7 @@
         "radius": "0.25 in"
       }
     },
-    "field": ".edges<EdgeRefs>[]<EdgeRef>",
+    "field": ".edges<BlendEdges><EdgeRefs>[]<EdgeRef>",
     "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
     "read": {
       "bbox": "x",
@@ -312,7 +312,7 @@
         "radius": "0.25 in"
       }
     },
-    "field": ".edges<EdgeRefs>[]<EdgeRef>.point",
+    "field": ".edges<BlendEdges><EdgeRefs>[]<EdgeRef>.point",
     "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
     "read": {
       "bbox": "x",

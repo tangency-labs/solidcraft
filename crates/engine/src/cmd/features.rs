@@ -250,7 +250,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FILLET_CONTRACT)
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
-            "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
+            "edges?: [[x,y,z] point on edge | {body, index}] | {selection: name} (the edges of a named selection on one body, without edge_radii: named_selection.update rebuilds the fillet), faces?: [point or face name] (round each face's boundary edges); ",
             "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
             "radius: expr (required except with type: two_distance or full_round); ",
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
@@ -278,7 +278,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHAMFER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "edges: [[x,y,z] | {body, index}] ; ",
+            "edges: [[x,y,z] | {body, index}] | {selection: name} (the edges of a named selection on one body: named_selection.update rebuilds the chamfer); ",
             "distance: expr; ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
@@ -463,7 +463,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DELETE_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "faces: [[x,y,z] points on the faces, or face names from model.faces]; ",
+            "faces: [[x,y,z] points on the faces, or face names from model.faces] | {selection: name} (the faces of a named selection on one body: named_selection.update rebuilds the feature); ",
             "body?; ",
             "heal?: bool (default true closes the gap. Select every round in a tangent chain to restore straight or circular sharp edges. An open chain must end on planar faces. With false, the gap stays open and the remaining faces form a surface body)",
         )),
@@ -472,7 +472,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("offset_face")
         .contract(&OFFSET_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces] | {selection: name} (the faces of a named selection on one body: named_selection.update rebuilds the feature); distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!())),
     CommandSpec::new("solid.transform_face", "Transform Face", crate::checked!("solid.transform_face", transform_face)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("move")
@@ -519,7 +519,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
         .params(concat!(
-            "faces: [[x,y,z] points on the faces to remove, or face names from model.faces; none: a closed hollow body]; ",
+            "faces: [[x,y,z] points on the faces to remove, or face names from model.faces; none: a closed hollow body] | {selection: name} (the faces of a named selection on one body: named_selection.update rebuilds the feature); ",
             "thickness: expr; ",
             "direction?: inside|outside|both; ",
             "tangent_chain?: bool (also open faces joined smoothly to the picked ones); ",
@@ -533,7 +533,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
         .params(concat!(
-            "faces: [[x,y,z] points, or face names from model.faces]; angle: expr; neutral: XY|XZ|YZ|plane name|{origin, normal}; ",
+            "faces: [[x,y,z] points, or face names from model.faces] | {selection: name} (the faces of a named selection on one body: named_selection.update rebuilds the feature); angle: expr; neutral: XY|XZ|YZ|plane name|{origin, normal}; ",
             "pull?: [x,y,z] (default: neutral plane normal); body?; ",
             "tangent?: bool (default false). Set true to fill undercuts from the reflect lines to the neutral plane. ",
             "Select a sphere, a ring torus about the pull axis, or a cylindrical face of a convex extrusion across the pull. ",
@@ -573,7 +573,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve, where a closed curve on the faces cuts them along itself only; a direction given sweeps it through all of the faces, the far side of a cylinder too; a direction along the face all the way along a 3D curve is refused)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces] | {selection: name} (the faces of a named selection on one body: named_selection.update rebuilds the feature); body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve, where a closed curve on the faces cuts them along itself only; a direction given sweeps it through all of the faces, the far side of a cylinder too; a direction along the face all the way along a 3D curve is refused)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
@@ -1817,6 +1817,11 @@ pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<()
 
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
+    add_feature_linked(s, p, kind, world, None)
+}
+
+/// [`add_feature_in`] for a fillet or chamfer that may take its edges from a named selection.
+fn add_feature_linked(s: &mut Session, p: &Value, kind: FeatureKind, world: bool, linked: Option<super::linked_picks::LinkedPicks>) -> Result<Value> {
     let name = str_(p, "name");
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
@@ -1868,7 +1873,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     stable_profiles(s, &mut kind, exact_regions(p))?;
     stable_patch_loops(s, &mut kind);
     // Blends remember where their edges sat, to find them again after upstream edits.
+    let pick_selection = linked.as_ref().map(|l| l.selection.clone());
     let (refs, names) = match &kind {
+        _ if let Some(linked) = linked => (linked.refs, linked.names),
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }
             if !edges.is_empty() =>
         {
@@ -2082,6 +2089,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
+        f.pick_selection = pick_selection;
         f.settle_extension_names(None, lacks_rim_anchors);
         f.face_names = face_names;
         f.plain_face_names = false;
@@ -4632,6 +4640,13 @@ pub(super) struct EdgePicks {
     pub(super) moved: Vec<MovedPick>,
 }
 
+impl EdgePicks {
+    /// The edges of a named selection, found already.
+    fn linked(linked: &super::linked_picks::LinkedPicks) -> Self {
+        Self { points: linked.points.clone(), body: Some(linked.body.clone()), moved: Vec::new() }
+    }
+}
+
 /// A pick outside its body's box, which [`edge_points`] stores on the edge it took. The stored
 /// point reads as on the edge, so what the caller gave is kept here for the reply.
 pub(super) struct MovedPick {
@@ -5498,7 +5513,10 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let between = p.get("between_faces").is_some();
     let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = if between {
+    let linked = if between { None } else { super::linked_picks::of_command(s, p, cmd)? };
+    let picks = if let Some(linked) = &linked {
+        EdgePicks::linked(linked)
+    } else if between {
         let (picks, supports) = between_face_picks(s, p, cmd)?;
         faces = supports;
         picks
@@ -5697,7 +5715,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut out = match &face_picked {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
-        None => add_feature(s, p, kind)?,
+        None => add_feature_linked(s, p, kind, true, linked)?,
     };
     tell_moved_picks(&mut out, &picks.moved, picked_edges);
     // The radii the fillet chose for a full round or a reduced fit.
@@ -5729,7 +5747,11 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
-    let picks = edge_points(s, p, cmd)?;
+    let linked = super::linked_picks::of_command(s, p, cmd)?;
+    let picks = match &linked {
+        Some(linked) => EdgePicks::linked(linked),
+        None => edge_points(s, p, cmd)?,
+    };
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let (distance2, angle) = (optional_expr(p, "distance2", cmd)?, optional_expr(p, "angle", cmd)?);
@@ -5756,22 +5778,19 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
     let picked_edges = picks.points.len();
-    let mut out = add_feature(
-        s,
-        p,
-        FeatureKind::Chamfer {
-            edges: picks.points.into_iter().map(Position).collect(),
-            distance,
-            distance2,
-            angle,
-            flip,
-            body: picks.body.map(BodyName::from),
-            tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
-            measure: solidcraft_doc::ChamferMeasure::NEW,
-            corner,
-            overflow,
-        },
-    )?;
+    let kind = FeatureKind::Chamfer {
+        edges: picks.points.into_iter().map(Position).collect(),
+        distance,
+        distance2,
+        angle,
+        flip,
+        body: picks.body.map(BodyName::from),
+        tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
+        measure: solidcraft_doc::ChamferMeasure::NEW,
+        corner,
+        overflow,
+    };
+    let mut out = add_feature_linked(s, p, kind, true, linked)?;
     tell_moved_picks(&mut out, &picks.moved, picked_edges);
     Ok(out)
 }

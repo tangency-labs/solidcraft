@@ -172,7 +172,7 @@
         ]
       }
     },
-    "field": ".edges<EdgeRefs>[]<EdgeRef>",
+    "field": ".edges<BlendEdges><EdgeRefs>[]<EdgeRef>",
     "note": "reads the x max of the body turned 45 deg about Z after the cut, so the corner tip reads the cut (the other distance is 0.9 in, larger than the tested one in every run)",
     "read": {
       "bbox": "x",
@@ -244,7 +244,7 @@
         ]
       }
     },
-    "field": ".edges<EdgeRefs>[]<EdgeRef>.point",
+    "field": ".edges<BlendEdges><EdgeRefs>[]<EdgeRef>.point",
     "note": "reads the x max of the body turned 45 deg about Z after the cut, so the corner tip reads the cut (the other distance is 0.9 in, larger than the tested one in every run)",
     "read": {
       "bbox": "x",

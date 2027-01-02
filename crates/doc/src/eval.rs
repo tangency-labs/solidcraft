@@ -8050,6 +8050,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         started_component,
         edge_refs,
         edge_names,
+        pick_selection: _, // An import has no picks.
         face_names,
         plain_face_names,
         piece_face_names,
@@ -8187,8 +8188,11 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
     // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
+    // Whether the picks follow a named selection counts, its name does not: renaming the
+    // selection rebuilds nothing.
     let f = if f.material.is_none()
         && f.requested_body_names.is_empty()
+        && f.pick_selection.as_ref().is_none_or(String::is_empty)
         && f.requested_kept_names.is_empty()
         && f.copy_places.is_empty()
         && !f.sheet_by_order
@@ -8205,6 +8209,9 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
             feature.copy_places.clear();
             feature.sheet_by_order = false;
             feature.inactive_pattern_pieces = None;
+            if let Some(name) = &mut feature.pick_selection {
+                name.clear();
+            }
             feature
         };
         &definition
@@ -37288,6 +37295,20 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+    let found = found_face_points(doc, vals, state, f);
+    // A feature that follows a named selection goes on without the faces that are gone.
+    if found.is_err()
+        && let Some((kept, lost)) = linked_picks::without_lost_faces(doc, f, |one| found_face_points(doc, vals, state, one).is_ok())?
+    {
+        let (kept, mut notes) = found_face_points(doc, vals, state, &kept)?.unwrap_or((kept, Vec::new()));
+        notes.insert(0, lost);
+        return Ok(Some((kept, notes)));
+    }
+    found
+}
+
+/// [`with_named_face_points`] for faces that must all be there.
+fn found_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
     let mut copies = Vec::new();
     let mut found = crate::merged_side_names::retried(doc, state, f, &mut copies, |f| named_face_points(doc, vals, state, f))?;
     if let Some((_, notes)) = &mut found {
@@ -37499,7 +37520,8 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
             }
             // A deleted face is picked by its point as well. Where that finds no face either, nothing
             // is deleted: the feature asks for the face to be picked again (#14206).
-            None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
+            // Not one of a named selection: it is skipped, so no face that took its place goes.
+            None if matches!(f.kind, FeatureKind::DeleteFace { .. }) && f.pick_selection.is_none() => {
                 if deleted_face_at_point(state, &f.kind, *p).is_none() {
                     return Err(DocError::reselect(n.as_str()));
                 }
@@ -38725,13 +38747,7 @@ fn pattern_source_at_faces(
     src: &Feature,
 ) -> Result<Option<Feature>> {
     match st.named_faces.get(&src.id) {
-        Some(points) => {
-            let mut g = src.clone();
-            for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
-                *p = *q;
-            }
-            Ok(Some(g))
-        }
+        Some(points) => Ok(Some(linked_picks::at_found_faces(src, points))),
         None => Ok(with_named_face_points(doc, vals, named_from, src)?.map(|(g, _)| g)),
     }
 }
@@ -38892,13 +38908,7 @@ fn source_tools_apart(
         None => (doc, st, st),
     };
     let moved = match resolved.named_faces.get(&src.id) {
-        Some(points) => {
-            let mut g = src.clone();
-            for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
-                *p = *q;
-            }
-            Some(g)
-        }
+        Some(points) => Some(linked_picks::at_found_faces(src, points)),
         None => {
             let picks = if historical.is_some() { seed_state } else { inputs.named_from.unwrap_or(st) };
             with_named_face_points(seed_doc, vals, picks, src)?.map(|(g, _)| g)
@@ -41111,6 +41121,10 @@ fn replay_planned(
             continue;
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
+        // One that found none of its named selection's picks changed nothing, and nor do its copies.
+        if linked_picks::found_none(st, src) {
+            continue;
+        }
         // A chamfer replacement needs the original three named faces, not a copied edge.
         if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossChamfer, .. }) {
             return Err(DocError::Invalid("cannot pattern or mirror a fillet that replaces a chamfer".into()));
@@ -41353,6 +41367,8 @@ fn replay_planned(
             // original found more or fewer faces than it saved (`with_named_face_points`): the
             // copies offset the faces it found, as it did (#29170).
             let picked = match st.named_faces.get(&src.id) {
+                // Of a named selection's faces it found those that are there, however their names are read.
+                Some(found) if src.pick_selection.is_some() => found.clone(),
                 Some(found) if !src.plain_face_names && !src.piece_face_names && found.len() != saved.len() => found.clone(),
                 _ => saved,
             };
@@ -41498,12 +41514,10 @@ fn replay_planned(
             }
             // Its picks where the draft found its named faces when it ran, as other features'
             // copies take them: a face an edit moved is copied from where it is now.
-            let mut found = (*src).clone();
-            if let Some(points) = st.named_faces.get(&src.id) {
-                for (p, q) in found.kind.face_points_mut().into_iter().zip(points) {
-                    *p = *q;
-                }
-            }
+            let found = match st.named_faces.get(&src.id) {
+                Some(points) => linked_picks::at_found_faces(src, points),
+                None => (*src).clone(),
+            };
             if let FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } = &found.kind {
                 let a = val(vals, angle, Kind::Angle)?;
                 let pl = doc.resolve_plane_in(vals, neutral, 0, src.component, Some(st))?;
@@ -41542,12 +41556,10 @@ fn replay_planned(
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             // Its picks where it found its named faces when it ran, as a Draft's copies take them.
-            let mut found = (*src).clone();
-            if let Some(points) = st.named_faces.get(&src.id) {
-                for (p, q) in found.kind.face_points_mut().into_iter().zip(points) {
-                    *p = *q;
-                }
-            }
+            let found = match st.named_faces.get(&src.id) {
+                Some(points) => linked_picks::at_found_faces(src, points),
+                None => (*src).clone(),
+            };
             if let FeatureKind::DeleteFace { faces, body, heal, grow } = &found.kind {
                 let picked: Vec<Vec3> = crate::plain(faces);
                 let picks = PickFrames::new(doc, st, own, src);
@@ -42720,7 +42732,11 @@ pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
+use edge_picks::lost_surface_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
+#[path = "eval_linked_picks.rs"]
+mod linked_picks;
+pub use linked_picks::{LinkablePicks, later_maker, without_link};
 #[path = "openscad.rs"]
 pub mod openscad;
 #[path = "eval_surface.rs"]
@@ -46349,6 +46365,23 @@ fn eval_feature_kind(
         std::borrow::Cow::Borrowed(f)
     };
     let f = resolved_feature.as_ref();
+    // A feature that follows a named selection goes on without the edges that are gone (faces:
+    // [`with_named_face_points`]).
+    let without_lost;
+    let f = match linked_picks::without_lost(doc, st, f)? {
+        Some((kept, lost)) => {
+            append_warning(warning, lost);
+            without_lost = Box::new(Feature { pick_selection: f.pick_selection.clone(), ..kept });
+            without_lost.as_ref()
+        }
+        None => f,
+    };
+    if f.pick_selection.is_some() && linked_picks::nothing_left(f) {
+        if matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) {
+            st.blend_edges.insert(f.id, Vec::new());
+        }
+        return Ok(());
+    }
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
@@ -48439,7 +48472,7 @@ fn eval_feature_kind(
                 notes.extend(other_radii_note(saved, &rounds));
             }
             if !notes.is_empty() {
-                *warning = Some(notes.join("; "));
+                append_warning(warning, notes.join("; "));
             }
             if each_r.is_some() {
                 // The blended edges in pick order, each with its own radius: pattern and mirror
