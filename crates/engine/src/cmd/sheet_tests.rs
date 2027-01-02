@@ -22778,6 +22778,37 @@ fn a_hem_saved_beside_an_edge_flange_stays_where_it_was_built() {
     }
 }
 
+/// #46670: a cut across the flange's bend that takes 30 to 60 mm of the edge keeps a saved hem clear
+/// of the flange: it runs from 60 to 200, and says nothing. Its side there may be slanted. Where the
+/// cut is further off, from 120 to 140, the hem before it still runs into the flange and says so.
+#[test]
+fn a_saved_hem_a_cut_keeps_clear_of_an_edge_flange_does_not_say_it_runs_into_it() {
+    let near = json!([[30, -20], [60, -20], [60, 20], [30, 20]]);
+    let slanted = json!([[30, -20], [50, -20], [70, 20], [30, 20]]);
+    let far = json!([[120, -20], [140, -20], [140, 20], [120, 20]]);
+    for position in ["inside", "tangent"] {
+        for (cut, pick, long, runs_in) in
+            [(&near, 120, 140.0, false), (&slanted, 120, 140.0, false), (&far, 80, 120.0, true), (&far, 170, 60.0, false)]
+        {
+            let what = format!("flange {position}, cut {cut}, hem at {pick}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, (0.0, 40.0));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+            run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "100 mm", "symmetric": true, "operation": "cut"}));
+            let before = volume(&mut s);
+            hem_on(&mut s, json!([[pick, 0, 2]]));
+            let mut old = without_beside_flanges(&s);
+            assert!(beside_flanges(&old).is_empty(), "{what}");
+            let hem = volume(&mut old) - before;
+            let want = long * (19.0 + 3.0 * std::f64::consts::PI);
+            assert!((hem - want).abs() < 1e-3, "{what}: {hem} want {want}");
+            let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warned.contains("runs into an edge flange on the same edge"), runs_in, "{what}: {warned}");
+        }
+    }
+}
+
 /// #46670: an edge flange put in before a hem on the same edge leaves the hem the rest of the edge.
 #[test]
 fn an_edge_flange_put_in_before_a_hem_leaves_it_the_rest_of_the_edge() {

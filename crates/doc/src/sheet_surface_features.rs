@@ -329,6 +329,14 @@ impl FreeEdge {
     pub(crate) fn is_same_edge(&self, other: &FreeEdge) -> bool {
         self.panel == other.panel && self.a.dist(other.a) <= AT_CORNER && self.b.dist(other.b) <= AT_CORNER
     }
+
+    /// Whether this edge lies within `other`, on its line and from end to end.
+    pub(crate) fn lies_within(&self, other: &FreeEdge) -> bool {
+        self.panel == other.panel
+            && EdgeLine::between(other.a, other.b).is_some_and(|line| {
+                line.in_line(&Seg2::Line { a: self.a, b: self.b }, ON_EDGE).is_some_and(|(lo, hi)| lo >= -ON_EDGE && hi <= line.length() + ON_EDGE)
+            })
+    }
 }
 
 /// A straight free edge to bend from: its ends and its way along it.

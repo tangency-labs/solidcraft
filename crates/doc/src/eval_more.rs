@@ -5039,9 +5039,10 @@ fn sheet_eval_ending(
                 if let Some((_, _, j, first)) = again().next() {
                     twice.get_or_insert_with(|| picked_twice(["on its two faces", "hem", ""], (*j, first.0), (k, p.0)));
                 }
-                // A saved hem that runs into a flange stays as it was built.
+                // A saved hem that runs into a flange stays as it was built. One that a cut keeps
+                // clear of the flange lies within the free part and runs into nothing.
                 let free = || hem_edge_pick(st, before, f.edge_names.get(k), p.0, true).ok();
-                if !beside && !parted && free().is_some_and(|free| free.parted && !free.edge.is_same_edge(&whole)) {
+                if !beside && !parted && free().is_some_and(|free| free.parted && !edge.lies_within(&free.edge)) {
                     append_warning(
                         warning,
                         format!(
