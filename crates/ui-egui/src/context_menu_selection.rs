@@ -172,6 +172,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::dialogs_helix::edit(app, link);
             }
         }
+        "ui.editWrapToFace" => {
+            if let Some(link) = p.get("link").and_then(Value::as_str) {
+                crate::dialogs_wrap::edit(app, link);
+            }
+        }
         "ui.editEquationCurve" => {
             if let Some(id) = p.get("curve").and_then(Value::as_str) {
                 crate::sketch_modify_ui::edit_equation(app, id);

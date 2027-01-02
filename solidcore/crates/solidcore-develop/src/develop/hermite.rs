@@ -24,6 +24,8 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
+use core::ops::{Add, Mul, Sub};
+
 use crate::eval::query::bezier_spans;
 use crate::eval::vec::{v3, VecExt};
 use crate::eval::{Curve, Frame};
@@ -38,7 +40,7 @@ pub const ROUNDING: f64 = 64.0 * f64::EPSILON;
 
 /// Most cubic pieces one curve is followed by: far more than a curve of a sheet under 10⁹ mm
 /// across needs at any tolerance it is read to.
-const MAX_PIECES: usize = 1 << 14;
+pub(crate) const MAX_PIECES: usize = 1 << 14;
 
 /// A piece of a curve's parameter over which the curve is smooth (no knot of its spline and no
 /// corner of its polyline inside it), the curve's own form there, bounds on the lengths of its
@@ -50,6 +52,7 @@ pub struct Smooth {
     form: Form,
     rates: [f64; 4],
     slack: f64,
+    rate_slack: f64,
 }
 
 /// A smooth piece's curve in closed form.
@@ -112,6 +115,26 @@ impl Hom {
     }
 }
 
+/// Whether the curve of `pieces` ([`smooth_pieces`]) is one point as a whole: every number that says
+/// where it runs is the same, the control points of all pieces of a spline within the rounding of cutting it
+/// of the first one's first. Pieces that are each a point can still add up to a length.
+#[must_use]
+pub fn is_point(pieces: &[Smooth]) -> bool {
+    let start = pieces.first().and_then(|s| match &s.form {
+        Form::Bezier { ctrl, .. } => Some((ctrl.first()?.point()?, s.slack)),
+        _ => None,
+    });
+    pieces.iter().all(|s| match &s.form {
+        Form::Line { d, .. } => d.len2() == 0.0,
+        Form::Conic { x, y, .. } => x.len2() + y.len2() == 0.0,
+        Form::Bezier { ctrl, .. } => start.is_some_and(|(c, slack)| {
+            let off = slack.max(s.slack);
+            let near = |h: &Hom| h.point().is_some_and(|p| p.dist(c) <= off);
+            ctrl.iter().all(near)
+        }),
+    })
+}
+
 impl Smooth {
     /// The piece of the parameter.
     #[must_use]
@@ -134,6 +157,15 @@ impl Smooth {
     #[must_use]
     pub fn slack(&self) -> f64 {
         self.slack
+    }
+
+    /// At most how far the first derivative of the piece, as [`Smooth::at`] reads it, lies from
+    /// that of the curve the record holds at the same parameter: the rounding of reading it, for a
+    /// line, a circle, an ellipse or a polyline within [`ROUNDING`] of its length, for a spline's
+    /// Bézier piece see [`smooth_pieces`].
+    #[must_use]
+    pub fn rate_slack(&self) -> f64 {
+        self.rate_slack
     }
 
     /// The curve's point and first derivative at `t`, from the piece's own form: at an end of the
@@ -199,7 +231,12 @@ impl Smooth {
 ///   weighted point of the exact piece's (`|ΔA|`), and its weight `w` within `5 p ·`
 ///   [`ROUNDING`] of the curve's heaviest weight (`|Δw|`), and its point `A / w` lies within
 ///   `(|ΔA| + |A / w| |Δw|) / w` of the exact one: `|A / w|` at most the furthest of the piece's
-///   control points from the origin, `w` at least its least weight.
+///   control points from the origin, `w` at least its least weight. The rates `A′` and `w′` are
+///   `p / width` times the difference of two points of the level before the last, so within
+///   `2 p / width · (5 p + 1) ·` [`ROUNDING`] of the longest weighted point's length and the
+///   heaviest weight (`|ΔA′|`, `|Δw′|`), and with `D = A / w` the rate `D′ = (A′ − D w′) / w` lies
+///   within `(|ΔA′| + |D| |Δw′| + |ΔD| |w′| + |D′| |Δw|) / w` of the exact one
+///   ([`Smooth::rate_slack`]), and the rounding of that quotient.
 ///
 /// `None` for a traced intersection (it holds no derivatives), a spline whose pieces can't be had
 /// (not a valid B-spline, or a weight not above 0), and a parameter range the curve doesn't
@@ -240,7 +277,9 @@ pub fn smooth_pieces(curve: &Curve, [a, b]: [f64; 2]) -> Option<Vec<Smooth>> {
             .iter()
             .zip(out.iter().skip(1))
             .all(|(s, next)| s.span[1] == next.span[0]);
-    let finite = |s: &Smooth| s.rates.iter().all(|r| r.is_finite()) && s.slack.is_finite();
+    let finite = |s: &Smooth| {
+        s.rates.iter().all(|r| r.is_finite()) && s.slack.is_finite() && s.rate_slack.is_finite()
+    };
     (covered && out.iter().all(finite)).then_some(out)
 }
 
@@ -253,6 +292,7 @@ fn line(p: Vec3, d: Vec3, from: f64, span: [f64; 2]) -> Smooth {
         form: Form::Line { a: p, d, from },
         rates: [d.len() * (1.0 + ROUNDING), 0.0, 0.0, 0.0],
         slack: ROUNDING * (p.len() + d.len() * far),
+        rate_slack: ROUNDING * d.len(),
     }
 }
 
@@ -269,6 +309,7 @@ fn conic(frame: &Frame, [rx, ry]: [f64; 2], span: [f64; 2]) -> Smooth {
         form: Form::Conic { o, x, y },
         rates: [r; 4],
         slack: ROUNDING * (o.len() + r),
+        rate_slack: ROUNDING * r,
     }
 }
 
@@ -294,11 +335,20 @@ fn bezier(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Option<Vec<Smoo
         let ctrl: Vec<Hom> = piece.into_iter().map(Hom::of).collect();
         let (rates, light, far) = bezier_rates(&ctrl, s1 - s0)?;
         let slack = levels * (long + far * heavy) / light * (1.0 + ROUNDING);
+        // `2 p / width`: a difference of two points of a level, as a rate.
+        let per = 2.0 * degree as f64 / (s1 - s0);
+        let [rate, ..] = rates;
+        let rounded = per * (levels + ROUNDING) * (long + (far + slack) * heavy)
+            + slack * per * heavy
+            + rate * levels * heavy;
+        let rate_slack =
+            (rounded + 2.0 * ROUNDING * per * long * heavy / light) / light * (1.0 + ROUNDING);
         out.push(Smooth {
             span: [lo, hi],
             form: Form::Bezier { over, ctrl },
             rates,
             slack,
+            rate_slack,
         });
     }
     Some(out)
@@ -434,13 +484,18 @@ pub fn nodes(
 /// step `h` of the parameter: at `u` of the way along it stands for the curve at `t₀ + u h`.
 #[must_use]
 pub fn cubic(p0: Vec2, d0: Vec2, p3: Vec2, d3: Vec2, h: f64) -> Seg2 {
+    let [p1, p2] = cubic_inner(p0, d0, p3, d3, h);
+    Seg2::Cubic { p0, p1, p2, p3 }
+}
+
+/// The two inner control points of [`cubic`], in the plane or in space.
+#[must_use]
+pub fn cubic_inner<V>(p0: V, d0: V, p3: V, d3: V, h: f64) -> [V; 2]
+where
+    V: Copy + Add<Output = V> + Sub<Output = V> + Mul<f64, Output = V>,
+{
     let third = h / 3.0;
-    Seg2::Cubic {
-        p0,
-        p1: p0 + d0 * third,
-        p2: p3 - d3 * third,
-        p3,
-    }
+    [p0 + d0 * third, p3 - d3 * third]
 }
 
 #[cfg(test)]

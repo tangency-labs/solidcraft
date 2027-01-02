@@ -3331,7 +3331,7 @@ fn has_unsettled_sheet_feature(doc: &Document) -> bool {
 fn lost_records(lost: &[crate::LostProjection]) -> Json {
     Json::Array(
         lost.iter()
-            .map(|l| json!({"link": l.link, "what": l.what, "curves": l.curves, "points": l.points, "name": l.name, "from": l.from}))
+            .map(|l| json!({"link": l.link, "what": l.what, "curves": l.curves, "points": l.points, "name": l.name, "from": l.from, "asks": l.asks}))
             .collect(),
     )
 }
@@ -3468,6 +3468,8 @@ fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
                 points: texts(l.get("points"))?,
                 name: text(l.get("name"))?,
                 from: texts(l.get("from"))?,
+                // A record saved before there were any has none.
+                asks: l.get("asks").filter(|asks| !asks.is_null()).map(|asks| text(Some(asks))).transpose()?,
             })
         })
         .collect()
@@ -3642,6 +3644,7 @@ mod tests {
                 points: Vec::new(),
                 name: "F3:side".into(),
                 from: vec!["Extrude1".into()],
+                asks: None,
             },
             crate::LostProjection {
                 link: "k2".into(),
@@ -3650,6 +3653,7 @@ mod tests {
                 points: vec!["p4".into()],
                 name: "V1".into(),
                 from: Vec::new(),
+                asks: Some("the corner `Flat` is placed by is gone".into()),
             },
         ];
         assert_eq!(lost_from(&lost_records(&lost)).unwrap(), lost);

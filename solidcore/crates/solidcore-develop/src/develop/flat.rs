@@ -567,26 +567,10 @@ fn crease_at(
 /// domain past the knots, [`DevelopFailure::CurvatureNotZero`] for
 /// a cell whose curvature is not proved zero, and [`DevelopFailure::Crease`] at a knot line.
 pub fn certify_flat(k: &Kernel, surface: &Surface, domain: [[f64; 2]; 2]) -> Result<Flat> {
-    let (u, v, rows) = read(surface)?;
+    let ((u, v, rows), [p, q]) = well_formed(surface)?;
     let nu = rows.len();
     let nv = rows.first().map_or(0, Vec::len);
     let not_spline = || refuse(DevelopFailure::NotSpline);
-    let p = degree(u.len(), nu).ok_or_else(not_spline)?;
-    let q = degree(v.len(), nv).ok_or_else(not_spline)?;
-    let well_formed = nu > 0
-        && nv > 0
-        && rows.iter().all(|r| r.len() == nv)
-        && basis_check(p, nu, &u)
-        && basis_check(q, nv, &v)
-        && knots_ok(&u)
-        && knots_ok(&v)
-        && rows
-            .iter()
-            .flatten()
-            .all(|h| h.iter().all(|c| c.is_finite()) && h[3] > 0.0);
-    if !well_formed {
-        return Err(not_spline());
-    }
     let domain_finite = domain
         .iter()
         .all(|&[lo, hi]| lo.is_finite() && hi.is_finite() && lo <= hi);
@@ -679,6 +663,55 @@ pub fn certify_flat(k: &Kernel, surface: &Surface, domain: [[f64; 2]; 2]) -> Res
         },
         cells: done.iter().map(|(c, _)| [c.ku, c.kv]).collect(),
     })
+}
+
+/// The knots and the net of a B-spline surface and its degrees, all finite and fitting, the weights above 0.
+fn well_formed(surface: &Surface) -> Result<(Read, [usize; 2])> {
+    let (u, v, rows) = read(surface)?;
+    let nu = rows.len();
+    let nv = rows.first().map_or(0, Vec::len);
+    let not_spline = || refuse(DevelopFailure::NotSpline);
+    let p = degree(u.len(), nu).ok_or_else(not_spline)?;
+    let q = degree(v.len(), nv).ok_or_else(not_spline)?;
+    let well_formed = nu > 0
+        && nv > 0
+        && rows.iter().all(|r| r.len() == nv)
+        && basis_check(p, nu, &u)
+        && basis_check(q, nv, &v)
+        && knots_ok(&u)
+        && knots_ok(&v)
+        && rows
+            .iter()
+            .flatten()
+            .all(|h| h.iter().all(|c| c.is_finite()) && h[3] > 0.0);
+    if well_formed {
+        Ok(((u, v, rows), [p, q]))
+    } else {
+        Err(not_spline())
+    }
+}
+
+/// The net of a B-spline surface, read but not certified.
+///
+/// # Errors
+/// [`DevelopFailure::NotSpline`] as [`certify_flat`].
+pub(crate) fn net(surface: &Surface) -> Result<Nurbs> {
+    let ((u, v, rows), [p, q]) = well_formed(surface)?;
+    Ok(Nurbs {
+        p,
+        q,
+        nu: rows.len(),
+        nv: rows.first().map_or(0, Vec::len),
+        u,
+        v,
+        pw: rows.into_iter().flatten().flatten().collect(),
+    })
+}
+
+/// The spans that aren't empty of degree `p` over `n` controls on `knots`: each with its ends.
+pub(crate) fn spans(knots: &[f64], p: usize, n: usize) -> Vec<(usize, [f64; 2])> {
+    let all = spans_over(knots, p, n, [f64::NEG_INFINITY, f64::INFINITY]);
+    all.into_iter().map(|s| (s.k, [s.lo, s.hi])).collect()
 }
 
 /// The centre of the box of the net's points `(x w, y w, z w) / w`.

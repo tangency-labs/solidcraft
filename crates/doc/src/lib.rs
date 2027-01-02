@@ -115,6 +115,7 @@ pub mod library_origin;
 mod lineage;
 pub mod linked_face_numbers;
 pub mod lost_edge;
+pub mod lost_wrap;
 pub mod markup_image;
 pub mod measured_face;
 pub mod measurements;
@@ -715,6 +716,9 @@ pub struct LostProjection {
     /// The names of the features in the design that made the lost face, edge or vertex, as
     /// `name` gives them, each once: where to look for the edit that lost it (#5048).
     pub from: Vec<String>,
+    /// For a wrapped sketch, which of its picks is gone and what to do, the whole sentence: it has
+    /// several, and isn't mended by projecting again. Or why it is refused now. None: a projection, in its usual words.
+    pub asks: Option<String>,
 }
 
 impl LostProjection {
@@ -739,7 +743,7 @@ impl LostProjection {
 
     /// `projected face of Tray (curve l1) is lost; delete the projection or project it again`.
     pub fn warning(&self) -> String {
-        format!("{}{LOST_ONE}", self.label())
+        self.asks.clone().unwrap_or_else(|| format!("{}{LOST_ONE}", self.label()))
     }
 }
 
@@ -858,6 +862,13 @@ fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
     let feature = if feature.is_empty() { "this sketch" } else { feature };
     match links {
         [one] => format!("{feature}: {}", one.warning()),
+        // A wrapped sketch says which pick to make again, so each says its own, after the projections'
+        // message, by whose end it is read back ([`lost_projections_then_picks`]).
+        _ if links.iter().any(|link| link.asks.is_some()) => {
+            let (asks, plain): (Vec<_>, Vec<_>) = links.iter().cloned().partition(|link| link.asks.is_some());
+            let asks = asks.iter().map(LostProjection::warning).collect::<Vec<_>>().join("; ");
+            if plain.is_empty() { format!("{feature}: {asks}") } else { format!("{}; {asks}", lost_projections_message(feature, &plain)) }
+        }
         _ => {
             let listed = links.iter().take(LOST_LISTED).map(LostProjection::label).collect::<Vec<_>>().join(", ");
             let more = match links.len().saturating_sub(LOST_LISTED) {
@@ -897,6 +908,17 @@ pub fn lost_projection_parts(text: &str) -> Option<LostProjectionsText<'_>> {
     let rest = text.strip_suffix(LOST_ONE)?;
     let at = [": projected ", ": intersected ", ": included "].iter().filter_map(|kind| rest.rfind(kind)).max()?;
     Some(LostProjectionsText { feature: rest.get(..at)?, count: 1, listed: rest.get(at + 2..)?, more: 0 })
+}
+
+/// A [`DocError::LostProjections`] message of projections and of wrapped sketches, as the message of the
+/// projections alone, which [`lost_projection_parts`] reads, and what the wrapped sketches say. `None`
+/// for one of either alone, and for any other message.
+pub fn lost_projections_then_picks(text: &str) -> Option<(&str, &str)> {
+    [LOST_SEVERAL_END, LOST_ONE].into_iter().find_map(|end| {
+        let after = text.rfind(&format!("{end}; "))? + end.len();
+        let (lost, picks) = (text.get(..after)?, text.get(after..)?.strip_prefix("; ")?);
+        lost_projection_parts(lost).map(|_| (lost, picks))
+    })
 }
 
 /// Which of the profile fallback notes a text holds ([`profile_fallback_parts`]).

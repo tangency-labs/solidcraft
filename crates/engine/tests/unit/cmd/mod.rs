@@ -279,6 +279,15 @@ pub(crate) mod sketch_ends {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod sketch_wrap {
+    #[path = "sketch_wrap_names_tests.rs"]
+    mod names;
+    #[path = "sketch_wrap_spline_tests.rs"]
+    mod splines;
+    #[path = "sketch_wrap_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sketch_helix {
     #[path = "sketch_helix_tests.rs"]
     mod tests;

@@ -257,10 +257,18 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
     match e {
         DevelopRefused::Radius => PanelRefusal::RollRadius,
         DevelopRefused::HalfAngle => PanelRefusal::ConeHalfAngle,
-        DevelopRefused::Apex => PanelRefusal::ConeApex,
+        DevelopRefused::Apex | DevelopRefused::BehindApex => PanelRefusal::ConeApex,
         DevelopRefused::NotCertified => PanelRefusal::ConeSpiral,
         DevelopRefused::NotFinite => PanelRefusal::NotFinite,
-        DevelopRefused::Unreadable | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
+        // A panel's chart is a plane's, a roll's or a cone's: a spline surface's refusals aren't met.
+        DevelopRefused::Unreadable
+        | DevelopRefused::NoDirection
+        | DevelopRefused::Stretches { .. }
+        | DevelopRefused::Crease
+        | DevelopRefused::NoRulings
+        | DevelopRefused::PastEnd
+        | DevelopRefused::Stopped
+        | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
     }
 }
 

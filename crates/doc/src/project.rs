@@ -42,6 +42,10 @@ mod order;
 #[path = "project_pierce.rs"]
 mod pierce;
 
+#[path = "project_wrap.rs"]
+mod wrap;
+pub use wrap::{FaceWrap, Walls, WrapNames, WrapShown, pick_wrap, resolve_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
+
 #[path = "project_sampled.rs"]
 mod sampled;
 pub use pierce::pierced_curve;
@@ -72,6 +76,10 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
         match source {
             LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
                 sketches.insert(*sketch);
+            }
+            LinkSource::WrappedOnFace { sketch, place, .. } => {
+                sketches.insert(*sketch);
+                pending.extend(place.anchor.as_deref().map(|anchor| (anchor, depth + 1)));
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
             LinkSource::FaceOffset { from, .. } => pending.push((from.as_ref(), depth + 1)),
@@ -279,6 +287,12 @@ pub struct Resolved {
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
+    /// What a rebuild says of the geometry (a wrapped outline that lies on itself). Computed
+    /// metadata only.
+    pub notes: Vec<String>,
+    /// For a wrapped sketch, the names its picks were found to have, which the link keeps. Computed
+    /// metadata only.
+    pub wrap_names: Option<WrapNames>,
 }
 
 impl Default for Resolved {
@@ -297,6 +311,8 @@ impl Default for Resolved {
             scan_fit: false,
             closed_control_spline: false,
             cut_at_edge: false,
+            notes: Vec::new(),
+            wrap_names: None,
         }
     }
 }
@@ -1486,6 +1502,12 @@ fn resolve_uncached(
             (wires, exact) = joined_wires(vec![(made.curve, made.interval)], size * 1e-6)?;
             Vec::new()
         }
+        LinkSource::WrappedOnFace { .. } => {
+            // A new link: from here on it is found by the names (`wrap::wrap_by_name`).
+            let walls = Walls::default();
+            let (picked, names) = pick_wrap(st, src, None, &walls)?;
+            return resolve_wrap(st, &picked, names, &walls);
+        }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
             source = found;
@@ -1581,6 +1603,8 @@ fn resolve_uncached(
         scan_fit: used_scan_fit,
         closed_control_spline: used_closed_control_spline,
         cut_at_edge,
+        notes: Vec::new(),
+        wrap_names: None,
     })
 }
 
@@ -2334,6 +2358,23 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
                         }
                         from_it
                     }
+                    // A wrapped chain keeps the way it runs, whichever way its curves do: that is noted
+                    // below. One that did not save it runs the way of the curve it started from: only
+                    // those of the turned curve turn with it.
+                    LinkSource::WrappedOnFace { sketch, made: chains, runs, .. } => {
+                        for (i, (w, chain)) in reader.link_wires(&link.id).into_iter().zip(chains).enumerate() {
+                            if runs.get(i).is_some_and(|run| !run.along.is_empty()) {
+                                continue;
+                            }
+                            if let (Some(wire), Some(first)) = (reader.wires.get(w), chain.first())
+                                && is_source(*sketch, first)
+                                && turned.insert((feature.id, wire.id.clone()))
+                            {
+                                pending.push((feature.id, wire.id.clone()));
+                            }
+                        }
+                        false
+                    }
                     _ => false,
                 };
                 if !follows {
@@ -2350,6 +2391,28 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
             }
         }
     }
+    let holds = |f: &crate::Feature| match &f.kind {
+        crate::FeatureKind::Sketch { sketch: reader, .. } => {
+            let mut runs = reader.links.iter().filter_map(|link| match &link.source {
+                LinkSource::WrappedOnFace { sketch, runs, .. } => Some((*sketch, runs)),
+                _ => None,
+            });
+            runs.any(|(of, runs)| turned.iter().any(|(sketch, curve)| *sketch == of && runs.iter().any(|run| run.along.contains(curve))))
+        }
+        _ => false,
+    };
+    let wrapping: Vec<u64> = doc.features.iter().filter(|f| holds(f)).map(|f| f.id).collect();
+    for id in wrapping {
+        let Ok(reader) = doc.sketch_mut(id) else { continue };
+        for link in &mut reader.links {
+            let LinkSource::WrappedOnFace { sketch: of, runs, .. } = &mut link.source else { continue };
+            for (_, curve) in turned.iter().filter(|(sketch, _)| sketch == of) {
+                for run in runs.iter_mut() {
+                    run.turn_curve(curve);
+                }
+            }
+        }
+    }
     for (id, link) in swapped {
         let Ok(reader) = doc.sketch_mut(id) else { continue };
         if let Some(LinkSource::FaceOffset { side: Some(kept), .. }) = reader.links.iter_mut().find(|l| l.id == link).map(|l| &mut l.source) {
@@ -2359,6 +2422,32 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
             };
         }
     }
+}
+
+/// The B-rep face nearest `at`, of the body named or of any solid or surface body: the body, the
+/// face and the body's size. `what` is what is put on it, for the refusal of a mesh body.
+fn round_face<'a>(st: &'a ModelState, body: &str, at: Vec3, what: &str) -> Result<(&'a crate::ModelBody, usize, f64)> {
+    let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == body)) {
+        if let Some((d, f)) = b.body.nearest_face(at)
+            && best.is_none_or(|(bd, _, _)| d < bd)
+        {
+            best = Some((d, b, f));
+        }
+    }
+    let (d, target, face) = best.ok_or_else(|| {
+        if st.bodies.iter().any(|b| b.name == body && b.body.is_mesh()) {
+            DocError::Invalid(format!("{what} needs a face of a solid or surface body, not a mesh"))
+        } else {
+            lost("the face")
+        }
+    })?;
+    let size = target.body.size().max(1e-9);
+    if d > size * 0.25 {
+        return Err(lost("the face"));
+    }
+    Ok((target, face, size))
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
@@ -2377,26 +2466,7 @@ pub fn helix_on_face(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f
         return Err(DocError::Invalid("not a helix".into()));
     };
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
-    // The B-rep face nearest the point, of the named body or of any solid or surface body.
-    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == *body)) {
-        if let Some((d, f)) = b.body.nearest_face(*at)
-            && best.is_none_or(|(bd, _, _)| d < bd)
-        {
-            best = Some((d, b, f));
-        }
-    }
-    let (d, target, face) = best.ok_or_else(|| {
-        if st.bodies.iter().any(|b| b.name == *body && b.body.is_mesh()) {
-            DocError::Invalid("a helix needs a face of a solid or surface body, not a mesh".into())
-        } else {
-            lost("the face")
-        }
-    })?;
-    let size = target.body.size().max(1e-9);
-    if d > size * 0.25 {
-        return Err(lost("the face"));
-    }
+    let (target, face, size) = round_face(st, body, *at, "a helix")?;
     let surface = match crate::kernel::face_surface(&target.body, face) {
         Some(crate::kernel::FaceSurface::Cylinder { origin, axis, radius }) => RoundSurface::cylinder(origin.into(), axis.vec().into(), radius),
         Some(crate::kernel::FaceSurface::Cone { apex, axis, half_angle }) => RoundSurface::cone(apex.into(), axis.vec().into(), half_angle),
@@ -3897,6 +3967,8 @@ pub fn resolve_face_indices(
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         closed_control_spline: false,
         cut_at_edge: false,
+        notes: Vec::new(),
+        wrap_names: None,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -3981,7 +4053,8 @@ pub fn refresh_face_anchor_links(
 pub(crate) enum LostNames {
     /// The sketch fails, naming every such link ([`DocError::LostProjections`]). Only a link the
     /// design was saved with as lost already keeps the geometry it was saved with, and says so:
-    /// the features after it were built from that geometry (#11675).
+    /// the features after it were built from that geometry (#11675). So does a wrapped sketch that
+    /// is refused now, with the reason.
     Fail,
     /// The link is marked lost and keeps its last geometry, with a warning naming it.
     /// No other face or edge is taken for it. Only for a failed sketch built to be shown, or to
@@ -4499,6 +4572,7 @@ pub(crate) fn refresh_sketch_links_with(
 ) -> Result<Vec<String>> {
     let mut warn = Vec::new();
     let mut lost_by_name = Vec::new();
+    let walls = Walls::default();
     let links = sk.links.clone();
     let as_saved = links.iter().any(|l| l.lost).then(|| sk.clone());
     let sketch_plane = plane;
@@ -4745,6 +4819,17 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     found => found,
                 })
+        } else if matches!(source, LinkSource::WrappedOnFace { .. }) {
+            match wrap::resolved(st, &source, WrapNames::of(l), &walls) {
+                Ok(found) => Ok(found),
+                Err(wrap::WrapFailed::Refused(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_)))) => return Err(e),
+                // A pick that finds nothing, or a wrap refused as things are now: the curves it had
+                // are of another face or sketch, and the features after it are not built from them.
+                Err(why) => {
+                    lost_by_name.extend(lose_wrap(doc, sk, l, &why, lost_names, &mut warn));
+                    continue;
+                }
+            }
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space, l.scan_fit)
         } else if let Some(edge) = recovered_edge {
@@ -4807,11 +4892,14 @@ pub(crate) fn refresh_sketch_links_with(
                     let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
-                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
-                    // Retain the arc's saved pick.
-                    if saved_arc.is_none() && !keep_numbered_pick {
-                        sk.set_link_source(&l.id, r.source.clone());
-                    }
+                let read_into = |sk: &mut Sketch,
+                                 r: &Resolved,
+                                 renew: bool|
+                 -> std::result::Result<solidcraft_sketch::LinkUpdate, solidcraft_sketch::SketchError> {
+                    // The wires with the source they were read from, or neither, and then the link is
+                    // lost: it is what it was last. The arc's saved pick is retained.
+                    let store = saved_arc.is_none() && !keep_numbered_pick;
+                    let gone = sk.reread_link_wires(&l.id, &r.source, store, &r.wires, &r.exact)?;
                     if on_numbered_piece && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id) {
                         link.numbered_piece = true;
                     }
@@ -4821,9 +4909,6 @@ pub(crate) fn refresh_sketch_links_with(
                         && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
                     {
                         link.read_planes = unturned_planes(doc, sketch_id);
-                    }
-                    if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
-                        warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                     let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);
                     if let Some(m) = &motion {
@@ -4847,12 +4932,16 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         sk.note_earlier_curves(&l.id, &held);
                     }
-                    update
+                    update.map(|mut update| {
+                        update.rebuilt |= !gone.is_empty();
+                        update.dropped.extend(gone);
+                        update
+                    })
                 };
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.lost || (l.auto_face && anchor.is_some())).then(|| sk.clone());
-                let mut updated = read_into(sk, &r, &mut warn, false);
+                let mut updated = read_into(sk, &r, false);
                 // A link the design was saved with as lost is found again, but as another outline,
                 // with curves of its own: what was picked by the saved ones would lose them, so it
                 // stays as it was saved until it is projected again (#9011).
@@ -4886,14 +4975,14 @@ pub(crate) fn refresh_sketch_links_with(
                             map_wires(&mut piece, relative);
                         }
                         sk.clone_from(&before);
-                        updated = read_into(sk, &piece, &mut warn, false);
+                        updated = read_into(sk, &piece, false);
                         r = piece;
                     }
                     // One face, and nothing in the sketch holds the link's curves either (no
                     // constraint or curve of it): the link is that face's outline, made again.
                     if updated.is_err() && r.face_index.is_some() {
                         sk.clone_from(&before);
-                        updated = read_into(sk, &r, &mut warn, true);
+                        updated = read_into(sk, &r, true);
                     }
                 }
                 // A name captured from a point on this rebuild did not identify
@@ -4916,6 +5005,7 @@ pub(crate) fn refresh_sketch_links_with(
                                 l.source.describe_with(&|id| doc.feature_label(id))
                             ));
                         }
+                        warn.extend(r.notes.iter().map(|note| format!("{}: {note}", l.source.describe_with(&|id| doc.feature_label(id)))));
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -5091,15 +5181,45 @@ fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names:
         points: sk.link_points(&l.id).into_iter().filter_map(|i| sk.points.get(i)).map(|p| p.id.clone()).collect(),
         name: name.to_string(),
         from: features_named_in(doc, name),
+        asks: None,
     };
+    mark_lost(sk, l, &lost, lost_names, warn).then_some(lost)
+}
+
+/// A wrapped sketch one of whose picks finds nothing, or that is refused, as [`lose_named`]; it says why.
+fn lose_wrap(
+    doc: &Document,
+    sk: &mut Sketch,
+    l: &Link,
+    why: &wrap::WrapFailed,
+    lost_names: LostNames,
+    warn: &mut Vec<String>,
+) -> Option<crate::LostProjection> {
+    let name = if let wrap::WrapFailed::Asks { name, .. } = why { name.clone() } else { String::new() };
+    let from = features_named_in(doc, &name);
+    let lost = crate::LostProjection {
+        link: l.id.clone(),
+        what: l.source.describe_with(&|id| doc.feature_label(id)),
+        curves: sk.link_wires(&l.id).into_iter().filter_map(|i| sk.wires.get(i)).map(|w| w.id.clone()).collect(),
+        points: Vec::new(),
+        asks: Some(why.sentence(&from)),
+        name,
+        from,
+    };
+    mark_lost(sk, l, &lost, lost_names, warn).then_some(lost)
+}
+
+/// Marks the link lost where the sketch is built to be shown. Whether `lost` fails the sketch
+/// otherwise: a link the design was saved with as lost already doesn't, it is kept as it was saved.
+fn mark_lost(sk: &mut Sketch, l: &Link, lost: &crate::LostProjection, lost_names: LostNames, warn: &mut Vec<String>) -> bool {
     if lost_names == LostNames::Mark {
         sk.set_link_lost(&l.id, true);
         warn.push(lost.warning());
     } else if l.lost && !l.auto_face {
         warn.push(format!("{} was lost already when the design was saved; last geometry retained", lost.label()));
-        return None;
+        return false;
     }
-    Some(lost)
+    true
 }
 
 /// The names of the design's features that a face, edge or vertex name `name` refers to, each

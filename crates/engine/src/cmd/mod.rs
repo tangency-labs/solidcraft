@@ -564,6 +564,7 @@ mod sketch_create;
 mod sketch_cut_notes;
 mod sketch_group;
 mod sketch_helix;
+mod sketch_wrap;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
 #[doc(hidden)]
 pub use sketch_create::{AT_MUST, WIDTH_MUST};
@@ -1154,6 +1155,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_modify::COMMANDS.iter());
     v.extend(sketch_project::COMMANDS.iter());
     v.extend(sketch_helix::COMMANDS.iter());
+    v.extend(sketch_wrap::COMMANDS.iter());
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());

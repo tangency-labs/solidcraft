@@ -10,7 +10,8 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
 use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 
-pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge};
+pub use cad_geom::flat_place::{FlatPlace, StraightLine};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatChain, FlatEdge, WrapRefused, Wrapped};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{Never, unanswered};
@@ -80,6 +81,82 @@ pub fn flatten_curves(surface: &Surface, depth: f64, curves: &[Curve2], target: 
         Which::Solidcore => Solidcore.flatten_curves(surface, depth, curves, target),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(DevelopRefused::NoKernel),
+    }
+}
+
+/// The flat `chains` laid on `surface`, a cylinder, a cone or a spline that unrolls, as `place` says, at
+/// their true size: each curve within `target` mm of its exact image, a line or a circle where that is
+/// one.
+///
+/// # Errors
+/// [`WrapRefused`]: [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's apex,
+/// [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], a spline's own refusals
+/// ([`Developables::wrap_curves`]), and as [`chart_point`] for a surface or a curve the kernel does not read.
+pub fn wrap_curves(surface: &Surface, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
+    match which(OpKind::Developables) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.wrap_curves(surface, place, chains, target),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(WrapRefused { curve: None, why: DevelopRefused::NoKernel }),
+    }
+}
+
+/// A spline surface proved to unroll ([`unroll`]), in the form of the kernel that proved it: for any number
+/// of questions and wraps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wall(WallForm);
+
+#[cfg(feature = "solidcore")]
+type WallForm = <Solidcore as Developables>::Wall;
+// The stub build unrolls nothing, so it holds none.
+#[cfg(not(feature = "solidcore"))]
+type WallForm = Never;
+
+/// The spline `surface` proved to unroll.
+///
+/// # Errors
+/// As [`wrap_curves`] for the surface.
+pub fn unroll(surface: &Surface) -> Result<Wall, DevelopRefused> {
+    match which(OpKind::Developables) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.unroll(surface).map(Wall),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(DevelopRefused::NoKernel),
+    }
+}
+
+impl Wall {
+    /// The straight line through the point of the wall nearest `near`, that point its [`StraightLine::on`];
+    /// the wall goes on along its lines past its ends. All its lines have one sense, that runs on from each to
+    /// the next.
+    ///
+    /// # Errors
+    /// As [`wrap_curves`] for the place.
+    pub fn line_at(&self, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
+        #[cfg(feature = "solidcore")]
+        return Solidcore.wall_line(&self.0, near);
+        #[cfg(not(feature = "solidcore"))]
+        match self.0 {}
+    }
+
+    /// The mean direction of its straight lines, in their sense ([`StraightLine::up`]).
+    #[must_use]
+    pub fn lean(&self) -> [f64; 3] {
+        #[cfg(feature = "solidcore")]
+        return Solidcore.wall_lean(&self.0);
+        #[cfg(not(feature = "solidcore"))]
+        match self.0 {}
+    }
+
+    /// [`wrap_curves`] on this wall.
+    ///
+    /// # Errors
+    /// As [`wrap_curves`].
+    pub fn wrap(&self, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
+        #[cfg(feature = "solidcore")]
+        return Solidcore.wrap_on_wall(&self.0, place, chains, target);
+        #[cfg(not(feature = "solidcore"))]
+        match self.0 {}
     }
 }
 

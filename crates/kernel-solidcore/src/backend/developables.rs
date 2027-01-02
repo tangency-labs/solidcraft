@@ -1,10 +1,12 @@
 //! solidcore's developable surfaces ([`Developables`]): each the solidcore-ops call
 //! (`solidcore_ops::develop`), its refusal named by the kernel's reason.
 
+use cad_geom::flat_place::{FlatPlace, StraightLine};
 use solidcore_ops::develop as ops;
 use solidcore_ops::develop::DevelopFailure;
 use solidcore_record::brep::{Curve, Curve2, Surface};
 use solidcore_record::{Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::developables::{FlatChain, WrapRefused, Wrapped};
 use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge};
 
 use super::Solidcore;
@@ -14,9 +16,15 @@ fn refused(e: solidcore_ops::Error) -> DevelopRefused {
     match e {
         solidcore_ops::Error::Develop(r) => failure(r.why),
         solidcore_ops::Error::Argument => DevelopRefused::NotFinite,
+        solidcore_ops::Error::Cancelled => DevelopRefused::Stopped,
         // A record the conversion refuses, or a failure the session reports.
         _ => DevelopRefused::Unreadable,
     }
+}
+
+fn wrapped(made: Result<Vec<ops::Wrapped>, ops::WrapRefusal>) -> Result<Vec<Wrapped>, WrapRefused> {
+    let made = made.map_err(|e| WrapRefused { curve: e.curve, why: refused(*e.why) })?;
+    Ok(made.into_iter().map(|ops::Wrapped { curves, bound, u }| Wrapped { curves, bound, u }).collect())
 }
 
 /// Every kernel reason named, so a new one fails to compile here rather than drift to a class.
@@ -25,10 +33,16 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         DevelopFailure::Radius { .. } | DevelopFailure::NeutralRadius { .. } => DevelopRefused::Radius,
         DevelopFailure::HalfAngle { .. } => DevelopRefused::HalfAngle,
         DevelopFailure::BehindApex { .. } | DevelopFailure::PastApex { .. } | DevelopFailure::AtApex => DevelopRefused::Apex,
+        DevelopFailure::BehindApexCut => DevelopRefused::BehindApex,
         DevelopFailure::NotCertified { .. } => DevelopRefused::NotCertified,
         DevelopFailure::NotFinite => DevelopRefused::NotFinite,
-        // The chart of a plane, a cylinder or a cone and curves of its parameters meet none of
-        // these: they belong to faces, loops, spline surfaces and folds.
+        DevelopFailure::NoUnitDirection => DevelopRefused::NoDirection,
+        DevelopFailure::Stretches { share } => DevelopRefused::Stretches { share },
+        DevelopFailure::Crease { .. } => DevelopRefused::Crease,
+        DevelopFailure::NoRulings => DevelopRefused::NoRulings,
+        DevelopFailure::OffSurface { .. } => DevelopRefused::PastEnd,
+        // The chart of a plane, a cylinder or a cone, curves of its parameters and a wrap meet none
+        // of these: they belong to faces, loops and folds.
         DevelopFailure::NotDevelopable { .. }
         | DevelopFailure::NotExactClass
         | DevelopFailure::NoExactImage
@@ -42,16 +56,14 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         | DevelopFailure::LoopOpen { .. }
         | DevelopFailure::VertexGap { .. }
         | DevelopFailure::NoCertifiedInverse { .. }
-        | DevelopFailure::NoUnitDirection
         | DevelopFailure::NotSpline
         | DevelopFailure::CurvatureNotZero { .. }
-        | DevelopFailure::Crease { .. }
-        | DevelopFailure::OffSurface { .. }
         | DevelopFailure::Singular { .. }
         | DevelopFailure::SegmentCrossesLoop { .. }
         | DevelopFailure::PastFocal { .. }
         | DevelopFailure::KnotLine { .. }
-        | DevelopFailure::NoCertifiedReach { .. } => DevelopRefused::Unreadable,
+        | DevelopFailure::NoCertifiedReach { .. }
+        | DevelopFailure::OffFlat { .. } => DevelopRefused::Unreadable,
     }
 }
 
@@ -66,6 +78,7 @@ fn flat_edge(e: ops::FlatEdge) -> FlatEdge {
 
 impl Developables for Solidcore {
     type Smooth = ops::Smooth;
+    type Wall = ops::Wall;
 
     const HERMITE_ROUNDING: f64 = ops::ROUNDING;
 
@@ -83,6 +96,26 @@ impl Developables for Solidcore {
 
     fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused> {
         Ok(ops::flatten_curves(surface, depth, curves, target).map_err(refused)?.into_iter().map(flat_edge).collect())
+    }
+
+    fn wrap_curves(&self, surface: &Surface, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
+        wrapped(ops::wrap_curves(surface, place, chains, target))
+    }
+
+    fn unroll(&self, surface: &Surface) -> Result<ops::Wall, DevelopRefused> {
+        ops::unroll(surface).map_err(refused)
+    }
+
+    fn wall_line(&self, wall: &ops::Wall, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
+        wall.ruling_at(near).map_err(refused)
+    }
+
+    fn wall_lean(&self, wall: &ops::Wall) -> [f64; 3] {
+        wall.lean()
+    }
+
+    fn wrap_on_wall(&self, wall: &ops::Wall, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
+        wrapped(ops::wrap_on_wall(wall, place, chains, target))
     }
 
     fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<ops::Smooth>> {

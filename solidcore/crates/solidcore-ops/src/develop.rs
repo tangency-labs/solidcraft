@@ -3,6 +3,8 @@
 //! region folds back onto the surface (a one-face sheet, and the sheets of several pieces sewn). The
 //! plane or the cylinder tangent to a piece along a ruling is laid edge to edge with it. A curve a
 //! caller maps itself is followed by cubic pieces each proved within a tolerance ([`smooth_pieces`]).
+//! Any flat curves wrap round a cylinder, a cone or a B-spline wall that unrolls at their true size
+//! ([`wrap_curves`]).
 //! The kernel computes every number ([`solidcore::develop`]); ops reads the record, converts it,
 //! and calls the kernel. No type here names a use of the development.
 //!
@@ -14,6 +16,7 @@ use solidcore::develop::chart::Chart;
 use solidcore::develop::face as kf;
 use solidcore::develop::flat as kflat;
 use solidcore::develop::fold as kfold;
+use solidcore::develop::fold_curve as kwrap;
 use solidcore::develop::hermite as kh;
 use solidcore::develop::rigid::{Rigid2, Uncertainty};
 use solidcore::develop::tangent as ktan;
@@ -1064,6 +1067,199 @@ pub fn fold_sew(pieces: &[(Development, Region2)], at: f64, tolerance: f64) -> R
         .collect::<Result<Vec<Body>>>()?;
     let refs: Vec<&Body> = bodies.iter().collect();
     crate::stitch::sew(&refs, tolerance)
+}
+
+/// Flat curves that run on end to end: each with its interval (their z is 0), and whether the last runs on
+/// into the first.
+pub type FlatChain = (Vec<(solidcore_record::brep::Curve, [f64; 2])>, bool);
+
+/// A chain of flat curves wrapped round a surface ([`wrap_curves`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wrapped {
+    /// Each curve and its interval, in the order given, run the way it was drawn; those with no
+    /// length are left out. Where one ends the next starts, at one point (two arcs: but for their
+    /// rounding).
+    pub curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>,
+    /// At most how far a curve lies from the exact image of the flat one, mm.
+    pub bound: f64,
+    /// The least and greatest angle round the axis, in radians and never taken modulo a turn; on a
+    /// B-spline wall that closes, the share of the way round its parameter gives, times a turn. `None` on one
+    /// that doesn't close.
+    pub u: Option<[f64; 2]>,
+}
+
+/// Why flat curves are not wrapped ([`wrap_curves`]).
+#[derive(Debug)]
+pub struct WrapRefusal {
+    /// The curve refused, by its chain and its place in it; `None` for the place on the surface, or
+    /// the surface itself.
+    pub curve: Option<[usize; 2]>,
+    /// The refusal.
+    pub why: Box<Error>,
+}
+
+/// The flat `chains` laid on `surface` as `place` says, at their true size: each curve within `target`
+/// mm of its exact image, a line or a circle where that is one. The surface is a cylinder, a cone, or a
+/// B-spline with a straight line through every point that is proved to unroll, once for all chains.
+///
+/// # Errors
+/// [`WrapRefusal`]: [`Error::Argument`] for a chain without a curve; [`Error::Develop`] with the
+/// kernel's refusal ([`kwrap::FlatAnchor::new`], [`kwrap::FlatAnchor::on_wall`], [`kwrap::fold_chain`]);
+/// [`Error::Record`] for a curve or surface the conversion refuses.
+pub fn wrap_curves(
+    surface: &Surface,
+    place: &cad_geom::flat_place::FlatPlace,
+    chains: &[FlatChain],
+    target: f64,
+) -> std::result::Result<Vec<Wrapped>, WrapRefusal> {
+    let whole = |why: Error| WrapRefusal {
+        curve: None,
+        why: Box::new(why),
+    };
+    let read = solidcore_convert::surface(surface).map_err(|e| whole(invalid(e)))?;
+    if is_spline(&read) {
+        return wrap_on_wall(&unroll(surface).map_err(whole)?, place, chains, target);
+    }
+    wrap_from(place, chains, target, |_, [near, on, normal, up], from| {
+        let (angle, flip) = (place.angle, place.flip);
+        kwrap::FlatAnchor::new(&read, near, (on, normal), up, from, angle, flip)
+    })
+}
+
+/// A B-spline wall proved to unroll, for any number of wraps ([`wrap_on_wall`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wall(kwrap::UnrolledWall);
+
+/// The B-spline `surface` unrolled.
+///
+/// # Errors
+/// [`Error::Develop`] with the kernel's refusal ([`kwrap::UnrolledWall::new`]); [`Error::Record`] for a
+/// surface the conversion refuses; [`Error::Cancelled`].
+pub fn unroll(surface: &Surface) -> Result<Wall> {
+    let surface = solidcore_convert::surface(surface).map_err(invalid)?;
+    let wall = run("develop::unroll", |k| {
+        kwrap::UnrolledWall::new(k, &surface).map(Some)
+    })?;
+    wall.map(Wall).ok_or(Error::Exception)
+}
+
+impl Wall {
+    /// The straight line through the point of the wall nearest `near`, the wall as long along its lines as
+    /// need be; the line's point is that nearest one. All lines of a wall have the sense that runs on from
+    /// each to the next.
+    ///
+    /// # Errors
+    /// [`Error::Develop`] with the kernel's refusal ([`kwrap::UnrolledWall::ruling_at`]); [`Error::Cancelled`].
+    pub fn ruling_at(&self, near: [f64; 3]) -> Result<cad_geom::flat_place::StraightLine> {
+        let near = solidcore::Vec3::from_array(near);
+        let (on, along) = run("develop::ruling_at", |k| {
+            self.0.ruling_at(k, near).map(Some)
+        })?
+        .ok_or(Error::Exception)?;
+        let (on, along) = (on.to_array(), along.to_array());
+        Ok(cad_geom::flat_place::StraightLine { on, along })
+    }
+
+    /// The mean direction of its straight lines, in their sense ([`kwrap::UnrolledWall::lean`]).
+    #[must_use]
+    pub fn lean(&self) -> [f64; 3] {
+        self.0.lean().to_array()
+    }
+}
+
+/// [`wrap_curves`] on a wall that is unrolled already.
+///
+/// # Errors
+/// As [`wrap_curves`].
+pub fn wrap_on_wall(
+    wall: &Wall,
+    place: &cad_geom::flat_place::FlatPlace,
+    chains: &[FlatChain],
+    target: f64,
+) -> std::result::Result<Vec<Wrapped>, WrapRefusal> {
+    wrap_from(place, chains, target, |k, [near, on, normal, up], from| {
+        let (angle, flip) = (place.angle, place.flip);
+        kwrap::FlatAnchor::on_wall(k, &wall.0, near, (on, normal), up, (from, angle), flip)
+    })
+}
+
+/// The flat `chains` folded from the anchor that `anchor` makes of the place's points and directions (where
+/// it lies, the face's point and outward direction, up) and the flat's point there.
+fn wrap_from(
+    place: &cad_geom::flat_place::FlatPlace,
+    chains: &[FlatChain],
+    target: f64,
+    anchor: impl FnOnce(
+        &solidcore::kernel::Kernel,
+        [solidcore::Vec3; 4],
+        Vec2,
+    ) -> solidcore::Result<kwrap::FlatAnchor>,
+) -> std::result::Result<Vec<Wrapped>, WrapRefusal> {
+    let at = |curve: Option<[usize; 2]>| {
+        move |why: Error| WrapRefusal {
+            curve,
+            why: Box::new(why),
+        }
+    };
+    let mut flat = Vec::new();
+    for (c, (curves, closed)) in chains.iter().enumerate() {
+        if curves.is_empty() {
+            return Err(at(None)(Error::Argument));
+        }
+        let read = curves.iter().enumerate().map(|(i, (curve, span))| {
+            let read = solidcore_convert::curve(curve);
+            Ok((read.map_err(|e| at(Some([c, i]))(invalid(e)))?, *span))
+        });
+        let read = read.collect::<std::result::Result<Vec<_>, WrapRefusal>>()?;
+        flat.push((read, *closed));
+    }
+    let mut refused = None;
+    let (on, normal) = place.outward;
+    let made = run("develop::wrap_curves", |k| {
+        let points = [place.at, on, normal, place.up].map(solidcore::Vec3::from_array);
+        let anchor = anchor(k, points, Vec2::from_array(place.from))?;
+        let mut made = Vec::new();
+        for (c, (curves, closed)) in flat.iter().enumerate() {
+            let folded = kwrap::fold_chain(k, &anchor, curves, *closed, target);
+            made.push(folded.map_err(|e| {
+                refused = Some([c, e.curve]);
+                *e.why
+            })?);
+        }
+        Ok(Some((made, anchor.goes_round())))
+    });
+    let (made, round) = made
+        .and_then(|made| made.ok_or(Error::Exception))
+        .map_err(at(refused))?;
+    let mut all = Vec::new();
+    for chain in made {
+        let mut wrapped = Wrapped {
+            curves: Vec::new(),
+            bound: 0.0,
+            u: None,
+        };
+        for folded in chain {
+            if round {
+                let [a, b] = folded.u;
+                let [lo, hi] = wrapped.u.unwrap_or(folded.u);
+                wrapped.u = Some([lo.min(a), hi.max(b)]);
+            }
+            wrapped.bound = wrapped.bound.max(folded.bound);
+            let curve =
+                solidcore_convert::record_curve(folded.curve).map_err(|e| at(None)(invalid(e)))?;
+            wrapped.curves.push((curve, folded.span));
+        }
+        all.push(wrapped);
+    }
+    Ok(all)
+}
+
+/// Whether a surface is held as a B-spline, so that it is laid flat by certificate and not by its class.
+fn is_spline(surface: &solidcore::eval::Surface) -> bool {
+    matches!(
+        surface,
+        solidcore::eval::Surface::Spline { .. } | solidcore::eval::Surface::RationalSpline { .. }
+    )
 }
 
 // Cubic pieces that follow a curve carried into the flat, each proved within a tolerance of it
