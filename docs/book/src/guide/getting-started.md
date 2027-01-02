@@ -21,6 +21,10 @@ SolidCraft opens on the start page; the house at the top left brings it back.
 **3** Import a STEP, IGES or mesh file as a new design · **4** Designs you opened recently ·
 **5** Samples to explore · **6** The File menu: save, export, preferences, shortcuts
 
+For a shorter page, turn on **Preferences → General → Compact start page**: the list at the side then
+leaves out what the tiles and the Help menu have, and lists Save, Export and Properties only while a
+design is open. **Show samples** under the recent designs brings the samples back.
+
 A sample opens as an ordinary design you can change; a click on its tile is enough.
 
 <video src="../media/getting-started/sample.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Clicking the Sample Plate tile on the start page: the sample opens, and the view turns to look round it"></video>

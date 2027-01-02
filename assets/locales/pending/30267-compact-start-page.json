@@ -1,0 +1,50 @@
+{
+  "en": {
+    "home.show_samples": "Show samples",
+    "home.start_hint_compact": "Create a design or open a recent file.",
+    "prefs.compact_start_page": "Compact start page",
+    "prefs.compact_start_page_tip": "Shortens the list at the side of the start page: New, Open and Crash reports are in the tiles and in the Help menu, and Save, Export and Properties are listed while a design is open. The samples stay behind a button."
+  },
+  "ar": {
+    "home.show_samples": "إظهار الأمثلة",
+    "home.start_hint_compact": "أنشئ تصميمًا أو افتح ملفًا حديثًا.",
+    "prefs.compact_start_page": "صفحة بداية مختصرة",
+    "prefs.compact_start_page_tip": "يقصّر القائمة الجانبية في صفحة البداية: الأوامر «جديد» و«فتح» وتقارير الأعطال موجودة في المربعات وفي قائمة «مساعدة»، ويظهر الحفظ والتصدير والخصائص ما دام هناك تصميم مفتوح. وتبقى الأمثلة خلف زر."
+  },
+  "de": {
+    "home.show_samples": "Beispiele anzeigen",
+    "home.start_hint_compact": "Erstellen Sie einen Entwurf oder öffnen Sie eine zuletzt verwendete Datei.",
+    "prefs.compact_start_page": "Kompakte Startseite",
+    "prefs.compact_start_page_tip": "Kürzt die Liste an der Seite der Startseite: Neu, Öffnen und Absturzberichte stehen in den Kacheln und im Hilfemenü, Speichern, Exportieren und Eigenschaften nur, solange eine Konstruktion offen ist. Die Beispiele liegen hinter einer Schaltfläche."
+  },
+  "he": {
+    "home.show_samples": "הצגת הדוגמאות",
+    "home.start_hint_compact": "יצירת תכן או פתיחת קובץ אחרון.",
+    "prefs.compact_start_page": "דף פתיחה מצומצם",
+    "prefs.compact_start_page_tip": "מקצר את הרשימה בצד דף הפתיחה: חדש, פתיחה ודוחות קריסה נמצאים באריחים ובתפריט העזרה, ושמירה, ייצוא ומאפיינים מופיעים כל עוד עיצוב פתוח. הדוגמאות נשארות מאחורי כפתור."
+  },
+  "ja": {
+    "home.show_samples": "サンプルを表示",
+    "home.start_hint_compact": "デザインを作成するか、最近使用したファイルを開きます。",
+    "prefs.compact_start_page": "コンパクトなスタートページ",
+    "prefs.compact_start_page_tip": "スタートページの横の一覧を短くします。新規、開く、クラッシュレポートはタイルとヘルプメニューにあり、保存、エクスポート、プロパティはデザインを開いている間だけ表示されます。サンプルはボタンで表示します。"
+  },
+  "ko": {
+    "home.show_samples": "샘플 표시",
+    "home.start_hint_compact": "디자인을 만들거나 최근 파일을 엽니다.",
+    "prefs.compact_start_page": "간결한 시작 페이지",
+    "prefs.compact_start_page_tip": "시작 페이지 옆의 목록을 줄입니다. 새로 만들기, 열기, 충돌 보고서는 타일과 도움말 메뉴에 있고, 저장, 내보내기, 속성은 디자인이 열려 있는 동안 표시됩니다. 샘플은 버튼으로 표시합니다."
+  },
+  "vi": {
+    "home.show_samples": "Hiện các mẫu",
+    "home.start_hint_compact": "Tạo thiết kế hoặc mở một tệp gần đây.",
+    "prefs.compact_start_page": "Trang bắt đầu thu gọn",
+    "prefs.compact_start_page_tip": "Rút ngắn danh sách ở cạnh trang bắt đầu: Mới, Mở và Báo cáo sự cố có trong các ô và trong menu Trợ giúp, còn Lưu, Xuất và Thuộc tính được liệt kê khi có thiết kế đang mở. Các mẫu nằm sau một nút."
+  },
+  "zh": {
+    "home.show_samples": "显示示例",
+    "home.start_hint_compact": "创建设计或打开最近的文件。",
+    "prefs.compact_start_page": "精简起始页",
+    "prefs.compact_start_page_tip": "缩短起始页侧边的列表：新建、打开和崩溃报告在磁贴和帮助菜单中，保存、导出和属性在有设计打开时列出。示例收在一个按钮后面。"
+  }
+}

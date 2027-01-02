@@ -64,6 +64,8 @@ pub struct HomeState {
     /// The Start page's recovery banner was closed (×): hidden until the next launch, while
     /// Recover still lists the designs.
     pub recovery_banner_hidden: bool,
+    /// The compact start page's samples were asked for: shown until the page opens again.
+    samples_shown: bool,
     thumbs: HashMap<String, Option<PreviewTextures>>,
     /// Keys whose picture could not be made (an empty or unreadable design). Terminal: the card
     /// shows a placeholder instead of spinning forever. Cleared when the design is opened or saved
@@ -154,11 +156,17 @@ impl HomeState {
     }
 
     pub fn show(&mut self, _rev: u64) {
-        self.open = true;
+        self.reopen();
         self.section = Section::Start;
         // Returning from another document cancels an earlier, unfinished sample selection.
         self.wanted = None;
         self.recheck_missing();
+    }
+
+    /// Open the page again at the section it had. A compact page's samples are hidden again.
+    pub(crate) fn reopen(&mut self) {
+        self.open = true;
+        self.samples_shown = false;
     }
 
     /// Ask again about the recent designs found missing: a drive may be plugged in since, or a
@@ -1335,7 +1343,7 @@ pub fn open_sample(app: &mut SolveApp, i: usize) {
             app.home.open = false;
         }
         None if i < solidcraft_engine::sample::samples().len() => {
-            app.home.open = true;
+            app.home.reopen();
             app.home.wanted = Some(i);
         }
         None => {}
@@ -1447,6 +1455,8 @@ enum FileAction {
     OpenRecent(usize),
     ForgetRecent(usize),
     ShowInFolder(usize),
+    /// Show the samples the compact page leaves out.
+    ShowSamples,
     Sample(usize),
 }
 
@@ -1507,8 +1517,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             return;
         }
     }
-    let samples = solidcraft_engine::sample::samples();
-    for i in 0..samples.len() {
+    let samples = if samples_hidden(app) { 0 } else { solidcraft_engine::sample::samples().len() };
+    for i in 0..samples {
         let key = format!("sample:{i}");
         if !app.home.thumbs.contains_key(&key) {
             // Decoded on the thumbnail thread where there is one; the card shows its placeholder
@@ -1549,6 +1559,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         },
         hint: app
             .tr_by_id(match app.home.section {
+                Section::Start if app.preferences.compact_start_page => "home.start_hint_compact",
                 Section::Start => "home.start_hint",
                 Section::Recovery => "home.recovery_hint",
                 Section::Export => "home.export_hint",
@@ -1581,7 +1592,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// SolidCraft's rail: Start, New, Open, Recover; the design's own entries; the app's.
+/// Whether the start page is compact ([`crate::prefs`], #30267) and its samples were not asked for.
+fn samples_hidden(app: &SolveApp) -> bool {
+    app.preferences.compact_start_page && !app.home.samples_shown
+}
+
+/// SolidCraft's rail: Start, New, Open, Recover; the design's own entries; the app's. Compact, it
+/// leaves out what the page's tiles and the Help menu have, and the design's own entries while no
+/// design is open to use them on.
 fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     let busy = app.file_picker_busy();
     let design = !crate::documents::active_is_blank(app);
@@ -1607,9 +1625,22 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
         ("home:about", app.tr_label("About SolidCraft").into(), String::new(), None, true, FileAction::About),
     ];
     let mut rail = Vec::with_capacity(nav.len() + 2 + crate::links::LINKS.len() + 1);
+    let compact = app.preferences.compact_start_page;
     for (index, (id, label, shortcut, section, enabled, chosen)) in nav.into_iter().enumerate() {
-        if index == 4 || index == 8 {
+        let left_out = match id {
+            "home:new" | "home:open" | "home:crashes" => true,
+            // The File menu's own are off while this page is open.
+            "home:save" | "home:save_as" | "home:properties" => !design,
+            // Listed while there is something to recover; the section shown is always listed.
+            "home:recover" => entries.is_empty() && section != Some(app.home.section),
+            "home:export" => !export && section != Some(app.home.section),
+            _ => false,
+        };
+        if index == 8 || (index == 4 && (!compact || export)) {
             rail.push(start_page::RailItem::Separator);
+        }
+        if compact && left_out {
+            continue;
         }
         rail.push(start_page::RailItem::Entry(start_page::RailEntry {
             id: id.into(),
@@ -1620,9 +1651,13 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
             chosen,
         }));
     }
-    // Support and community links, always listed; the status bar's buttons are optional.
-    rail.push(start_page::RailItem::Separator);
-    for link in crate::links::LINKS {
+    // Support and community links, always listed; the title bar's buttons are optional. Compact,
+    // the page lists those the title bar shows.
+    let links: Vec<_> = crate::links::LINKS.iter().filter(|link| !compact || crate::links::on_title_bar(app, link)).collect();
+    if !links.is_empty() {
+        rail.push(start_page::RailItem::Separator);
+    }
+    for link in links {
         rail.push(start_page::RailItem::Entry(start_page::RailEntry {
             id: format!("home:{}", link.id).into(),
             label: solidcraft_ui_text::tr_by_id(link.label).into(),
@@ -1691,9 +1726,11 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     })
     .collect();
     let recent = app.home.recent.iter().enumerate().map(|(index, path)| recent_entry(app, index, path)).collect();
+    let hidden = samples_hidden(app);
     let samples = solidcraft_engine::sample::samples()
         .iter()
         .enumerate()
+        .filter(|_| !hidden)
         .map(|(index, sample)| start_page::Sample {
             title: app.tr_label(sample.name).into(),
             description: (if app.home.wanted == Some(index) { tr!(app, "home.opening") } else { app.tr_label(sample.about) }).into(),
@@ -1711,6 +1748,7 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         recent,
         samples_title: tr!(app, "home.samples").into(),
         samples,
+        samples_button: hidden.then(|| (tr!(app, "home.show_samples").into(), FileAction::ShowSamples)),
     }
 }
 
@@ -1998,6 +2036,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 show(path);
             }
         }
+        FileAction::ShowSamples => app.home.samples_shown = true,
         FileAction::Sample(index) => open_sample(app, index),
     }
 }
@@ -3738,6 +3777,94 @@ mod tests {
             crate::documents::switch(&mut h.app, 0);
             assert_eq!(h.app.session.doc.to_json(), original, "the previously open design is untouched");
         }
+    }
+
+    /// Compact, the page's side leaves out what its tiles and the Help menu have, the links follow the
+    /// title bar and the samples wait behind a button; without the preference everything is listed (#30267).
+    #[test]
+    fn compact_start_page_keeps_the_rail_short_and_the_samples_behind_a_button() {
+        use crate::scenario::{Harness, rect_of};
+        use serde_json::json;
+        let listed = |h: &mut Harness| -> Vec<&'static str> {
+            h.frames(3);
+            let all = [
+                "start",
+                "new",
+                "open",
+                "recover",
+                "save",
+                "save_as",
+                "export",
+                "properties",
+                "settings",
+                "shortcuts",
+                "crashes",
+                "about",
+                "kofi",
+                "discord",
+                "open_tile",
+                "sample:0",
+                "show_samples",
+            ];
+            all.into_iter().filter(|id| rect_of(&format!("home:{id}")).is_some()).collect()
+        };
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 1000}));
+        h.app.run("solid.box", json!({"length": 10, "width": 12, "height": 14})).unwrap();
+        h.app.recoverable.clear();
+        h.app.home.show(0);
+        let full = listed(&mut h);
+        assert_eq!((full.len(), full.last()), (16, Some(&"sample:0")), "all but the button: {full:?}");
+
+        assert_eq!(h.call("ui.prefs", json!({"compact_start_page": true}))["ok"], true);
+        let short = ["start", "save", "save_as", "export", "properties", "settings", "shortcuts", "about", "kofi", "discord", "open_tile"];
+        assert_eq!(listed(&mut h), [&short[..], &["show_samples"]].concat());
+        h.step(&json!({"click": {"handle": "home:show_samples"}})).unwrap();
+        assert_eq!(listed(&mut h), [&short[..], &["sample:0"]].concat());
+        h.app.home.show(0);
+        assert_eq!(listed(&mut h).last(), Some(&"show_samples"), "hidden again when the page opens again");
+        h.app.home.samples_shown = true;
+        h.app.home.reopen();
+        assert_eq!(listed(&mut h).last(), Some(&"show_samples"), "also after a cancelled drawing or a refused file");
+
+        h.call("ui.prefs", json!({"show_donate_button": false}));
+        assert!(!listed(&mut h).contains(&"kofi"), "off in the preferences");
+        h.step(&json!({"click": {"handle": "titlebar:discord:hide"}})).unwrap();
+        let bare = ["start", "settings", "shortcuts", "about", "open_tile", "show_samples"];
+        assert_eq!(listed(&mut h), [&bare[..1], &short[1..5], &bare[1..]].concat());
+        // Without a design there is nothing to save or export.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.home.show(0);
+        assert_eq!(listed(&mut h), bare);
+        // A button the organization keeps on the title bar is listed too.
+        h.app.policy = crate::policy::Policy::from_json(r#"{"ShowDiscordButton": 1}"#);
+        assert!(crate::app_bar_custom::locked(&h.app, "discord"));
+        assert!(listed(&mut h).contains(&"discord"), "the policy keeps the title bar's button");
+
+        let mut restored = SolveApp::new(Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.compact_start_page && !crate::prefs::Prefs::default().compact_start_page);
+    }
+
+    /// Recover is listed on the compact page while there is a design to recover, and Export opens its
+    /// formats from there while a design is open (#30267).
+    #[test]
+    fn compact_start_page_lists_recover_and_export_while_they_matter() {
+        use crate::scenario::{Harness, rect_of};
+        let mut h = Harness::new();
+        h.app.preferences.compact_start_page = true;
+        h.app.home.show(0);
+        h.app.recoverable = vec![solidcraft_engine::recovery::Entry { id: "a".into(), name: "Bracket".into(), path: None, saved_at: 0, features: 3 }];
+        h.frames(3);
+        assert!(rect_of("home:recover").is_some() && rect_of("home:export").is_none());
+        h.app.recoverable.clear();
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 12, "height": 14})).unwrap();
+        h.app.home.show(0);
+        h.frames(3);
+        assert!(rect_of("home:recover").is_none());
+        click_file(&mut h, "home:export");
+        h.frames(3);
+        assert!(rect_of("home:export").is_some() && rect_of("home:export:step").is_some());
     }
 
     #[test]

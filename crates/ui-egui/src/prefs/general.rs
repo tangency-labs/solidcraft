@@ -68,6 +68,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
                 ui_kit::text(ui, tr!(app, "ui.on_startup_note"), ui_kit::Text::Note("startup"));
             });
+            let compact = setting::compact_start_page(app, ui);
+            crate::scenario::publish_target("prefs:compact_start_page", compact.rect);
         });
         ui_kit::settings_section(ui, "saving", tr!(app, "prefs.saving"), |ui| {
             let locked = app.policy.locks("reopen_designs");

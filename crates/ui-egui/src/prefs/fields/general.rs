@@ -29,6 +29,9 @@ macro_rules! general_preferences {
             cadmpeg_import: bool = false, PAGE_GENERAL => check_id_help("settings.cadmpeg_import", "settings.cadmpeg_import_tip");
             /// Check for updates at start and once a day (docs/updates.md).
             check_updates: bool = true, 0;
+            /// The start page without what the File menu and its own tiles have, and with the samples
+            /// behind a button (#30267). Off (the default): everything, as before.
+            compact_start_page: bool = false, PAGE_GENERAL => check_id_help("prefs.compact_start_page", "prefs.compact_start_page_tip");
             /// With a dialog open, typing the first letter of a button's label presses it: O for OK,
             /// C for Cancel (#9841). Off by default: typing does nothing to the buttons, as before.
             /// A letter that fits two buttons does nothing, and a focused text field keeps the keystroke.
