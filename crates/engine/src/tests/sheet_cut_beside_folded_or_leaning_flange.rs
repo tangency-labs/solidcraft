@@ -293,8 +293,8 @@ fn a_cut_through_the_full_height_of_a_leaning_bend_within_its_relief_is_kept() {
 /// [`a_cut_up_to_a_leaning_flanges_end_lower_than_its_bend_is_right_or_refused`]): 383254.3849
 /// whole (the plate, 571 x 320 x 2, less the strip under the bend, 549.4 x 4 x 2, and the two
 /// reliefs, 2 x 5 and half a circle of radius 1 each, through 2; the bend, 6 per radian over
-/// 549.4 π/2 and 0.8247 π/4 at each end; the flange from z = 4 to 19.4, on average 549.4 + 0.8247
-/// + 4 wide, through 2), less 70.4 and 2.3911. Kept, it may be off by what the weighing of such a
+/// 549.4 π/2 and 0.8247 π/4 at each end; the flange from z = 4 to 19.4, on average
+/// 549.4 + 0.8247 + 4 wide, through 2), less 70.4 and 2.3911. Kept, it may be off by what the weighing of such a
 /// cut allows, 2e-7 of that (0.077).
 #[test]
 fn a_second_cut_up_to_a_leaning_flanges_end_after_one_through_its_relief_is_right_or_refused() {
