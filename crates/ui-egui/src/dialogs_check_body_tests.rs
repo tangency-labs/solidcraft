@@ -193,7 +193,58 @@ fn without_a_pick_the_whole_design_is_checked() {
     assert!(!says(&h, "Sound"));
 }
 
-/// A mesh body is named with the reason, and keeps the window from saying Sound.
+/// The row picks the shared side of three triangles, even though the displayed
+/// facets have separate corners and no model edge polylines.
+#[test]
+fn mesh_rows_frame_the_original_triangle_edge() {
+    use solidcraft_engine::doc::{FeatureKind, MeshData};
+    let mut h = Harness::new();
+    let mut doc = (*h.app.session.doc).clone();
+    let scan = MeshData {
+        name: "Scan".into(),
+        positions: vec![10., 0., 0., 30., 0., 0., 10., 10., 0., 10., -10., 0., 10., 0., 10.].into(),
+        triangles: vec![0, 1, 2, 1, 0, 3, 0, 1, 4].into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![scan] }, Some("Imported mesh")).unwrap();
+    h.app.session = Session::new(doc);
+    open(&mut h, &["Scan"]);
+    let design = h.app.session.doc.to_json();
+    press(&mut h, CHECK);
+    ended(&mut h);
+    let r = report(&h);
+    assert_eq!(r.answer(), Answer::NotFullyChecked);
+    assert_eq!(r.groups[Group::Open as usize].len(), 6);
+    assert_eq!(r.groups[Group::Crowded as usize].len(), 1);
+    assert!(says(&h, "Open 6 · Crowded 1"));
+    let crowded = &r.groups[Group::Crowded as usize][0];
+    assert_eq!(shown_row(&h.app, crowded, false).label, "Edge 0–1");
+    assert!(table(r).contains("Scan\tcrowded_edge\tnote\t0–1\t"));
+    for (group, end, middle) in
+        [("open", Vec3::new(10., 10., 0.), Vec3::new(10., 5., 0.)), ("crowded", Vec3::new(30., 0., 0.), Vec3::new(20., 0., 0.))]
+    {
+        let before = h.app.cam;
+        press(&mut h, &format!("dialog:row:{group}:0"));
+        h.settle();
+        let found = report(&h).row().unwrap().found.as_ref().unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let (faces, lines) = drawn(world.body("Scan").unwrap(), found);
+        assert!(faces.is_empty());
+        assert_eq!(lines, [vec![Vec3::new(10., 0., 0.), end]]);
+        assert_eq!(Vec3::from(found.at.unwrap()), middle);
+        // Both sides get 10 mm of context. Fit allows for panels that cover part of the view.
+        let room = Vec3::new(10., 10., 10.);
+        let bounds = [middle - room, middle + room].into_iter().collect();
+        let expected = h.app.fitted_bounds(before, &bounds);
+        assert!(h.app.cam.target.distance(expected.target) < 1e-6);
+        assert!((h.app.cam.distance - expected.distance).abs() < 1e-6);
+    }
+    assert_eq!(h.app.session.doc.to_json(), design);
+}
+
+/// A closed mesh is only checked for edge use, so the window cannot say Sound.
 #[test]
 fn a_mesh_body_is_never_called_sound() {
     use solidcraft_engine::doc::{FeatureKind, MeshData};
@@ -217,7 +268,7 @@ fn a_mesh_body_is_never_called_sound() {
     let r = report(&h);
     assert_eq!(r.answer(), Answer::NotFullyChecked);
     assert_eq!((r.not_checked().len(), r.not_checked()[0].body.as_str()), (1, "Scan"));
-    assert!(says(&h, "Not fully checked: mesh bodies cannot be checked") && !says(&h, "Sound"));
+    assert!(says(&h, "Not fully checked: only edge use was checked on meshes") && !says(&h, "Sound"));
     press(&mut h, "dialog:row:not_checked:0");
     assert_eq!(report(&h).row, Some((Group::NotChecked as usize, 0)));
 }

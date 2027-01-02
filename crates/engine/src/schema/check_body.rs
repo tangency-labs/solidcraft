@@ -13,14 +13,16 @@ pub const DEFAULT_TOLERANCE_MM: f64 = 0.01;
 pub const MAX_LIMIT_MM: f64 = 1.0e6;
 /// The most findings listed for one body.
 pub const MAX_FINDINGS: usize = 200;
-/// Why a mesh body is not checked.
-pub const MESH_BODY: &str = "a mesh body: only exact bodies are checked";
+/// Only incidence, not the checks on exact geometry, applies to a mesh body.
+pub const MESH_EDGES_ONLY: &str = "only triangle edge use was checked on the mesh";
+/// The kernel could not supply a readable mesh.
+pub const MESH_BODY: &str = "the mesh triangles could not be read";
 /// Why a check was not done, when the work was cancelled.
 pub const CANCELLED: &str = "the check was cancelled";
 
 /// Check whether bodies are sound: what the kernel's own check refuses, faces that cross, open
 /// edges, very short edges, very narrow faces and edges that lie off their faces. It repairs
-/// nothing and changes nothing.
+/// nothing and changes nothing. For mesh bodies only the original triangle edges are checked.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckBodyParams {
@@ -70,6 +72,26 @@ pub enum Verdict {
     Errors,
 }
 
+/// A side of the stored mesh, independent of the display mesh and its split corners.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MeshEdge {
+    /// Zero-based vertex indices in the body's shared-vertex mesh.
+    pub vertices: [u32; 2],
+    /// Number of triangles that use this edge, in either direction.
+    pub triangle_count: usize,
+    /// Endpoints in the same order, in world coordinates in mm.
+    pub endpoints: [[f64; 3]; 2],
+}
+
+/// Totals on the original mesh, including findings beyond the row limit.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MeshEdges {
+    /// Edges with one triangle.
+    pub open: usize,
+    /// Edges with more than two triangles.
+    pub crowded: usize,
+}
+
 /// One finding on a body.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Finding {
@@ -84,6 +106,9 @@ pub struct Finding {
     /// The edge's index in the body, as `model.edges` lists it. Left out where no edge is named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<usize>,
+    /// For a mesh body the original triangle side, in place of a model edge index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_edge: Option<MeshEdge>,
     /// The face's index in the body, as `model.faces` lists it: for a loose edge the face it lies
     /// furthest from. Left out where no face is named.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +141,9 @@ pub struct CheckedBody {
     pub body: String,
     /// Whether every edge has faces on both sides.
     pub closed: bool,
+    /// Present only on mesh bodies, which are checked for triangle edge use only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_edges: Option<MeshEdges>,
     /// How many errors it has.
     pub errors: usize,
     /// How many notes it has.

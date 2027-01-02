@@ -1,0 +1,50 @@
+{
+  "en": {
+    "check_body.mesh_counts": "Open {open} · Crowded {crowded}",
+    "check_body.mesh_edges": "Mesh edges",
+    "check_body.mesh_only": "only edge use was checked on meshes",
+    "check_body.mesh_uses": "Triangles sharing this edge: {count}"
+  },
+  "ar": {
+    "check_body.mesh_counts": "مفتوحة {open} · متعددة الاستخدام {crowded}",
+    "check_body.mesh_edges": "حواف الشبكة",
+    "check_body.mesh_only": "تم فحص استخدام الحواف فقط في الشبكات",
+    "check_body.mesh_uses": "عدد المثلثات التي تشترك في هذه الحافة: {count}"
+  },
+  "de": {
+    "check_body.mesh_counts": "Offen {open} · Mehrfach belegt {crowded}",
+    "check_body.mesh_edges": "Netzkanten",
+    "check_body.mesh_only": "bei Netzen wurde nur die Kantenbelegung geprüft",
+    "check_body.mesh_uses": "Dreiecke an dieser Kante: {count}"
+  },
+  "he": {
+    "check_body.mesh_counts": "פתוחות {open} · מרובות שימושים {crowded}",
+    "check_body.mesh_edges": "צלעות רשת",
+    "check_body.mesh_only": "ברשתות נבדק רק השימוש בצלעות",
+    "check_body.mesh_uses": "מספר המשולשים החולקים צלע זו: {count}"
+  },
+  "ja": {
+    "check_body.mesh_counts": "開いたエッジ {open} · 3 面以上で共有 {crowded}",
+    "check_body.mesh_edges": "メッシュのエッジ",
+    "check_body.mesh_only": "メッシュではエッジの使用状況のみを確認しました",
+    "check_body.mesh_uses": "このエッジを共有する三角形の数: {count}"
+  },
+  "ko": {
+    "check_body.mesh_counts": "열린 모서리 {open} · 세 면 이상이 공유하는 모서리 {crowded}",
+    "check_body.mesh_edges": "메시 모서리",
+    "check_body.mesh_only": "메시에서는 모서리 사용 횟수만 검사했습니다",
+    "check_body.mesh_uses": "이 모서리를 공유하는 삼각형 수: {count}"
+  },
+  "vi": {
+    "check_body.mesh_counts": "Hở {open} · Hơn hai mặt {crowded}",
+    "check_body.mesh_edges": "Cạnh lưới",
+    "check_body.mesh_only": "chỉ kiểm tra số lần sử dụng cạnh trên lưới",
+    "check_body.mesh_uses": "Số tam giác dùng chung cạnh này: {count}"
+  },
+  "zh": {
+    "check_body.mesh_counts": "开放边 {open} · 多于两个面共用的边 {crowded}",
+    "check_body.mesh_edges": "网格边",
+    "check_body.mesh_only": "仅检查了网格边的使用情况",
+    "check_body.mesh_uses": "共用此边的三角形数量：{count}"
+  }
+}
