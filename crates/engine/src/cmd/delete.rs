@@ -126,7 +126,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     }
     if s.sheet_sketching()
         && !items.is_empty()
-        && items.iter().all(|item| matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchConstraint { .. }))
+        && items
+            .iter()
+            .all(|item| matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. }))
     {
         let sketch = s.active_sheet_sketch.as_ref().map(|entry| entry.sketch);
         let mut entities = items
@@ -135,7 +137,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
                 Sel::SketchCurve { id, sketch: target } if target.is_none() || *target == sketch => Ok(id.clone()),
                 // A point named in another sketch (`<sketch id>:<point id>`) is refused as a curve is.
                 Sel::SketchPoint { id } if Sel::point_sketch(id).is_none_or(|(named, _)| Some(named) == sketch) => Ok(id.clone()),
-                Sel::SketchConstraint { id } => Ok(id.clone()),
+                Sel::SketchConstraint { id } | Sel::SketchPattern { id } => Ok(id.clone()),
                 _ => Err(bad(cmd, "sketch geometry must belong to the active sheet sketch")),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -513,8 +515,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch_only = s.active_sketch.is_some()
         && !items.is_empty()
         && items.iter().all(|item| {
-            matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
-                || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
+            matches!(
+                item,
+                Sel::SketchCurve { .. }
+                    | Sel::SketchPoint { .. }
+                    | Sel::SketchMidpoint { .. }
+                    | Sel::SketchConstraint { .. }
+                    | Sel::SketchPattern { .. }
+            ) || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
         })
         && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
     // The canvases and point clouds asked for, found before anything goes: a canvas of a component
@@ -596,7 +604,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             Sel::Occurrence { path } => {
                 selected_occurrences.push(s.occurrence_placement(path)?.occurrence.to_string());
             }
-            Sel::SketchCurve { id, .. } | Sel::SketchPoint { id } | Sel::SketchConstraint { id } => entities.push(id.clone()),
+            Sel::SketchCurve { id, .. } | Sel::SketchPoint { id } | Sel::SketchConstraint { id } | Sel::SketchPattern { id } => {
+                entities.push(id.clone())
+            }
             Sel::Feature { id } => {
                 if s.doc.feature(*id).is_none() {
                     return Err(bad(cmd, format!("no feature {id}")));
@@ -790,6 +800,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
         done = true;
     }
+    // The feet of a deleted placement leave the weld of its weld-on part, once all are gone.
+    let welded = if placements.is_empty() && keys(p, "components").is_empty() { Vec::new() } else { super::weld_on::keep::welded(s) };
     // An occurrence goes alone while its component has others; the last one takes the component.
     let mut components: Vec<u64> = Vec::new();
     for (id, component) in placements {
@@ -836,6 +848,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         joints.extend(joints_before.into_iter().filter(|id| !left.contains(id)));
         done = true;
     }
+    super::weld_on::keep::refit(s, welded)?;
     for (k, id) in images {
         let canvas = id.and_then(|id| s.doc.canvases.iter().find(|c| c.id == id));
         if id.is_some() && canvas.is_none() {
@@ -2895,6 +2908,49 @@ mod tests {
         assert_clean_delete(&mut raw, "Session::new legacy");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #12081: a sketch pattern picked as a whole goes with Delete, also with a count of 1 (no
+    /// copies). A pattern with copies takes its copies and their relations; the sources stay.
+    #[test]
+    fn a_sketch_pattern_deletes_with_or_without_copies_and_keeps_its_sources() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[10, 5], [15, 5]], "ids": ["source"]}));
+        let single = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["source"], "count": 1, "spacing": 20}))["pattern"].clone();
+        let triple = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["source"], "count": 3, "spacing": 20}))["pattern"].clone();
+        let patterns = |s: &Session| s.doc.sketch(sk).unwrap().patterns.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let constraints = |s: &Session| s.doc.sketch(sk).unwrap().constraints.len();
+        assert_eq!(curves(&s, sk).len(), 3, "the source and two copies");
+        let sketch = |s: &Session| serde_json::to_value(s.doc.sketch(sk).unwrap()).unwrap();
+        let (before, relations) = (sketch(&s), constraints(&s));
+
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": single}]}));
+        assert_eq!(patterns(&s), vec![triple.as_str().unwrap().to_string()], "only the pattern with no copies goes");
+        assert_eq!((curves(&s, sk).len(), constraints(&s)), (3, relations), "nothing else changes");
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}]}));
+        assert!(patterns(&s).is_empty());
+        assert_eq!(curves(&s, sk), vec!["source".to_string()], "the copies go, the source stays");
+        assert!(constraints(&s) < relations, "the copies' relations go too");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sketch(&s), before, "undo brings both patterns back");
+
+        // A line drawn from a copy's end point uses that point: it stays, with the point.
+        let end = format!("{}.end", curves(&s, sk).last().unwrap());
+        run(&mut s, "sketch.line", json!({"points": [end, [35, 15]]}));
+        let mine = curves(&s, sk).last().unwrap().clone();
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}]}));
+        assert_eq!(curves(&s, sk), vec!["source".to_string(), mine.clone()]);
+        run(&mut s, "edit.undo", json!({}));
+        // Deleted along with the pattern, it leaves no point of the copy behind.
+        let points = |s: &Session| s.doc.sketch(sk).unwrap().points.len();
+        let all = points(&s);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_pattern", "id": triple}, {"type": "sketch_curve", "id": mine}]}));
+        assert_eq!(curves(&s, sk), vec!["source".to_string()]);
+        assert!(points(&s) + 5 <= all, "the line's two points and the copies' points go: {} of {all}", points(&s));
+        let err = s.execute("sketch.delete", &json!({"entities": ["pat404"]})).unwrap_err().to_string();
+        assert!(err.contains("unknown sketch entity"), "{err}");
     }
 
     fn curves(s: &Session, sk: u64) -> Vec<String> {

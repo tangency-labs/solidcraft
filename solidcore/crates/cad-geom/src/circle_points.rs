@@ -15,6 +15,7 @@
 //! ([`onto_plane`]).
 
 use crate::prelude::*;
+use crate::profile::Seg2Geom;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use std::f64::consts::TAU;
 
@@ -323,6 +324,73 @@ pub fn along(from: Vec2, end: Vec2, by: Vec2) -> Option<f64> {
 pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
     let way = (end - from).normalized()?;
     by.is_finite().then(|| end + way * by)
+}
+
+/// A sheet's straight end carried on to a circle about the origin: [`end_on_circle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndOnCircle {
+    /// The end and a piece of the sheet behind it, counter-clockwise: the end from the circle to
+    /// its far point, the arcs through both of those about the origin, and a straight side between
+    /// the arcs' ends.
+    pub outline: Vec<Seg2>,
+    /// Where the end's line meets the circle.
+    pub root: Vec2,
+    /// A point of the circle in front of the end.
+    pub ahead: Vec2,
+}
+
+/// The end of a sheet lapped on a circle of `radius` about the origin, from its `far` point through
+/// its `near` one on to the circle, and the sheet behind it. The end looks along `front`; `reach`:
+/// how far along the circle the piece goes back, and the point in front of the end lies. `None` for
+/// an end with no length, or one whose line misses the circle beyond `near`.
+#[must_use]
+pub fn end_on_circle(
+    [near, far]: [Vec2; 2],
+    front: Vec2,
+    radius: f64,
+    reach: [f64; 2],
+) -> Option<EndOnCircle> {
+    let way = (near - far).normalized()?;
+    let along = near.dot(way);
+    let square = along * along + radius * radius - near.dot(near);
+    if !(square >= 0.0 && radius > 0.0) {
+        return None;
+    }
+    let half = square.sqrt();
+    let by = [-along - half, half - along]
+        .into_iter()
+        .find(|t| *t >= 0.0)?;
+    let root = near + way * by;
+    let out = far.len();
+    // (back: against the way the end looks)
+    let turn = if root.cross(front) > 0.0 { -1.0 } else { 1.0 };
+    let [back, ahead] = reach.map(|d| turn * d / radius);
+    let on = |r: f64, angle: f64| Vec2::from_angle(angle) * r;
+    let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc {
+        center: Vec2::ZERO,
+        radius,
+        start,
+        sweep,
+    };
+    let outline = vec![
+        Seg2::Line { a: root, b: far },
+        arc(out, far.angle(), back),
+        Seg2::Line {
+            a: on(out, far.angle() + back),
+            b: on(radius, root.angle() + back),
+        },
+        arc(radius, root.angle() + back, -back),
+    ];
+    let outline = if (out > radius) == (back > 0.0) {
+        outline
+    } else {
+        outline.iter().rev().map(Seg2Geom::reversed).collect()
+    };
+    Some(EndOnCircle {
+        outline,
+        root,
+        ahead: on(radius, root.angle() - ahead),
+    })
 }
 
 /// [`moved_along`] in model space: a centre line's end carried past its point by its overshoot,
@@ -764,6 +832,36 @@ mod tests {
         );
         let fan = on_circle(Vec2::new(40.0, -12.5), 25.0, &[0.0, 5.0, 10.0]);
         assert_eq!(spread_three(&fan, TOL), Some([0, 2, 1]));
+    }
+
+    /// A sheet from r 100.1 to 101.6 ending at angle 0 and looking up, on a circle of 100: its root
+    /// is (100, 0), and the piece behind it goes back below the x axis. A sheet inside a circle of
+    /// 100.1 alike, and an upright end from (3, 6) to (3, 5), which meets the circle of 5 at (3, 4).
+    #[test]
+    fn a_sheet_s_end_is_carried_on_to_a_circle() {
+        let up = Vec2::new(0.0, 1.0);
+        let at = |x: f64| Vec2::new(x, 0.0);
+        for (near, far, radius) in [(100.1, 101.6, 100.0), (100.0, 98.5, 100.1)] {
+            let made = end_on_circle([at(near), at(far)], up, radius, [10.0, 1.0]).unwrap();
+            assert!(made.root.dist(at(radius)) < TOL, "{:?}", made.root);
+            assert!((made.ahead.len() - radius).abs() < TOL && (made.ahead.y - 1.0).abs() < 1e-3);
+            let corners: Vec<Vec2> = made.outline.iter().map(Seg2Geom::start).collect();
+            for (k, seg) in made.outline.iter().enumerate() {
+                assert!(
+                    seg.end().dist(corners[(k + 1) % 4]) < TOL,
+                    "{:?}",
+                    made.outline
+                );
+            }
+            let turned: f64 = (0..4).map(|k| corners[k].cross(corners[(k + 1) % 4])).sum();
+            assert!(turned > 0.0, "counter-clockwise");
+            assert!(corners.iter().all(|p| p.y < TOL) && corners.iter().any(|p| p.y < -9.0));
+        }
+        let upright = [Vec2::new(3.0, 5.0), Vec2::new(3.0, 6.0)];
+        let made = end_on_circle(upright, Vec2::new(1.0, 0.0), 5.0, [1.0, 1.0]).unwrap();
+        assert!(made.root.dist(Vec2::new(3.0, 4.0)) < TOL && made.ahead.x > 3.0);
+        let beside = [Vec2::new(6.0, 5.0), Vec2::new(6.0, 6.0)];
+        assert!(end_on_circle(beside, up, 5.0, [1.0, 1.0]).is_none());
     }
 
     /// Points on one line, or all on one point, or none, have no three to make a circle.

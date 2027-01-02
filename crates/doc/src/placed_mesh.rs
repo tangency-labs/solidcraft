@@ -9,7 +9,7 @@ use solidcraft_geom::Mesh;
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
 
-use super::ModelBody;
+use super::{BodySlice, ModelBody};
 
 /// Pick indices use the mesh address as a key. Keep it stable across failed
 /// display reads without publishing a successful mesh in the definition.
@@ -489,7 +489,7 @@ pub(super) enum UnitOf<'a> {
 
 /// Borrow the units in body order. Every body contributes its own mesh and edge lines,
 /// and may also keep the units of placed or mirrored definitions.
-pub(super) fn borrowed_display_units(bodies: &[ModelBody]) -> Vec<UnitOf<'_>> {
+pub(super) fn borrowed_display_units(bodies: &BodySlice) -> Vec<UnitOf<'_>> {
     let mut display = Vec::with_capacity(bodies.len().saturating_mul(2));
     for body in bodies {
         body.each_display_unit(&mut |unit| display.push(unit));

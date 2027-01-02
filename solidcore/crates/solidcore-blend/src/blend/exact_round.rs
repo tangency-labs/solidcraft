@@ -248,6 +248,59 @@ impl Round {
         self.radius
     }
 
+    /// Whether `other` must roll on this larger round across their shared planar wall.
+    ///
+    /// The edges are parallel convex right-angle edges, with parallel opposite supports
+    /// beyond the wall. For wall height `h`, radii `R > r`, and `R < h < R + r`, the
+    /// original bands overlap. The smaller ball tangent to its far support touches the
+    /// larger cylinder internally where their centres are `R - r` apart. That contact
+    /// lies strictly inside the larger arc precisely when `2 r < h`. The wall is then
+    /// consumed by a smooth join, rather than two rounds of the original wall.
+    ///
+    /// `shared` names each round's side on the common face. End caps and clearance from
+    /// the rest of the body are the caller's to prove. Comparisons use expansions, so a
+    /// band contact or a collapsed internal tangency is never mistaken for this event.
+    #[must_use]
+    pub fn smaller_rolls_on(&self, other: &Self, shared: [usize; 2]) -> bool {
+        use crate::geom::expansion as exact;
+
+        let classify = || -> Option<bool> {
+            let [sa, sb] = shared;
+            let [&a, &b] = [self.n.get(sa)?, other.n.get(sb)?];
+            let opposite = |side| match side {
+                0 => Some(1),
+                1 => Some(0),
+                _ => None,
+            };
+            let [&na, &nb] = [self.n.get(opposite(sa)?)?, other.n.get(opposite(sb)?)?];
+            let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+            if !self.convex()
+                || !other.convex()
+                || self.radius <= other.radius
+                || a != b
+                || na != scale(nb, -1.0)
+                || !exact::is_zero(&exact::dot(v(a), v(na))?)
+                || !exact::cross(v(self.d), v(other.d))?
+                    .iter()
+                    .all(|c| exact::is_zero(c))
+            {
+                return None;
+            }
+            let height = exact::sub(
+                &exact::dot(v(self.a), v(na))?,
+                &exact::dot(v(other.a), v(na))?,
+            );
+            let radii = exact::add(&[self.radius], &[other.radius]);
+            let twice_small = exact::add(&[other.radius], &[other.radius]);
+            Some(
+                exact::sign(&exact::sub(&height, &[self.radius])) > 0
+                    && exact::sign(&exact::sub(&height, &twice_small)) > 0
+                    && exact::sign(&exact::sub(&radii, &height)) > 0,
+            )
+        };
+        classify().unwrap_or(false)
+    }
+
     /// The round's end at its vertex `v` on the plane `end` square to the edge (its outward
     /// normal by `outward`), `None` where that plane is not square to it.
     #[must_use]
