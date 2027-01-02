@@ -34,7 +34,9 @@
 //!    side that meets this one, has set are held. The one both sides set in this stage, `(k, k)`,
 //!    moves along one direction for both and takes the mean of their answers, which are equal where
 //!    the targets agree at the corner.
-//! 3. The rest of the net follows by a Boolean sum of the two directions: the moved rows spread
+//! 3. The rest of the net follows by a Boolean sum of the two directions, the rows behind row k
+//!    too (held still, they would leave the surface's pace across the side to grow as its spans are
+//!    halved, wherever row 0 moves along the target and not only off it): the moved rows spread
 //!    along u, and along v, each with the least bending over that direction's abscissae
 //!    ([`Axis::spread`]), less the product of both. It repeats every moved row exactly, because the
 //!    rows agree in the corner blocks. The side opposite a matched one keeps its place and as many
@@ -517,12 +519,12 @@ struct Jet {
 }
 
 impl Jet {
-    fn of(t: Partials) -> Result<Self> {
-        let n = partial(&t, 1, 0)
-            .cross(partial(&t, 0, 1))
+    fn of(t: &Partials) -> Result<Self> {
+        let n = partial(t, 1, 0)
+            .cross(partial(t, 0, 1))
             .unitize()
             .map_err(|_| invalid("the target has no tangent plane at a place of its edge"))?;
-        Ok(Self { t, n })
+        Ok(Self { t: *t, n })
     }
 
     /// The coordinates, in the two first partials, of the part of `w` in the tangent plane.
@@ -602,7 +604,8 @@ impl Target<'_> {
     fn jet(&self, (point, run): (Vec3, Vec3), leave: Vec3) -> Result<Jet> {
         let run = if self.chain.reversed { run * -1.0 } else { run };
         let partials = (self.ask.partials)(point, run, leave);
-        Jet::of(partials.ok_or_else(|| invalid("a picked edge is not on its target's surface"))?)
+        let off = || invalid("a picked edge is not on its target's surface");
+        Jet::of(&partials.ok_or_else(off)?)
     }
 }
 
@@ -855,10 +858,13 @@ fn order_of(targets: &[Target<'_>], side: Boundary) -> Option<usize> {
         .map(|t| t.ask.order)
 }
 
-/// The rows held or moved at `side`: those its own order fixes, or as many as the side opposite
-/// fixes, which it keeps. 0 where neither is matched.
-fn rows_at(targets: &[Target<'_>], side: Boundary) -> usize {
-    let order = order_of(targets, side).or_else(|| order_of(targets, opposite(side)));
+/// The rows held or moved at `side` in stage `k`: a matched side's up to row `k` and its own order
+/// (the rows behind them follow, so that the surface keeps its pace across the side), and on a side
+/// kept because the one opposite is matched as many as that one's order fixes. 0 where neither is
+/// matched.
+fn rows_at(targets: &[Target<'_>], side: Boundary, k: usize) -> usize {
+    let own = order_of(targets, side).map(|order| order.min(k));
+    let order = own.or_else(|| order_of(targets, opposite(side)));
     order.map_or(0, |k| k.saturating_add(1))
 }
 
@@ -872,7 +878,7 @@ fn prepared(srf: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
         let u = dir == Direction::U;
         let of = |s: &Surface| Axis::of(s, u);
         let axis = of(&s);
-        let needed: usize = sides.iter().map(|x| rows_at(targets, *x)).sum();
+        let needed: usize = sides.iter().map(|x| rows_at(targets, *x, MAX_ORDER)).sum();
         let highest = sides.iter().filter_map(|x| order_of(targets, *x)).max();
         // The sides that run along this direction carry their targets' degree and knots.
         let along: Vec<&Target<'_>> = targets.iter().filter(|t| pins_u(t.ask.side) != u).collect();
@@ -991,28 +997,6 @@ struct Places {
 fn built(base: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
     let axes = [Axis::of(base, true), Axis::of(base, false)];
     let [au, av] = &axes;
-    let given = |axis: &Axis, sides: [Boundary; 2]| -> Result<Given> {
-        let mut rows = Vec::new();
-        let mut moved = Vec::new();
-        for side in sides {
-            for k in 0..rows_at(targets, side) {
-                rows.push(
-                    counted(k, axis.count, at_end(side))
-                        .filter(|i| !rows.contains(i))
-                        .ok_or_else(|| invalid("rows that run into each other"))?,
-                );
-                moved.push(order_of(targets, side).is_some());
-            }
-        }
-        let weights = if rows.is_empty() {
-            None
-        } else {
-            Some(axis.spread(&rows)?)
-        };
-        Ok((rows, moved, weights))
-    };
-    let over_u = given(au, [Boundary::Left, Boundary::Right])?;
-    let over_v = given(av, [Boundary::Bottom, Boundary::Top])?;
     let places = targets
         .iter()
         .map(|t| {
@@ -1029,6 +1013,26 @@ fn built(base: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let given = |axis: &Axis, sides: [Boundary; 2], k: usize| -> Result<Given> {
+        let mut rows = Vec::new();
+        let mut moved = Vec::new();
+        for side in sides {
+            for row in 0..rows_at(targets, side, k) {
+                rows.push(
+                    counted(row, axis.count, at_end(side))
+                        .filter(|i| !rows.contains(i))
+                        .ok_or_else(|| invalid("rows that run into each other"))?,
+                );
+                moved.push(order_of(targets, side).is_some());
+            }
+        }
+        let weights = if rows.is_empty() {
+            None
+        } else {
+            Some(axis.spread(&rows)?)
+        };
+        Ok((rows, moved, weights))
+    };
     let mut s = base.clone();
     let stages = targets.iter().map(|t| t.ask.order).max().unwrap_or(0);
     let mut ways = Ways::Own;
@@ -1046,6 +1050,8 @@ fn built(base: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
                 moves.set(i, j, d)?;
             }
         }
+        let over_u = given(au, [Boundary::Left, Boundary::Right], k)?;
+        let over_v = given(av, [Boundary::Bottom, Boundary::Top], k)?;
         boolean_sum(&mut moves, &over_u, &over_v)?;
         for i in 0..au.count {
             for j in 0..av.count {

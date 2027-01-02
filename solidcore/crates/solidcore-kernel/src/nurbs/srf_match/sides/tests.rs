@@ -392,7 +392,7 @@ fn mixed_orders_hold_and_the_order_of_the_list_does_not_matter() {
 
 /// Neighbours whose tangent planes agree at the corner and whose twists do not: along x = 0 the
 /// left one (z = xy/300) leans by y/300, along y = 0 the front one (z = 0) is level, so
-/// II(e_x, e_y) is 1/300 and 0 there. Both edges are met; no surface meets both planes all along.
+/// the second fundamental form on the two edges' directions is 1/300 and 0 there. Both edges are met; no surface meets both planes all along.
 #[test]
 fn a_twist_that_disagrees_at_the_corner_is_named_and_measured() {
     let n = [
@@ -464,6 +464,11 @@ fn edges_of_an_uneven_pace_are_held() {
             .map(|s| beside_at_pace(*s, 2, dome(1.0 / 300.0, 0.0), |t| 0.5 * t * (1.0 + t), 4))
             .collect();
         let made = run(&square(), &n).unwrap();
+        println!(
+            "uneven {count}: {:?} {:?}",
+            size_of(&made.surface),
+            made.seams
+        );
         assert_held(&made, 2, "uneven");
         assert_contact(&made, &n, 1e-5);
         assert!(!made.folds);
