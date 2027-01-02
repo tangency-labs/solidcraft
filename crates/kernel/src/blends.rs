@@ -27,6 +27,9 @@ const FOLDED_BACK: f64 = 0.999_847_695_156_391_2;
 /// faces ([`crate::chamfers_as_before_scope`]), and one of the edges is a knife edge. Another kernel
 /// would build the newer shape there without a word; at every other edge the two rules are one.
 /// An edge that can't be read counts as a knife edge.
+///
+/// Only the middle of an edge is looked at, also where the angle between its faces changes along it:
+/// solidcore tells a knife edge by the middle too, and builds every other edge by the one rule.
 pub(crate) fn only_by_the_older_rule(body: &Body, picks: &[Vec3]) -> Option<BackendError> {
     if !adapter::chamfers_are_as_before() {
         return None;
@@ -552,6 +555,38 @@ mod tests {
                 assert!(nowhere.contains("no edge near the pick"), "{nowhere}");
             }
         });
+    }
+
+    /// An older chamfer on an edge whose faces stand square at its middle and run out into each other at
+    /// its ends: a rod cut to sit on another as thick. Solidcore builds it the same by either rule, so
+    /// another kernel is asked. The rod's top and bottom, where its walls come to a point, are cut off at
+    /// 0.65° from it: the faces are 0.92° from opposite there, a knife edge by [`FOLDED_BACK`].
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn an_older_chamfer_goes_to_another_kernel_where_only_the_edges_ends_fold_back() {
+        use solidcraft_kernel_api::BoolOp;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let rod = |from: Vec3, axis: Vec3| crate::cylinder(from, axis, 10.0, 40.0).unwrap();
+        let coped = crate::boolean(&rod(Vec3::ZERO, Vec3::Y), &rod(Vec3::new(-20.0, 0.0, 0.0), Vec3::X), BoolOp::Cut).unwrap().unwrap();
+        let half = 10.0 * 0.65_f64.to_radians().cos();
+        let slab = crate::box_solid(Vec3::new(-20.0, -20.0, -half), Vec3::new(20.0, 50.0, half)).unwrap();
+        let part = crate::boolean(&coped, &slab, BoolOp::Intersect).unwrap().unwrap();
+        let held = hold(part.clone());
+        let middle = Vec3::new(10.0, 10.0, 0.0);
+        // At an end the two cylinders' normals, one of them turned into the other rod, are nearly opposite.
+        let across = (100.0 - half * half).sqrt();
+        assert!((half / 10.0).powi(2) > FOLDED_BACK && across > 0.1, "{half} {across}");
+        let volume = |part: &Body, older: bool| {
+            let _measure = crate::chamfers_as_before_scope(older);
+            let made = crate::chamfer(part, &[middle], 0.05).unwrap();
+            (made.held_body().is_some(), crate::measure_mass(&made).unwrap().volume)
+        };
+        let built = crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| [true, false].map(|older| volume(&held, older)));
+        assert!(built.iter().all(|(held, _)| *held), "the other kernel builds both");
+        let own = crate::held_kernel::WorkKernel::solidcore().run(|| [true, false].map(|older| volume(&part, older)));
+        for (_, each) in built.iter().chain(&own) {
+            assert_eq!(each.to_bits(), own[0].1.to_bits(), "one chamfer by either rule, on either kernel");
+        }
     }
 
     /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
