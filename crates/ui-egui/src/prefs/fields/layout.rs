@@ -74,6 +74,8 @@ macro_rules! layout_preferences {
             design_views_as_tabs: bool = false, PAGE_LAYOUT;
             /// Where a dialog's OK and Cancel sit: under its inputs (the default) or in its title row (#6708).
             dialog_buttons: crate::ui_kit::DialogButtons = Default::default(), PAGE_LAYOUT;
+            /// Use the placement card with Finish for drawing dimensions. Editing stays docked.
+            drawing_dimension_card: bool = false, PAGE_LAYOUT;
             /// Drawing properties use the same left/right, resizable panel pattern as Assistant.
             drawing_panel_side: String = "right".into(), PAGE_LAYOUT;
             drawing_panel_width: f32 = 320.0, PAGE_LAYOUT, accept(240.0..=560.0);
@@ -148,6 +150,10 @@ macro_rules! layout_preferences {
             /// The operations under way, with their progress and Cancel, in a panel in the view's
             /// bottom-right corner. Off: a "Computing" notice and the agent's chip, as before.
             operations_panel: bool = true, PAGE_LAYOUT;
+            /// Panel windows show the app's own title bar, with a grip that drags them back over the
+            /// app and the panel's menu, and lay out like the docked panel. Off: the system's title
+            /// bar and the earlier layout. Desktop only.
+            panel_window_title_bar: bool = true, PAGE_LAYOUT;
             /// Show engine-derived persistent selection in the ribbon; off retains neutral buttons.
             persistent_ribbon_pressed: bool = true, PAGE_LAYOUT;
             /// Constraints pinned to the sketch ribbon's Constrain panel are drawn as small cells in its

@@ -1489,6 +1489,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn moves_open_sheet(&self) -> bool {
+        self.inner.moves_open_sheet()
+    }
+
     fn exact_blunt_ends(&self) -> bool {
         self.inner.exact_blunt_ends()
     }
@@ -1653,6 +1657,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.closed_edgeuses.insert(u, point);
+        }
+    }
+
+    fn closes_to_a_point(&self, original: Handle) -> bool {
+        match original.object {
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => {
+                self.inner.closed_edgeuses.contains_key(&u)
+            }
+            _ => false,
         }
     }
 

@@ -394,6 +394,7 @@ mod tests {
         assert!(mesh.is_mesh() && !unavailable.is_mesh());
         for (a, b) in [(&mesh, &unavailable), (&unavailable, &mesh)] {
             assert_eq!(crate::faces_closest(a, &[0], b, &[0]).unwrap(), None);
+            assert_eq!(crate::faces_within(a, &[0], b, &[0], 1.0).unwrap(), None);
         }
         for (a, b) in [(&exact, &unavailable), (&unavailable, &exact)] {
             assert!(
@@ -418,6 +419,9 @@ mod tests {
         let c = crate::faces_closest(&a, &af, &b, &bf).unwrap().unwrap();
         assert!(c.exact && (c.distance - 15.0).abs() < 1e-9, "{c:?}");
         assert!((c.from.x.det_hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.det_hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
+        for (reach, near) in [(14.9, false), (15.1, true)] {
+            assert_eq!(crate::faces_within(&a, &af, &b, &bf, reach).unwrap(), Some(near), "within {reach}");
+        }
     }
 
     /// The mass properties alone are [`measure`]'s, to the bit; and on a curved intersection

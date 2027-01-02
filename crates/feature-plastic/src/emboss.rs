@@ -704,7 +704,8 @@ fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body
 /// Where the `others` the slab makes lie clear above or below the patch, a prism of the same
 /// profile that ends between them is cut with the slab instead, which is the same question: the
 /// ends left off are whole prisms on its caps. The patch's own walls lie on the prism's, all of
-/// them, and a web round hundreds of holes takes many minutes to cut with those.
+/// them, and a web round hundreds of holes takes many minutes to cut with those. Where that way
+/// fails, the patch is cut from the whole prism after all.
 #[allow(clippy::too_many_arguments)]
 fn patch_separates_ends(
     prism: &Body,
@@ -717,21 +718,30 @@ fn patch_separates_ends(
     end: f64,
 ) -> Result<bool> {
     use solidcraft_kernel::BoolOp::Cut;
-    let short = match (region, room_beside(patch, others, plane, start, end)?) {
-        (Some(region), Some((from, to))) => {
-            let made = solidcraft_kernel::extrude(plane, std::slice::from_ref(region), from, to)?;
-            <[Body; 1]>::try_from(made).ok().map(|[short]| (short, from, to))
-        }
-        _ => None,
+    let one_on_each_cap = |rest: Option<Body>, start: f64, end: f64| -> Result<bool> {
+        let Some(rest) = rest else { return Ok(false) };
+        let parts = rest.lumps()?;
+        let has_cap = |part, h| solidcraft_kernel::splitface::has_cap_at(part, plane, h, end - start);
+        Ok(matches!(parts.as_slice(), [a, b] if (has_cap(a, start) && has_cap(b, end)) || (has_cap(b, start) && has_cap(a, end))))
     };
-    let (rest, start, end) = match &short {
-        Some((short, from, to)) => (solidcraft_kernel::boolean(short, slab, Cut)?, *from, *to),
-        None => (solidcraft_kernel::boolean(prism, patch, Cut)?, start, end),
+    let short = || -> Result<Option<bool>> {
+        let Some(region) = region else { return Ok(None) };
+        let Some((from, to)) = room_beside(patch, others, plane, start, end)? else { return Ok(None) };
+        let made = solidcraft_kernel::extrude(plane, std::slice::from_ref(region), from, to)?;
+        let Ok([short]) = <[Body; 1]>::try_from(made) else { return Ok(None) };
+        one_on_each_cap(solidcraft_kernel::boolean(&short, slab, Cut)?, from, to).map(Some)
     };
-    let Some(rest) = rest else { return Ok(false) };
-    let parts = rest.lumps()?;
-    let has_cap = |part, h| solidcraft_kernel::splitface::has_cap_at(part, plane, h, end - start);
-    Ok(matches!(parts.as_slice(), [a, b] if (has_cap(a, start) && has_cap(b, end)) || (has_cap(b, start) && has_cap(a, end))))
+    answer_or(short(), || one_on_each_cap(solidcraft_kernel::boolean(prism, patch, Cut)?, start, end))
+}
+
+/// The answer a quicker way gave, or `other`'s where it gave none or failed. Stopped work is no
+/// failure of that way: it is passed on.
+fn answer_or<T>(quick: Result<Option<T>>, other: impl FnOnce() -> Result<T>) -> Result<T> {
+    match quick {
+        Ok(Some(answer)) => Ok(answer),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Ok(None) | Err(_) => other(),
+    }
 }
 
 /// The heights over `plane`, within `start..end`, that hold `patch` and none of the `others`, each
@@ -1105,7 +1115,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
     }
     guard("cylinder emboss", || {
         let faces = brep_face_count(body)?;
-        if faces > 50_000 || body.edge_count() > 200_000 {
+        if faces > 50_000 || body.edge_count() > MAX_TARGET_EDGES {
             return Err(fail("target exceeds face work limit"));
         }
         let tol = (body.size() * 1e-8).max(1e-8);
@@ -3395,6 +3405,8 @@ impl Wrap {
 /// them a profile is refused as too detailed rather than built slowly.
 const MAX_SPANS: usize = 512;
 const MAX_TOTAL_SPANS: usize = 50_000;
+/// The most edges a target may have, and so the most one face's span reads.
+const MAX_TARGET_EDGES: usize = 200_000;
 
 /// Bounds on the size of a segment's derivatives 1 to 4 in its own parameter over [0, 1]: a
 /// line's and an arc's exactly, a polynomial Bézier's from its derivatives' control points (a
@@ -3593,15 +3605,25 @@ fn newell(ring: &[Vec3]) -> Option<Vec3> {
     s.normalized()
 }
 
+/// Face `face`'s distinct edges, each past the `max_edges`th an error when it is reached.
+fn face_edges(body: &Body, face: usize, max_edges: usize) -> impl Iterator<Item = Result<u32>> {
+    let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+        .into_iter()
+        .enumerate()
+        .map(move |(read, e)| if read < max_edges { Ok(e) } else { Err(fail("target boundary work limit or nonfinite geometry")) })
+}
+
 /// The span along `axis` from `o` of face `face`'s edges, from their exact bounds (a line's
 /// ends, a circle's extreme heights, a spline's control points); `None` for any other curve.
+/// A face with more edges than a target may have is refused.
 fn face_axial_bounds(body: &Body, face: usize, o: Vec3, axis: Vec3) -> Result<Option<(f64, f64)>> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    let mut count = 0usize;
     let mut add = |z0: f64, z1: f64| -> Result<()> {
-        count = count.saturating_add(1);
-        if count > 100_000 || !z0.is_finite() || !z1.is_finite() {
+        if !z0.is_finite() || !z1.is_finite() {
             return Err(fail("target boundary work limit or nonfinite geometry"));
         }
         lo = lo.min(z0);
@@ -3609,10 +3631,8 @@ fn face_axial_bounds(body: &Body, face: usize, o: Vec3, axis: Vec3) -> Result<Op
         Ok(())
     };
     let height = |p: Vec3| (p - o).dot(axis);
-    let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
-    edges.sort_unstable();
-    edges.dedup();
-    for e in edges {
+    for e in face_edges(body, face, MAX_TARGET_EDGES) {
+        let e = e?;
         let edge = body.edge_exact(e as usize).ok_or_else(|| fail("edge"))?;
         match &edge.curve {
             Curve::Line { .. } => {
@@ -3922,6 +3942,24 @@ mod tests {
     use super::*;
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::offset::surf_of;
+
+    /// The short prism's cut that fails is asked the other way; its answer is kept, and a stopped
+    /// one is passed on without asking again.
+    #[test]
+    fn a_failed_quick_answer_is_asked_the_other_way_and_a_stopped_one_passed_on() {
+        let failed = || KernelError::Failed("the cut failed".into());
+        assert!(!answer_or(Ok(Some(false)), || Err(failed())).unwrap());
+        assert!(answer_or(Ok(None), || Ok(true)).unwrap());
+        assert!(answer_or(Err(failed()), || Ok(true)).unwrap());
+        assert!(matches!(answer_or::<bool>(Err(failed()), || Err(KernelError::Invalid("no".into()))), Err(KernelError::Invalid(_))));
+        let mut asked = false;
+        let stopped = answer_or(Err(KernelError::Stopped("cancelled".into())), || {
+            asked = true;
+            Ok(true)
+        });
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))) && !asked);
+    }
+
     fn profile() -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.)]), holes: vec![] }
     }
@@ -5741,6 +5779,56 @@ mod tests {
         let err = emboss_cylinder(&cyl, &pl, &[too_wide], 1.0).unwrap_err().to_string();
         assert!(err.contains("full turn"), "{err}");
         assert!(!err.contains("closed manifold"), "{err}");
+    }
+
+    /// A box `[0, 10] x [0, 10] x [0, 5]`.
+    fn square_block() -> Body {
+        let p = [Vec2::new(0., 0.), Vec2::new(10., 0.), Vec2::new(10., 10.), Vec2::new(0., 10.)];
+        let segs = (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect();
+        solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0., 5.).unwrap().remove(0)
+    }
+
+    /// One straight edge held as a spline of very many points: each is one comparison, so the
+    /// span of the faces on it is read however many there are.
+    #[test]
+    fn a_span_is_read_from_an_edge_of_very_many_points() {
+        use solidcraft_kernel::api::record::brep::Curve as Record;
+        let block = square_block();
+        let mut record = block.record().clone();
+        let ends: Vec<_> = record.vertices.iter().map(|v| v.point).collect();
+        let edge = record.edges.iter_mut().find(|e| matches!(e.curve, Record::Line { .. })).unwrap();
+        let ([t0, t1], [a, b]) = (edge.interval, edge.vertices.map(|v| Vec3::from(ends[v as usize])));
+        let last: u32 = 100_000;
+        let along = |k: u32| f64::from(k) / f64::from(last);
+        let mut knots = vec![t0];
+        knots.extend((0..=last).map(|k| t0 + (t1 - t0) * along(k)));
+        knots.push(t1);
+        edge.curve = Record::Spline {
+            knots,
+            points: (0..=last)
+                .map(|k| {
+                    let p = a + (b - a) * along(k);
+                    [p.x, p.y, p.z]
+                })
+                .collect(),
+        };
+        let dense = Body::from_record(record).unwrap();
+        assert_eq!(dense.face_count(), 6);
+        for face in 0..6 {
+            let span = |body: &Body| face_axial_bounds(body, face, Vec3::ZERO, Vec3::Z).unwrap().unwrap();
+            let (got, want) = (span(&dense), span(&block));
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9, "{got:?} {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_face_with_more_edges_than_the_limit_is_refused() {
+        let block = square_block();
+        let four = |f: &usize| block.topology().face_edge_loops(*f).is_some_and(|l| l.iter().map(Vec::len).sum::<usize>() == 4);
+        let face = (0..block.face_count()).find(four).unwrap();
+        let at = |limit| face_edges(&block, face, limit).collect::<Result<Vec<_>>>();
+        assert_eq!(at(4).unwrap().len(), 4);
+        assert!(at(3).unwrap_err().to_string().contains("work limit"));
     }
 
     /// #30309: a profile as wide as the wall's circumference that is not built as a ring is
