@@ -363,3 +363,35 @@ fn form_tab_check_runs_the_cad_check() {
     assert_eq!(diagnostics["report"]["stage"], "complete", "{diagnostics}");
     crate::test_support::click(&mut h, "button:form.prototype.close");
 }
+
+/// Cancel drops what was made in Assemble mode, so the status line says how many changes it
+/// dropped and that Undo brings them back (#45015). A Cancel that drops nothing says nothing.
+#[test]
+fn cancel_assemble_says_what_it_dropped() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let status = |h: &Harness| h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.app.run("assemble.cancel", json!({})).unwrap();
+    assert!(!status(&h).contains("Undo"), "{}", status(&h));
+
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.app.run("component.create", json!({})).unwrap();
+    h.app.run("assemble.cancel", json!({})).unwrap();
+    assert_eq!(status(&h), "Assemble cancelled: 1 change dropped. Undo brings it back.");
+
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.app.run("component.create", json!({})).unwrap();
+    h.app.run("component.create", json!({})).unwrap();
+    h.app.run("assemble.cancel", json!({})).unwrap();
+    assert_eq!(status(&h), "Assemble cancelled: 2 changes dropped. Undo brings them back.");
+
+    // The first part is grounded, so the second one is moved.
+    h.app.run("component.create", json!({})).unwrap();
+    let part = h.app.run("component.create", json!({})).unwrap()["occurrence"].clone();
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": part, "translate": [0, 0, 9], "capture": false})).unwrap();
+    h.app.run("assemble.cancel", json!({})).unwrap();
+    assert_eq!(status(&h), "Assemble cancelled: moves not captured yet were dropped. Undo brings them back.");
+}

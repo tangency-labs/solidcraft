@@ -247,7 +247,8 @@ fn assemble_cancel_puts_back_moves_not_captured() {
     run(&mut s, "assemble.begin", json!({}));
     run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [0, 0, 9], "capture": false}));
     assert_eq!(origin(&s, free), [0.0, 0.0, 9.0], "the move is shown");
-    run(&mut s, "assemble.cancel", json!({}));
+    let cancelled = run(&mut s, "assemble.cancel", json!({}));
+    assert_eq!((cancelled["steps"].as_u64(), cancelled["uncaptured_only"].as_bool()), (Some(0), Some(true)));
     assert_eq!(origin(&s, free), [0.0, 0.0, 0.0], "Cancel takes the move back");
     assert!(s.pending_moves.is_empty());
 }

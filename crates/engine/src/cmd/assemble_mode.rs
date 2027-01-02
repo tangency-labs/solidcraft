@@ -104,7 +104,7 @@ fn assembling(s: &Session) -> std::result::Result<(), String> {
 }
 
 fn reply(s: &Session, steps: usize) -> Result<Value> {
-    Ok(json!(ModeResult { assembling: s.assembling(), steps }))
+    Ok(json!(ModeResult { assembling: s.assembling(), steps, uncaptured_only: false }))
 }
 
 fn begin(s: &mut Session, p: &Value) -> Result<Value> {
@@ -128,7 +128,10 @@ fn finish(s: &mut Session, p: &Value) -> Result<Value> {
 fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
     crate::schema::read::<NoParams>(CANCEL, p)?;
     assembling(s).map_err(|why| crate::params::bad(CANCEL, why))?;
+    let history = s.undo.len();
     let steps = super::mode::cancel(s, STEP)
         .ok_or_else(|| crate::params::bad(CANCEL, "the undo history no longer leads back to where Assemble began: use Undo to go back"))?;
-    reply(s, steps)
+    // With no step to drop, Cancel adds an undo step only when it took back uncaptured moves.
+    let uncaptured_only = steps == 0 && s.undo.len() > history;
+    Ok(json!(ModeResult { assembling: s.assembling(), steps, uncaptured_only }))
 }
