@@ -14,7 +14,7 @@
 //! analysis runs only on what remains.
 
 use cad_geom::det::DetMath;
-use cad_geom::touch::{Partner, piece_reach, turning_gap};
+use cad_geom::touch::{Partner, Touch, piece_bounds, turning_gap};
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -730,9 +730,8 @@ impl State<'_> {
             None => Vec::new(),
         }
     }
-    /// The gap at which free-form curve `f` comes nearest to touching the line or round `o`, read
-    /// from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
-    fn exact_touch_gap(&self, f: usize, o: usize) -> Option<f64> {
+    /// How near free-form curve `f` is to touching the line or round `o`, read from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
+    fn exact_touch(&self, f: usize, o: usize) -> Option<Touch> {
         let other = if self.is_line(o) {
             let (a, b) = self.line(o);
             Partner::Line(a, b)
@@ -745,7 +744,7 @@ impl State<'_> {
         let segs = self.segs(f);
         if !segs.is_empty() {
             let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
-            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
+            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or((f64::INFINITY, true), |seg| piece_bounds(seg, other)), other);
         }
         // A general weighted spline has no exact pieces: its record, from knot to knot.
         let CurveKind::Spline { pts, control, periodic, degree, .. } = &self.sk.curves.get(f)?.kind else { return None };
@@ -762,7 +761,7 @@ impl State<'_> {
                 _ => None,
             }
         };
-        turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
+        turning_gap(breaks.len().saturating_sub(1), &at, &|_| (f64::INFINITY, true), other)
     }
     /// [`State::segs`], and for a lead-in, which has none, the polynomial pieces that stand for it,
     /// a few billionths of its size from it: for what measures along a curve.
@@ -1115,7 +1114,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             if s.is_freeform(a) || s.is_freeform(b) {
                 // Without a shared end point: the curves touch (an extremum of the gap is zero).
                 let (f, o) = if s.is_freeform(a) { (a, b) } else { (b, a) };
-                if let Some(d) = s.exact_touch_gap(f, o) {
+                if let Some(d) = s.exact_touch(f, o).and_then(Touch::gap) {
                     out.push(if d.is_finite() { d } else { 0.0 });
                     return;
                 }
@@ -1415,7 +1414,39 @@ enum Block<'a> {
     /// A rectangular pattern with a driven spacing: its copies, at a spacing the solve finds.
     Pattern(std::rc::Rc<crate::pattern::DrivenPattern>),
     User(usize, &'a ConstraintKind),
+    /// A Tangent of free-form curve `f` and the line or round `o` as two rows ([`Touch::rows`]), for a
+    /// second solve where its one row left the first at an open curve's end ([`touching_blocks`]).
+    Touching {
+        f: usize,
+        o: usize,
+    },
     TangentAt(usize, &'a ConstraintKind, usize),
+}
+
+/// `blocks` with each Tangent held at a free-form curve's end or turn as [`Block::Touching`]: from a
+/// line at a steep angle through a spline's end, say, the one row of the Tangent has no slope that
+/// leads to the touch (#39670). `None` where every such Tangent is met at `x`: what is left unsolved is
+/// something else.
+fn touching_blocks<'a>(sk: &Sketch, lay: &Layout, x: &[f64], blocks: &[(Block<'a>, Vec<usize>)]) -> Option<Vec<(Block<'a>, Vec<usize>)>> {
+    let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    let open = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.ends().is_some());
+    let mut any = false;
+    let mut rows = Vec::new();
+    let split = blocks.iter().map(|(block, vars)| {
+        let block = match block {
+            Block::User(_, ConstraintKind::Tangent { a, b }) if freeform(*a) != freeform(*b) => {
+                let (f, o) = if freeform(*a) { (*a, *b) } else { (*b, *a) };
+                rows.clear();
+                block_residuals(&State { sk, lay, x }, block, &mut rows);
+                any |= open(f) && !(max_abs(&rows) < ACCEPT);
+                if open(f) { Block::Touching { f, o } } else { copy_block(block) }
+            }
+            other => copy_block(other),
+        };
+        (block, vars.clone())
+    });
+    let split = split.collect();
+    any.then_some(split)
 }
 
 fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
@@ -1430,6 +1461,7 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
         Block::Offset(o) => Block::Offset(o.clone()),
         Block::Pattern(p) => Block::Pattern(p.clone()),
         Block::User(i, k) => Block::User(*i, k),
+        Block::Touching { f, o } => Block::Touching { f: *f, o: *o },
         Block::TangentAt(i, k, p) => Block::TangentAt(*i, k, *p),
     }
 }
@@ -1462,6 +1494,7 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
         Block::Offset(o) => o.rows(&|p| s.p(p), &|c| s.round(c), out),
         Block::Pattern(p) => p.rows(&|i| s.p(i), &|l| s.line(l), out),
         Block::User(_, k) => residuals(s, k, out),
+        Block::Touching { f, o } => out.extend(s.exact_touch(*f, *o).map_or([0.0; 2], Touch::rows).map(|r| if r.is_finite() { r } else { 0.0 })),
         Block::TangentAt(_, k, p) => {
             let ConstraintKind::Tangent { a, b } = **k else { return };
             let pt = s.p(*p);
@@ -1818,6 +1851,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             SymmetricLines { a, b, l } => vec![L(a), L(b), L(l)],
             Fix { .. } | OffsetDistance { .. } | PatternSpacing { .. } | Pierce { .. } => vec![],
         },
+        Block::Touching { f, o } => vec![C(*f), C(*o)],
         Block::TangentAt(_, k, p) => match **k {
             ConstraintKind::Tangent { a, b } if freeform(a) || freeform(b) => vec![P(*p), C(a), C(b)],
             ConstraintKind::Tangent { a, b } => [P(*p)].into_iter().chain(tangent(a, b)).collect(),
@@ -5972,6 +6006,23 @@ fn solve_inner(
                 iterations += its;
                 residual = r;
             }
+            // A Tangent the solve left at a spline's end is solved once more with its touch as two
+            // rows, and that touch is then judged by the Tangent's own.
+            if !(residual < ACCEPT)
+                && let Some(touching) = touching_blocks(sk, &lay, &x, &sub)
+            {
+                let left: Vec<f64> = vars.iter().filter_map(|v| x.get(*v).copied()).collect();
+                put_back(&mut x, vars, &start);
+                let (its, _) = lm_in(sk, &lay, &touching, vars, &mut x, &col, budget, give_up);
+                iterations += its;
+                let (its, r) = lm_in(sk, &lay, &sub, vars, &mut x, &col, budget, give_up);
+                iterations += its;
+                if r < ACCEPT {
+                    residual = r;
+                } else {
+                    put_back(&mut x, vars, &left);
+                }
+            }
             // A status-only solve is polished too: it places the geometry as a full one (a drag
             // keeps what it places). A pinned solve that succeeded was polished above, with its
             // pins.
@@ -6837,7 +6888,7 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use super::{CurveKind, Partner, Sketch, Vec2, piece_reach, touch_gap, turning_gap};
+    use super::{CurveKind, Partner, Seg2, Sketch, Vec2, piece_bounds, touch_gap, turning_gap};
     use cad_geom::det::DetMath;
     use solidcraft_geom::prelude::*;
 
@@ -6865,11 +6916,60 @@ mod touch_gap_tests {
                 let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
                 let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
                 for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
-                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap();
-                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap();
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_bounds(&segs[i], other), other).unwrap().turn.unwrap();
+                    let whole = turning_gap(segs.len(), &at, &|_| (f64::INFINITY, true), other).unwrap().turn.unwrap();
                     assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
                 }
             }
+        }
+    }
+
+    /// The same along conics of a weight below, at and above 1 and a spline of degree 5 (#39670).
+    #[test]
+    fn skipping_pieces_of_a_conic_or_a_high_degree_spline_finds_the_same_touch() {
+        for kind in ["flat conic", "parabola", "sharp conic", "degree 5"] {
+            let mut sk = Sketch::new();
+            let mut point = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+            let conic = |rho: f64, a: usize, apex: usize, b: usize| CurveKind::Conic { a, b, apex, rho };
+            let curve = if kind == "degree 5" {
+                let pts = (0..14).map(|i| point(f64::from(i) * 8.0 - 50.0, if i % 3 == 0 { 25.0 } else { -10.0 })).collect();
+                CurveKind::Spline { pts, control: true, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }
+            } else {
+                let rho = if kind == "flat conic" {
+                    0.2
+                } else if kind == "parabola" {
+                    0.5
+                } else {
+                    0.85
+                };
+                conic(rho, point(-40.0, 0.0), point(5.0, 60.0), point(40.0, -5.0))
+            };
+            let c = sk.add_curve(curve, None).unwrap();
+            let segs = sk.exact_segs(c).unwrap();
+            if kind == "degree 5" {
+                assert!(segs.iter().any(|seg| matches!(seg, Seg2::Bezier { n: 5, .. })), "{segs:?}");
+            } else {
+                assert!(segs.iter().all(|seg| matches!(seg, Seg2::Conic { .. })), "{kind}: {segs:?}");
+            }
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            let mut turned = 0;
+            for k in 0..300 {
+                let k = f64::from(k);
+                let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
+                let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
+                for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_bounds(&segs[i], other), other).unwrap().turn;
+                    let whole = turning_gap(segs.len(), &at, &|_| (f64::INFINITY, true), other).unwrap().turn;
+                    let same = match (skipping, whole) {
+                        (Some(s), Some(w)) => (s.abs() - w.abs()).abs() < 1e-12,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    assert!(same, "{kind}, {k}: {skipping:?} {whole:?}");
+                    turned += usize::from(whole.is_some());
+                }
+            }
+            assert!(turned > 50, "{kind}: the gap turned only {turned} times");
         }
     }
 

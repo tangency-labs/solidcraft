@@ -1,0 +1,1 @@
+sketch: a line, circle or arc tangent to a free-form curve no longer counts as touching it by passing through its end at an angle (#39670)

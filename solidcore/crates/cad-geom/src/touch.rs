@@ -3,6 +3,7 @@
 
 use cad_values::{Seg2, Vec2};
 
+use crate::det::DetMath;
 use crate::prelude::*;
 
 /// Steps per exact piece of a free-form curve between which [`turning_gap`] looks for a turn.
@@ -33,18 +34,80 @@ impl Partner {
             Partner::Round(c, _) => (q - c).dot(d),
         }
     }
+    /// The sine of the angle at `q` between a curve running along `d` and it.
+    fn sine(self, q: Vec2, d: Vec2) -> f64 {
+        let d = d.normalized().unwrap_or(Vec2::ZERO);
+        match self {
+            Partner::Line(..) => self.rate(q, d),
+            Partner::Round(c, _) => (q - c).normalized().unwrap_or(Vec2::ZERO).dot(d),
+        }
+    }
 }
 
-/// How far from its start a piece of a free-form curve can go: it stays among its control points.
-pub fn piece_reach(seg: &Seg2) -> f64 {
-    let far = |from: Vec2, to: &[Vec2]| to.iter().map(|p| p.dist(from)).fold(0.0, f64::max);
-    match seg {
-        Seg2::Line { a, b } => a.dist(*b),
-        Seg2::Cubic { p0, p1, p2, p3 } => far(*p0, &[*p1, *p2, *p3]),
-        Seg2::Conic { a, apex, b, w } if *w >= 0.0 => far(*a, &[*apex, *b]),
-        Seg2::Bezier { n, p } => far(p[0], p.get(..=usize::from(*n)).unwrap_or(p)),
-        Seg2::Arc { .. } | Seg2::Conic { .. } => f64::INFINITY,
+/// How near a free-form curve is to touching a line or a round.
+#[derive(Clone, Copy, Debug)]
+pub struct Touch {
+    /// The gap where it turns, smallest of those along the curve.
+    pub turn: Option<f64>,
+    /// At the nearer end of an open curve: the gap there, and the sine of the angle between the
+    /// two over the curve's length. Both are zero where they touch at the end.
+    pub end: Option<[f64; 2]>,
+}
+
+impl Touch {
+    /// One value that is zero where the two touch: the smallest turn's gap, or an end's gap and sine together.
+    /// The sine pulls a curve that only passes through the end round until the gap turns, where the
+    /// sine is zero and this is that turn's gap. It has no sign: with the gap's it would jump where
+    /// the gap is zero, just where a curve through the end starts, and the solver could not turn it.
+    pub fn gap(self) -> Option<f64> {
+        let end = self.end.map(|[gap, sine]| gap.det_hypot(sine));
+        [self.turn, end]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
     }
+    /// Two values that are both zero where the two touch: a turn's gap alone while there is one, else an end's gap and
+    /// sine each for itself.
+    pub fn rows(self) -> [f64; 2] {
+        self.turn
+            .map(|gap| [gap, 0.0])
+            .or(self.end)
+            .unwrap_or_default()
+    }
+}
+
+/// The control points of a piece of a free-form curve, which it stays among and whose sides, one to the
+/// next, its direction stays between. `None` for a piece without such points.
+fn piece_controls(seg: &Seg2) -> Option<Vec<Vec2>> {
+    match seg {
+        Seg2::Line { a, b } => Some(vec![*a, *b]),
+        Seg2::Cubic { p0, p1, p2, p3 } => Some(vec![*p0, *p1, *p2, *p3]),
+        Seg2::Conic { a, apex, b, w } if *w >= 0.0 => Some(vec![*a, *apex, *b]),
+        Seg2::Bezier { n, p } => p.get(..=usize::from(*n)).map(<[Vec2]>::to_vec),
+        Seg2::Arc { .. } | Seg2::Conic { .. } => None,
+    }
+}
+
+/// What is known of a piece of a free-form curve beside `other` without walking it: how far from its
+/// start it can go, and whether the gap to `other` can turn on it. The gap's rate is linear in the point
+/// and in the direction there, so it keeps the sign it has for every control point with every side.
+pub fn piece_bounds(seg: &Seg2, other: Partner) -> (f64, bool) {
+    let Some(points) = piece_controls(seg) else {
+        return (f64::INFINITY, true);
+    };
+    let Some(first) = points.first() else {
+        return (f64::INFINITY, true);
+    };
+    let reach = points.iter().map(|p| p.dist(*first)).fold(0.0, f64::max);
+    let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+    for side in points.windows(2) {
+        let [a, b] = side else { continue };
+        for p in &points {
+            let rate = other.rate(*p, *b - *a);
+            (least, most) = (least.min(rate), most.max(rate));
+        }
+    }
+    (reach, !(least > 0.0 || most < 0.0))
 }
 
 /// Where the gap turns twice between two steps, its rate has the same sign at both: of three steps in
@@ -99,38 +162,50 @@ fn dip(
 /// How near a free-form curve is to touching `other`: `at(i, t)` is the point and the derivative of its piece `i`
 /// of `pieces` at `t` in 0..=1. The gap turns where its rate changes sign between two steps; there
 /// (or dips past zero and back between them, [`dip`]) the turn is narrowed down on the curve itself, so
-/// the gap is exact however sharply it changes beside a small circle, and up to an open curve's very ends (#39671). `reach(i)` is a distance
+/// the gap is exact however sharply it changes beside a small circle, and up to an open curve's very ends (#39671). `bounds(i)` gives a distance
 /// from piece `i`'s start that none of it is farther away than: moving by that much changes the gap by
-/// no more, so a piece that can't come as near as a turn already found is not walked. `None`: no
-/// exact curve.
+/// no more, so a piece that can't come as near as a turn already found is not walked. Nor is one
+/// `bounds(i)` says, beside that distance, the gap can't turn on ([`piece_bounds`]). `None`: no exact curve.
 pub fn turning_gap(
     pieces: usize,
     at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>,
-    reach: &dyn Fn(usize) -> f64,
+    bounds: &dyn Fn(usize) -> (f64, bool),
     other: Partner,
-) -> Option<f64> {
+) -> Option<Touch> {
     let last = pieces.checked_sub(1)?;
-    let (start, end) = (at(0, 0.0)?.0, at(last, 1.0)?.0);
-    let closed = start.dist(end) < 1e-9;
-    let best = std::cell::Cell::new(None::<f64>);
+    // Where the derivative vanishes (control points on one spot) the curve still has a direction,
+    // that of the points beside it.
+    let at = |i: usize, t: f64| {
+        let (q, d) = at(i, t)?;
+        let d = if d.len() > 1e-12 {
+            d
+        } else {
+            at(i, if t < 0.5 { t + 1e-6 } else { t - 1e-6 })?.1
+        };
+        Some((q, d))
+    };
+    let (start, end) = (at(0, 0.0)?, at(last, 1.0)?);
+    let closed = start.0.dist(end.0) < 1e-9;
+    let turn = std::cell::Cell::new(None::<f64>);
     let take = |g: f64| {
-        if best.get().is_none_or(|b| g.abs() < b.abs()) {
-            best.set(Some(g));
+        if turn.get().is_none_or(|b| g.abs() < b.abs()) {
+            turn.set(Some(g));
         }
     };
     let turns = |x: f64, y: f64| (x <= 0.0 && y >= 0.0) || (x >= 0.0 && y <= 0.0);
-    // An open curve's ends count too.
-    if !closed {
-        take(other.gap(start));
-        take(other.gap(end));
+    // The nearest any point of each piece can be, those that can be nearest first; and about how long
+    // the curve is, over the middle of each piece.
+    let mut length = 0.0;
+    let mut nearest = Vec::with_capacity(pieces);
+    for i in 0..pieces {
+        let (q, middle) = (at(i, 0.0)?.0, at(i, 0.5)?.0);
+        length += q.dist(middle) + middle.dist(at(i, 1.0)?.0);
+        let (reach, can_turn) = bounds(i);
+        nearest.push((other.gap(q).abs() - reach, i, can_turn));
     }
-    // The nearest any point of each piece can be, those that can be nearest first.
-    let mut nearest = (0..pieces)
-        .map(|i| Some((other.gap(at(i, 0.0)?.0).abs() - reach(i), i)))
-        .collect::<Option<Vec<_>>>()?;
     nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    for (least, i) in nearest {
-        if best.get().is_some_and(|b| least > b.abs()) {
+    for (least, i, can_turn) in nearest {
+        if turn.get().is_some_and(|b| least > b.abs()) {
             break;
         }
         let (q, d) = at(i, 0.0)?;
@@ -147,6 +222,9 @@ pub fn turning_gap(
         {
             take(other.gap(q));
         }
+        if !can_turn {
+            continue;
+        }
         let mut earlier = None;
         for k in 1..=TURN_STEPS {
             let t = k as f64 / TURN_STEPS as f64;
@@ -156,7 +234,7 @@ pub fn turning_gap(
                 take(other.gap(turn_between(&|t| at(i, t), other, from, to)?));
             }
             if let Some(earlier) = earlier
-                && let Some([lo, middle, hi]) = dip(at, i, other, [earlier, from, to])
+                && let Some([lo, middle, hi]) = dip(&at, i, other, [earlier, from, to])
             {
                 take(other.gap(turn_between(&|t| at(i, t), other, lo, middle)?));
                 take(other.gap(turn_between(&|t| at(i, t), other, middle, hi)?));
@@ -165,7 +243,13 @@ pub fn turning_gap(
             from = to;
         }
     }
-    best.get()
+    // An open curve's end is a touch only where the curve also runs along the other there.
+    let ends = [start, end].map(|(q, d)| [other.gap(q), length * other.sine(q, d)]);
+    let nearer = |a: &[f64; 2], b: &[f64; 2]| a[0].det_hypot(a[1]).total_cmp(&b[0].det_hypot(b[1]));
+    Some(Touch {
+        turn: turn.get(),
+        end: ends.into_iter().min_by(nearer).filter(|_| !closed),
+    })
 }
 
 /// The point where the gap's rate is zero between the parameters `lo` and `hi`, each with its
@@ -226,8 +310,31 @@ mod tests {
         for (off, gap) in [(1.0, 0.0), (0.8, -0.2)] {
             let other = Partner::Round(Vec2::new(4.0, 0.8) + normal * off, 1.0);
             let at = |_: usize, t: f64| Some((bowl.point_at(t), bowl.derivative(t)));
-            let found = turning_gap(1, &at, &|_| piece_reach(&bowl), other).unwrap();
+            let found = turning_gap(1, &at, &|_| piece_bounds(&bowl, other), other)
+                .and_then(Touch::gap)
+                .unwrap();
             assert!((found - gap).abs() < 1e-12, "{off}: {found}");
+        }
+    }
+
+    /// A line of slope 3 through the end (10, 5) of that parabola, whose slope there is 1, passes at an
+    /// angle and is no touch; of slope 1 it is.
+    #[test]
+    fn passing_through_an_end_at_an_angle_is_no_touch() {
+        let bowl = Seg2::Conic {
+            a: Vec2::new(-10.0, 5.0),
+            apex: Vec2::new(0.0, -5.0),
+            b: Vec2::new(10.0, 5.0),
+            w: 1.0,
+        };
+        let end = Vec2::new(10.0, 5.0);
+        for (slope, touches) in [(3.0, false), (1.0, true)] {
+            let other = Partner::Line(end, end + Vec2::new(1.0, slope));
+            let at = |_: usize, t: f64| Some((bowl.point_at(t), bowl.derivative(t)));
+            let gap = turning_gap(1, &at, &|_| piece_bounds(&bowl, other), other)
+                .and_then(Touch::gap)
+                .unwrap();
+            assert_eq!(gap.abs() < 1e-9, touches, "slope {slope}: {gap}");
         }
     }
 
@@ -260,7 +367,9 @@ mod tests {
                 let line = Partner::Line(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0));
                 let round = Partner::Round(Vec2::new(100.0 * second, -1e7), 1e7);
                 for other in [line, round] {
-                    let found = turning_gap(1, &at, &|_| piece_reach(&seg), other).unwrap();
+                    let found = turning_gap(1, &at, &|_| piece_bounds(&seg, other), other)
+                        .and_then(Touch::gap)
+                        .unwrap();
                     assert!(
                         (found - off).abs() < 1e-7,
                         "{first} {second} {off}: {found}"
@@ -295,7 +404,9 @@ mod tests {
         }
         let other = Partner::Round(centre, seg.point_at(lo).dist(centre));
         let at = |_: usize, t: f64| Some((seg.point_at(t), seg.derivative(t)));
-        let found = turning_gap(1, &at, &|_| piece_reach(&seg), other).unwrap();
+        let found = turning_gap(1, &at, &|_| piece_bounds(&seg, other), other)
+            .and_then(Touch::gap)
+            .unwrap();
         assert!(found.abs() < 1e-9, "{found}");
     }
 }

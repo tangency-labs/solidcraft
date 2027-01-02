@@ -1263,9 +1263,9 @@ fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>
     }
 }
 
-/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// The last change to where a line or circle tangent to a free-form curve touches it: see
 /// [`Document::tangents_estimated`].
-pub(crate) const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
+pub(crate) const TANGENTS_EXACT: &str = "tangent-not-just-through-a-freeform-end";
 
 /// The first change of format 99 made after joint origins took a face's exact centre (#34711, which
 /// saved nothing and has no change of its own): 0.70.0 has both, 0.69.0 neither.
