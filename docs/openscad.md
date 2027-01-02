@@ -20,16 +20,51 @@ code. Lengths are in millimetres, angles in degrees.
 | Rectangular and circular patterns | a `for` loop with the pattern's count and spacing |
 | Mirror, Move, placed components | `translate`, `rotate`, `multmatrix` |
 
-Dimensions keep their expressions (`width / 2 - wall`). The points of a sketch are written as
-numbers, at the values they have now: OpenSCAD has no sketch constraints. A circle with a radius or
+Dimensions keep their expressions (`width / 2 - wall`). A sketch on a plane offset by an expression
+stands at that expression, so a boss on top of a plate stays on it when the plate's thickness
+changes. A sketch on a face of the model stands at the height it has now.
+
+OpenSCAD has no sketch constraints, so the export finds out what the sketch's length dimensions do:
+it solves the sketch again with each of them changed. In an extruded profile of straight lines and
+whole circles, corners and centres that move by the dimension, or by whole halves of it, are written
+with it (`square([d1, d2])`). Everything else stays a number at the value it has now: a corner an
+angle places, a dimension whose parameter also sets an angle, a point or a pattern of the sketch, or
+another dimension that corners do not go straight with, an outline with arcs or splines, a sketch with free corners or with geometry projected
+from the model, and the profile of a revolve. A circle with a radius or
 diameter dimension keeps the dimension. A dimension whose expression OpenSCAD cannot work out
 (`sinh(n) * wall`, a point's coordinate) is written as the number it has now, and does not follow its
 parameters.
 
-A pattern of features or joined bodies is one loop, so its count follows its parameter too. A pattern
+A hole placed by expressions is drilled at them. Its depth counts from the face it enters, so along the
+hole the place follows only what the body follows too, such as the thickness of a plate; moved off the
+face by a variable of its own, the hole stays on the face, as it does in the design. A hole that is
+slanted to the axes follows all of its place, so its variables have to keep it on the face. One at the
+points of a sketch, or placed off edges of the model, is drilled where it is now.
+
+An extrusion with a taper that goes both ways from its sketch is drawn from facets, also where its
+second side is nought now and set by a parameter: the design tapers each side from the sketch.
+
+Through All goes through the bodies as large as they are now, also when a changed variable moves its
+sketch plane away from them. Where a changed variable makes a body itself longer than that, give the
+cut a distance that follows the variable. Where one side goes through all and the first one ends at a
+distance, a variable may turn that distance below nought: both sides turn round, as in the design. Any
+other distance of an extrusion has to keep its sign.
+
+A pattern of features or joined bodies is one loop, so its count follows its parameter too, except where
+the copies are centred on the original: those go to both sides by turns and keep their count. A pattern
 that makes bodies writes each of them as a body of its own: their places follow the spacing or the
 angle, but there are as many as when the file was written. A step that changes nothing in the design,
 such as a pattern with a count of 1, is not written.
+
+A box placed by its corner, a cylinder, a cone or an extrusion that cuts is written 0.01 mm longer on
+each side where the cut comes out of the body, as a hole is. A cone goes on along its slope there.
+Otherwise the two faces lie in one plane, and OpenSCAD's preview (F5) flickers there. A box placed by
+its center and a revolve end where they are, so there the preview can still flicker; the rendered part
+(F6) is right.
+
+The floor of a pocket stays where it is. Which sides the cut comes out of is decided for the values
+the design has now: where a changed variable makes a floor of such a side, that floor lies 0.01 mm
+deeper than in the design.
 
 Components stand where the view shows them, also after a move that is not captured yet.
 

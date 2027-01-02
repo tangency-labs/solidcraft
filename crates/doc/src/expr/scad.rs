@@ -41,6 +41,9 @@ impl Scad {
             ('*' | '/', _, Scad::Number(x)) if *x == 1.0 => a,
             ('+' | '-', _, Scad::Number(x)) if *x == 0.0 => a,
             ('+', Scad::Number(x), _) if *x == 0.0 => b,
+            ('-', Scad::Number(x), _) if *x == 0.0 => b.negated(),
+            // A step as deep as its plane is high ends at the plane below.
+            ('-', ..) if a == b => Scad::Number(0.0),
             _ => Scad::Binary(op, Box::new(a), Box::new(b)),
         }
     }

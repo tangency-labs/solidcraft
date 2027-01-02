@@ -211,6 +211,105 @@ impl Facets {
     }
 }
 
+/// The box round the box from `low` to `high` once `place` has placed it.
+#[must_use]
+pub fn box_at(place: &Matrix, [low, high]: [[f64; 3]; 2]) -> [Vec3; 2] {
+    let (mut from, mut to) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for corner in 0..8_u8 {
+        let (mut p, mut bit) = (low, 1_u8);
+        for (v, h) in p.iter_mut().zip(&high) {
+            if corner & bit != 0 {
+                *v = *h;
+            }
+            bit <<= 1;
+        }
+        let q = apply_point(place, p);
+        for ((f, t), v) in from.iter_mut().zip(&mut to).zip(q) {
+            *f = f.min(v);
+            *t = t.max(v);
+        }
+    }
+    [Vec3::from(from), Vec3::from(to)]
+}
+
+/// The box round a circle of this radius about `[x, y]`.
+#[must_use]
+pub fn circle_box([x, y]: [f64; 2], radius: f64) -> [Vec2; 2] {
+    [
+        Vec2::new(x - radius, y - radius),
+        Vec2::new(x + radius, y + radius),
+    ]
+}
+
+/// The box round all of these outlines. Without any it is empty: from infinity down.
+#[must_use]
+pub fn outlines_box(rings: &[Ring<Vec2>]) -> [Vec2; 2] {
+    let none = [
+        Vec2::new(f64::INFINITY, f64::INFINITY),
+        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    ];
+    rings.iter().map(Ring::bounds).fold(none, |[l, h], b| {
+        [
+            Vec2::new(l.x.min(b.min.x), l.y.min(b.min.y)),
+            Vec2::new(h.x.max(b.max.x), h.y.max(b.max.y)),
+        ]
+    })
+}
+
+/// The middle of a box.
+#[must_use]
+pub fn middle([low, high]: [Vec3; 2]) -> Vec3 {
+    (low + high) * 0.5
+}
+
+/// Whether two points of a plane are one, but for `within` in both directions together.
+#[must_use]
+pub fn same_spot(a: Vec2, b: Vec2, within: f64) -> bool {
+    (a.x - b.x).abs() + (a.y - b.y).abs() < within
+}
+
+/// By how many halves of `by` each value moved between `now` and `then`, to the nearest whole one.
+#[must_use]
+pub fn halves_moved(now: &[[f64; 3]], then: &[[f64; 3]], by: f64) -> Vec<[f64; 3]> {
+    let halves = |(a, b): (&[f64; 3], &[f64; 3])| {
+        let mut out = [0.0; 3];
+        for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+            *o = ((b - a) / by * 2.0).round();
+        }
+        out
+    };
+    now.iter().zip(then).map(halves).collect()
+}
+
+/// The values of `now` moved by each of the `parts`: halves as [`halves_moved`] gives them, times
+/// a length.
+#[must_use]
+pub fn moved_by_halves(now: &[[f64; 3]], parts: &[(&[[f64; 3]], f64)]) -> Vec<[f64; 3]> {
+    let mut out = now.to_vec();
+    for (halves, by) in parts {
+        for (o, h) in out.iter_mut().flatten().zip(halves.iter().flatten()) {
+            *o += h * 0.5 * by;
+        }
+    }
+    out
+}
+
+/// Whether as many values stand on both sides, each within `within` of its own.
+#[must_use]
+pub fn all_near(a: &[[f64; 3]], b: &[[f64; 3]], within: f64) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .all(|(a, b)| (a - b).abs() < within)
+}
+
+/// Whether two boxes share some space; two that only touch do not.
+#[must_use]
+pub fn boxes_overlap([a, b]: [Vec3; 2], [c, d]: [Vec3; 2]) -> bool {
+    a.x < d.x && c.x < b.x && a.y < d.y && c.y < b.y && a.z < d.z && c.z < b.z
+}
+
 /// Whether `p` lies in an odd number of the outlines.
 fn in_outlines(loops: &[Ring<Vec2>], p: Vec2) -> bool {
     loops.iter().filter(|ring| ring.contains(p)).count() % 2 == 1
@@ -230,24 +329,7 @@ impl Solid {
     /// The boxes, in space, of the pieces that add material: `place` takes the solid there. What
     /// is cut away or left by an intersection is not taken off them.
     fn pieces(&self, place: &Matrix, out: &mut Vec<[Vec3; 2]>) {
-        let mut add = |low: [f64; 3], high: [f64; 3]| {
-            let (mut from, mut to) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for corner in 0..8_u8 {
-                let (mut p, mut bit) = (low, 1_u8);
-                for (v, h) in p.iter_mut().zip(&high) {
-                    if corner & bit != 0 {
-                        *v = *h;
-                    }
-                    bit <<= 1;
-                }
-                let q = apply_point(place, p);
-                for ((f, t), v) in from.iter_mut().zip(&mut to).zip(q) {
-                    *f = f.min(v);
-                    *t = t.max(v);
-                }
-            }
-            out.push([Vec3::from(from), Vec3::from(to)]);
-        };
+        let mut add = |low, high| out.push(box_at(place, [low, high]));
         match self {
             Solid::Block(size) => add([0.0; 3], *size),
             Solid::Cone {
@@ -763,6 +845,62 @@ mod tests {
 
     fn at(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    /// A box of 2 by 1 by 4 turned a quarter about z and moved: where it lies, its middle, and that
+    /// a box touching it shares no space with it while one reaching in does.
+    #[test]
+    fn a_placed_box_lies_where_it_was_turned_to() {
+        let mut quarter = IDENTITY;
+        quarter[0] = [0.0, 1.0, 0.0, 0.0];
+        quarter[1] = [-1.0, 0.0, 0.0, 0.0];
+        quarter[3] = [10.0, 20.0, 30.0, 1.0];
+        let there = box_at(&quarter, [[0.0; 3], [2.0, 1.0, 4.0]]);
+        assert_eq!(there, [at(9.0, 20.0, 30.0), at(10.0, 22.0, 34.0)]);
+        assert_eq!(middle(there), at(9.5, 21.0, 32.0));
+        let up_to = |x: f64| [at(0.0, 0.0, 0.0), at(x, 50.0, 50.0)];
+        assert!(!boxes_overlap(there, up_to(9.0)), "they only touch");
+        assert!(boxes_overlap(there, up_to(9.1)));
+        assert!(same_spot(
+            Vec2::new(1.0, 2.0),
+            Vec2::new(1.0, 2.0 + 1e-10),
+            1e-9
+        ));
+        assert!(!same_spot(Vec2::new(1.0, 2.0), Vec2::new(1.0, 2.1), 1e-9));
+    }
+
+    /// The box round a circle of 3 about (10, -2), and the one round two triangles, each of which
+    /// reaches further than the other on two sides.
+    #[test]
+    fn a_box_goes_round_a_circle_and_round_all_the_outlines() {
+        let p = Vec2::new;
+        assert_eq!(circle_box([10.0, -2.0], 3.0), [p(7.0, -5.0), p(13.0, 1.0)]);
+        let left = Ring::new(vec![p(-4.0, 1.0), p(2.0, 1.0), p(0.0, 9.0)]);
+        let right = Ring::new(vec![p(1.0, -3.0), p(6.0, 0.0), p(5.0, 2.0)]);
+        assert_eq!(outlines_box(&[left, right]), [p(-4.0, -3.0), p(6.0, 9.0)]);
+        let [low, high] = outlines_box(&[]);
+        assert!(low.x > high.x && low.y > high.y, "no outline, no box");
+    }
+
+    /// Values that move by one, minus a half and none of a length of 8 made 10, then of two lengths
+    /// together; one that moves by a third of it does not land where its nearest half says.
+    #[test]
+    fn values_move_by_halves_of_a_length() {
+        let now = [[8.0, -4.0, 5.0]];
+        let halves = halves_moved(&now, &[[10.0, -5.0, 5.0]], 2.0);
+        assert_eq!(halves, [[2.0, -1.0, 0.0]]);
+        assert_eq!(moved_by_halves(&now, &[(&halves, -8.0)]), [[0.0, 0.0, 5.0]]);
+        let other = [[0.0, 2.0, 1.0]];
+        let both = moved_by_halves(&now, &[(&halves, 2.0), (&other, 6.0)]);
+        assert!(all_near(&both, &[[10.0, 1.0, 8.0]], 1e-9));
+        let third = [[8.0 + 2.0 / 3.0, -4.0, 5.0]];
+        let nearest = halves_moved(&now, &third, 2.0);
+        assert!(!all_near(
+            &moved_by_halves(&now, &[(&nearest, 2.0)]),
+            &third,
+            1e-6
+        ));
+        assert!(!all_near(&now, &[], 1e-6), "as many on both sides");
     }
 
     /// A plate with a hole through it and a post on it: points in the plate, in the hole, in the
