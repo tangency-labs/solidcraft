@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/rods-with-heads-joined-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a rod with two heads turned from a sketch, copied to 18 and joined, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

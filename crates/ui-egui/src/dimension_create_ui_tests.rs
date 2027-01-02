@@ -4209,6 +4209,39 @@ fn plate_without_dimensions() -> (Harness, u64) {
     (h, extrude)
 }
 
+/// The values and dimensions Edit Dimensions shows are one design's: on another tab, whose feature
+/// and sketch have the same ids, nothing of that design's is shown, and they are back on return.
+#[test]
+fn edit_dimensions_stays_with_its_design() {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    let sketch = crate::context_menu::feature_and_sketch(&h.app, Some(extrude)).1;
+    let first = h.app.docs.active_tab();
+    // A second design with the same plate, so the same ids.
+    h.app.start("file.new");
+    let other = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,-4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":other,"distance":5})).unwrap();
+    let second = h.app.docs.active_tab();
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.settle();
+
+    let item = crate::ui_kit::Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch, "feature": extrude}));
+    edit_dimensions(&mut h, &[item]);
+    assert!(!crate::dim_view::model_drawn().is_empty());
+    assert!(crate::documents::select_tab(&mut h.app, second));
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "the other design shows no feature's values");
+    assert_eq!(h.app.viewport.edit_dimensions, None, "and no sketch's dimensions");
+    assert!(crate::dim_view::model_drawn().is_empty());
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the first design shows them as it was left");
+    assert_eq!(h.app.viewport.edit_dimensions, sketch);
+}
+
 /// Run the Edit Dimensions entry of a menu.
 fn edit_dimensions(h: &mut Harness, items: &[crate::ui_kit::Item]) {
     let item = items.iter().find(|i| i.id == "ui.editDimensions").expect("the menu has Edit Dimensions");
@@ -6940,6 +6973,59 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     crate::documents::switch(&mut h.app, first);
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
+}
+
+/// #41133: beside a second Model tile, which shows the sketch too, the tile that edits a sketch still
+/// picks what it drew: a click on a dimension's value selects it and a double-click opens it, a click
+/// on a constraint's glyph selects the constraint, and a double-click on a group's glyph opens the
+/// group.
+#[test]
+fn a_sketchs_values_and_glyphs_are_picked_beside_a_second_tile() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sides = h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]})).unwrap()["created"]["curves"].clone();
+    let made = h.app.run("sketch.dimension", json!({"entities": [sides[0]], "text_at": [30, 15]})).unwrap();
+    let value = made["created"]["dimensions"][0].as_str().unwrap().to_string();
+    let circle = h.app.run("sketch.circle.center", json!({"center": [45, 8], "radius": 4})).unwrap()["created"]["curves"].clone();
+    let group =
+        h.app.run("sketch.group.make", json!({"curves": circle, "scale": "fixed", "name": "Round"})).unwrap()["group"].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    let shown = h.app.viewport.rect.unwrap();
+    let free = |h: &Harness, at: egui::Pos2| shown.contains(at) && !crate::shell::covered(&h.app, at);
+    let picked = |h: &Harness| h.app.session.selection.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>();
+
+    let at = crate::dim_view::text_at(&value).expect("the value is drawn");
+    assert!(free(&h, at), "the value lies free in the shown tile: {at:?}");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id: value.clone() }], "{:?}", picked(&h));
+    // Past the double-click time: else the click above counts as the first of three, the second
+    // opens the value and the third, outside its box, accepts and closes it.
+    h.frames(40);
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "a double-click opens the value");
+    crate::dim_view::cancel();
+    h.app.session.selection.clear();
+    h.frames(40);
+
+    let glyphs = crate::sketch_tools::glyph_positions();
+    let (id, at) = glyphs.iter().find(|(_, at)| free(&h, *at)).cloned().unwrap_or_else(|| panic!("a free glyph: {glyphs:?}"));
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id }], "{:?}", picked(&h));
+    h.app.session.selection.clear();
+    h.frames(40);
+
+    let at = crate::scenario::handle_at(&format!("sketch:group-glyph:{group}")).expect("the group's glyph is drawn");
+    assert!(free(&h, at), "the group's glyph lies free in the shown tile: {at:?}");
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "a double-click opens the group's window");
 }
 
 /// The names of the driven dimensions of the sketch being edited, in order.

@@ -45,21 +45,11 @@ pub(crate) fn pieces<'a>(loops: impl IntoIterator<Item = &'a NumberedLoop>) -> V
         .collect()
 }
 
-/// The pieces of `joined` (`drawn` with collinear lines joined): outer loop, then holes, each
-/// joined line named by the first line drawn under it.
+/// The pieces of `joined` (`drawn` with its ends put together and collinear lines joined): outer
+/// loop, then holes, each named by the segment as drawn that it stands for, a joined line by the
+/// first line drawn under it.
 pub(crate) fn region_pieces(joined: &NumberedRegion, drawn: &NumberedRegion) -> Vec<Piece> {
-    let firsts: Vec<Seg2> = drawn.loops().flat_map(|l| l.lp.segs.iter().copied()).collect();
-    pieces(joined.loops())
-        .into_iter()
-        .map(|mut x| {
-            if x.numbers.len() > 1
-                && let Some(first) = firsts.iter().find(|d| d.start() == x.seg.start())
-            {
-                x.drawn = *first;
-            }
-            x
-        })
-        .collect()
+    pieces(joined.loops()).into_iter().zip(drawn.firsts(joined)).map(|(x, first)| Piece { drawn: first.unwrap_or(x.seg), ..x }).collect()
 }
 
 fn not_supported(what: &str) -> KernelError {

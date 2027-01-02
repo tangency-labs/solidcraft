@@ -294,3 +294,127 @@ fn the_waiting_extrude_stays_with_its_design_across_a_tab_switch() {
     h.frames(2);
     assert!(Arc::ptr_eq(&h.app.session.doc, &doc), "Cancel still goes back to before New Sketch");
 }
+
+#[test]
+fn cancel_keeps_what_else_was_changed_from_the_dialog() {
+    // A parameter added with the returned dialog open, and one added between two New Sketch
+    // rounds, the second of which is cancelled.
+    for again in [false, true] {
+        let mut h = extrude_open();
+        sketch_two_squares(&mut h);
+        h.app.start("sketch.finish");
+        h.frames(3);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        if again {
+            click(&mut h, "dialog:new_sketch");
+            crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+            h.frames(3);
+            assert!(h.app.session.active_sketch.is_some());
+            h.app.start("sketch.cancel");
+            h.frames(3);
+        }
+        assert!(in_extrude(&h));
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.params.len(), 1, "again={again}");
+    }
+}
+
+#[test]
+fn cancel_keeps_a_parameter_added_while_the_sketch_was_open() {
+    // While Create Sketch asks for the plane, while drawing, and before Cancel Sketch, which
+    // takes it back as a step Undo returns to.
+    for when in ["plane pick", "finish", "sketch cancel"] {
+        let mut h = extrude_open();
+        click(&mut h, "dialog:new_sketch");
+        let add = |h: &mut Harness| {
+            h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+            h.frames(2);
+        };
+        if when == "plane pick" {
+            add(&mut h);
+        }
+        crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+        h.frames(3);
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        if when != "plane pick" {
+            add(&mut h);
+        }
+        h.app.start(if when == "sketch cancel" { "sketch.cancel" } else { "sketch.finish" });
+        h.frames(3);
+        assert!(in_extrude(&h), "{when}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+        for _ in 0..2 {
+            if h.app.session.doc.params.is_empty() {
+                let _ = h.app.run("edit.undo", json!({}));
+            }
+        }
+        assert_eq!(h.app.session.doc.params.len(), 1, "{when}: the parameter is there, at once or by Undo");
+    }
+}
+
+#[test]
+fn cancel_keeps_a_design_setting_changed_while_the_sketch_was_open() {
+    for command in ["material.assign", "appearance.assign", "document.units"] {
+        let mut h = extrude_open();
+        let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        let params = match command {
+            "material.assign" => json!({"bodies": [body], "material": "Steel"}),
+            "appearance.assign" => json!({"bodies": [body], "color": "#3366cc"}),
+            _ => json!({"units": "in"}),
+        };
+        click(&mut h, "dialog:new_sketch");
+        crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+        h.frames(3);
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        let before = h.app.session.doc.clone();
+        h.app.run(command, params).unwrap();
+        h.frames(2);
+        h.app.start("sketch.finish");
+        h.frames(3);
+        let set = h.app.session.doc.clone();
+        assert!(set.units != before.units || set.materials != before.materials || set.appearances != before.appearances, "{command}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+        let now = &h.app.session.doc;
+        assert!(now.units == set.units && now.materials == set.materials && now.appearances == set.appearances, "{command}: the change stays");
+    }
+}
+
+#[test]
+fn cancel_keeps_a_body_renamed_and_grouped_while_the_sketch_was_open() {
+    let mut h = extrude_open();
+    sketch_two_squares(&mut h);
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.app.run("body.rename", json!({"body": body, "name": "Lid"})).unwrap();
+    h.app.run("browser.group", json!({"folder": "bodies", "name": "Kept group", "items": ["Lid"]})).unwrap();
+    h.app.start("sketch.finish");
+    h.frames(3);
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.world_state().unwrap().bodies[0].name, "Lid", "the body keeps its new name");
+    let doc = serde_json::to_string(&*h.app.session.doc).unwrap();
+    assert!(doc.contains("Kept group"), "the Browser group stays");
+}
+
+#[test]
+fn cancel_after_a_dimensioned_sketch_in_a_rolled_back_timeline_leaves_nothing() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    sketch_two_squares(&mut h);
+    h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": "10"})).unwrap();
+    h.app.start("sketch.finish");
+    h.frames(3);
+    assert!(h.app.session.doc.params.len() > doc.params.len(), "the dimension made a parameter");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert!(Arc::ptr_eq(&h.app.session.doc, &doc), "the sketch is gone");
+    assert_eq!(h.app.session.undo.len(), undo);
+}

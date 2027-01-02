@@ -28,6 +28,7 @@ use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
+use super::optional_flag;
 use super::{export_curves, print_face};
 use crate::params::{bad, bool_, num, str_, string_list};
 use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, SendToAppResult};
@@ -287,7 +288,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::StepExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); units?: mm|cm|m|in|ft (default mm, whatever the design's units: the unit the file states its lengths in; the model is the same size); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, units?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool|[names] (default false; true or a list of selection names: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); units?: mm|cm|m|in|ft (default mm, whatever the design's units: the unit the file states its lengths in; the model is the same size); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, units?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -851,9 +852,9 @@ pub(super) fn quarter_turn_x() -> solidcraft_doc::Mat {
     solidcraft_doc::rigid(cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, cad_values::Vec3::X, std::f64::consts::FRAC_PI_2)
 }
 
-/// The design state a rebuilt-history insert may change: the document, its evaluated model, and
-/// the counters and editor state that go with them. When the insert fails they are put back, so
-/// the file's solids import into the design exactly as it was.
+/// The design state a rebuilt-history insert may change: the document, its evaluated model, what
+/// is hidden, and the counters and editor state that go with them. When the insert fails they are
+/// put back, so the file's solids import into the design exactly as it was.
 struct DesignSnapshot {
     doc: std::sync::Arc<Document>,
     model: solidcraft_doc::Model,
@@ -1354,7 +1355,9 @@ fn add_sketches_alone(
         }
     };
     let feature = *ids.first().ok_or_else(|| EngineError::Other(format!("{path}: the file's sketches made no feature")))?;
-    let mut warnings = vec!["the file has no solids, so only its sketches were imported".to_string()];
+    // With nothing in sight, say why.
+    let hidden = if design.hidden_sketches.len() == ids.len() { ", hidden as they are in the file" } else { "" };
+    let mut warnings = vec![format!("the file has no solids, so only its sketches were imported{hidden}")];
     warnings.extend(design.warnings.iter().cloned());
     let reply = StepInserted {
         path: path.to_string(),
@@ -3278,7 +3281,8 @@ impl OpenedEvaluation {
     /// again for it, an imported file with it (#29795). `None` when the file keeps a model this
     /// build takes (`has_model`, or a signed file, whose signature covers no cache), or no local
     /// cache is kept. One an earlier build kept is taken only in a window (`windowed`) and as
-    /// [`stale_model_taken`] says: a script's open evaluates with this build.
+    /// [`stale_model_taken`] says: a script's open evaluates with this build. Under a folder limit
+    /// none is taken or kept: the design is built afresh.
     pub(super) fn find(
         path: &str,
         content: Option<&str>,
@@ -3287,7 +3291,7 @@ impl OpenedEvaluation {
         doc: &mut Document,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Self> {
-        if has_model {
+        if has_model || solidcraft_io::vfs::current_scope().is_some() {
             return None;
         }
         let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS).keep_other_builds();
@@ -3657,6 +3661,8 @@ fn opened_design(
     } else {
         Vec::new()
     };
+    // The bodies the design was saved with kept as saved, before the open keeps any of its own.
+    let saved_with: Vec<u64> = super::kept_body::kept_as_saved(&s.doc).iter().map(|k| k.base).collect();
     // Both on the kernel of the design just opened: the command runs on that of the design it
     // replaced.
     let runs_on = s.doc.runs_on.clone();
@@ -3668,6 +3674,8 @@ fn opened_design(
         (kept, solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model))
     });
     let as_saved = kept.is_empty();
+    // A body the design was saved with kept as saved is still kept: said as well, as when it was kept.
+    let still_kept = super::kept_body::said_on_open(s, &saved_with);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -3705,6 +3713,7 @@ fn opened_design(
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
                 .chain(kept)
+                .chain(still_kept)
                 .chain(kernel)
                 .collect(),
             stale_lock,
@@ -5731,7 +5740,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        optional_flag(p, "cache", true, "file.save")?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "create_folders").unwrap_or(false),
@@ -5785,7 +5794,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        optional_flag(p, "cache", true, "file.save")?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "create_folders").unwrap_or(false),
@@ -5803,7 +5812,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?.to_string();
     let format = str_(p, "format").unwrap_or(default_design_format(&path));
     let compression = str_(p, "compression").unwrap_or("compact");
-    let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let keep_history = optional_flag(p, "keep_history", true, cmd)?;
     let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
     if keep_history && !as_mesh.is_empty() {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
@@ -7274,11 +7283,8 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`persistent_face_names` must be true or false")),
     };
-    let selections = match p.get("named_selections") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad(cmd, "`named_selections` must be true or false")),
-    };
+    let named_selections = crate::schema::file::export_named_selections(p.get("named_selections"), None).map_err(|e| bad(cmd, e))?;
+    let selections = named_selections.as_ref().is_some_and(|n| !matches!(n, crate::schema::file::NamedSelectionsParam::Flag(false)));
     let products = match p.get("structure") {
         None | Some(Value::Null) => false,
         Some(Value::String(v)) if v == "products" => true,
@@ -7306,8 +7312,8 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
     if products && (pmi || persistent || selections || !names.is_empty()) {
         return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names`, `persistent_face_names` or `named_selections`"));
     }
-    if selections {
-        super::named_selection::step_face_names(s, &bodies, &mut names)?;
+    if let Some(asked) = named_selections.as_ref().filter(|_| selections) {
+        super::named_selection::step_face_names(s, &bodies, asked, &mut names)?;
     }
     let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
     if products && !instance_suffix {
@@ -8570,7 +8576,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 side_by_side: how.side_by_side,
                 name: None,
                 copy: None,
-                single_instance: bool_(p, "single_instance").unwrap_or(true),
+                single_instance: optional_flag(p, "single_instance", true, cmd)?,
                 wait: send::Wait::Block,
                 design: false,
                 wait_ms: 0,
@@ -8647,7 +8653,7 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
                 side_by_side: false,
                 name,
                 copy,
-                single_instance: bool_(p, "single_instance").unwrap_or(true),
+                single_instance: optional_flag(p, "single_instance", true, cmd)?,
                 wait,
                 design: false,
                 wait_ms: 0,
@@ -14371,6 +14377,58 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!saving.rechecking());
         assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
 
+        // Or it takes the rebuilds the copy took (#45861), as a save run here would have: also
+        // when the design was edited after it opened, which takes two. An edit made while the
+        // save ran has the design rebuilt as it is now.
+        for edits in [0, 1] {
+            let opened = || {
+                let mut s = windowed();
+                s.execute("doc.open", &json!({"path": path})).unwrap();
+                for _ in 0..edits {
+                    s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0]})).unwrap();
+                }
+                assert!(s.rechecking());
+                s
+            };
+            let here = {
+                let mut s = opened();
+                s.execute("file.save_as", &json!({"path": again})).unwrap();
+                s
+            };
+            let saved_beside = |meanwhile: bool| {
+                let mut s = opened();
+                let mut copy = s.scratch();
+                copy.execute("file.save_as", &json!({"path": again})).unwrap();
+                if meanwhile {
+                    s.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
+                }
+                s.adopt_save(&copy);
+                s.take_rebuilds_of(&copy);
+                s
+            };
+            let taken = saved_beside(false);
+            assert!(!taken.rechecking() && !taken.is_dirty(), "{edits}");
+            assert_eq!(taken.doc.to_json(), here.doc.to_json(), "{edits}");
+            assert_eq!((volumes(&taken), taken.undo.len()), (volumes(&here), here.undo.len()), "{edits}");
+            let mut edited = saved_beside(true);
+            assert!(edited.rechecking() && edited.is_dirty(), "{edits}");
+            let _ = edited.settle_recheck(true);
+            assert!(!edited.rechecking() && edited.is_dirty(), "{edits}");
+            assert_eq!(volumes(&edited).len(), volumes(&here).len() + 1, "{edits}");
+        }
+        // Where no rebuild was pending, the design stays as the save's end left it.
+        let mut plain = Session::default();
+        plain.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let mut copy = plain.scratch();
+        copy.execute("file.save_as", &json!({"path": dir.path().join("plain.sc")})).unwrap();
+        plain.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
+        plain.adopt_save(&copy);
+        let (doc, steps) = (plain.doc.clone(), plain.undo.len());
+        plain.take_rebuilds_of(&copy);
+        assert!(std::sync::Arc::ptr_eq(&plain.doc, &doc) && plain.undo.len() == steps);
+        assert_eq!(plain.doc.features.len(), 2, "the edit is in the design");
+        assert!(plain.is_dirty() && !plain.rechecking(), "and not in the file");
+
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();
         // As a failing feature is saved: its error, and the state it left (the one before it).
@@ -15075,17 +15133,23 @@ Shape { geometry Box { size 2 2 2 } }",
             let mut opened = Session::default();
             let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
             let said = reply["warnings"].to_string();
-            assert!(said.contains("came out differently") && !said.contains("could not be kept"), "{reply}");
+            assert!(!said.contains("could not be kept"), "{reply}");
             (opened, said)
         };
         let (a, b, c) = ((0.0, 10.0, 10.0), (20.0, 5.0, 6.0), (30.0, 4.0, 5.0));
         let now = plates(&[a, b, c]);
         assert_eq!(rounded(&now), [100.0, 30.0, 20.0]);
 
-        // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
+        // Saved without the first: Body1 and Body2 are what is now Body2 and Body3. They keep
+        // their saved names parametrically (#40742) and only the new 100 mm³ body is left out.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let (mut opened, _) = open("one-more.sc", &now, &saved);
+        let (mut opened, said) = open("one-more.sc", &now, &saved);
+        assert!(
+            said.contains("This version also builds Body3") && said.contains("The design opens as saved") && !said.contains("Saved Model"),
+            "{said}"
+        );
+        assert!(opened.kept_as_saved().is_empty(), "{:?}", opened.kept_as_saved());
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
@@ -15096,6 +15160,7 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the last, the first wider: the last is no saved body, and is left out. It is
         // named, and Undo brings it in.
         let (mut opened, said) = open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b]));
+        assert!(said.contains("came out differently"), "{said}");
         let mut kept = rounded(&opened);
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, [30.0, 120.0]);
@@ -17971,23 +18036,28 @@ Shape { geometry Box { size 2 2 2 } }",
     /// `plate-beside-a-touch-0.70.0.sc`, saved by the 0.70.0 release with its model: a 6.711 x 2.2
     /// rectangle, a line down from (5.900222482760112, 2.2), a second line on the top side from
     /// (5.89954953470425, 2.2), and a circle of radius 0.3422 touching the side where the first
-    /// line starts, with every region extruded 1 mm. By hand: the rectangle less one half of the
-    /// disc, which 0.70.0 does not find, 14.7642 - pi x 0.3422^2 / 2 = 14.580258. The rebuild on
-    /// open finds the same regions, so nothing is said to come out differently, and 2 mm thick
-    /// the plate has twice the volume: no part of it is lost.
+    /// line starts, with every region extruded 1 mm. 0.70.0 lost one half of the disc and built
+    /// the plate with a hole there, by hand 6.711 x 2.2 - pi x 0.3422^2 / 2 = 14.580258. This
+    /// version finds that half too, so the regions fill the rectangle: 6.711 x 2.2 = 14.7642.
+    /// Opening it shows the saved plate and says that it came out differently, and Undo shows the
+    /// rebuilt one. 2 mm thick that one has twice the volume: no part of it is lost.
     #[test]
-    fn a_plate_beside_a_touch_saved_by_0_70_0_keeps_all_its_regions() {
+    fn a_plate_beside_a_touch_saved_by_0_70_0_gets_its_lost_half_disc_back() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-beside-a-touch-0.70.0.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
         let said = opened.settle_recheck(true).join(" ");
-        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
-        let expected = 6.711 * 2.2 - std::f64::consts::PI * 0.3422 * 0.3422 / 2.0;
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        let whole = 6.711 * 2.2;
         let plate = |s: &Session| volumes(s).iter().map(|(_, volume)| volume).sum::<f64>();
-        assert!((plate(&opened) - expected).abs() < 1e-3, "as saved: {}", plate(&opened));
+        let saved = whole - std::f64::consts::PI * 0.3422 * 0.3422 / 2.0;
+        assert!((plate(&opened) - saved).abs() < 1e-3, "kept 0.70.0's: {}", plate(&opened));
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((plate(&opened) - whole).abs() < 1e-3, "rebuilt: {}", plate(&opened));
 
         opened.execute("parameters.change", &json!({"name": "d1", "expression": "2 mm"})).unwrap();
-        assert!((plate(&opened) - 2.0 * expected).abs() < 1e-3, "2 mm thick: {}", plate(&opened));
+        assert!((plate(&opened) - 2.0 * whole).abs() < 1e-3, "2 mm thick: {}", plate(&opened));
     }
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum

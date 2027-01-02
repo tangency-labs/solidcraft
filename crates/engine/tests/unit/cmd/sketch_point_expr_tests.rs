@@ -64,6 +64,157 @@ fn a_point_expression_reads_another_points_coordinate() {
     assert_eq!(solved(&r, "derived"), Vec2::new(80.0, 0.0));
 }
 
+/// #44118: a coordinate typed as `x = 20 mm` makes the parameter `x`, and the point follows it: the
+/// sketch is the one drawn with an `x` that was there before, with the same ids. The name was dropped,
+/// or kept on the point as text (`x = w * 2`) with no parameter.
+#[test]
+fn a_coordinate_typed_as_a_definition_defines_the_parameter() {
+    let shapes = [
+        ("sketch.point", json!({"point": ["@", 3]})),
+        ("sketch.line", json!({"points": [[0, 0], ["@", 30], [50, 50]]})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["@", 30]})),
+        ("sketch.rectangle.two_point", json!({"p0": ["@", 30], "p1": [0, 0]})),
+        ("sketch.rectangle.center", json!({"center": [0, 0], "corner": ["@", 30]})),
+        ("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": ["@", 30], "radius": 2})),
+        ("sketch.circle.center", json!({"center": ["@", 5], "radius": 3})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [5, 9], "end": ["@", 0]})),
+        ("sketch.arc.center_point", json!({"center": ["@", 0], "start": [50, 0], "sweep": 90})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": ["@", 30], "width": 4})),
+        ("sketch.ellipse", json!({"center": ["@", 0], "major": [60, 0], "minor_radius": 5})),
+        ("sketch.polygon.circumscribed", json!({"center": ["@", 0], "sides": 6, "radius": 5})),
+        ("sketch.spline.fit_point", json!({"points": [[0, 0], [10, 9], ["@", 30]]})),
+        ("sketch.construction_line.horizontal", json!({"at": ["@", 7], "length": 5})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], ["@", 0, 5]]})),
+        ("sketch.point3d", json!({"point": [0, 5, "@"]})),
+    ];
+    for (command, params) in &shapes {
+        let draw = |first: Option<&str>, coordinate: &str| {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+            if let Some(expression) = first {
+                run(&mut s, "parameters.add", json!({"name": "x", "expression": expression}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.options", json!({"sketch_3d": command.contains("3d")}));
+            let p = serde_json::from_str(&params.to_string().replace('@', coordinate)).unwrap();
+            let undo = s.undo.len();
+            run(&mut s, command, p);
+            assert_eq!(s.undo.len(), undo + 1, "{command}");
+            s
+        };
+        let stored = |s: &Session| serde_json::to_value(s.doc.sketch(s.doc.find_feature("S").unwrap().id).unwrap()).unwrap();
+        for (text, expression) in [("x = 20 mm", "20 mm"), ("#x = 2 * w", "2 * w")] {
+            let (mut s, mut given) = (draw(None, text), draw(Some(expression), "x"));
+            assert_eq!(s.doc.param("x").map(|p| p.expr.as_str()), Some(expression), "{command} {text}");
+            assert_eq!(stored(&s), stored(&given), "{command} {text}");
+            for s in [&mut s, &mut given] {
+                run(s, "sketch.finish", json!({}));
+                run(s, "parameters.change", json!({"name": "x", "expression": "25 mm"}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {text}");
+            }
+            assert_eq!(stored(&reopened(&s)), stored(&reopened(&given)), "{command} {text} at 25 mm");
+        }
+    }
+}
+
+/// #44118: what a coordinate cannot define, and one that defines two.
+#[test]
+fn a_coordinate_definition_is_refused_or_shared_as_other_values_are() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "taken", "expression": "3 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "a"}));
+    let before = s.doc.to_json();
+    for (point, says) in [
+        (json!(["taken = 5 mm", 0]), "already a parameter `taken`"),
+        (json!(["b = 5 mm", "b = 6 mm"]), "defined twice"),
+        (json!(["b = a.x + 5 mm", 0]), "cannot read a point's coordinate"),
+        (json!(["b =", 0]), "needs a value"),
+    ] {
+        let e = s.execute("sketch.point", &json!({"point": point})).unwrap_err().to_string();
+        assert!(e.contains(says), "{point}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{point}");
+    }
+    // Both corners of a pair, and one name in two places.
+    let pair = json!({"p0": ["l = 20 mm", "b = 5 mm"], "p1": ["r = 60 mm", 40]});
+    let r = run(&mut s, "sketch.rectangle.two_point", pair);
+    run(&mut s, "sketch.point", json!({"point": ["same = 7 mm", "same = 7 mm"], "id": "q"}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, value) in [("l", "25 mm"), ("b", "8 mm"), ("r", "70 mm"), ("same", "9 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+    }
+    no_trouble(&s);
+    assert_eq!((corner_at(&s, &r, "bottom_left"), corner_at(&s, &r, "top_right")), (Vec2::new(25.0, 8.0), Vec2::new(70.0, 40.0)));
+    assert_eq!(solved(&s, "q"), Vec2::new(9.0, 9.0));
+}
+
+/// #44118: a bare number in a named coordinate is read as in one without a name, whatever the design's
+/// unit: the point is where it would be without the name, and the parameter is as long.
+#[test]
+fn a_coordinate_definition_reads_bare_numbers_as_the_coordinate_does() {
+    for text in ["1", "1/4", "1 in", "w + 1", "3 mm"] {
+        for (command, key, sketch_3d) in [("sketch.point", json!(["@", 0]), false), ("sketch.point3d", json!(["@", 0, 0]), true)] {
+            let place = |coordinate: &str| {
+                let mut s = crate::session();
+                run(&mut s, "document.units", json!({"units": "in"}));
+                run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(&mut s, "sketch.options", json!({"sketch_3d": sketch_3d}));
+                let p: Value = serde_json::from_str(&json!({"point": key}).to_string().replace('@', coordinate)).unwrap();
+                run(&mut s, command, p);
+                run(&mut s, "sketch.finish", json!({}));
+                let s = reopened(&s);
+                let state = s.model.state();
+                let sketch = serde_json::to_value(&state.sketch(s.doc.find_feature("S").unwrap().id).unwrap().sketch).unwrap();
+                let x = if sketch_3d { &sketch["wires"][0]["pts"][0][0] } else { &sketch["points"][1]["pos"][0] };
+                (x.as_f64().unwrap_or_else(|| panic!("{sketch}")), s)
+            };
+            let (plain, _) = place(text);
+            let (named, s) = place(&format!("x = {text}"));
+            let x = s.doc.eval("x", solidcraft_doc::expr::Kind::Length).unwrap();
+            assert!((named - plain).abs() < 1e-9 && (x - plain).abs() < 1e-9, "{command} {text}: {plain}, named {named}, x {x}");
+        }
+    }
+}
+
+/// #44118: a design saved with `x = w / 2` as a point's text, and no `x`, keeps it: the point follows
+/// `w`, and a value named in another command leaves it alone, also when an `x` was made since.
+#[test]
+fn a_saved_coordinate_that_holds_a_definition_as_text_is_left_as_it_is() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.point", json!({"point": ["w / 2", 0], "id": "a"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut doc = (*s.doc).clone();
+    let f = doc.find_feature("S").unwrap().id;
+    let raw = |doc: &solidcraft_doc::Document| {
+        let a = doc.sketch(f).unwrap().points.iter().find(|p| p.id == "a").unwrap();
+        a.exprs.as_deref().and_then(|e| e.x.clone())
+    };
+    doc.sketch_mut(f).unwrap().points.iter_mut().find(|p| p.id == "a").unwrap().exprs.as_mut().unwrap().x = Some("x = w / 2".into());
+    let mut s = crate::session_new(doc);
+    let (mut s2, mut s3) = (reopened(&s), reopened(&s));
+    for s in [&mut s, &mut s2] {
+        no_trouble(s);
+        assert_eq!(solved(s, "a"), Vec2::new(5.0, 0.0));
+        run(s, "parameters.add", json!({"name": "x", "expression": "1 mm"}));
+        run(s, "solid.box", json!({"length": "l = 4 mm", "width": 2, "height": 1}));
+        assert!(s.doc.param("l").is_some());
+        run(s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert_eq!((solved(s, "a"), raw(&s.doc).as_deref()), (Vec2::new(15.0, 0.0), Some("x = w / 2")));
+    }
+    // The same text typed now for the point's other coordinate is a definition.
+    run(&mut s3, "sketch.edit", json!({"sketch": "S"}));
+    let r = run(&mut s3, "sketch.point", json!({"point": ["x = w / 2", "x = w / 2"], "id": "a"}));
+    assert_eq!(r["defined"], "x", "{r}");
+    run(&mut s3, "sketch.finish", json!({}));
+    assert_eq!((solved(&s3, "a"), raw(&s3.doc).as_deref()), (Vec2::new(5.0, 5.0), Some("x = w / 2")));
+    run(&mut s3, "parameters.change", json!({"name": "x", "expression": "4 mm"}));
+    no_trouble(&s3);
+    assert_eq!(solved(&s3, "a"), Vec2::new(5.0, 4.0));
+}
+
 /// A point that reads another point's coordinate is placed where that point is, and the two
 /// are worked out in the order the names allow: a point read by another waits for it.
 #[test]

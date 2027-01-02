@@ -36,7 +36,7 @@ mod carried;
 pub(crate) use carried::switch as carried_switch;
 #[path = "corner_walk.rs"]
 mod corner_walk;
-pub use corner_walk::turns_a_corner;
+pub use corner_walk::{turned_corners, turns_a_corner};
 #[path = "cursor.rs"]
 mod cursor;
 pub use cursor::{move_line_towards, move_point_towards};

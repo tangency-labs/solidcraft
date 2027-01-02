@@ -2011,6 +2011,58 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
     assert_eq!(trims_a.len(), 2, "supported panel keeps its relief slot: {trims_a:?}");
 }
 
+/// An outline that a cut took back to an obround relief 8 wide and 2 deep, the relief with it: the
+/// slivers beside its half round run on past the bend's end at x = 50 by the relief's width. The
+/// bend trims them unless it keeps them, and lists the end either way.
+#[test]
+fn slivers_beside_a_relief_cut_into_the_outline_stay_where_the_bend_keeps_them() {
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    // The bend's line is y = 4 (radius and thickness), the half round's middle y = 2.
+    let segs = vec![
+        line((0.0, 0.0), (50.0, 0.0)),
+        line((50.0, 0.0), (50.0, 2.0)),
+        Seg2::Arc { center: Vec2::new(54.0, 2.0), radius: 4.0, start: PI, sweep: -PI },
+        line((58.0, 2.0), (58.0, 40.0)),
+        line((58.0, 40.0), (0.0, 40.0)),
+        line((0.0, 40.0), (0.0, 0.0)),
+    ];
+    for keeps in [false, true] {
+        let plate =
+            Panel { name: "plate".into(), surface: Surface::Plane, region: Region2 { outer: Loop2 { segs: segs.clone() }, holes: Vec::new() } };
+        let flange = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -12.0, 50.0, 0.0) };
+        let b = Bend {
+            angle: FRAC_PI_2,
+            radius: 2.0,
+            toward_material: true,
+            datum: Datum::Sharp,
+            length: 50.0,
+            ends: ZoneEnds { near: (0.0, 50.0), far: (0.0, 50.0) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::Outline, Relief::Obround { width: 8.0, depth: 2.0 }),
+            k_factor: None,
+            keeps_overhang: [[false, keeps], [false; 2]],
+        };
+        let sheet = Sheet {
+            thickness: 2.0,
+            k_factor: 0.44,
+            panels: vec![plate, flange],
+            joints: vec![Joint {
+                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
+                kind: JointKind::Bend(b),
+            }],
+            ..Sheet::default()
+        };
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+        assert_eq!(dev.narrow, [(0, 0, 1)], "keeps: {keeps}");
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "keeps: {keeps}");
+        let trims: Vec<_> = dev.trims.iter().filter(|t| t.panel == 0).collect();
+        let [band] = trims.as_slice() else { panic!("keeps: {keeps}: the band alone, no slot: {trims:?}") };
+        let reaches = bounds(&band.region).max.x;
+        assert!(if keeps { (reaches - 50.0).abs() < 1e-9 } else { reaches > 58.0 }, "keeps: {keeps}: the band runs to {reaches}");
+    }
+}
+
 /// #37295: a cut-out beside the bend's end leaves a strip of the panel under the bend's band, made
 /// before the bend. The strip has an end of its own there, so it stays, with the bend's relief slot
 /// beside it, where a corner that widens towards the bend is trimmed.

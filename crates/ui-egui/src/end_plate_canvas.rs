@@ -716,6 +716,11 @@ fn fmt(v: f64) -> String {
     format!("{}", (v * 10.0).round() / 10.0 + 0.0)
 }
 
+/// The text dimension `d`'s value box opens with: its size in the sketch's millimetres, rounded.
+fn box_text(d: Option<&Dim>) -> String {
+    fmt(d.map_or(0.0, |d| d.value.abs()))
+}
+
 /// `pts` with its first point again at the end: the outline drawn round.
 fn looped(mut pts: Vec<Pos2>) -> Vec<Pos2> {
     if let Some(&first) = pts.first() {
@@ -991,7 +996,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
                 let d = before.iter().find(|d| d.key == key);
-                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), fmt(d.map_or(0.0, |d| d.value.abs())), false));
+                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), box_text(d), false));
             }
             Some(Hit::Hole(i)) => k.canvas.sel = Some(i),
             _ if k.canvas.hole_tool => {
@@ -1068,7 +1073,8 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
             k.canvas.big.edit = Some((key, hole, text, had_focus || field.has_focus()));
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
-            if !escape {
+            // The box shows the value rounded, so its own text back would change the value.
+            if !escape && text.trim() != box_text(Some(d)) {
                 let mut p = k.params.clone();
                 let applied =
                     app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
