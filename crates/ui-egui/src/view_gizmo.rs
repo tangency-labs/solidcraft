@@ -14,6 +14,8 @@
 //! A body with more triangles than the snapshot may hold is thinned first, when it can be
 //! (`thinned`): outlines lose their collinear points and flat faces are triangulated again, to
 //! within a thousandth of the body's longest side at most, with each face kept (and so its colour).
+//! If the chains cannot be thinned enough on a solid, the navigator can use a mesh made to the
+//! display's chord tolerance alone, provided it still has every face.
 use solidcraft_engine::geom::MeshGeom;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -21,6 +23,7 @@ use std::sync::Arc;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ModelBody;
 use solidcraft_engine::geom::{Mesh, Vec3Geom};
 
 use crate::SolveApp;
@@ -102,20 +105,20 @@ impl Shape {
     /// The snapshot of `mesh` with its colours (`None` when it is empty, flat to a point, or
     /// too large and not to be thinned to fit).
     pub fn of(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, face_colours: &BTreeMap<u32, [u8; 3]>) -> Option<Shape> {
-        Shape::of_with(name, mesh, colour, face_colours, &|_| None).ok()
+        Shape::of_with(name, mesh, colour, face_colours, None).ok()
     }
 
-    /// [`Shape::of`] with what is known of each face's exact surface (`Some(true)`: a plane), and
+    /// [`Shape::of`] with the source body when available, and
     /// the message id of why a body can't be the gizmo.
     fn of_with(
         name: &str,
         mesh: &Mesh,
         colour: Option<[u8; 3]>,
         face_colours: &BTreeMap<u32, [u8; 3]>,
-        planar: &dyn Fn(u32) -> Option<bool>,
+        body: Option<&ModelBody>,
     ) -> Result<Shape, &'static str> {
         const TOO_DETAILED: &str = "view_gizmo.too_detailed";
-        let mesh = fitted(mesh, planar)?;
+        let mesh = fitted(mesh, body)?;
         let stored = snapshot(name, &mesh, colour, face_colours).ok_or(TOO_DETAILED)?;
         Shape::from_json(&stored).ok_or(TOO_DETAILED)
     }
@@ -133,9 +136,7 @@ impl Shape {
         let colour = session.doc.body_color(b).map(|c| c.map(to8));
         let faces =
             session.doc.face_colors(b).into_iter().filter_map(|(f, look)| Some((u32::try_from(f).ok()?, look.color))).take(MAX_TRIANGLES).collect();
-        // The kernel knows which faces are planes; a mesh body's faces are judged by their mesh.
-        let planar = |face: u32| (!b.body.is_mesh()).then(|| b.body.planar_face(face as usize).is_some());
-        Shape::of_with(name, &b.mesh(), colour, &faces, &planar)
+        Shape::of_with(name, &b.mesh(), colour, &faces, Some(b))
     }
 
     /// The stored form, as [`Shape::from_json`] reads it.
@@ -273,13 +274,33 @@ fn is_thin(points: &[Vec3]) -> bool {
 /// The mesh the gizmo is made from: `mesh` itself when it is within the limits, else (when it is
 /// only too detailed) the same body thinned to fit, else why it can't be (a message id). The
 /// thinning is for drawing the navigator only: no model decision reads it.
-fn fitted<'a>(mesh: &'a Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Result<Cow<'a, Mesh>, &'static str> {
+fn fitted<'a>(mesh: &'a Mesh, body: Option<&ModelBody>) -> Result<Cow<'a, Mesh>, &'static str> {
     let Some(reason) = refusal(mesh) else { return Ok(Cow::Borrowed(mesh)) };
     // Only a body with too many triangles is thinned; a thin one stays refused, as it was.
     if mesh.triangle_count() <= MAX_TRIANGLES || is_thin(&mesh.positions) {
         return Err(reason);
     }
-    thinned(mesh, planar).map(Cow::Owned).ok_or(reason)
+    let solid = body.filter(|b| !b.body.is_mesh());
+    let planar = |face: u32| solid.map(|b| b.body.planar_face(face as usize).is_some());
+    thinned(mesh, &planar).or_else(|| navigator_mesh(solid?, mesh)).map(Cow::Owned).ok_or(reason)
+}
+
+/// Tiny curves in lettering are divided to meet the display's facet angle even when
+/// they already meet its chord tolerance. Their walls need not be two-row strips
+/// that chain thinning can rebuild (#45537). Ask the exact body for the same chord
+/// tolerance alone, only for this small navigator. Every face must still be there
+/// to pick, with its own colour.
+fn navigator_mesh(body: &ModelBody, original: &Mesh) -> Option<Mesh> {
+    if body.body.face_count() > MAX_TRIANGLES {
+        return None;
+    }
+    let tolerance = solidcraft_kernel::MeshTolerance::chord(body.display_tol());
+    let mesh = body.body.mesh(&tolerance).ok()?;
+    if refusal(&mesh).is_some() {
+        return None;
+    }
+    let ids = |m: &Mesh| m.tri_face.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    (ids(&mesh) == ids(original)).then_some(mesh)
 }
 
 /// `mesh` with its faces' outlines and flat faces thinned until it has no more than
@@ -926,6 +947,50 @@ mod tests {
             }
         }
         (name, mesh(h))
+    }
+
+    #[test]
+    fn engraved_words_on_all_six_sides_fit_the_custom_navigator() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":40,"body_name":"Cube"})).unwrap();
+        let center = h.app.session.world_state().unwrap().bodies[0].mesh().bounds().center();
+        // A single short label can fit already. Round all twelve edges and engrave
+        // three lines of each word so that the actual navigator mesh exceeds the cap.
+        let triple = |p: Vec3| [p.x, p.y, p.z];
+        let mut edges = Vec::new();
+        for a in [-20.0, 20.0] {
+            for b in [-20.0, 20.0] {
+                for p in [Vec3::new(a, b, 0.0), Vec3::new(a, 0.0, b), Vec3::new(0.0, a, b)] {
+                    edges.push(triple(center + p));
+                }
+            }
+        }
+        h.app.run("solid.fillet", json!({"radius":4,"edges":edges})).unwrap();
+        for (text, x, y) in [
+            ("TOP", Vec3::X, Vec3::Y),
+            ("BOTTOM", Vec3::X, -Vec3::Y),
+            ("FRONT", Vec3::X, Vec3::Z),
+            ("BACK", -Vec3::X, Vec3::Z),
+            ("LEFT", -Vec3::Y, Vec3::Z),
+            ("RIGHT", Vec3::Y, Vec3::Z),
+        ] {
+            let plane = json!({"origin":triple(center + x.cross(y)*20.0),"x_dir":triple(x),"y_dir":triple(y)});
+            h.app.run("sketch.create", json!({"plane":plane})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            let words = [text; 3].join("\n");
+            h.app.run("sketch.text", json!({"at":[0,-2.5],"text":words,"height":3,"align":"center"})).unwrap();
+            let n = h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles.len();
+            let profiles = (0..n).find_map(|i| crate::sketch_text::text_profiles(&h.app.session, sketch, i)).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch":sketch,"profiles":profiles,"operation":"cut","distance":1,"direction":"negative"})).unwrap();
+        }
+        let mesh = h.app.session.world_state().unwrap().bodies[0].mesh();
+        assert!(mesh.triangle_count() > MAX_TRIANGLES, "{} display triangles", mesh.triangle_count());
+        h.app.run("view.navigator", json!({"body":"Cube","style":"custom"})).unwrap();
+        let shape = h.app.view_gizmo.shape.as_ref().unwrap();
+        assert!(shape.mesh.triangles.len() <= MAX_TRIANGLES);
+        let faces = |m: &Mesh| m.tri_face.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(faces(&shape.mesh), faces(&mesh));
     }
 
     /// A body over 10,000 triangles whose faces were meshed far finer than they need (a drilled
