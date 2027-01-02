@@ -2237,11 +2237,10 @@ impl Document {
             }
         }
         let way = if vertical { "height" } else { "width" };
-        let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
         let flat = || -> Result<(usize, usize)> {
             let extent = body_extent_in_view(b, &frame, basis, vertical)?;
             // Said only when no round bounds it either (the fallbacks below), so it says so.
-            let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
+            let (Some(low), Some(high)) = (flat_end(b, &square, false, tol), flat_end(b, &square, true, tol)) else {
                 return Err(DocError::Invalid(format!(
                     "body `{body}` has no flat face square to the view's {way}, and no supported round bounds its overall {way} ({extent:.3} mm): dimension what bounds it there (silhouettes)"
                 )));
@@ -2301,8 +2300,8 @@ impl Document {
         let along = if vertical { basis.y } else { basis.x };
         let extent = body_extent_in_view(b, frame, basis, vertical)?;
         // Each end: the face, its offset along the way, and its round surface if it has one.
-        let mut low: Option<(usize, f64, Option<usize>)> = square.iter().min_by(|p, q| p.1.total_cmp(&q.1)).map(|&(f, at)| (f, at, None));
-        let mut high: Option<(usize, f64, Option<usize>)> = square.iter().max_by(|p, q| p.1.total_cmp(&q.1)).map(|&(f, at)| (f, at, None));
+        let mut low: Option<(usize, f64, Option<usize>)> = flat_end(b, square, false, tol).map(|(f, at)| (f, at, None));
+        let mut high: Option<(usize, f64, Option<usize>)> = flat_end(b, square, true, tol).map(|(f, at)| (f, at, None));
         // One round surface may be split across several faces.
         let mut rounds: Vec<(Curved, Vec<usize>)> = Vec::new();
         for (f, curved) in curved_of(b).into_iter().enumerate() {
@@ -5165,6 +5164,20 @@ pub fn along_view(basis: &Plane, direction: LinearDirection) -> Option<Vec3> {
     }
     let on_view = measure::axis(direction, Vec2::X).ok()?;
     Some(basis.dir_to_world(on_view))
+}
+
+/// The face of `square` (flat faces of `b` and where each cuts a view's axis) that ends the body on
+/// the `high` or the low side. Where several end it at one place (to `tol`), a pattern's or mirror's
+/// copy gives way to a face that is none, which stays when the copies are taken away (#46688).
+fn flat_end(b: &ModelBody, square: &[(usize, f64)], high: bool, tol: f64) -> Option<(usize, f64)> {
+    let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
+    let end = *if high { square.iter().max_by(by_offset) } else { square.iter().min_by(by_offset) }?;
+    let names = face_names(b);
+    let copy = |f: usize| names.get(f).is_some_and(|name| crate::persistent_name::is_copy(name));
+    if !copy(end.0) {
+        return Some(end);
+    }
+    Some(square.iter().copied().find(|&(f, at)| (at - end.1).abs() <= tol && !copy(f)).unwrap_or(end))
 }
 
 /// How far `b`'s exact box, placed by `frame`, reaches along `axis`, a direction of the design's
