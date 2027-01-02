@@ -1530,6 +1530,16 @@ offset, `delete_fillet_faces` removes adjoining sections together on a private c
 for the cavity. Every selected opening must survive. The ordinary offset collapse
 test still handles individual rounds at r ≤ t.
 
+Where a face around the rounds does not extend exactly (a curved top over an upright round), all
+of them stay on the cavity's source, and a closed shell takes none off. The offset then makes the
+inside round or drops it: near r − t = 2 tolerances its ends merge and the corner is sharp, at 5 it
+is built. So the finished body decides what is said. `InsideCorners::sharp_in` reads the cylinders
+and tori among its faces and names each such round whose inside surface (the same axis or circle,
+radius r − t) is none of them (`same_surface`). It changes no body and refuses none: a surface that
+cannot be read is not named
+(`a_shell_names_a_round_the_offset_drops_under_a_curved_top`,
+`a_closed_shell_names_a_round_the_offset_drops`, `solidcore-ops/src/offset/tests.rs`).
+
 **An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
 an edge of the notch can end where the side's seam meets the rim, and the inset can move the two
 apart. `periodic_boundary_end` decides whether the seam still ends the edge there. It cuts the

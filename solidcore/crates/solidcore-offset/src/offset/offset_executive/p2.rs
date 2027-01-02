@@ -357,7 +357,7 @@ fn thread_round_trims_in_domain(
 
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
-use crate::offset::offset_faces::SharpInside;
+use crate::offset::offset_faces::{InsideCorners, SharpInside};
 use crate::offset::offset_geometry_creation::{is_faces_apart, make_edges_on_analytics_exact};
 use crate::offset::screw_reach;
 use crate::offset::shell_seams::SeamReport;
@@ -2182,6 +2182,7 @@ impl OffsetExecutive {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
         let mut input: Option<Brep> = None;
+        let mut corners = InsideCorners::default();
         let mut sharp_inside = Vec::new();
         // (not upstream) the Boolean difference leaves `doing_boolean` set on its error
         // exits (SmMerge.cpp:2551, 3114, 4148); a refused shell hands the kernel back as
@@ -2242,9 +2243,9 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let (mut shell, sharp) =
+            let (mut shell, inside) =
                 run_shell_offset(kernel, source, options, faces, notifications, splits)?;
-            sharp_inside = sharp;
+            corners = inside;
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -2260,7 +2261,7 @@ impl OffsetExecutive {
                 {
                     shell = again;
                     // that cavity is made without taking a round off
-                    sharp_inside.clear();
+                    corners = InsideCorners::default();
                 }
             }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
@@ -2449,11 +2450,9 @@ impl OffsetExecutive {
             // can still say what the body held before they ran. Only those derived fields
             // are rewritten: no geometry, tolerance or geometry owner changes.
             shell.refresh_cached_topology();
+            sharp_inside = corners.sharp_in(kernel, &shell)?;
             Ok(shell)
         });
-        if result.is_err() {
-            sharp_inside.clear();
-        }
         ShellOutcome {
             result,
             retained_input: input,
@@ -7314,7 +7313,7 @@ fn shell_cutting_necks(
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
 /// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
 /// them come first, as each run is a whole offset.
-/// With it, the outer rounds whose inside corner it has sharp ([`SharpInside`]).
+/// With it, the inside corners under the outer rounds a hair larger than the wall.
 ///
 /// # Errors
 ///
@@ -7326,7 +7325,7 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<(Brep, Vec<SharpInside>)> {
+) -> Result<(Brep, InsideCorners)> {
     let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
         run_shell_offset_closing(
             kernel,
@@ -7381,8 +7380,8 @@ fn run_shell_offset_closing(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
     gaps: LoopGaps,
-) -> Result<(Brep, Vec<SharpInside>)> {
-    let mut corners = Vec::new();
+) -> Result<(Brep, InsideCorners)> {
+    let mut corners = InsideCorners::default();
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0

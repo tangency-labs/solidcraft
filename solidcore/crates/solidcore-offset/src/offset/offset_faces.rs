@@ -164,6 +164,7 @@ use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
 };
 use crate::query::api_queries::face_get_boundary_loops;
+use crate::query::same_surface::{same_surface, Analytic};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geom::attribute::{
@@ -4136,9 +4137,132 @@ pub struct SharpInside {
 pub(super) struct Sharpened {
     /// Whether it took any round off, so that the source is not the body any more.
     pub(super) changed: bool,
-    /// The rounds taken off though some radius was left for them inside. Not those the wall
-    /// takes whole: their inside corner is sharp in any shell.
-    pub(super) corners: Vec<SharpInside>,
+    /// The inside corners under the rounds it found.
+    pub(super) corners: InsideCorners,
+}
+
+/// The inside corners of a shell under outer rounds that the wall leaves some radius of, but too
+/// little for a fillet. Not those the wall takes whole: their inside corner is sharp in any shell.
+#[derive(Debug, Default)]
+pub(super) struct InsideCorners {
+    /// Under the rounds taken off the cavity's source.
+    sharp: Vec<SharpInside>,
+    /// Under the rounds that stayed on it, each with the surface of its inside round. The offset
+    /// drops such a round where its ends merge, and keeps it where they do not.
+    left: Vec<(SharpInside, Analytic)>,
+}
+
+impl InsideCorners {
+    /// The corners under `rounds` (each a face of `b`), which stay on the cavity's source. One whose
+    /// surface gives no closed form is left out: nothing could tell whether the shell keeps it.
+    fn left_on(b: &Brep, rounds: Vec<(FaceId, SharpInside)>) -> Result<Self> {
+        let mut left = Vec::new();
+        for (f, corner) in rounds {
+            let surface = crate::topology::face::p2::surface(b, f)?;
+            let inside = match surface.map(round_surface).transpose()?.flatten() {
+                // its inset is about the same axis or circle
+                Some(Analytic::Cylinder { origin, axis, .. }) => Analytic::Cylinder {
+                    origin,
+                    axis,
+                    radius: corner.radius,
+                },
+                Some(Analytic::Torus {
+                    centre,
+                    axis,
+                    major,
+                    ..
+                }) => Analytic::Torus {
+                    centre,
+                    axis,
+                    major,
+                    minor: corner.radius,
+                },
+                _ => continue,
+            };
+            left.push((corner, inside));
+        }
+        Ok(Self {
+            sharp: Vec::new(),
+            left,
+        })
+    }
+
+    /// The corners that `shell`, the finished body, has sharp: those under the rounds taken off, and
+    /// those under a round left to the offset of whose inside round `shell` has no face.
+    ///
+    /// They are only said: reading them spends none of the shell's work budget, and where the faces
+    /// cannot be read those left to the offset are not named.
+    ///
+    /// # Errors
+    /// A cancellation.
+    pub(super) fn sharp_in(self, k: &Kernel, shell: &Brep) -> Result<Vec<SharpInside>> {
+        let Self { mut sharp, left } = self;
+        if left.is_empty() {
+            return Ok(sharp);
+        }
+        let dropped = k.with_diagnostic_query(|k| {
+            let region = crate::query::api_queries::brep_bounding_box(k, shell, false)?;
+            let mut rounds = Vec::new();
+            for &f in shell.face_list() {
+                k.check_cancelled(OP)?;
+                let surface = crate::topology::face::p2::surface(shell, f)?;
+                rounds.extend(surface.map(round_surface).transpose()?.flatten());
+            }
+            let mut dropped = Vec::new();
+            for (corner, inside) in left {
+                let mut kept = false;
+                for round in &rounds {
+                    kept = kept || same_surface(&inside, round, shell.tolerance(), &region)?;
+                }
+                if !kept {
+                    dropped.push(corner);
+                }
+            }
+            Ok(dropped)
+        });
+        sharp.extend(found(dropped)?.unwrap_or_default());
+        Ok(sharp)
+    }
+}
+
+/// The cylinder or torus a round's surface is, by its closed form or its definition; `None` for any
+/// other surface.
+fn round_surface(s: &Surface) -> Result<Option<Analytic>> {
+    use crate::surface::procedural_blend::exact::revolved_circle_torus;
+
+    if let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        ..
+    }) = AnalyticSupport::of(s)
+        .filter(|a| matches!(a, AnalyticSupport::Cylinder { .. }))
+        .map(|a| a.implicit())
+    {
+        return Ok(Some(Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        }));
+    }
+    let torus = revolved_circle_torus(s)?;
+    Ok(torus.map(|(centre, axis, major, minor)| Analytic::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    }))
+}
+
+/// What `r` found, `None` where it was refused, for a note that refuses nothing itself.
+///
+/// # Errors
+/// A cancellation.
+fn found<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Err(e) if e.is_cancelled() => Err(e),
+        r => Ok(r.ok()),
+    }
 }
 
 /// On the private source of an open shell, take off convex rounds whose two walls
@@ -4146,6 +4270,9 @@ pub(super) struct Sharpened {
 /// Also remove an entire collapsed rim when it rides onto another collapsing round:
 /// remove the outermost chain first so the offset can then mate across the lower
 /// rounds. The outer operand keeps the original faces in both cases.
+///
+/// The rounds stay where a face around them cannot be extended exactly, such as a curved top,
+/// and on a closed shell. Their corners are then the offset's to make ([`InsideCorners::sharp_in`]).
 pub(super) fn sharpen_inside_rounds(
     k: &mut Kernel,
     b: &mut Brep,
@@ -4153,7 +4280,10 @@ pub(super) fn sharpen_inside_rounds(
     wall: f64,
 ) -> Result<Sharpened> {
     if open.is_empty() {
-        return Ok(Sharpened::default());
+        return Ok(Sharpened {
+            changed: false,
+            corners: corners_of_closed_shell(k, b, wall)?,
+        });
     }
     let faces = crate::topology::brep::p1::faces(b, None)?;
     let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
@@ -4174,10 +4304,6 @@ pub(super) fn sharpen_inside_rounds(
     } else {
         faces
     };
-    let only_rim = Sharpened {
-        changed: removed_rim,
-        corners: Vec::new(),
-    };
     let mut rounds = Vec::new();
     let mut radii = Vec::new();
     for f in faces {
@@ -4191,11 +4317,36 @@ pub(super) fn sharpen_inside_rounds(
         }
     }
     if rounds.is_empty() {
-        return Ok(only_rim);
+        return Ok(Sharpened {
+            changed: removed_rim,
+            corners: InsideCorners::default(),
+        });
     }
+    // the points are read off the rounds before they go
+    let corners = sharp_corners(k, b, &radii, wall)?;
+    if !come_off_exactly(k, b, &rounds)? {
+        return Ok(Sharpened {
+            changed: removed_rim,
+            corners: found(InsideCorners::left_on(b, corners))?.unwrap_or_default(),
+        });
+    }
+    // At a smooth corner all four edges of a section can be tangent. Remove
+    // adjoining sections together so the chain identifies each section's ends.
+    remove_cavity_rounds(k, b, open, &rounds)?;
+    Ok(Sharpened {
+        changed: true,
+        corners: InsideCorners {
+            sharp: corners.into_iter().map(|(_, corner)| corner).collect(),
+            left: Vec::new(),
+        },
+    })
+}
+
+/// Whether `rounds` can be taken off `b` together with the faces around them extended exactly.
+fn come_off_exactly(k: &Kernel, b: &Brep, rounds: &[FaceId]) -> Result<bool> {
     // Only the faces bordering the whole selection need to grow. A section at
     // the end of another section goes away with it.
-    for &f in &rounds {
+    for &f in rounds {
         k.check_cancelled(OP)?;
         let edges = face_edges(b, f)?;
         let mut joins = 0;
@@ -4209,31 +4360,48 @@ pub(super) fn sharpen_inside_rounds(
                 continue;
             }
             let Some(s) = crate::topology::face::p2::surface(b, other)? else {
-                return Ok(only_rim);
+                return Ok(false);
             };
             if !grows_exactly(s)? {
-                return Ok(only_rim);
+                return Ok(false);
             }
         }
         // The chain edit joins opposite ends of four-sided sections. A lone
         // ring has no joins and uses the ordinary ring edit instead.
         if joins > 0 && (edges.len() != 4 || joins > 2) {
-            return Ok(only_rim);
+            return Ok(false);
         }
     }
-
-    // the points are read off the rounds before they go
-    let corners = sharp_corners(k, b, &radii, wall)?;
-    // At a smooth corner all four edges of a section can be tangent. Remove
-    // adjoining sections together so the chain identifies each section's ends.
-    remove_cavity_rounds(k, b, open, &rounds)?;
-    Ok(Sharpened {
-        changed: true,
-        corners,
-    })
+    Ok(true)
 }
 
-/// The [`SharpInside`] of each of `rounds` (a face of `b` and its radius) under a wall of `wall`.
+/// The inside corners of a closed shell of `b`, `wall` in, which takes no round off. They are only
+/// said, so they are read as [`sharp_corners`] reads its points: off a copy, out of the shell's work
+/// budget, and a round that cannot be read is left out.
+///
+/// # Errors
+/// A cancellation.
+fn corners_of_closed_shell(k: &Kernel, b: &Brep, wall: f64) -> Result<InsideCorners> {
+    let radii = k.with_diagnostic_query(|k| {
+        let mut radii = Vec::new();
+        let Some(mut probe) = found(b.clone_standing_for_self_keeping_definitions())? else {
+            return Ok(radii);
+        };
+        for &f in b.face_list() {
+            k.check_cancelled(OP)?;
+            let round = inside_round_supports(k, &mut probe, f, &[], wall, false);
+            if let Some(round) = found(round)?.flatten() {
+                radii.push((f, round.radius));
+            }
+        }
+        Ok(radii)
+    })?;
+    let corners = sharp_corners(k, b, &radii, wall)?;
+    Ok(found(InsideCorners::left_on(b, corners))?.unwrap_or_default())
+}
+
+/// The [`SharpInside`] of each of `rounds` (a face of `b` and its radius) under a wall of `wall`,
+/// with that face.
 /// A radius that differs from the wall by no more than the rounding of the two numbers
 /// ([`EFF_ZERO`](crate::math::EFF_ZERO) of it: 0.1 + 0.2 beside 0.3) is the wall's own, and leaves
 /// none.
@@ -4249,14 +4417,7 @@ fn sharp_corners(
     b: &Brep,
     rounds: &[(FaceId, f64)],
     wall: f64,
-) -> Result<Vec<SharpInside>> {
-    fn found<T>(r: Result<T>) -> Result<Option<T>> {
-        match r {
-            Err(e) if e.is_cancelled() => Err(e),
-            r => Ok(r.ok()),
-        }
-    }
-
+) -> Result<Vec<(FaceId, SharpInside)>> {
     let left: Vec<_> = rounds
         .iter()
         .map(|&(f, outer)| (f, outer, outer - wall))
@@ -4275,7 +4436,7 @@ fn sharp_corners(
                 Some(probe) => found(super::wall_room::point_inside(k, probe, f))?.flatten(),
                 None => None,
             };
-            corners.push(SharpInside { at, radius, least });
+            corners.push((f, SharpInside { at, radius, least }));
         }
         Ok(corners)
     })
