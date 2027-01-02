@@ -1230,14 +1230,19 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // A curve on a face of a body that is not where the design has it is read where it is shown, and
     // built where the design has it: it keeps the face it was made on, with the point it had there,
     // and gets no name for one it was drawn on without ([`curve_face_name`]).
-    let on_one_face = || sk.links.iter().filter(|l| !l.frozen).filter_map(|l| Some((l, l.source.on_one_face()?.0)));
-    let bodies: std::collections::BTreeSet<&str> = on_one_face().map(|(_, body)| body).collect();
-    let bodies: std::collections::BTreeSet<&str> = bodies.into_iter().filter(|body| shown_apart(s, captured, &doc, id, body)).collect();
-    let apart: Vec<solidcraft_sketch::Link> = on_one_face().filter(|(_, body)| bodies.contains(body)).map(|(l, _)| l.clone()).collect();
+    // So does each side of an intersection curve ([`side_names`]).
+    let live = || sk.links.iter().filter(|l| !l.frozen);
+    let bodies: std::collections::BTreeSet<&str> = live().flat_map(|l| bodies_by_face(&l.source)).collect();
+    let bodies: std::collections::BTreeSet<String> =
+        bodies.into_iter().filter(|body| shown_apart(s, captured, &doc, id, body)).map(str::to_string).collect();
+    let apart: Vec<solidcraft_sketch::Link> =
+        live().filter(|l| bodies_by_face(&l.source).into_iter().any(|body| bodies.contains(body))).cloned().collect();
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
     for was in apart {
         let Some(l) = sk.links.iter_mut().find(|l| l.id == was.id) else { continue };
-        if was.kept_face().is_some() {
+        if was.source.sides().is_some() {
+            put_sides_back(l, &was, &bodies);
+        } else if was.kept_face().is_some() {
             (l.source, l.face_name, l.face_name_at) = (was.source, was.face_name, was.face_name_at);
         } else {
             l.keep_face(None);
@@ -1661,7 +1666,7 @@ fn add_link_unless_present(
     };
     // The link is the face, edge or vertex that was picked, not whichever is nearest the picked point later.
     let curve_face = curve_face_name(s, captured, &doc, &st, id, &r);
-    let sides = solidcraft_doc::project::resolved_side_names(&doc, &st, &r);
+    let sides = side_names(s, captured, &doc, &st, id, &r);
     let edge_name = solidcraft_doc::project::resolved_edge_name(&st, &r);
     let vertex_name = solidcraft_doc::project::resolved_vertex_name(&st, &r);
     let sketch_placements = match frame {
@@ -1748,6 +1753,57 @@ fn curve_face_name(
 ) -> Option<String> {
     let (body, _) = r.source.on_one_face()?;
     if shown_apart(s, doc, placed, id, body) { None } else { solidcraft_doc::project::resolved_curve_face_name(placed, st, r) }
+}
+
+/// [`curve_face_name`] for the faces of the two sides of an intersection curve, each by the body it
+/// is on ([`solidcraft_doc::project::resolved_side_names`]).
+fn side_names(
+    s: &Session,
+    doc: &Document,
+    placed: &Document,
+    st: &solidcraft_doc::ModelState,
+    id: u64,
+    r: &solidcraft_doc::project::Resolved,
+) -> [Option<String>; 2] {
+    let mut names = solidcraft_doc::project::resolved_side_names(placed, st, r);
+    for (name, side) in names.iter_mut().zip(r.source.sides().into_iter().flatten()) {
+        if name.is_some() && side_body(side).is_some_and(|body| shown_apart(s, doc, placed, id, body)) {
+            *name = None;
+        }
+    }
+    names
+}
+
+/// The body of a side of an intersection curve that is a face.
+fn side_body(side: &LinkSource) -> Option<&str> {
+    if let LinkSource::Face { body, .. } = side { Some(body) } else { None }
+}
+
+/// The bodies with a face that `source` is made on, and that its link can keep by name: of a curve
+/// on one face, or of the two sides of an intersection curve.
+fn bodies_by_face(source: &LinkSource) -> Vec<&str> {
+    let sides = source.sides().into_iter().flatten().filter_map(side_body);
+    source.on_one_face().map(|(body, _)| body).into_iter().chain(sides).collect()
+}
+
+/// After a refresh read the sides of intersection curve `l` where they are shown: a side on a body of
+/// `apart`, not where the design has it, keeps the face and the point it had in `was`, and gets no
+/// name when it had none.
+fn put_sides_back(l: &mut solidcraft_sketch::Link, was: &solidcraft_sketch::Link, apart: &std::collections::BTreeSet<String>) {
+    let named = was.kept_sides().map(|name| name.is_some());
+    let (Some(before), Some(now)) = (was.source.sides(), l.source.sides_mut()) else { return };
+    let faces = [(&was.side_faces.a, &mut l.side_faces.a), (&was.side_faces.b, &mut l.side_faces.b)];
+    for (((before, now), (had, face)), named) in before.into_iter().zip(now).zip(faces).zip(named) {
+        if !side_body(before).is_some_and(|body| apart.contains(body)) {
+            continue;
+        }
+        if named {
+            now.clone_from(before);
+            face.clone_from(had);
+        } else {
+            *face = None;
+        }
+    }
 }
 
 /// Make the curves of `link` construction geometry: references to draw against, left out of
@@ -2181,7 +2237,7 @@ pub(super) fn relink<T>(
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         let curve_face = curve_face_name(s, captured, &doc, &st, id, &r);
-        let sides = solidcraft_doc::project::resolved_side_names(&doc, &st, &r);
+        let sides = side_names(s, captured, &doc, &st, id, &r);
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             // The face picked now, not the one the curve was on.

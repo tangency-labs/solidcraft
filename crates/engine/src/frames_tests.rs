@@ -3456,6 +3456,68 @@ fn a_curve_keeps_its_place_on_a_part_when_its_sketch_is_edited_with_a_move_pendi
     across(&s, "edited with the move pending");
 }
 
+/// A rod 10 mm across at (50, 10) through a slab whose top is at z = 7.
+fn rod_through_slab(s: &mut Session) {
+    run(s, "solid.cylinder", json!({"diameter": 10, "height": 10, "base": [50, 10, 0], "operation": "new", "body_name": "Rod"}));
+    run(s, "solid.box", json!({"corner": [40, 0, 5], "length": 20, "width": 20, "height": 2, "operation": "new", "body_name": "Slab"}));
+}
+
+/// Sketch `Mark` with the curve where the rod's side and the slab's top meet, each picked where the part
+/// is shown in `frame`, and left open.
+fn mark_rod_on_slab(s: &mut Session, frame: &solidcraft_doc::Mat) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+    let side = |x, y, z| json!({"face": shown(frame, x, y, z)});
+    run(s, "sketch.intersection_curve", json!({"a": side(55.0, 10.0, 2.5), "b": side(42.0, 2.0, 7.0)}));
+}
+
+/// The curve of `Mark`, drawn in the frame `drawn_in`, goes round the rod on the slab's top as the part
+/// lies in `frame`.
+#[track_caller]
+fn assert_rod_on_slab(s: &Session, drawn_in: &solidcraft_doc::Mat, frame: &solidcraft_doc::Mat, what: &str) {
+    let pts = curves_on_part(s, "Mark", drawn_in, frame);
+    let off = pts.iter().map(|p| (cad_geom::det::hypot(p.x - 50.0, p.y - 10.0) - 5.0).abs()).fold(0.0, f64::max);
+    let high = pts.iter().map(|p| (p.z - 7.0).abs()).fold(0.0, f64::max);
+    assert!(pts.len() > 2 && off < 0.05 && high < 1e-3, "{what}: {} points, {off} off the rod, {high} off the slab's top", pts.len());
+}
+
+/// #41226: the same for an intersection curve, whose two sides each keep the face they were picked on: on
+/// a part moved and turned, the moves captured or pending, it stays where it was drawn.
+#[test]
+fn an_intersection_curve_drawn_on_a_moved_and_turned_part_stays_where_it_was_drawn() {
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(rod_through_slab, true, placing);
+        mark_rod_on_slab(&mut s, &frame);
+        let drawn_in = s.active_component_frame();
+        run(&mut s, "sketch.line", json!({"points": [[200, 200], [210, 200]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_rod_on_slab(&s, &drawn_in, &frame, &format!("{placing:?}"));
+    }
+}
+
+/// #41226: an intersection curve on a part, where it was made or moved and captured, keeps its faces and
+/// its points through an edit of its sketch while a further move is pending.
+#[test]
+fn an_intersection_curve_keeps_its_faces_when_its_sketch_is_edited_with_a_move_pending() {
+    for moved_before in [false, true] {
+        let (mut s, frame) = turned_part(rod_through_slab, moved_before, (Active::Root, true));
+        mark_rod_on_slab(&mut s, &frame);
+        run(&mut s, "sketch.finish", json!({}));
+        let id = s.doc.features.iter().find(|f| f.name == "Mark").unwrap().id;
+        let saved = |s: &Session| {
+            let link = &s.doc.sketch(id).unwrap().links[0];
+            (link.source.clone(), link.side_faces.clone())
+        };
+        let made = saved(&s);
+        assert!(made.1.a.is_some() && made.1.b.is_some(), "moved before: {moved_before}: {made:?}");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [20, 0, 0], "capture": false}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Mark"}));
+        run(&mut s, "sketch.line", json!({"points": [[200, 200], [210, 200]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(saved(&s), made, "moved before: {moved_before}");
+        assert_rod_on_slab(&s, &solidcraft_doc::IDENTITY, &frame, &format!("moved before: {moved_before}"));
+    }
+}
+
 /// Construction geometry picked on a part moved and turned, with the part, the root or another
 /// component active, the moves captured or left pending: each is built where the design has the
 /// part, as it is in the part left where it was. A construction finds its references where the
