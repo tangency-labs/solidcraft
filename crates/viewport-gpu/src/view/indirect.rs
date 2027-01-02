@@ -127,7 +127,7 @@ impl Arena {
         }
         let first_index = u32::try_from(at[1] / 4).ok()?;
         let base_vertex = i32::try_from(at[0] / super::SHARED_SIZE as u64).ok()?;
-        let (vertices, indices, placed) = pack(lacking, first_index, base_vertex)?;
+        let (vertices, indices, placed) = pack(lacking, first_index, base_vertex, add)?;
         if !vertices.is_empty() {
             queue.write_buffer(&self.vertices, at[0], &vertices);
             queue.write_buffer(&self.indices, at[1], &indices);
@@ -148,14 +148,16 @@ impl Arena {
     /// New buffers holding `wanted` (`need` bytes), with room for half as many again (within
     /// `limit`).
     fn new(device: &wgpu::Device, wanted: &[&Arc<SharedTris>], need: [u64; 2], limit: u64) -> Option<(Arc<Arena>, u64)> {
-        let (mut vertices, mut indices, placed) = pack(wanted, 0, 0)?;
         let room = need.map(|n| (n.saturating_add(n / 2)).min(limit).max(n).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+        let (mut vertices, mut indices, placed) = pack(wanted, 0, 0, room)?;
         vertices.resize(usize::try_from(room[0]).ok()?, 0);
+        let vertex_buffer = super::buffer_init(device, "sc_indirect_vertices", &vertices, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST)?;
+        drop(vertices);
         indices.resize(usize::try_from(room[1]).ok()?, 0);
         let spans =
             wanted.iter().filter_map(|m| placed.get(&(Arc::as_ptr(m) as usize)).map(|s| (Arc::as_ptr(m) as usize, (Arc::clone(m), *s)))).collect();
         let arena = Arena {
-            vertices: super::buffer_init(device, "sc_indirect_vertices", &vertices, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST)?,
+            vertices: vertex_buffer,
             indices: super::buffer_init(device, "sc_indirect_indices", &indices, wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST)?,
             room,
             taken: Arc::new(std::sync::Mutex::new(need)),
@@ -183,8 +185,10 @@ impl Arena {
 
 /// `meshes` one after another (vertices, indices) and each one's span, the first starting at
 /// `first_index` and `base_vertex`.
-fn pack(meshes: &[&Arc<SharedTris>], first_index: u32, base_vertex: i32) -> Option<(Vec<u8>, Vec<u8>, HashMap<usize, Span>)> {
+fn pack(meshes: &[&Arc<SharedTris>], first_index: u32, base_vertex: i32, room: [u64; 2]) -> Option<(Vec<u8>, Vec<u8>, HashMap<usize, Span>)> {
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    vertices.try_reserve_exact(usize::try_from(room[0]).ok()?).ok()?;
+    indices.try_reserve_exact(usize::try_from(room[1]).ok()?).ok()?;
     let mut spans = HashMap::with_capacity(meshes.len());
     for m in meshes {
         let span = Span {
@@ -431,5 +435,24 @@ fn look_order(look: InstanceLook) -> u8 {
         InstanceLook::Pbr => 1,
         InstanceLook::Faded => 2,
         InstanceLook::Glass => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_room_is_not_part_of_the_packed_mesh_or_its_draw_offsets() {
+        let stride = super::super::SHARED_SIZE;
+        let mesh = Arc::new(SharedTris { vertices: vec![42; 3 * stride], indices: vec![2, 0, 1], flat: false, bounds: [[0.; 3]; 2] });
+        let room = [(5 * stride) as u64, 20];
+        let (vertices, indices, spans) = pack(&[&mesh], 6, 4, room).unwrap();
+        assert_eq!(vertices, mesh.vertices);
+        assert_eq!(indices, [2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        assert!(vertices.capacity() >= 5 * stride && indices.capacity() >= 20);
+        assert_eq!(spans[&(Arc::as_ptr(&mesh) as usize)], Span { first_index: 6, count: 3, base_vertex: 4 });
+        assert!(pack(&[&mesh], 0, 0, [u64::MAX, 20]).is_none());
+        assert!(pack(&[&mesh], 0, 0, [room[0], u64::MAX]).is_none());
     }
 }
