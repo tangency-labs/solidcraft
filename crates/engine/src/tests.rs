@@ -8210,6 +8210,7 @@ mod tube_trim_extended_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod uprights_between_unequal_rims_saved;
+mod variable_rim_round_start_saved;
 mod variable_round_of_cut_rims_saved;
 mod variable_round_on_a_closed_rim;
 mod variable_round_one_face_saved;
@@ -16632,15 +16633,26 @@ fn split_body_makes_each_piece_that_does_not_touch_a_body() {
 /// What each round takes off is worked out apart from the kernel: at each place in the ring it
 /// covers, the depth taken is the least any of its balls leaves above it, summed over the ring less
 /// the hole's disc by Gauss-Legendre sums of two sizes that agree to 1e-5 mm3.
+///
+/// The radius begins at the start point, (radius, 0, height) (#43216), not at the wall's seam, 35.1
+/// degrees round. The first rim's low point then lies 0.634 of the rim on, 228.4 degrees round, over
+/// its hole at 228.2 degrees: begun from the seam it lay 35.1 degrees past the hole, and the round
+/// built. With its low point over the hole the round is refused, naming the law's corner where the
+/// rim closes, as it is on a part whose seam lies at the start (a circle sketched there and
+/// extruded). The other two build. Their law turns where the rim closes and has a corner inside it,
+/// so it is built with that corner inside the edge, the rim's vertex a quarter round on: the round
+/// is three faces, divided at the start, at that quarter and at the low point, with the ball's piece
+/// beside the low point.
 #[test]
 fn a_variable_round_of_a_rim_with_a_slight_low_point_runs_over_a_hole() {
     // the cylinder's radius and height; the hole's radius, depth and centre; the radius at the
-    // rim's start, at its low point, and where that lies; what the round takes off
-    type Case = ([f64; 2], [f64; 4], [f64; 3], f64);
+    // rim's start, at its low point, and where that lies; what the round takes off, or none where
+    // it is refused
+    type Case = ([f64; 2], [f64; 4], [f64; 3], Option<f64>);
     let cases: [Case; 3] = [
-        ([26.72, 24.53], [2.49, 9.2, -14.872777612861016, -16.65768631258195], [3.066, 3.06214, 0.634], 329.3999),
-        ([39.03, 33.3], [2.678, 13.32, -19.324810346234997, -23.83587070597789], [6.681, 6.680332, 0.127], 2258.9695),
-        ([20.0, 20.0], [2.0, 8.0, 8.89, 12.697], [3.0, 2.997, 0.6], 234.3372),
+        ([26.72, 24.53], [2.49, 9.2, -14.872777612861016, -16.65768631258195], [3.066, 3.06214, 0.634], None),
+        ([39.03, 33.3], [2.678, 13.32, -19.324810346234997, -23.83587070597789], [6.681, 6.680332, 0.127], Some(2258.9695)),
+        ([20.0, 20.0], [2.0, 8.0, 8.89, 12.697], [3.0, 2.997, 0.6], Some(234.3372)),
     ];
     let vol = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap().volume;
     let check = |([radius, height], [hole, depth, x, y], [ends, low, at], want): Case| {
@@ -16648,16 +16660,18 @@ fn a_variable_round_of_a_rim_with_a_slight_low_point_runs_over_a_hole() {
         run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
         run(&mut s, "solid.cylinder", json!({"radius": hole, "height": depth, "base": [x, y, height - depth], "operation": "cut"}));
         let before = vol(&s);
-        run(
-            &mut s,
-            "solid.fillet",
-            json!({"edges": [[0, -radius, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [radius, 0, height], "mid": [[at, low]]}),
-        );
+        let round = json!({"edges": [[0, -radius, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [radius, 0, height], "mid": [[at, low]]});
+        let Some(want) = want else {
+            let refused = s.execute("solid.fillet", &round).unwrap_err().to_string();
+            assert!(refused.contains("its radius law changes slope where the closed edge meets itself"), "radius {radius}: {refused}");
+            return;
+        };
+        run(&mut s, "solid.fillet", round);
         let taken = before - vol(&s);
         assert!((taken - want).abs() < 1e-5 * want, "radius {radius}: {taken}, want {want}");
-        // the wall, the top, the bottom, the hole's wall and floor, and the round's two sides with
-        // the ball's piece between them
-        assert_eq!(s.world_state().unwrap().body("Part").unwrap().body.face_count(), 8, "radius {radius}");
+        // the wall, the top, the bottom, the hole's wall and floor, and the round's three sides with
+        // the ball's piece beside the low point
+        assert_eq!(s.world_state().unwrap().body("Part").unwrap().body.face_count(), 9, "radius {radius}");
     };
     // as the app runs a new design, "Certify geometry" off: with it on, these were not refused
     solidcraft_kernel::rigor::following_designs(|| cases.into_iter().for_each(check));
@@ -16805,13 +16819,161 @@ fn a_variable_fillet_round_a_cylinder_rim_may_turn_where_it_closes() {
     assert!((taken - 61.7669).abs() < 0.002, "{taken}");
 }
 
-/// A rim whose turning round 0.70.0 already built keeps that round (#29647): the top rim of a
-/// cylinder of radius 36.15 and height 15.37, 1.405 at the rim's start and 1.605 halfway round. The
-/// round is one face beside the wall, the top and the bottom, as 0.70.0 made it, and the volume is
-/// 0.70.0's. Turning the rim first gives three faces more and 0.022 mm3 less, and a design saved
-/// with this round would open changed.
+/// #43216: a variable fillet round a whole circular rim begins at the start point given. On the top
+/// rim of a cylinder made with the Cylinder command (radius 20, 24 high), whose wall's seam lies at
+/// `SEAM_ANGLE`, 35.1 degrees round, 4 at the start, 2 halfway round and 4 back at it began at the
+/// seam whatever start was given. The law is the same each way from the start, so the round is the
+/// same on both sides of the line through the start and the axis, and it takes most off at the
+/// start: the part's centre lies on that line, across the axis from the start. The cylinder turned
+/// about its axis is itself, so each round is the one started at the seam turned: the same volume.
 #[test]
-fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_was() {
+fn a_variable_fillet_round_a_cylinder_rim_begins_at_the_start_point() {
+    let round = |a: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 24, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+        let start = [20.0 * a.det_cos(), 20.0 * a.det_sin(), 24.0];
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, -20, 24]], "type": "variable", "radius": 4, "radius2": 4, "start": start, "mid": [[0.5, 2]]}),
+        );
+        solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap()
+    };
+    let at_seam = round(solidcraft_kernel::SEAM_ANGLE).volume;
+    for degrees in [0.0_f64, 90.0, 200.0] {
+        let a = degrees.to_radians();
+        let m = round(a);
+        assert!(rel(m.volume, at_seam) < 1e-9, "{degrees}: {} against {at_seam}", m.volume);
+        let (x, y) = (m.centroid.x, m.centroid.y);
+        let (along, aside) = (x * a.det_cos() + y * a.det_sin(), y * a.det_cos() - x * a.det_sin());
+        assert!(along < -0.03 && aside.abs() < 1e-9, "{degrees}: the centre at {x}, {y}");
+    }
+}
+
+/// One start serves every edge a fillet takes, and the Fillet window fills in a point of the first
+/// (#43216): on the rims of equal holes picked together, the start lies on the first rim only, and
+/// every other rim starts at its own vertex, as each does when rounded alone. Plates 200 x 100 x 30
+/// with 2, 3 and 4 holes cut by the Cylinder command (radius 20, 20 and 15), all top rims picked, 4
+/// at the start, 2 halfway round and 4 back, the start the first rim's vertex: the part is the one
+/// the rims rounded one by one make, each started at its own vertex, the same volume and centre to
+/// 1e-9. Each rim started at its point nearest the first rim's vertex, the holes came out turned
+/// against each other.
+#[test]
+fn a_variable_fillet_of_equal_holes_picked_together_starts_each_rim_at_its_own_vertex() {
+    let cases: [(f64, &[f64]); 3] = [(20.0, &[-50.0, 50.0]), (20.0, &[-60.0, 0.0, 60.0]), (15.0, &[-75.0, -25.0, 25.0, 75.0])];
+    for (radius, xs) in cases {
+        let plate = || {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-100, -50, 0], "length": 200, "width": 100, "height": 30, "operation": "new", "body_name": "P"}),
+            );
+            for &x in xs {
+                run(&mut s, "solid.cylinder", json!({"base": [x, 0, -5], "radius": radius, "height": 40, "operation": "cut", "targets": ["P"]}));
+            }
+            s
+        };
+        let law =
+            |edges: Value, start: &Value| json!({"edges": edges, "type": "variable", "radius": 4, "radius2": 4, "start": start, "mid": [[0.5, 2]]});
+        // each hole's top rim (a closed edge at z 30, `radius` from its axis) and its vertex
+        let mut together = plate();
+        let edges = run(&mut together, "model.edges", json!({"body": "P"}));
+        let vertex = |x: f64| {
+            let edges = edges["edges"].as_array().unwrap();
+            let rim = edges.iter().find(|e| {
+                let (a, b) = (&e["start"], &e["end"]);
+                let at = |i: usize| a[i].as_f64().unwrap();
+                a == b && (at(2) - 30.0).abs() < 1e-9 && ((at(0) - x).det_hypot(at(1)) - radius).abs() < 1e-6
+            });
+            rim.unwrap()["start"].clone()
+        };
+        let starts: Vec<Value> = xs.iter().map(|&x| vertex(x)).collect();
+        let picks: Vec<Value> = xs.iter().map(|&x| json!([x, -radius, 30])).collect();
+        run(&mut together, "solid.fillet", law(json!(picks), &starts[0]));
+        let mut one_by_one = plate();
+        for (&x, start) in xs.iter().zip(&starts) {
+            run(&mut one_by_one, "solid.fillet", law(json!([[x, -radius, 30]]), start));
+        }
+        let measured = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("P").unwrap().body).unwrap();
+        let (a, b) = (measured(&together), measured(&one_by_one));
+        let apart = (a.centroid.x - b.centroid.x).det_hypot(a.centroid.y - b.centroid.y).det_hypot(a.centroid.z - b.centroid.z);
+        assert!(rel(a.volume, b.volume) < 1e-9 && apart < 1e-9, "{} holes: {} and {}, the centres {apart} apart", xs.len(), a.volume, b.volume);
+    }
+}
+
+/// A start is a fixed point, and a part moved after its rim was rounded leaves it off the rim: the
+/// round then starts at the rim's vertex, as before #43216, not at the rim's point nearest the start.
+/// A Cylinder command's cylinder (radius 20, 24 high) at `dx` along x, its top rim rounded 4, 2
+/// halfway round and 4 back, the start the rim's vertex or the point (20, 0, 24) on it; `dx` changed
+/// from 0 to 4, a fifth of the radius, and to 10, half of it. The part is the one a cylinder made
+/// there and rounded from its own vertex is, the same volume and centre to 1e-9.
+#[test]
+fn a_variable_fillet_of_a_rim_moved_off_its_start_starts_at_the_rim_s_vertex() {
+    let seam = solidcraft_kernel::SEAM_ANGLE;
+    let vertex = |dx: f64| json!([dx + 20.0 * seam.det_cos(), 20.0 * seam.det_sin(), 24.0]);
+    // the cylinder at `base` along x, its rim picked at `x`
+    let round = |s: &mut Session, base: Value, x: f64, start: Value| {
+        run(s, "solid.cylinder", json!({"radius": 20, "height": 24, "base": [base, 0, 0], "operation": "new", "body_name": "Part"}));
+        run(s, "solid.fillet", json!({"edges": [[x, -20, 24]], "type": "variable", "radius": 4, "radius2": 4, "start": start, "mid": [[0.5, 2]]}));
+    };
+    let measured = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap();
+    for start in [vertex(0.0), json!([20, 0, 24])] {
+        for dx in [4.0, 10.0] {
+            let mut moved = Session::default();
+            run(&mut moved, "parameters.add", json!({"name": "dx", "expression": "0 mm"}));
+            round(&mut moved, json!("dx"), 0.0, start.clone());
+            run(&mut moved, "parameters.change", json!({"name": "dx", "expression": format!("{dx} mm")}));
+            let mut there = Session::default();
+            round(&mut there, json!(dx), dx, vertex(dx));
+            let (a, b) = (measured(&moved), measured(&there));
+            let apart = (a.centroid.x - b.centroid.x).det_hypot(a.centroid.y - b.centroid.y).det_hypot(a.centroid.z - b.centroid.z);
+            assert!(rel(a.volume, b.volume) < 1e-9 && apart < 1e-9, "{start} moved {dx}: {} and {}, the centres {apart} apart", a.volume, b.volume);
+        }
+    }
+}
+
+/// A rim moved along its axis keeps its start: seen along the axis, the start still lies on the rim.
+/// A Cylinder command's cylinder (radius 20) of height `h`, its top rim rounded 4, 2 halfway round
+/// and 4 back from (20, 0, 24) on it; `h` changed from 24 to 30, the part is the one a cylinder 30
+/// high rounded from (20, 0, 30) is, the same volume and centre to 1e-9.
+#[test]
+fn a_variable_fillet_of_a_rim_made_taller_keeps_its_start() {
+    let round = |s: &mut Session, h: Value, start: Value| {
+        run(s, "solid.cylinder", json!({"radius": 20, "height": h, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+        run(s, "solid.fillet", json!({"edges": [[0, -20, 24]], "type": "variable", "radius": 4, "radius2": 4, "start": start, "mid": [[0.5, 2]]}));
+    };
+    let measured = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap();
+    let mut taller = Session::default();
+    run(&mut taller, "parameters.add", json!({"name": "h", "expression": "24 mm"}));
+    round(&mut taller, json!("h"), json!([20, 0, 24]));
+    run(&mut taller, "parameters.change", json!({"name": "h", "expression": "30 mm"}));
+    let mut there = Session::default();
+    run(&mut there, "solid.cylinder", json!({"radius": 20, "height": 30, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut there,
+        "solid.fillet",
+        json!({"edges": [[0, -20, 30]], "type": "variable", "radius": 4, "radius2": 4, "start": [20, 0, 30], "mid": [[0.5, 2]]}),
+    );
+    let (a, b) = (measured(&taller), measured(&there));
+    let apart = (a.centroid.x - b.centroid.x).det_hypot(a.centroid.y - b.centroid.y).det_hypot(a.centroid.z - b.centroid.z);
+    assert!(rel(a.volume, b.volume) < 1e-9 && apart < 1e-9, "{} and {}, the centres {apart} apart", a.volume, b.volume);
+}
+
+/// A round of a rim whose radius turns where the rim closes (#29647) begins at its start point
+/// (#43216): the top rim of a cylinder of radius 36.15 and height 15.37, 1.405 at the start, (36.15,
+/// 0), and 1.605 halfway round. 0.70.0 began it at the wall's seam, 35.1 degrees round, and built it
+/// there as one face, its two ends joined in one section; a design saved with it keeps that round
+/// (`variable_round_one_face_saved`). Begun at the start it is built with its corner there inside the
+/// edge. What it takes off is its section square to the rim turned about the axis (Pappus: the kite
+/// of the rim, the ball's two touch points and its centre less the ball's sector, as for
+/// [`cone_with_its_top_rim_turning`]), the means of r^2 and r^3 read in the rim's parameter (four
+/// rational quarter arcs) and summed apart from the kernel: the part is 62992.059873, within the
+/// 0.0016 the sections leave out (the rim's length times the mean of r^2 r'^2). The one face joined
+/// as it closed was 0.022 off that. More is taken halfway round than at the start, and the round is
+/// the same each way from the start, so the part's centre lies on the X axis, towards the start.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_begins_at_its_start_point() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 36.15, "height": 15.37, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
     run(
@@ -16820,11 +16982,12 @@ fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_wa
         json!({"edges": [[16.39749978953462, 32.21714606622089, 15.37]], "radius": 1.405, "type": "variable", "radius2": 1.405, "start": [36.15, 0, 15.37], "mid": [[0.5, 1.605]]}),
     );
     let v = volume(&mut s);
-    assert!((v - 62992.081923).abs() < 1e-3, "{v}");
+    assert!((v - 62992.059873).abs() < 0.0016, "{v}");
     let st = s.world_state().unwrap();
     let body = &st.body("Part").unwrap().body;
-    assert_eq!(body.face_count(), 4);
     assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let centre = solidcraft_kernel::measure(body).unwrap().centroid;
+    assert!(centre.x > 0.0 && centre.y.abs() < 1e-9, "{centre:?}");
 }
 
 /// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release

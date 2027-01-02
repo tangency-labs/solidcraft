@@ -1773,6 +1773,23 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **Where a closed edge's law starts.** A variable round runs its law from its edge's end nearest
+  the start point. A closed edge's one vertex is only where the wall's seam ends, so where the start
+  point lies on the closed edge, within the edge's tolerance, its law starts there, in the edge's
+  own direction. A circle is read along its axis: a start on the cylinder through it starts the law
+  at its point at that angle, so that a rim moved along its axis keeps its start. On a circular rim
+  whose wall is a surface of revolution the seams there are turned
+  until the vertex lies at that point, the law is laid from it in the turned rim's parameter, and
+  the seams go back to their rulings after the round (`closed_rim::start_rim_at`). Such a round is
+  one no earlier version built, so a law that turns where the rim closes is turned on first (by a
+  quarter, or half a turn where it has no corner inside the rim, below), and joined as it closes
+  only where that fails. A start
+  point off the edge asks for no place on it: one start serves every edge of a fillet, and the
+  Fillet window fills in a point of the first; and a start is a fixed point, which a part moved
+  since has left. Such an edge's law is laid from its vertex, and so are a law of one radius and a
+  start so near the vertex that the law started there changes no radius by more than the vertex's
+  tolerance. Any other closed edge with its start point on it elsewhere (an ellipse's rim) is
+  refused, saying so.
 - **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
   its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
   edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
@@ -1788,17 +1805,18 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. Not every such rim builds so yet: some rims of revolved arcs, a revolved
-  spline wall's rim, and some steep laws of large radii on large rims (ends of 37 to 71 round rims
-  of radius 259 to 397) are still refused (#29647). A law with no corner inside the edge (a smooth
-  law) goes half a turn on. The round reads such a law along the rim's length where the law can be
-  held to it, and a law with a corner inside in the edge's parameter, so the law is first taken
-  along the rim's length as the round takes it (a law of the rim's own parameter) and that law is
-  read on, round the rim twice from half a turn back: the turned round has at each point of the
-  rim the radius the round as it closes would have, and its run-on past the turned vertex reads
-  the law as it goes on round. A smooth law the round does not hold to the rim's length runs in
-  the rim's parameter and is read on as a law with corners is. Any other closed edge keeps the
-  refusal (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
+  before keeps its result; on a rim turned for its start point it runs first (above). Not every
+  such rim builds so yet: some rims of revolved arcs, a revolved spline wall's rim, and some steep
+  laws of large radii on large rims (ends of 37 to 71 round rims of radius 259 to 397) are still
+  refused (#29647). A law with no corner inside the edge (a smooth law) goes half a turn on. The
+  round reads such a law along the rim's length where the law can be held to it, and a law with a
+  corner inside in the edge's parameter, so the law is first taken along the rim's length as the
+  round takes it (a law of the rim's own parameter) and that law is read on, round the rim twice
+  from half a turn back: the turned round has at each point of the rim the radius the round as it
+  closes would have, and its run-on past the turned vertex reads the law as it goes on round. A
+  smooth law the round does not hold to the rim's length runs in the rim's parameter and is read
+  on as a law with corners is. Any other closed edge keeps the refusal
+  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
