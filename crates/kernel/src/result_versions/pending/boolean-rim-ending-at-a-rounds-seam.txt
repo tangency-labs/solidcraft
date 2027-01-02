@@ -1,0 +1,1 @@
+boolean: A cut whose rim ends on the seam of a round no longer leaves a last piece of 0.0000001 mm in the round's trim; such a cut was refused where the check reads that piece as a point.
