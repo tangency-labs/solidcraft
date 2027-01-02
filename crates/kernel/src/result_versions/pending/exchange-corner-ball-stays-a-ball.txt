@@ -1,0 +1,1 @@
+exchange: the ball where three equal rounds meet, written as a rational spline, is read as the ball it is, so Delete Face takes it along with a round and its offsets are exact (#39921)

@@ -434,6 +434,171 @@ fn a_ball_patch_is_certified_on_its_sphere() {
     .is_err());
 }
 
+/// The corner ball's net (#39921) as a round's corner has it: an eighth of the sphere of `radius`
+/// about `centre`, its pole at `v = 0` on +z. Along u a quarter turn as a quartic, the control
+/// points (1, 0), (1, 1/2), (3/4, 3/4), (1/2, 1), (0, 1) with weights 1, 1/sqrt 2, 2/3, 1/sqrt 2, 1;
+/// along v a quarter meridian as a quadratic of weights 1, 1, 2, both exact.
+fn octant(centre: [f64; 3], radius: f64) -> Vec<Vec<[f64; 4]>> {
+    quarter_cap(centre, radius, 1.0)
+}
+
+/// [`octant`] cut off at the colatitude whose half has the tangent `t`: the meridian's arc has the
+/// control points (0, 1), (t, 1) and (2 t, 1 - t^2) / (1 + t^2), weights 1, 1, 1 + t^2, exact.
+fn quarter_cap(centre: [f64; 3], radius: f64, t: f64) -> Vec<Vec<[f64; 4]>> {
+    let s2 = core::f64::consts::FRAC_1_SQRT_2;
+    let turn = [
+        ([1.0, 0.0], 1.0),
+        ([1.0, 0.5], s2),
+        ([0.75, 0.75], 2.0 / 3.0),
+        ([0.5, 1.0], s2),
+        ([0.0, 1.0], 1.0),
+    ];
+    let w = 1.0 + t * t;
+    let meridian = [
+        (0.0, 1.0, 1.0),
+        (t, 1.0, 1.0),
+        (2.0 * t / w, (1.0 - t * t) / w, w),
+    ];
+    turn.iter()
+        .map(|&([x, y], wu)| {
+            meridian
+                .iter()
+                .map(|&(out, up, wv)| {
+                    let w = wu * wv;
+                    [
+                        (centre[0] + radius * out * x) * w,
+                        (centre[1] + radius * out * y) * w,
+                        (centre[2] + radius * up) * w,
+                        w,
+                    ]
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `homogeneous` as a record of one Bezier piece each way.
+fn bezier_patch(homogeneous: Vec<Vec<[f64; 4]>>) -> Record {
+    let knots = |count: usize| [vec![0.0; count], vec![1.0; count]].concat();
+    Record::RationalSpline {
+        u_knots: knots(homogeneous.len()),
+        v_knots: knots(homogeneous[0].len()),
+        homogeneous,
+    }
+}
+
+const UNIT_BOX: [[f64; 2]; 2] = [[0.0, 1.0], [0.0, 1.0]];
+
+/// #39921: the corner ball's net is read as its ball patch wherever it stands and whichever of its
+/// sides the pole is, with no numbers but its own; [`recognise_revolved`] finds nothing in it.
+#[test]
+fn a_corner_ball_s_net_is_read_as_its_ball() {
+    let k = k();
+    for (centre, radius) in [
+        ([0.0; 3], 5.0),
+        ([5.0, 5.0, 15.0], 5.0),
+        ([1000.6, -1999.8, 520.2], 0.5),
+    ] {
+        let net = octant(centre, radius);
+        let turned: Vec<Vec<[f64; 4]>> = (0..3)
+            .map(|j| net.iter().map(|row| row[j]).collect())
+            .collect();
+        let back = |rows: &[Vec<[f64; 4]>]| rows.iter().rev().cloned().collect::<Vec<_>>();
+        let mirrored: Vec<Vec<[f64; 4]>> = net
+            .iter()
+            .map(|row| row.iter().rev().copied().collect())
+            .collect();
+        for rows in [net.clone(), mirrored, back(&turned), turned] {
+            let patch = bezier_patch(rows);
+            assert!(recognise_revolved(&k, &patch, UNIT_BOX).unwrap().is_none());
+            let Some(Record::BallPatch { center, radius: r }) =
+                recognise_ball_patch(&k, &patch, UNIT_BOX, &[]).unwrap()
+            else {
+                panic!("no ball about {centre:?}");
+            };
+            assert!((r - radius).abs() < 1e-11, "{r} {radius}");
+            let off = Vec3::from_array(center) - Vec3::from_array(centre);
+            assert!(off.length() < 1e-11, "{center:?} {centre:?}");
+        }
+    }
+}
+
+/// A net that is no ball's stays a spline, however near: one point of the corner's net moved by a
+/// millionth, the net stretched along its axis by a millionth, and a loop off the sphere by as
+/// much. So does the cap that goes three quarters round its pole, on its sphere to the last bit
+/// but no corner.
+#[test]
+fn a_net_near_a_ball_or_past_a_corner_is_no_ball_patch() {
+    let k = k();
+    let ball = |rows: Vec<Vec<[f64; 4]>>, loops: &[Curve]| {
+        recognise_ball_patch(&k, &bezier_patch(rows), UNIT_BOX, loops)
+            .unwrap()
+            .is_some()
+    };
+    let equator = |radius: f64| {
+        let circle = Curve::Circle {
+            frame: frame(),
+            radius,
+        };
+        form::curve(&circle, [0.0, PI / 2.0]).unwrap().0
+    };
+    let net = octant([0.0; 3], 5.0);
+    assert!(ball(net.clone(), &[equator(5.0)]));
+    assert!(!ball(net.clone(), &[equator(5.0 + 1e-6)]));
+    let mut moved = net.clone();
+    moved[2][1][0] += 1e-6;
+    assert!(!ball(moved, &[]));
+    let mut stretched = net;
+    for h in stretched.iter_mut().flatten() {
+        h[2] *= 1.0 + 1e-6;
+    }
+    assert!(!ball(stretched, &[]));
+
+    let (cap, domain) = form::surface(
+        &Record::Sphere {
+            frame: frame(),
+            radius: 5.0,
+        },
+        [[0.0, 1.5 * PI], [0.0, PI / 2.0]],
+    )
+    .unwrap();
+    assert!(recognise_ball_patch(&k, &cap, domain, &[])
+        .unwrap()
+        .is_none());
+}
+
+/// A shallow piece of a ball, a hundredth of a radian from its pole to its far side, is read as its
+/// ball. A net as good as flat is not: its far corners stand a billionth over the pole's tangent
+/// plane, which puts a sphere of radius 5e10 through them, and the certificate allows for 0.02 at
+/// that size, so the bump of 0.01 in the middle of its far side passed for a ball's.
+#[test]
+fn a_shallow_ball_is_read_and_a_net_as_good_as_flat_is_not() {
+    let k = k();
+    let centre = [3.0, -4.0, 5.0];
+    let cap = bezier_patch(quarter_cap(centre, 5.0, 0.005));
+    let Some(Record::BallPatch { center, radius }) =
+        recognise_ball_patch(&k, &cap, UNIT_BOX, &[]).unwrap()
+    else {
+        panic!("no ball");
+    };
+    assert!((radius - 5.0).abs() < 1e-8, "{radius}");
+    let off = Vec3::from_array(center) - Vec3::from_array(centre);
+    assert!(off.length() < 1e-8, "{center:?}");
+
+    // the octant's rows drawn out flat: 5 and 10 from the pole, the far corners 1e-9 up
+    let mut flat = octant([0.0; 3], 5.0);
+    for (i, row) in flat.iter_mut().enumerate() {
+        let far = row[2];
+        let bump = if i == 2 { 0.01 } else { 0.0 };
+        row[0] = [0.0, 0.0, 0.0, 1.0];
+        row[1][2] = 0.0;
+        row[2] = [2.0 * far[0], 2.0 * far[1], (1e-9 + bump) * far[3], far[3]];
+    }
+    assert!(recognise_ball_patch(&k, &bezier_patch(flat), UNIT_BOX, &[])
+        .unwrap()
+        .is_none());
+}
+
 /// A cylinder face goes to the record as its label (its own numbers, proved on its form) on
 /// that form, over its box, and comes back to the same record; the form labelled a sphere comes
 /// back as its NURBS alone.
