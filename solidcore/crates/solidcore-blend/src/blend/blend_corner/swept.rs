@@ -43,7 +43,7 @@ use crate::blend::fillet_corner::topology::{
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletErrorType, FilletSolverId};
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
-use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::fillet_solver::p5::{edge_bounds_material_linked, is_concave_edge};
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CornerInput, CornerStep, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result, SM_ERR, SM_ERR_NULL_POINTER};
@@ -60,8 +60,9 @@ use crate::surface::surface::Surface;
 use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p2::is_convex_radial_sector;
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 use super::{
     bad_input, bad_setup, edge_use_without_edge, edge_without_curve, face_without_surface, located,
@@ -257,6 +258,91 @@ fn not_two_blended(op: &'static str, given: usize) -> crate::error::SolidError {
     )
 }
 
+/// Not the fork's: the side a turn's edges are read from, to tell a concave one from a convex
+/// one. In a solid it is the material's. A sheet has no material: there it is the side behind the
+/// rounds' common face, the one its normal points away from, as if material lay there. Which of
+/// a sheet's two sides is read does not matter to whether a ball passes the side edge: read from
+/// the other, each of the three edges is concave where it was convex.
+///
+/// The side is followed from face to face across the edges, never told by each face's own
+/// normal, so a sheet whose faces' normals disagree is read from one side too.
+enum Behind {
+    Material,
+    /// The side of the common face, and the same side of the first round's other face.
+    Sheet {
+        common: FaceuseId,
+        wall: FaceuseId,
+    },
+}
+
+/// Which face of a [`Behind::Sheet`] an edge is read beside.
+#[derive(Clone, Copy)]
+enum Beside {
+    /// The rounds' common face: the two rounded edges.
+    Common,
+    /// The first round's other face: the side edge.
+    Wall,
+}
+
+impl Behind {
+    /// The side at the first round's edge use `first`, whose rounds share the face `common`.
+    /// `None` on a sheet where the side is not found: more than two faces meet at the edge, so
+    /// the face beside `common` there is not the round's own.
+    fn of(b: &Brep, first: EdgeuseId, common: FaceId) -> Result<Option<Self>> {
+        let first_edge = edge_of(b, first, OP_CLASSIFY)?;
+        if edge_bounds_material_linked(b, first_edge)? {
+            return Ok(Some(Self::Material));
+        }
+        let own = [
+            eu1::face(b, first)?,
+            match eu1::radial(b, first)? {
+                Some(radial) => eu1::face(b, radial)?,
+                None => None,
+            },
+        ];
+        for use_ in edge::edgeuses(b, first_edge, None, None)? {
+            if !eu1::is_loop_edgeuse(b, use_)? || eu1::face(b, use_)? != Some(common) {
+                continue;
+            }
+            let Some(side) = eu1::faceuse(b, use_)? else {
+                continue;
+            };
+            if b.faceuse(side)?.orientation != OrientType::Opposite {
+                continue;
+            }
+            let Some(across) = eu1::radial(b, use_)? else {
+                continue;
+            };
+            let Some(wall) = eu1::faceuse(b, across)? else {
+                continue;
+            };
+            let wall_face = eu1::face(b, across)?;
+            if wall_face.is_some() && wall_face != Some(common) && own.contains(&wall_face) {
+                return Ok(Some(Self::Sheet { common: side, wall }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `edge` is concave, read from this side ([`is_concave_edge`]'s test).
+    fn is_concave(&self, k: &Kernel, b: &mut Brep, edge: EdgeId, beside: Beside) -> Result<bool> {
+        let Self::Sheet { common, wall } = self else {
+            return is_concave_edge(k, b, edge);
+        };
+        let side = match beside {
+            Beside::Common => common,
+            Beside::Wall => wall,
+        };
+        for use_ in edge::edgeuses(b, edge, None, None)? {
+            if eu1::is_loop_edgeuse(b, use_)? && eu1::faceuse(b, use_)? == Some(*side) {
+                return is_convex_radial_sector(k, b, use_, 10, false, 0.0);
+            }
+        }
+        // the edge is not one of that face's: as an edge that bounds no material
+        is_concave_edge(k, b, edge)
+    }
+}
+
 /// `SmBlendCorner::Classify`'s Swept part (the fork's e647dac and 1fcbdb7; reached with
 /// `GetSweptTurns()` on a Turn): whether the blend corner builds a Swept turn at `vertex`,
 /// two blended edge uses `solver_eus` among `all_eus`. `None` where it does; else the
@@ -343,9 +429,19 @@ pub fn classify_swept(
         solvers.solver_of_edgeuse(eu2_)?,
     ];
     let side_edge = edge_of(b, side, OP_CLASSIFY)?;
+    let Some(behind) = Behind::of(b, eu1_, common)? else {
+        return refuse(
+            FilletErrorType::CornerUnsupported,
+            "Fillet Error: a swept turn on a surface is built where two faces meet at each edge (not yet where more do)",
+        );
+    };
+    let (edge1, edge2) = (
+        edge_of(b, eu1_, OP_CLASSIFY)?,
+        edge_of(b, eu2_, OP_CLASSIFY)?,
+    );
     let concave = [
-        is_concave_edge(k, b, edge_of(b, eu1_, OP_CLASSIFY)?)?,
-        is_concave_edge(k, b, edge_of(b, eu2_, OP_CLASSIFY)?)?,
+        behind.is_concave(k, b, edge1, Beside::Common)?,
+        behind.is_concave(k, b, edge2, Beside::Common)?,
     ];
     if concave[0] != concave[1] {
         return refuse(
@@ -380,7 +476,7 @@ pub fn classify_swept(
         radius = r0;
         largest = largest.max(r0).max(r1);
     }
-    let side_concave = is_concave_edge(k, b, side_edge)?;
+    let side_concave = behind.is_concave(k, b, side_edge, Beside::Wall)?;
     if side_concave == concave[0] {
         // no radius builds a swept turn past the side edge: its size is not the cause (the
         // fork's pExec->NoteFitRadius(0.0, pEU1->GetEdge())); the rounds' largest radius, so
@@ -628,7 +724,21 @@ pub fn swept_corner_edge_geom(
             )
         })?;
     let first_edge = edge_of(target, first, OP_BUILD)?;
-    let adds_material = is_concave_edge(k, target, first_edge)?;
+    let second = corner
+        .solver_eus
+        .as_deref()
+        .and_then(|eus| eus.get(1))
+        .copied();
+    let common = face_by_two_edgeuses(target, Some(first), second, Some(side_eu))?
+        .ok_or_else(|| bad_input(OP_BUILD, CornerInput::TurnRoundsShareNoFace, None))?;
+    let behind = Behind::of(target, first, common)?.ok_or_else(|| {
+        missing_defect(
+            OP_BUILD,
+            "the side a swept turn's edges are read from is not found, though the classification \
+             makes a swept turn only where it is",
+        )
+    })?;
+    let adds_material = behind.is_concave(k, target, first_edge, Beside::Common)?;
     let torus = Torus::create_canonical(
         k,
         &frame,

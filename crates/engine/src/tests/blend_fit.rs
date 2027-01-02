@@ -4069,6 +4069,135 @@ fn a_sheet_round_into_a_hole_saved_by_0_70_0_is_said_and_refused_when_rebuilt() 
     assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
 }
 
+/// The area of body `name`, summed over its faces.
+fn sheet_area(s: &mut Session, name: &str) -> (f64, usize) {
+    let found = run(s, "model.select", json!({"kind": "face"}));
+    let areas: Vec<f64> = found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == name).map(|f| f["area"].as_f64().unwrap()).collect();
+    (areas.iter().sum(), areas.len())
+}
+
+/// #46634: an L-shaped boss 10 high, its sides 20, 10, 10, 10, 10 and 20 long, on a 60 × 60 × 5
+/// plate, with the boss's top and the plate's bottom taken off: a sheet of 5300 (the floor
+/// 3600 − 300, the plate's sides 1200, the boss's 80 × 10). Rounds of r along the boss's foot take
+/// r off both sides of its 80 and give 80·πr/2. Then at each corner:
+/// - an outside one mitred: the floor loses r², the rounds run on for 2r²(π/2 − 1);
+/// - an outside one swept: the floor loses πr²/4, and the corner is a quarter circle turned a
+///   right angle about the upright edge, π/2·r²(π/2 − 1);
+/// - the inside one, where no ball passes, is always mitred: the mitre's two terms, taken away.
+///
+/// With `turn: swept` the five outside corners are swept and the inside one is mitred, and the
+/// warning says where and why. Rounds that leave the inside corner out are all swept, and say
+/// nothing. The default mitres all, and says nothing.
+#[test]
+fn rounds_on_a_sheet_sweep_the_corners_a_ball_passes_and_name_the_one_it_does_not() {
+    let sheet = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 60, "width": 60, "height": 5, "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"name": "T", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10], [10, 10], [10, 20], [0, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 10, "operation": "join"}));
+        run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 10], [5, 5, -5]]}));
+        s
+    };
+    let foot = [[10, 0, 0], [20, 5, 0], [5, 20, 0], [0, 10, 0], [15, 10, 0], [10, 15, 0]];
+    let r = 2.0;
+    let arc = PI / 2.0 - 1.0;
+    let mitred = 2.0 * r * r * arc - r * r;
+    let swept = PI / 2.0 * r * r * arc - PI * r * r / 4.0;
+    let along = |length: f64| 5300.0 - 2.0 * length * r + length * PI * r / 2.0;
+    for (turn, corners, faces) in [("swept", 5.0 * swept - mitred, 11 + 6 + 5), ("auto", 5.0 * mitred - mitred, 11 + 6)] {
+        let mut s = sheet();
+        assert!(rel(sheet_area(&mut s, "A").0, 5300.0) < 1e-9);
+        let reply = run(&mut s, "solid.fillet", json!({"body": "A", "edges": foot, "radius": r, "turn": turn}));
+        let (area, count) = sheet_area(&mut s, "A");
+        assert!(rel(area, along(80.0) + corners) < 1e-7, "{turn}: {area}, not {}", along(80.0) + corners);
+        assert_eq!(count, faces, "{turn}");
+        let said = reply["warning"].as_str().unwrap_or_default();
+        if turn == "swept" {
+            assert!(said.contains("one that is not is mitred") && said.contains("(10.000, 10.000, 0.000)"), "{said}");
+        } else {
+            assert_eq!(said, "");
+        }
+    }
+    // One outside corner alone, the sheet's normals either way: swept, with nothing to say.
+    for reversed in [false, true] {
+        let area = |turn: &str| {
+            let mut s = sheet();
+            if reversed {
+                run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
+            }
+            let reply = run(&mut s, "solid.fillet", json!({"body": "A", "edges": [foot[0], foot[3]], "radius": r, "turn": turn}));
+            assert_eq!(reply["warning"], json!(null), "{reply}");
+            sheet_area(&mut s, "A")
+        };
+        let ((by_mitre, few), (by_sweep, more)) = (area("mitre"), area("swept"));
+        assert_eq!(more, few + 1, "reversed {reversed}");
+        assert!((by_mitre - by_sweep - (mitred - swept)).abs() < 1e-5, "reversed {reversed}: {by_mitre} and {by_sweep}");
+    }
+}
+
+/// #46634: two walls 10 × 10 that meet at 20° along an upright edge, sewn to a floor, rounded at
+/// r 2 on the outside. The mitre would end r / sin 10° = 11.5 from the edge, past the floor, so
+/// the default turn builds the corner swept, as it does on a solid. With T = 160° the turn: the
+/// walls keep 200 − 20r, the floor its area less 20r and the sector T·r²/2, the rounds are
+/// 2·10·πr/2 and the corner T·r²(π/2 − 1).
+#[test]
+fn a_sheets_corner_too_sharp_for_the_mitre_is_swept_by_default() {
+    let floor =
+        [[-10.0, 0.0], [-10.0, -10.0], [10.0, -10.0], [10.0, 16.0], [-7.686825, 16.0], [-7.686825, 8.118665], [-9.396926, 3.420201], [0.0, 0.0]];
+    let twice: f64 = (0..floor.len())
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (floor[i], floor[(i + 1) % floor.len()]);
+            x0 * y1 - x1 * y0
+        })
+        .sum();
+    let (r, t) = (2.0, 160.0_f64.to_radians());
+    let want = 200.0 - 40.0 * r + twice / 2.0 - t * r * r / 2.0 + 10.0 * PI * r + t * r * r * (PI / 2.0 - 1.0);
+    for turn in ["auto", "swept"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SW", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], floor[6]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SW", "distance": 10, "body_name": "W", "curves": ["l1", "l2"]}));
+        run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": floor, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SF", "body_name": "F"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["W", "F"]}));
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[-5, 0, 0], [-4.698463, 1.7101005, 0]], "radius": r, "turn": turn}));
+        assert_eq!(reply["warning"], json!(null), "{turn}");
+        let (area, faces) = sheet_area(&mut s, "W");
+        assert_eq!(faces, 6, "{turn}");
+        assert!(rel(area, want) < 1e-6, "{turn}: {area}, not {want}");
+    }
+}
+
+/// #46634: `sheet-swept-corner-mitred-0.79.0.sc` was saved by SolidCraft 0.79.0 (`solidcraft-cli
+/// run --save`): two walls 10 × 10 at a right angle sewn to a 20 × 20 floor less the quarter behind
+/// them, 500 in all, rounded at 2 with `turn: swept`, which the release mitred without a word. It opens as
+/// saved, mitred: 500 − 40r − r² + 2r((10 + r)π/2 − r). The rebuild says the sheet came out
+/// differently and keeps it, and Undo shows the corner swept: 500 − 40r − πr²/4 + 10πr +
+/// π/2·r²(π/2 − 1).
+#[test]
+fn a_sheets_swept_corner_mitred_by_0_79_0_is_kept_and_undo_shows_it_swept() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-swept-corner-mitred-0.79.0.sc");
+    let r = 2.0;
+    let mitred = 500.0 - 40.0 * r - r * r + 2.0 * r * ((10.0 + r) * PI / 2.0 - r);
+    let swept = 500.0 - 40.0 * r - PI * r * r / 4.0 + 10.0 * PI * r + PI / 2.0 * r * r * (PI / 2.0 - 1.0);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (area, faces) = sheet_area(&mut s, "W");
+    assert!(rel(area, mitred) < 1e-7 && faces == 5, "shown as 0.79.0 saved it: {area}, {faces} faces");
+    assert!(s.rechecking(), "the saved round must be rechecked");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("W came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(sheet_area(&mut s, "W").0, mitred) < 1e-7, "kept as 0.79.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let (area, faces) = sheet_area(&mut s, "W");
+    assert!(rel(area, swept) < 1e-7 && faces == 6, "rebuilt: {area}, not {swept}, {faces} faces");
+}
+
 /// #37602: a bar of radius 12 and height 24 with a blind hole of radius 0.24, 1.06 deep, in its
 /// bottom, 6.22 from the axis. Rounds of 12 on both rims make the bar a ball centred 12 up, whose
 /// surface is at least 1.9 above the bottom as far out as the hole reaches (6.46:
