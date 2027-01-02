@@ -63,7 +63,8 @@
 //!   first), at most 6 levels deep, as the fork bounds it.
 //! - **Halved where the net zigzags (not the fork, #40911).** The fork halves a segment only
 //!   for a weight that is not positive; a round whose net then doubles back on itself is
-//!   built again with the segments that do so halved as well.
+//!   built again with the segments that do so halved as well, and with the ball's arc halved
+//!   where that is not enough.
 //! - **Nodal arithmetic.** The nodal quartic is constructed directly in Bernstein form
 //!   on each segment, from the cone direction's symmetric bilinear polar form. Its
 //!   homogeneous quartic is never expanded in powers and converted back: that lost
@@ -93,7 +94,7 @@ use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
 use crate::surface::surface::assert_valid::{control_line_turns_back, fails_net_fold_test};
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 /// The operation this module's failures name.
 pub const OP: &str = "blend::fillet_exact::rational";
@@ -1259,8 +1260,16 @@ pub fn nodal_quartic(
 /// `1 + n0.n1` of the ball's arc, which all but vanishes where the arc nears half a turn. Such a
 /// round is built again with the segments whose nets turn back halved too
 /// ([`segment_net_turns_back`]), which brings the control points to the same surface. A round
-/// whose net passes is built once, as is one with no such segment, and one still refused after
-/// the halving stays as it was first built.
+/// whose net passes is built once, and one still refused after the halvings stays as it was first
+/// built.
+///
+/// Halving along the spine cannot help where the net turns back at a cusp of the middle row, the
+/// points where the tangents at the two contacts meet. Between two cylinders of radius `R` whose
+/// axes cross, the middle row moves along the spine at the rate `R - r` where the round is
+/// widest, so a round of the cylinders' own radius stops it there and sends it back the way it
+/// came, in however short segments. The surface goes on past: its points on the arc, the rails
+/// among them, keep moving. So the ball's arc is halved too ([`arc_halved`]): the two rows that
+/// replace the middle one lie by the surface and move along with it.
 ///
 /// # Errors
 ///
@@ -1275,15 +1284,54 @@ pub fn rational_spine_parts(
     tol: f64,
 ) -> Result<FilletGeomParts> {
     let (parts, turns_back) = spine_parts_cut(k, blend, segs.clone(), arc, tol, false)?;
-    // with no segment left to halve the second build would repeat the first
-    if !turns_back || !fails_net_fold_test(k, &parts.surface)? {
+    if !fails_net_fold_test(k, &parts.surface)? {
         return Ok(parts);
     }
-    match spine_parts_cut(k, blend, segs, arc, tol, true) {
-        Ok((cut, _)) if !fails_net_fold_test(k, &cut.surface)? => Ok(cut),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        _ => Ok(parts),
+    // with no segment left to halve the second build would repeat the first
+    let cut = if turns_back {
+        match spine_parts_cut(k, blend, segs, arc, tol, true) {
+            Ok((cut, _)) if !fails_net_fold_test(k, &cut.surface)? => return Ok(cut),
+            Ok((cut, _)) => Some(cut),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if arc {
+        for built in std::iter::once(&parts).chain(&cut) {
+            if let Some(surface) = arc_halved(&built.surface)? {
+                if !fails_net_fold_test(k, &surface)? {
+                    return Ok(FilletGeomParts {
+                        surface,
+                        ..built.clone()
+                    });
+                }
+            }
+        }
     }
+    Ok(parts)
+}
+
+/// A round's surface with the ball's arc halved: a knot of full multiplicity put in the middle
+/// of v, which keeps the surface, its rails and its parametrisation. `None` for a surface that
+/// is no B-spline.
+///
+/// # Errors
+///
+/// The knot insertion's.
+fn arc_halved(round: &Surface) -> Result<Option<Surface>> {
+    let SurfaceKind::BSpline(round) = round.kind() else {
+        return Ok(None);
+    };
+    let mut halved = round.clone();
+    let (knots, _) = halved.knots(SurfParamType::V, None)?;
+    let &[from, to] = knots.as_slice() else {
+        return Ok(None);
+    };
+    let middle = vec![from + (to - from) * 0.5; halved.degree(SurfParamType::V)];
+    halved.insert_knots(SurfParamType::V, &middle)?;
+    Ok(Some(Surface::from(halved)))
 }
 
 /// Whether the net of a segment's `rows` (homogeneous, of positive weights) turns back on
