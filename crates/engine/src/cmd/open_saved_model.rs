@@ -1857,6 +1857,8 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
     }
     let Ok(saved_state) = saved.final_state() else { return Keeping::default() };
     let settled = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
+    let steps = s.undo.len();
+    restore_shifted_body_names(s, saved, &saved_state);
     let now_built = NowBuilt::find(s, saved, &saved_state);
     let (built, rebuilt) = (saved.built_features(), s.model.state());
     let mut new = new_bodies(&s.doc, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
@@ -1867,6 +1869,10 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
         said.extend(shown_new(&new, &saved_state, &rebuilt, s, str::to_string));
         Keeping { said, bodies: bases.into_keys().collect(), left, ..Keeping::default() }
     });
+    // One undo step for all of it (after `settle_built_again`, which is part of the open).
+    if s.undo.len() > steps {
+        s.undo.truncate(steps + 1);
+    }
     kept.said.splice(0..0, settled);
     kept
 }
@@ -2044,6 +2050,217 @@ fn push_as_saved(s: &mut Session, mut as_saved: Document) {
     let mut step = Snapshot::of(s, NOW_BUILT_LABEL);
     step.doc = Arc::new(as_saved);
     s.undo.push(step);
+    s.trim_undo_history();
+}
+
+/// A free name for a newly built body that had taken `stolen`, a saved body's name.
+fn allocate_fresh_body_name(stolen: &str, taken: impl Fn(&str) -> bool) -> String {
+    if solidcraft_doc::is_counted_body_name(stolen) {
+        return (1..100_002usize).map(|i| format!("Body{i}")).find(|c| !taken(c)).unwrap_or_else(|| "Body1".into());
+    }
+    let base = solidcraft_doc::disambiguated_body_name_base(stolen).unwrap_or(stolen);
+    solidcraft_doc::copy_name(base, taken)
+}
+
+/// Give rebuilt bodies that came out the same shape and place as saved ones, under other names
+/// (for instance because a step now makes an extra body, #40742), their saved names back on the
+/// feature that makes them so they stay parametric instead of being frozen as fixed copies.
+/// Any newly built body that had taken a saved body's name is moved to a fresh free name, so
+/// [`keep_bodies`] leaves it out while Undo restores the raw rebuild.
+fn restore_shifted_body_names(s: &mut Session, saved: &SavedModel, saved_state: &ModelState) {
+    let built = saved.built_features();
+    let rebuilt = s.model.state();
+    let spent = all_used_up(&s.doc, refused_ids(&s.model.results, &built), saved_state, &rebuilt);
+    if differing(saved_state, (&s.model, &rebuilt), &s.doc, &spent).0.is_empty() {
+        return;
+    }
+    let states = saved.states_after().ok().unwrap_or_default();
+    let mut saved_after: BTreeMap<u64, Arc<ModelState>> = BTreeMap::new();
+    if let Some(records) = saved.records.get("features").and_then(serde_json::Value::as_array) {
+        for (record, state) in records.iter().zip(states) {
+            if let (Some(id), Some(state)) = (record.get("id").and_then(serde_json::Value::as_u64), state) {
+                saved_after.insert(id, state);
+            }
+        }
+    }
+    let mut all_saved_names: BTreeSet<String> = saved_state.bodies.iter().map(|b| b.name.clone()).collect();
+    for state in saved_after.values() {
+        all_saved_names.extend(state.bodies.iter().map(|b| b.name.clone()));
+    }
+    let mut used_names: BTreeSet<String> = all_saved_names.clone();
+    used_names.extend(saved_state.reserved_body_names.iter().cloned());
+
+    let clean = !s.document_differs();
+    let working_before_all = super::working_features(s);
+    let mut before_snap: Option<Snapshot> = None;
+    let mut any_changed = false;
+    let feature_ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+
+    for f_id in feature_ids {
+        if !built.contains(&f_id) {
+            continue;
+        }
+        let Some(f) = s.doc.feature(f_id) else { continue };
+        if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::FrameMember { .. } | FeatureKind::Split { .. }) {
+            continue;
+        }
+        let Some(r) = s.model.result(f_id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else {
+            continue;
+        };
+        let state_after = r.state.clone();
+        let layout = state_after.pattern_body_layout(f_id).cloned();
+        let left_out = state_after.pattern_left_out(f_id).to_vec();
+        let now_made: Vec<&ModelBody> = state_after.bodies.iter().filter(|b| b.feature == f_id && !b.kept_removed).collect();
+        if now_made.is_empty()
+            || now_made.iter().any(|b| b.split_from.is_some() || linked_component(&s.doc, b).is_some())
+            || f.pieces_touch(now_made.len(), layout.as_ref())
+        {
+            continue;
+        }
+        let was_state = saved_after.get(&f_id).map_or(saved_state, Arc::as_ref);
+        let was_made: Vec<&ModelBody> = was_state.bodies.iter().filter(|b| b.feature == f_id && !b.kept_removed && b.split_from.is_none()).collect();
+        // Only restore shifted names when this step built at least as many bodies as saved (an
+        // extra body moved names on, or pieces changed order). When a step builds fewer bodies,
+        // the missing saved bodies must stay paired with a rebuilt one for `timeline.use_rebuilt`.
+        if was_made.is_empty() || now_made.len() < was_made.len() {
+            continue;
+        }
+
+        // Pass 1: exact name and geometry match.
+        let mut matched_was: Vec<Option<usize>> = vec![None; now_made.len()];
+        let mut was_used = vec![false; was_made.len()];
+        for (slot, nb) in matched_was.iter_mut().zip(&now_made) {
+            if let Some(wi) = was_made.iter().zip(&was_used).position(|(wb, &used)| !used && wb.name == nb.name && difference(wb, Some(nb)).is_none())
+            {
+                *slot = Some(wi);
+                if let Some(flag) = was_used.get_mut(wi) {
+                    *flag = true;
+                }
+            }
+        }
+        // Pass 2: same geometry under another name (shifted or reordered).
+        let mut shifted_any = false;
+        for (slot, nb) in matched_was.iter_mut().zip(&now_made) {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(wi) = was_made.iter().zip(&was_used).position(|(wb, &used)| !used && difference(wb, Some(nb)).is_none()) {
+                *slot = Some(wi);
+                if let Some(flag) = was_used.get_mut(wi) {
+                    *flag = true;
+                }
+                shifted_any = true;
+            }
+        }
+        // Saved bodies of this feature that did not match (for instance, one whose shape changed).
+        let unmatched_was_names: BTreeSet<&str> =
+            was_made.iter().zip(&was_used).filter(|&(_, &used)| !used).map(|(wb, _)| wb.name.as_str()).collect();
+        // A newly made body of this feature may have taken the saved name of a later feature's body
+        // (for instance Extrude taking the name of a mirrored, patterned or moved copy).
+        let stole_later = matched_was
+            .iter()
+            .zip(&now_made)
+            .any(|(matched, nb)| matched.is_none() && !unmatched_was_names.contains(nb.name.as_str()) && all_saved_names.contains(&nb.name));
+        if !shifted_any && !stole_later {
+            continue;
+        }
+
+        // Pass 3: build the desired name for every output slot of this feature.
+        let mut desired: Vec<String> = vec![String::new(); now_made.len()];
+        let mut chosen: BTreeSet<String> = BTreeSet::new();
+        for (slot, matched) in desired.iter_mut().zip(&matched_was) {
+            if let Some(wi) = *matched
+                && let Some(wb) = was_made.get(wi)
+            {
+                *slot = wb.name.clone();
+                chosen.insert(wb.name.clone());
+            }
+        }
+        let before_state = s.model.state_before(f_id);
+        // Reserve non-conflicting unmatched outputs before allocating fresh names for displaced
+        // ones, so a displaced body never steals a sibling output's free name.
+        for ((slot, matched), nb) in desired.iter_mut().zip(&matched_was).zip(&now_made) {
+            if matched.is_some() {
+                continue;
+            }
+            let keep_own = (unmatched_was_names.contains(nb.name.as_str()) || !all_saved_names.contains(&nb.name))
+                && !chosen.contains(&nb.name)
+                && before_state.body(&nb.name).is_none();
+            if keep_own {
+                chosen.insert(nb.name.clone());
+                *slot = nb.name.clone();
+            }
+        }
+        let mut feature_displaced: Vec<String> = Vec::new();
+        for ((slot, matched), nb) in desired.iter_mut().zip(&matched_was).zip(&now_made) {
+            if matched.is_some() || !slot.is_empty() {
+                continue;
+            }
+            let taken = |c: &str| used_names.contains(c) || chosen.contains(c) || before_state.body(c).is_some();
+            let fresh = allocate_fresh_body_name(&nb.name, taken);
+            feature_displaced.push(fresh.clone());
+            chosen.insert(fresh.clone());
+            *slot = fresh;
+        }
+        if now_made.iter().zip(&desired).all(|(nb, want)| nb.name == *want) {
+            continue;
+        }
+
+        let prev_doc = s.doc.clone();
+        let mut doc: Document = (*s.doc).clone();
+        let Some(f_mut) = doc.feature_mut(f_id) else { continue };
+        let old_requested = f_mut.requested_body_names.clone();
+        f_mut.pin_body_names(&desired, &left_out, layout.as_ref());
+        if !old_requested.is_empty() {
+            let slots = f_mut
+                .pattern_pins(&desired, &left_out, layout.as_ref())
+                .map_or_else(|| f_mut.body_name_slots_left_out(desired.len(), &left_out), |(_, slots)| slots);
+            let old_req_set: BTreeSet<&str> = old_requested.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+            for (((slot, name), matched), nb) in slots.iter().zip(&desired).zip(&matched_was).zip(&now_made) {
+                if matched.is_some() {
+                    if old_req_set.contains(name.as_str()) {
+                        f_mut.set_requested_body_name(*slot, name);
+                    } else if nb.name != *name {
+                        f_mut.set_requested_body_name(*slot, "");
+                    }
+                } else if feature_displaced.iter().any(|d| d == name) {
+                    f_mut.set_requested_body_name(*slot, "");
+                }
+            }
+        }
+
+        before_snap.get_or_insert_with(|| Snapshot::of(s, LABEL));
+        s.set_doc(doc);
+        s.refresh();
+
+        let ok = s.model.result(f_id).filter(|r| r.error.is_none() && !r.skipped).is_some_and(|r| {
+            matched_was.iter().zip(&desired).all(|(matched, want)| match *matched {
+                Some(wi) => was_made.get(wi).is_some_and(|wb| difference(wb, r.state.body(want)).is_none()),
+                None => true,
+            })
+        });
+        if ok {
+            any_changed = true;
+            used_names.extend(feature_displaced);
+        } else {
+            s.set_doc((*prev_doc).clone());
+            s.refresh();
+        }
+    }
+
+    let Some(before) = before_snap.filter(|_| any_changed) else {
+        return;
+    };
+    if !super::newly_failing_features(s, &working_before_all).is_empty() {
+        s.set_doc((*before.doc).clone());
+        s.refresh();
+        return;
+    }
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    s.undo.push(before);
     s.trim_undo_history();
 }
 
@@ -3548,6 +3765,8 @@ pub struct Recheck {
     /// Lowest feature id the rebuild's thread may allocate for synthetic settlement features
     /// (such as `Remove`), matching [`Session::issued_ids`] when the rebuild started (#28014).
     id_floor: u64,
+    /// The folders it reads files within, as captured where it was made.
+    within: Option<solidcraft_io::vfs::PathScope>,
     /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
     /// is idle, so it never competes with what the user does first.
     waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -3881,9 +4100,11 @@ impl Recheck {
                 wake();
             }
         };
+        // Captured here, not where the rebuild starts: the window starts it later, from its own frame.
+        let rebuild = solidcraft_doc::worker_scope::carrying(move || runs_on.run(rebuild));
         let failed = (done.clone(), display.clone());
         let spawn = move || {
-            if let Err(e) = solidcraft_kernel::kernel_thread("open-rebuild").spawn(move || runs_on.run(rebuild)) {
+            if let Err(e) = solidcraft_kernel::kernel_thread("open-rebuild").spawn(rebuild) {
                 log::info!("the design is not rebuilt beside the window: {e}");
                 // Nothing to wait for: the design keeps the model it shows.
                 if let Ok(mut done) = failed.0.0.lock() {
@@ -3905,6 +4126,7 @@ impl Recheck {
             on_end,
             told: Vec::new(),
             id_floor,
+            within: solidcraft_io::vfs::current_scope(),
             waiting: Mutex::new(Some(waiting)),
         }))
     }
@@ -4139,7 +4361,8 @@ impl Session {
         }
         let Some(shared) = self.recheck.clone() else { return false };
         let recheck = if edited(&shared.doc, &self.doc) {
-            let Some(again) = Recheck::start_named(self.doc.clone(), shared.names(), self.model.state(), self.validation()) else {
+            let again = self.rebuilding_within(|| Recheck::start_named(self.doc.clone(), shared.names(), self.model.state(), self.validation()));
+            let Some(again) = again else {
                 return false;
             };
             again
@@ -4180,7 +4403,8 @@ impl Session {
     /// so that none of them runs here again and the next save has none to wait for (#45861). Each
     /// is taken as [`Session::settle_recheck`] takes it, and only for the design it is of: one
     /// edited since is rebuilt as it is now, as always. What they say, the save has said. Nothing
-    /// during a live edit or an open sketch, as there, and nothing where neither had one.
+    /// during a live edit or an open sketch, as there, and nothing where neither had one. It is this
+    /// session's design, so its own folders count here, not those of whoever saved.
     pub fn take_rebuilds_of(&mut self, done: &Session) {
         if self.recheck.is_none() || done.rebuilds_taken.is_empty() {
             return;
@@ -4188,7 +4412,7 @@ impl Session {
         let mut took = false;
         self.rebuilds_taken.clone_from(&done.rebuilds_taken);
         while let Some(recheck) = self.recheck.clone().filter(|recheck| self.took_in_a_copy(recheck)) {
-            self.settle_recheck(false);
+            solidcraft_io::vfs::scoped(self.changed_within.clone(), || self.settle_recheck(false));
             if self.recheck.as_ref().is_some_and(|left| Arc::ptr_eq(left, &recheck)) {
                 break;
             }
@@ -4208,9 +4432,11 @@ impl Session {
     }
 
     /// Have `next`, a rebuild of the design as it is now, which has not started, run beside the
-    /// window; or, in its place, the one a copy took of the same design ([`Session::take_rebuilds_of`]).
+    /// window; or, in its place, the one a copy took of the same design ([`Session::take_rebuilds_of`])
+    /// within the same folders.
     fn rebuild_again(&mut self, next: Option<Arc<Recheck>>) {
-        let taken = self.rebuilds_taken.iter().rev().find(|taken| !self.is_copy && !edited(&taken.doc, &self.doc)).cloned();
+        let same = |taken: &Recheck| !edited(&taken.doc, &self.doc) && next.as_ref().is_none_or(|next| next.within == taken.within);
+        let taken = self.rebuilds_taken.iter().rev().find(|taken| !self.is_copy && same(taken)).cloned();
         self.recheck = taken.or(next);
     }
 
@@ -4274,7 +4500,9 @@ impl Session {
             if early.is_some() {
                 let steps = self.unsettled_steps();
                 let id_floor = self.issued_ids.max(self.doc.next_id);
-                let next = Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation());
+                let next = self.rebuilding_within(|| {
+                    Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation())
+                });
                 self.rebuild_again(next);
                 let later = if wait { self.settle_recheck(true) } else { Vec::new() };
                 return said_before(to_check, sketches, later);
@@ -4286,8 +4514,8 @@ impl Session {
                     told.push((body, why));
                 }
             }
-            let next = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
-            self.rebuild_again(next);
+            let next = self.rebuilding_within(|| Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()));
+            self.rebuild_again(next.map(|again| again.telling(told)));
             let later = if wait { self.settle_recheck(true) } else { Vec::new() };
             return said_before(to_check, sketches, later);
         }
@@ -4298,16 +4526,18 @@ impl Session {
         if !ids_fresh && kept.as_ref().is_some_and(new_ids) {
             let steps = self.unsettled_steps();
             let id_floor = self.issued_ids.max(self.doc.next_id);
-            self.recheck = Recheck::start_after(
-                self.doc.clone(),
-                recheck.saved.clone(),
-                recheck.names.clone(),
-                recheck.early.clone(),
-                steps,
-                id_floor,
-                self.model.state(),
-                self.validation(),
-            );
+            self.recheck = self.rebuilding_within(|| {
+                Recheck::start_after(
+                    self.doc.clone(),
+                    recheck.saved.clone(),
+                    recheck.names.clone(),
+                    recheck.early.clone(),
+                    steps,
+                    id_floor,
+                    self.model.state(),
+                    self.validation(),
+                )
+            });
             let later = if wait { self.settle_recheck(true) } else { Vec::new() };
             return to_check.into_iter().chain(later).collect();
         }

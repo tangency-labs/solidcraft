@@ -784,6 +784,15 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
+/// The steps (millimetres) a sketch's points may snap to instead of the drawn grid.
+pub const SKETCH_SNAP_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
+
+/// The step a sketch's points snap to whatever the zoom, when the user set one (#2604). `None`
+/// follows the drawn grid, also for a saved value outside the accepted range (a hand edit).
+pub fn sketch_snap_step(p: &Prefs) -> Option<f64> {
+    Some(p.sketch_snap_step_mm).filter(|step| SKETCH_SNAP_STEP_MM.contains(step))
+}
+
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
@@ -5491,6 +5500,10 @@ fn prepare_preferences(
     if let Some(rows) = asked_places {
         new.library_places = rows;
     }
+    // A saved step out of range (a hand edit) is the drawn grid's: it refuses no other setting.
+    if p.get("sketch_snap_step_mm").is_none() && sketch_snap_step(&new).is_none() {
+        new.sketch_snap_step_mm = 0.0;
+    }
     if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {
         return Err("unknown weld_symbol_standard".into());
     }
@@ -5717,6 +5730,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_step_mm(&new) || !accepted::dimension_step_deg(&new) {
         return Err("`dimension_step_mm` must be 0.001…1000 and `dimension_step_deg` 0.001…180".into());
+    }
+    if new.sketch_snap_step_mm != 0.0 && sketch_snap_step(&new).is_none() {
+        return Err("`sketch_snap_step_mm` must be 0 (the drawn grid) or 0.001…1000".into());
     }
     if !accepted::max_sketch_points(&new) {
         use solidcraft_engine::sketch::limits::{CEILING_POINTS, DEFAULT_POINTS};

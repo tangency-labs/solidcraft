@@ -22,6 +22,7 @@
 //! | [`create_cone_surface`]            | `SmApiCreateCone` (`SmSurface*&` overload)            |
 //! | [`create_torus`]                   | `SmApiCreateTorus` (`SmBrep*&` overload)              |
 //! | [`create_torus_surface`]           | `SmApiCreateTorus` (`SmSurface*&` overload)           |
+//! | [`torus_outer_arc`], [`TorusOuterArc`] | (none)                                                |
 //! | [`create_pyramid`]                 | `SmApiCreatePyramid`                                  |
 //! | [`create_wedge`]                   | (none: ACIS `api_wedge`, OCCT `BRepPrimAPI_MakeWedge`) |
 //! | [`create_tetrahedron`]             | (none)                                                |
@@ -459,6 +460,35 @@ pub fn create_torus_surface(
         TorusOptions::default(),
         None,
     )
+}
+
+/// The profile [`torus_outer_arc`] gives: an arc of the tube's circle in the XZ plane through the
+/// centre, and the piece of the axis that closes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TorusOuterArc {
+    /// The tube circle's centre, on the +X side of the axis.
+    pub center: Point3,
+    /// The arc's angles in radians, from +X towards +Z.
+    pub angles: [f64; 2],
+    /// The axis from the arc's upper end down to its lower one; `None` where the circle only
+    /// touches the axis and closes itself.
+    pub axis: Option<[Point3; 2]>,
+}
+
+/// The part of a torus' tube circle on the far side of its axis, for a torus centred at `origin`
+/// about Z whose tube reaches the axis (`radius_minor >= radius_major > 0`). Turned once about the
+/// axis it bounds the solid the tube sweeps; the rest of the torus surface lies inside that solid.
+#[must_use]
+pub fn torus_outer_arc(origin: Point3, radius_major: f64, radius_minor: f64) -> TorusOuterArc {
+    // how far along the axis the ends lie; the product of the roots, so that no square overflows
+    let reach = (radius_minor - radius_major).sqrt() * (radius_minor + radius_major).sqrt();
+    let end = crate::math::det::atan2(reach, -radius_major);
+    let on_axis = |up: f64| Point3::new(origin.x, origin.y, origin.z + up);
+    TorusOuterArc {
+        center: Point3::new(origin.x + radius_major, origin.y, origin.z),
+        angles: [-end, end],
+        axis: (reach > 0.0).then(|| [on_axis(reach), on_axis(-reach)]),
+    }
 }
 
 /// The solid pyramid on the square base of side `length` centred at `base_center` in
