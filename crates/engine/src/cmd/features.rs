@@ -2311,6 +2311,8 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         sides,
         broken: None,
         error: failure,
+        material: s.doc.feature(id).and_then(super::step_material::text),
+        entry: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -2526,6 +2528,7 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         .filter(|(_, from)| now.get(from) > had.get(from))
         .map(|(b, from)| (b.name.clone(), from));
     pieces.extend(split);
+    s.note_body_origins();
     let design = s.doc.clone();
     // One a feature had stored the name of is back, not new: its rule may have been taken off.
     let new: Vec<_> = pieces.iter().filter(|(piece, _)| !doc.features.iter().any(|f| f.stored_body_names().any(|n| n == piece))).cloned().collect();
@@ -2550,9 +2553,15 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
     pieces
 }
 
-/// The physical material a piece of body `from` takes, if any.
+/// The physical material a piece of body `from` takes, if any: one of the body's own or of a body it
+/// is a copy of, not one its frame gives it.
 fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
-    doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+    use solidcraft_doc::MaterialSource::{Copy, Own};
+    let own = matches!(doc.material_source(from), Some(Own | Copy(_)));
+    // `Default` says something only where the piece would follow its frame without it. The frame may
+    // be rolled back: a Break or Trim gives its pieces their material while the sketch is open.
+    let says = |m: &&str| own && (*m != solidcraft_doc::DEFAULT_MATERIAL || doc.keeps_default(from));
+    doc.resolved_body_material(from).filter(says).map(str::to_string)
 }
 
 /// Whether a cell of the active configuration says what the piece is made of, Default and none included.
@@ -2571,8 +2580,10 @@ fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
-/// that already has its own (kept under its name from before) keeps it.
+/// that already has its own (kept under its name from before) keeps it. A material a frame gives the
+/// body is not copied: the piece has it from the frame too, and follows it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+    s.note_body_origins();
     let needs = |piece: &str, from: &str| {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
@@ -2847,7 +2858,10 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
         // A pasted Pattern's or Mirror's copy has these from the body it is a copy of, unless the
         // original has others of its own, or none.
         let material = from.resolved_body_material(original).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
-        if doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
+        // A body of a pasted frame or connector follows that step, which has the material it was
+        // copied with, unless the original has one of its own or of a body it is a copy of.
+        let own = matches!(from.material_source(original), Some(solidcraft_doc::MaterialSource::Own | solidcraft_doc::MaterialSource::Copy(_)));
+        if (own || !doc.body_origins.contains_key(body)) && doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
             doc.materials.insert(body.clone(), material.to_string());
         }
         match from.appearances.bodies.get(original) {
@@ -3049,6 +3063,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
 /// feature. Both creation and redefinition report it alongside that warning.
 pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
     let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    append_shared_point_advice(s, params, feature, reply);
     // Advice about the profile choice is for a call that made none; the flat-profile warning below
     // is about what is extruded, so it also follows an explicit choice, and looks at the picked profiles only.
     let chose_profiles = params.get("profiles").is_some();
@@ -3075,6 +3090,23 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
             "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver of it. \
              Check the sketch's dimensions: the two shorter sides of a triangle must add up to more than the longest side.",
         );
+    }
+}
+
+/// A To / From Object point of this call on faces of two bodies takes one of them; say which
+/// (#40867), as a face pick on two touching parts does (#12385).
+fn append_shared_point_advice(s: &Session, params: &Value, feature: &solidcraft_doc::Feature, reply: &mut Value) {
+    use solidcraft_doc::ObjectPick;
+    let picks = [("to", ObjectPick::To), ("from", ObjectPick::From), ("to2", ObjectPick::SecondTo)];
+    let given: Vec<_> = picks.into_iter().filter_map(|(key, pick)| Some((key, pick, params.get(key).and_then(vec3)?))).collect();
+    if given.is_empty() {
+        return;
+    }
+    let st = s.model.state_before(feature.id);
+    for (key, pick, point) in given {
+        if let Some((taken, held)) = solidcraft_doc::object_point_bodies(&s.doc, &st, feature, pick) {
+            append_reply_warning(reply, &super::face::shared_point_note(key, point, &held, &taken));
+        }
     }
 }
 
@@ -3458,7 +3490,7 @@ fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<Str
         return Ok(all);
     }
     let mut scoped = solidcraft_doc::ModelState::default();
-    scoped.bodies = st.bodies.iter().filter(|b| drilled.contains(&b.name)).cloned().collect();
+    scoped.bodies = st.bodies.only(|b| drilled.contains(&b.name));
     let own = solidcraft_doc::face_point_names(&s.doc, &scoped, kind, s.active_component)?;
     Ok(own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect())
 }
@@ -4877,7 +4909,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // the exact record ([`solidcraft_doc::ModelBody::whole_edge`]): on a large body a short
         // piece is a single chord, which can lean far from the curve's tangent (#24659).
         let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
-        let mut meeting: Vec<Option<Vec3>> = Vec::new();
+        let mut meeting: Vec<(usize, Option<Vec3>)> = Vec::new();
         let mut wholes: Vec<Vec<usize>> = Vec::new();
         for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
             if wholes.iter().any(|w| w.contains(i)) {
@@ -4886,15 +4918,36 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             wholes.push(
                 st.bodies.get(row.body).map_or_else(|| vec![*i], |b| running_on.entry(row.body).or_insert_with(|| b.running_on()).whole_edge(*i)),
             );
-            meeting.push(*dir);
+            meeting.push((*i, *dir));
         }
-        let mut chains = 0usize;
-        while let Some(dir) = meeting.pop() {
-            chains += 1;
-            if let Some(dir) = dir
-                && let Some(j) = meeting.iter().position(|o| o.is_some_and(|other| other.dot(dir) < -0.7))
-            {
-                meeting.swap_remove(j);
+        // How many edges leave the point, two that carry straight on counted as one.
+        let chains_leaving = |meeting: &[(usize, Option<Vec3>)]| {
+            let mut left: Vec<Option<Vec3>> = meeting.iter().map(|(_, dir)| *dir).collect();
+            let mut chains = 0usize;
+            while let Some(dir) = left.pop() {
+                chains += 1;
+                if let Some(dir) = dir
+                    && let Some(j) = left.iter().position(|o| o.is_some_and(|other| other.dot(dir) < -0.7))
+                {
+                    left.swap_remove(j);
+                }
+            }
+            chains
+        };
+        let mut chains = chains_leaving(&meeting);
+        // The display mesh told the tangent joins by its facets' normals, which a face a fraction
+        // of a micrometre wide does not give: ask the exact faces before refusing (#33718).
+        if chains > 1
+            && let Some(b) = st.bodies.get(row.body)
+        {
+            let edges: Vec<usize> = meeting.iter().map(|(i, _)| *i).collect();
+            let smooth = b.smooth_edges(&edges, |i| solidcraft_kernel::edge_middle(&b.body, i).ok().flatten().unwrap_or(hit.q)).unwrap_or_default();
+            if smooth.contains(&true) && smooth.contains(&false) {
+                let mut sharp = smooth.iter().map(|s| !s);
+                meeting.retain(|_| sharp.next().unwrap_or(true));
+                let mut sharp = smooth.iter().map(|s| !s);
+                wholes.retain(|_| sharp.next().unwrap_or(true));
+                chains = chains_leaving(&meeting);
             }
         }
         // Edges of one tangent chain meeting there, the chain rounded whole, are one pick: as where
@@ -5024,12 +5077,11 @@ fn one_tangent_chain(b: &solidcraft_doc::ModelBody, at: Vec3, meeting: &[usize])
     if meeting.len() < 2 {
         return false;
     }
-    let middle = |i: usize| {
-        let c = b.body.edge_curve(i)?;
-        let [t0, t1] = c.interval();
-        c.point(0.5 * (t0 + t1)).filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-    };
-    let Some((_, seed, from)) = meeting.iter().filter_map(|&i| middle(i).map(|p| (p.dist(at), i, p))).max_by(|a, b| a.0.total_cmp(&b.0)) else {
+    let Some((_, seed, from)) = meeting
+        .iter()
+        .filter_map(|&i| solidcraft_kernel::edge_middle(&b.body, i).ok().flatten().map(|p| (p.dist(at), i, p)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
         return false;
     };
     let chain = b.blend_chain(seed, from);

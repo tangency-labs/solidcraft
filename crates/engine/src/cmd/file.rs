@@ -6509,7 +6509,7 @@ fn skipped_from_warnings(s: &Session, warnings: &[String]) -> Result<Vec<String>
 
 /// A picture of the part, drawn only for a format that has a place for it.
 fn export_thumbnail(s: &Session, format: Format, bodies: &[String]) -> Option<Vec<u8>> {
-    format.has_thumbnail().then(|| crate::thumbnail::exported(s, bodies)).flatten()
+    format.has_thumbnail().then(|| solidcraft_profile::scope("export", "thumbnail", || crate::thumbnail::exported(s, bodies))).flatten()
 }
 
 /// `physics` as `file.export` reads it: true writes the joints, grounding and each component's
@@ -8895,7 +8895,7 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
     assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{name}: {saved}");
     let bytes = std::fs::read(path("shown.sc")).unwrap();
     assert!(DesignContainerReader::new(Cursor::new(&bytes[..])).unwrap().has_model_cache(), "{name}");
-    let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+    let boxes = |bodies: &solidcraft_doc::BodySlice| {
         let r = |x: f64| (x * 1e4).round() / 1e4;
         let mut out: Vec<_> = bodies
             .iter()
@@ -13413,7 +13413,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "an exploded view shown");
         let placements = |d: &Document| d.occurrences.iter().map(|o| (o.name.clone(), o.transform)).collect::<Vec<_>>();
         // Each body by name with its box rounded to 0.1 µm, in the model and placed in the world.
-        let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+        let boxes = |bodies: &solidcraft_doc::BodySlice| {
             let r = |x: f64| (x * 1e4).round() / 1e4;
             let mut out: Vec<_> = bodies
                 .iter()
@@ -13669,10 +13669,17 @@ Shape { geometry Box { size 2 2 2 } }",
             ("file.export", json!({"path": stl})),
             ("inspect.minimum_radius", json!({})),
             ("selection.get", json!({})),
+            ("view.save", json!({"name": "Here", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100}})),
         ] {
             let refused = provisional.execute(command, &params).unwrap_err().to_string();
             assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
         }
+        // A view command that changes the design waits, or its change goes with the design shown
+        // (#45421). Those are the ones that make an undo step.
+        for spec in crate::cmd::command_specs().into_iter().filter(|spec| spec.id.starts_with("view.")) {
+            assert_eq!(crate::waits_for_rebuild(spec.id), spec.undoable, "{}", spec.id);
+        }
+        assert!(provisional.execute("view.apply", &json!({"view": "front"})).is_ok(), "looking at it is fine");
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }

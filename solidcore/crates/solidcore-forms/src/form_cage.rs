@@ -8,6 +8,7 @@ use solidcore_kernel::{Result, SolidError, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+pub mod bevel;
 pub mod bridge;
 pub mod chain_curve;
 pub mod extrusion;
@@ -472,6 +473,23 @@ fn pipe(
     Ok(cage)
 }
 
+/// Twice a face's vector area, taken about its first corner so that it keeps its digits far from
+/// the origin. `corner` gives a control's position. `None` for a face of fewer than three corners.
+fn vector_area(face: &[usize], corner: impl Fn(usize) -> Result<Vec3>) -> Result<Option<Vec3>> {
+    let &[first, second, _, ..] = face else {
+        return Ok(None);
+    };
+    let origin = corner(first)?;
+    let mut last = corner(second)? - origin;
+    let mut area = Vec3::ZERO;
+    for &index in face.iter().skip(2) {
+        let next = corner(index)? - origin;
+        area += last.cross(next);
+        last = next;
+    }
+    Ok(Some(area))
+}
+
 /// The normal at each control, as long as twice the area of the faces around it: the sum of their
 /// vector areas ([`face_areas`]). Zero for a control no face uses.
 fn control_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
@@ -489,8 +507,8 @@ fn control_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
     Ok(normals)
 }
 
-/// Each face's vector area, twice over: taken about the face's first corner so that it keeps its
-/// digits far from the origin. Within the budget of a cage subdivided for evaluation.
+/// Twice the vector area of every face ([`vector_area`]), within the budget of a cage subdivided
+/// for evaluation.
 fn face_areas(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
     if points.len() > MAX_STEP_POINTS || faces.len() > MAX_STEP_FACES {
         return Err(bad("control normal budget exceeded"));
@@ -505,18 +523,8 @@ fn face_areas(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
     faces
         .iter()
         .map(|face| {
-            let &[first, second, _, ..] = face.as_slice() else {
-                return Err(bad("control normals need at least three corners"));
-            };
-            let origin = point(first)?;
-            let mut last = point(second)? - origin;
-            let mut normal = Vec3::ZERO;
-            for &index in face.iter().skip(2) {
-                let next = point(index)? - origin;
-                normal += last.cross(next);
-                last = next;
-            }
-            Ok(normal)
+            vector_area(face, point)?
+                .ok_or_else(|| bad("control normals need at least three corners"))
         })
         .collect()
 }
