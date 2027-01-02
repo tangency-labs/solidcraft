@@ -39,6 +39,10 @@ fn weld_check(s: &mut Session, p: &Value) -> Result<Value> {
         None if enabled => {}
         _ => s.stop_weld_vents(),
     }
+    // How far the holes are read is taken before what was found: a reading that ends in between is told as still going
+    // on, and the next answer has its findings. The other way round it was told as read, without them.
+    let _ = s.weld_findings();
+    let vents = s.weld_vents();
     let grades = s.weld_grades();
     let count = |grade: WeldGrade| grades.values().filter(|g| **g == grade).count();
     let checked = WeldChecked {
@@ -48,7 +52,7 @@ fn weld_check(s: &mut Session, p: &Value) -> Result<Value> {
         fault: count(WeldGrade::Fault),
         findings: s.weld_findings().to_vec(),
         building: s.weld_beads_building(),
-        vents: s.weld_vents(),
+        vents,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(checked).map_err(|e| bad(CMD, e.to_string()))
