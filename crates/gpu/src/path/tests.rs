@@ -9031,11 +9031,24 @@ fn error_scopes_cover_each_film_page_once_per_job() {
     assert!(paged.validated_pages.iter().all(|&validated| validated));
 
     let mut single = Task::new(executor.context.clone(), scene, image, options, CancelToken::default()).unwrap();
+    // A full first dispatch records the sample cost even on a busy adapter.
+    let pixels = single.request.width * single.request.height;
+    single.dispatch_budget = dispatch::Budget::starting_at(pixels, pixels);
     single.complete_sample().unwrap();
-    while single.sample < options.samples {
+    assert_eq!(single.sample, 1);
+    assert!(single.sample_cost.is_some());
+    assert_eq!(single.scoped_submissions, 1);
+    // Keep timing and tile feedback from preventing batches. The growth limit allows two
+    // samples in the first batch and only two remain for the next one.
+    for expected in [3, 5] {
+        single.sample_cost = Some(Duration::from_nanos(1));
+        single.dispatch_budget = dispatch::Budget::starting_at(pixels, pixels);
         single.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+        assert_eq!(single.sample, expected);
+        assert!(single.validated_batch);
+        assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
     }
-    assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
+    assert_eq!(single.sample, options.samples);
 }
 /// Divergent, fully covered benchmark scene and BVH diagnostics (all `#[ignore]`d, manual).
 mod room_bench {

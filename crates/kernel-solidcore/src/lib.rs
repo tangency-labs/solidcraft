@@ -19,6 +19,7 @@ pub use lip_refusal::LipRefusal;
 pub mod adopt;
 pub mod assemble;
 pub mod backend;
+mod bar_ends;
 pub mod bead;
 mod blend;
 mod blend_corner;
@@ -109,6 +110,8 @@ mod fill;
 #[cfg(test)]
 mod fillet_hole_corner_tests;
 #[cfg(test)]
+mod fillet_left_out_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
 pub mod revolve_plane;
@@ -125,6 +128,7 @@ pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;
+mod hole_wall;
 mod iges_in;
 mod iges_out;
 mod inset;
@@ -415,6 +419,7 @@ pub use boundary_network::boundary_join_with;
 pub use boundary_network::boundary_side_seams;
 pub use boundary_network::boundary_surface;
 pub use boundary_network::boundary_surface_noted;
+pub use boundary_network::{adapt_boundary_guide, align_boundary_guide};
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;
@@ -424,7 +429,10 @@ pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::open_loop_of_edge;
+pub use bridge::plain_blend;
 pub use bridge::sample_grid;
+pub use bridge::sew_blend;
+pub use bridge::tangent_face_chain_and_undecided;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
@@ -477,12 +485,14 @@ pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_earlier_bodies};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
+pub use distance::GapSolid;
 pub use distance::Members;
 pub use distance::WHOLE_BODY_PROBE_FACES;
 pub use distance::body_distance;
 pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
+pub use distance::faces_within;
 pub use distance::first_overlap;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_out_of_bounds;
@@ -554,6 +564,7 @@ pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
+pub use hole_wall::{HoleWall, hole_wall, solid_along};
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;
@@ -692,8 +703,8 @@ pub use repair::RefusedFace;
 pub use repair::RepairOptions;
 pub use repair::RepairRefusal;
 pub use repair::RepairReport;
-pub use repair::SewnGap;
 pub use repair::repair;
+pub use repair::{LooseFaces, SewnGap};
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -897,6 +908,7 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::extended_rounds;
+pub use surface_kind::face_cones;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
@@ -1004,6 +1016,7 @@ pub use surfaces::{
     check_round_picks, faces_crossed_from, rounded_parts, rounded_parts_land_on_faces, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams,
     stitch_distance,
 };
+pub use surfaces::{loft_edge_section, loft_sheet_merge_tangent};
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;
@@ -1098,7 +1111,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
-        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopsCross { .. } | Why::Unsound { what: Unsoundness::LoopCrossesItself } => Cause::LoopsCross,
         Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,

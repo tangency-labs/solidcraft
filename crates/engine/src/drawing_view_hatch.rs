@@ -438,6 +438,13 @@ pub(super) fn cut_faces(uncut: &Body, section: &Body, planes: &[Plane]) -> Optio
     cut_legs().next()?;
     if let Some(history) = traced(section) {
         return Some(match coplanar_faces(uncut, section, planes, history) {
+            // A line can cross a round part's box and still miss the part: every face is left
+            // and none is the cut's. A removed lump leaves fewer faces and no cut face.
+            Ok(parts)
+                if parts.is_empty() && section.face_count() == uncut.face_count() && !(0..history.faces.len()).any(|i| made_by_cut(history, i)) =>
+            {
+                return None;
+            }
             Ok(parts) if parts.is_empty() => CutFaces::Traced,
             Ok(parts) => CutFaces::Coplanar(parts),
             Err(why) => CutFaces::Refused(why),
@@ -1320,11 +1327,11 @@ mod tests {
             let telling = cut_faces(&raw, &section, std::slice::from_ref(&plane)).unwrap();
             let name = format!("Part {i}");
             model_bodies.push(ModelBody::new(name.clone(), section, i as u64 + 1));
-            shown_bodies.push(Shown { index: i, path: Vec::new(), body: name, reference: false });
+            shown_bodies.push(Shown { index: i, path: Vec::new(), body: name, reference: false, edgeless: false });
             cut_map.insert(i, telling);
         }
         let mut state = ModelState::default();
-        state.bodies = model_bodies;
+        state.bodies = model_bodies.into();
         let state = Arc::new(state);
         let set = ShownSet {
             state,

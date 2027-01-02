@@ -1,1 +1,0 @@
-blend: a fillet that reduces to fit takes the full radius at a corner exactly as deep as that radius (#42385)

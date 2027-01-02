@@ -994,8 +994,22 @@ fn complete_cylinder_ring(
     if !(distance.is_finite() && distance != 0.0) {
         return Ok(None);
     }
-    let Some(old) = face_ops::surface(b, f)? else {
+    let Some(stored) = face_ops::surface(b, f)? else {
         return Ok(None);
+    };
+    let SurfaceKind::Cone(own) = stored.kind() else {
+        return Ok(None);
+    };
+    // Rounding or chamfering any edge of a body stores its cylinders with u and v swapped. The
+    // wall is the same; the ring is built from a copy with u round the axis.
+    let unswapped;
+    let old = if own.rev.swap_uv() {
+        let mut copy = stored.copy(k)?;
+        copy.swap_uv(k)?;
+        unswapped = copy;
+        &unswapped
+    } else {
+        stored
     };
     let SurfaceKind::Cone(c) = old.kind() else {
         return Ok(None);
@@ -1016,19 +1030,20 @@ fn complete_cylinder_ring(
         return Ok(None);
     };
     // The side the material is on: the face's outward normal points away from the axis on a
-    // boss, to it in a hole (the net's proved sense, as `contract_complete_cone` reads it).
+    // boss, to it in a hole (the net's proved sense, as `contract_complete_cone` reads it; the
+    // face's own net, which its orientation is relative to).
     let same = b.faceuse(fu)?.orientation == OrientType::Same;
     let Some(sense) = crate::offset::draft::net_sense(
-        c.rev.base(),
-        c.rev.position.origin(),
-        c.rev.position.x_axis(),
-        c.rev.position.y_axis(),
+        own.rev.base(),
+        own.rev.position.origin(),
+        own.rev.position.x_axis(),
+        own.rev.position.y_axis(),
     )?
     else {
         return Ok(None);
     };
     let boss = (sense > 0.0) == same;
-    let Some([lo, hi]) = wall_heights(k, b, f, c)? else {
+    let Some([lo, hi]) = wall_heights(k, b, f, own)? else {
         return Ok(None);
     };
     if !p2::is_manifold_solid(b)? {
@@ -1179,11 +1194,15 @@ fn wall_heights(
         return Ok(None);
     };
     let domain = surface.natural_uv_domain_if_built();
-    // the natural v is the height on the axis, as the cylinder's own heights bound it
-    if domain.min().y != c.bot_height() || domain.max().y != c.top_height() {
+    // the natural v (u where the two are swapped) is the height on the axis, as the cylinder's
+    // own heights bound it
+    let swapped = c.rev.swap_uv();
+    if coordinate(domain.min(), swapped) != c.bot_height()
+        || coordinate(domain.max(), swapped) != c.top_height()
+    {
         return Ok(None);
     }
-    let (u_low, u_high) = (domain.min().x, domain.max().x);
+    let round = [domain.min(), domain.max()].map(|p| coordinate(p, !swapped));
     let mut rims: Vec<(f64, EdgeId)> = Vec::new();
     let mut seams = [false, false];
     for u in eu::faceuse_edgeuses(b, fu, false, None)? {
@@ -1196,13 +1215,21 @@ fn wall_heights(
         let Some(line) = uv_line(k, curve)? else {
             return Ok(None);
         };
-        let [a, z] = line.ends;
-        let along = |at: f64, in_u: bool| line.points.iter().all(|&p| coordinate(p, in_u) == at);
-        if along(a.y, false) && z.y == a.y {
-            rims.push((a.y, edge));
-        } else if a.x == u_low && along(u_low, true) {
+        // at one height the whole way (a rim), or at one angle (the seam)
+        let stays = |in_u: bool| {
+            let at = coordinate(line.ends[0], in_u);
+            let level = line.points.iter().chain(&line.ends);
+            level
+                .copied()
+                .all(|p| coordinate(p, in_u) == at)
+                .then_some(at)
+        };
+        let angle = stays(!swapped);
+        if let Some(height) = stays(swapped) {
+            rims.push((height, edge));
+        } else if angle == Some(round[0]) {
             seams[0] = true;
-        } else if a.x == u_high && along(u_high, true) {
+        } else if angle == Some(round[1]) {
             seams[1] = true;
         } else {
             return Ok(None);
@@ -2241,8 +2268,9 @@ fn broken(why: &'static str) -> SolidError {
 /// its own surface offset onto it instead, which keeps its parameters:
 /// `coaxial_cone_on_own_parameters`, #13721); [`OffsetFailure::Unsound`] (not upstream)
 /// when the body built fails what `b` did not (`refuse_unsound`: a check failure class
-/// `b`'s check has fewer lines of, a geometry the check could not reach, a manifold solid lost, a volume not
-/// positive); those of the callees ([`crate::offset::offset_executive::p2`], the surfaces'
+/// `b`'s check has fewer lines of, unchecked geometry, a manifold solid lost, a loop
+/// crossing itself or a volume not proved positive); those of the callees
+/// ([`crate::offset::offset_executive::p2`], the surfaces'
 /// normals, reversal and analytic copy, the bounding box). On every error `b` is as it
 /// came in, the caches its surfaces had included (the operation edits a copy of it), and
 /// so are `notifications.records` and `notifications.attributes`; a panic puts them all
@@ -3031,6 +3059,7 @@ fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64
 /// - the body's pointer check failed, so its geometry was not checked (`AssertValid` is
 ///   skipped then), even where the input's pointer check failed alike;
 /// - the input was a manifold solid and the body is not;
+/// - more boundary loops cross themselves than on the input;
 /// - the body is a manifold solid whose volume is not proved positive: its certified
 ///   enclosure lies below 0, or still holds 0 after its budget
 ///   ([`validation::volume_sign`]; the input's volume is not measured). A face whose net
@@ -3070,6 +3099,11 @@ pub(super) fn refuse_unsound(
     if !added.is_empty() && validation::cover_rounding_gaps(k, b)? {
         (copy, found, added) = measure_result(k, b, input)?;
     }
+    // (not upstream, #8916) so is one whose edges end inside its ball past half its tolerance:
+    // the check passes an end only up to that half
+    if !added.is_empty() && validation::cover_ends_inside_vertices(k, b)? {
+        (copy, found, added) = measure_result(k, b, input)?;
+    }
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),
@@ -3090,6 +3124,8 @@ pub(super) fn refuse_unsound(
         validation::lost_manifold(found.manifold, || Ok(input.standing(k)?.manifold))?
     {
         lost
+    } else if adds_self_crossing_loop(k, &mut copy, input)? {
+        Unsoundness::LoopCrossesItself
     } else if found.manifold {
         match validation::volume_sign(k, &mut copy)? {
             VolumeSign::Positive(_) => return Ok(()),
@@ -3100,6 +3136,55 @@ pub(super) fn refuse_unsound(
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// Cancel identical boundaries one for one before counting crossings. A face
+/// on an unmoved surface can still have new trims where a neighbour moved.
+/// Compare the final loops after stitching and copying, including any splits.
+fn changed_boundaries(
+    k: &Kernel,
+    before: &Brep,
+    after: &Brep,
+) -> Result<(Vec<FaceId>, Vec<FaceId>)> {
+    use crate::topology::face::assert_tests::self_crossing_key;
+
+    let mut originals = BTreeMap::new();
+    let mut old = Vec::new();
+    for f in bp1::faces(before, None)? {
+        if let Some(key) = self_crossing_key(k, before, f) {
+            originals.entry(key).or_insert_with(Vec::new).push(f);
+        } else {
+            old.push(f);
+        }
+    }
+    let mut new = Vec::new();
+    for f in bp1::faces(after, None)? {
+        let matched = self_crossing_key(k, after, f)
+            .and_then(|key| originals.get_mut(&key))
+            .and_then(Vec::pop);
+        if matched.is_none() {
+            new.push(f);
+        }
+    }
+    old.extend(originals.into_values().flatten());
+    Ok((old, new))
+}
+
+/// The face check compares different loops. Count loops that cross themselves as
+/// one more failure class, checking the input only if the result has one.
+fn adds_self_crossing_loop(k: &Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<bool> {
+    use crate::topology::face::assert_tests::self_crossing_loop_count;
+    let count = |body: &mut Brep, faces: Vec<FaceId>| -> Result<usize> {
+        let mut total = 0_usize;
+        for face in faces {
+            total = total.saturating_add(self_crossing_loop_count(k, body, face)?);
+        }
+        Ok(total)
+    };
+    let before = input.body()?;
+    let (old, new) = changed_boundaries(k, before, b)?;
+    let found = count(b, new)?;
+    Ok(found > 0 && found > count(before, old)?)
 }
 
 /// (not upstream) What [`measure_result`] finds: the private copy checked, its standing, and the
@@ -3132,7 +3217,7 @@ fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
 /// fails the check or is no manifold solid, so a sound result never pays for the input's
 /// check: that was a second whole-body check on every face edit.
 pub(crate) struct InputStanding {
-    /// The private copy, until it is measured.
+    /// The private copy, also needed to compare loop crossings after the check.
     copy: Option<Brep>,
     /// Its standing, once measured.
     measured: Option<validation::Standing>,
@@ -3151,6 +3236,12 @@ impl InputStanding {
         })
     }
 
+    fn body(&mut self) -> Result<&mut Brep> {
+        self.copy
+            .as_mut()
+            .ok_or_else(|| SolidError::invalid_input(OP, "the input's copy was not kept"))
+    }
+
     /// The input's standing, measured on its copy the first time.
     ///
     /// # Errors
@@ -3158,10 +3249,7 @@ impl InputStanding {
     /// Those of [`validation::standing`].
     fn standing(&mut self, k: &mut Kernel) -> Result<&validation::Standing> {
         if self.measured.is_none() {
-            let mut copy = self.copy.take().ok_or_else(|| {
-                SolidError::invalid_input(OP, "the input's copy was taken without its standing")
-            })?;
-            self.measured = Some(validation::standing(k, &mut copy)?);
+            self.measured = Some(validation::standing(k, self.body()?)?);
         }
         self.measured
             .as_ref()
@@ -8415,8 +8503,17 @@ mod tests {
             let (mut b, face, s, at) = make(&mut k);
             b.add_attribute(EntityRef::Face(face), Attribute::long(7, 1, Behavior::Copy))
                 .unwrap();
-            // caches built on `b`'s surfaces before the call (the copy shares their slots)
-            validation::soundness(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
+            // populate caches on `b`'s surfaces before capturing `before`
+            validation::soundness(&mut k, &mut b).unwrap();
+            assert!(
+                bp1::faces(&b, None).unwrap().into_iter().any(|f| b
+                    .face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(Surface::has_trim_cache)),
+                "{name}: expected at least one populated surface trim cache before refusal"
+            );
             let before = format!("{b:?}");
             let (r, stores) = with_notifications(&mut b, |b, notes| {
                 let h = notes
@@ -8506,6 +8603,62 @@ mod tests {
         let mut input = InputStanding::of(&b).unwrap();
         refuse_unsound(&mut k, &mut b, &mut input).unwrap();
         assert!(input.measured.is_none() && input.copy.is_some());
+    }
+
+    /// The bottom stays put. All four sides keep their planes but have new
+    /// top edges, so they need the same crossing check as the moved face.
+    #[test]
+    fn a_raised_top_checks_the_sides_but_skips_the_bottom() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let before = b.clone_standing_for_self().unwrap();
+        let top = box_top(&k, &b);
+        let raised = Surface::from(Plane::from_normal(Vec3::new(0.0, 0.0, 25.0), Vec3::Z));
+        with_notifications(&mut b, |b, notes| {
+            local_operation(&mut k, b, &[top], vec![raised], notes)
+        })
+        .unwrap();
+        let mut input = InputStanding::of(&before).unwrap();
+        let (b, _, _) = measure_result(&mut k, &b, &mut input).unwrap();
+        let (old, new) = changed_boundaries(&k, &before, &b).unwrap();
+        for (body, faces) in [(&before, old), (&b, new)] {
+            assert_eq!(faces.len(), 5);
+            for f in faces {
+                let s = face_ops::surface(body, f).unwrap().unwrap();
+                let uv = s.natural_uv_domain_with_nurb(&k).unwrap().mid();
+                assert!(s.evaluate_point(&k, uv).unwrap().z > 0.0);
+            }
+        }
+    }
+
+    /// The loop visits (3, 0) inside its first edge, then at a corner.
+    /// Only the corner whose next edge goes below the axis crosses it.
+    #[test]
+    fn a_crossing_through_a_vertex_counts_only_when_added() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let mut face = |y| {
+            let points = [(0., 0.), (6., 0.), (6., 5.), (3., 0.), (0., y), (0., 0.)];
+            let curves: Vec<_> = points
+                .windows(2)
+                .map(|pair| {
+                    let point = |(x, y)| Point3::new(x, y, 0.);
+                    Curve::from(create_line_segment(point(pair[0]), point(pair[1])).unwrap())
+                })
+                .collect();
+            create_planar_faces(&mut k, &curves).unwrap()
+        };
+        let mut touch = face(2.);
+        let mut cross = face(-2.);
+        let mut clean = InputStanding::of(&touch).unwrap();
+        let mut faulty = InputStanding::of(&cross).unwrap();
+        assert!(!adds_self_crossing_loop(&k, &mut touch, &mut clean).unwrap());
+        assert!(adds_self_crossing_loop(&k, &mut cross, &mut clean).unwrap());
+        faulty.standing(&mut k).unwrap();
+        assert!(!adds_self_crossing_loop(&k, &mut cross, &mut faulty).unwrap());
     }
 
     /// A body whose volume's sign is not proved is refused as such: the quarter shell R 10,

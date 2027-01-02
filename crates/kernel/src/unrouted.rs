@@ -15,7 +15,7 @@
 
 use cad_geom::plane_geom::PlaneGeom as _;
 use cad_geom::vec_geom::Vec3Geom as _;
-use solidcraft_kernel_api::op_values::SpaceLoftGuides;
+use solidcraft_kernel_api::op_values::{MatchSeam, SpaceLoftGuides};
 use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::history::History;
@@ -593,11 +593,11 @@ fn section_bodies<'a>(sections: &[ClosedLoftSection<'a, Body>]) -> Vec<&'a Body>
         .collect()
 }
 
-/// The bodies whose edges the curves of a boundary surface are.
+/// The bodies whose edges the curves of a boundary surface are, those in a mirror plane too.
 fn curve_bodies<'a>(u: &[BoundaryCurve<'a>], v: &[BoundaryCurve<'a>]) -> Vec<&'a Body> {
     u.iter()
         .chain(v)
-        .filter_map(|curve| match &curve.source {
+        .filter_map(|curve| match curve.source.curve() {
             solidcraft_kernel_api::op_values::CurveSource::Edges { body, .. } => Some(*body),
             _ => None,
         })
@@ -792,21 +792,22 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// the rebuilt one (#36287), as Surface Extend sews its own under the OffsetFaces family. The
 /// warning names a trim at the kept side the match could not keep, and a face of the sheet no
 /// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
-/// alone, for a match saved before the others were kept.
+/// alone, for a match saved before the others were kept. `seam` is an order, or a mirror plane the
+/// seam lies in, which the face leaves square (#40202).
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(
     body: &Body,
     faces: &[Vec3],
     target: &Body,
     target_pick: &[Vec3],
-    order: Continuity,
+    seam: MatchSeam,
     turned_side: bool,
     keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::held_kernel::only_solidcore(&[body, target], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, seam, turned_side, keep_others)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
@@ -860,6 +861,46 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     let _ = which(OpKind::Exchange);
     crate::held_kernel::only_solidcore(&[body], OpKind::Exchange.name())?;
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
+}
+
+/// Loft edge section.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_edge_section(body: &Body, picks: &[Vec3]) -> Result<SpaceLoftSection> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&[body], OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::loft_edge_section(body, picks)
+}
+
+/// Loft sheet merge tangent.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_sheet_merge_tangent(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], faced: bool, shape: &LoftShape) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::loft_sheet_merge_tangent(sections, joins, faced, shape)
+}
+
+/// Adapt boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve]) -> Result<PointPath> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&curve_bodies(sections, &[]), OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::adapt_boundary_guide(path, sections)
+}
+
+/// Align boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn align_boundary_guide(path: &PointPath, sections: &[BoundaryCurve], selected: [bool; 2]) -> Result<PointPath> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&curve_bodies(sections, &[]), OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::align_boundary_guide(path, sections, selected)
 }
 
 /// What the refusal of a Form's sheet calls it.
@@ -1012,6 +1053,12 @@ pub fn fillet_max_each_removing(
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
     solidcraft_kernel_solidcore::chamfer_max_why(body, edges, distance, hint)
+}
+
+/// [`solidcraft_kernel_solidcore::fillet_max_why`], refused as [`chamfer_max_why`].
+pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest fillet")?;
+    solidcraft_kernel_solidcore::fillet_max_why(body, edges, radius, turn, hint)
 }
 
 /// [`solidcraft_kernel_solidcore::chamfer_sides_max_why`], refused as [`chamfer_max_why`].

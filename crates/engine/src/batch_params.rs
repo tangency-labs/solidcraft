@@ -142,6 +142,50 @@ pub fn combined_params(changes: &Map<String, Value>) -> Value {
     json!({"changes": changes})
 }
 
+/// Walk `steps` under [`plan`] for an off-thread computed batch: a coalesced `parameters.change`
+/// run falls back to its individual steps on error so the failing step is named. Returns the
+/// first failing `(index, raw_command, error)`. A batch in place has a loop of its own, which can
+/// leave a run of edits to one rebuild (`coalesce_edits`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_planned<C, T>(
+    ctx: &mut C,
+    steps: &[Value],
+    coalesce: bool,
+    mut on_step_start: impl FnMut(&mut C, usize),
+    mut run_combined: impl FnMut(&mut C, &[usize], &Map<String, Value>) -> Result<T, ()>,
+    mut on_combined: impl FnMut(&mut C, &[usize], T),
+    mut run_step: impl FnMut(&mut C, usize, Option<&str>, &Value) -> Result<T, String>,
+    mut on_step: impl FnMut(&mut C, usize, T),
+) -> Option<(usize, Option<String>, String)> {
+    for run_of in plan(steps, coalesce) {
+        let singles = match run_of {
+            BatchRun::Step(i) => vec![i],
+            BatchRun::Params { steps: indices, changes } => {
+                if let Some(&first) = indices.first() {
+                    on_step_start(ctx, first);
+                }
+                match run_combined(ctx, &indices, &changes) {
+                    Ok(done) => {
+                        on_combined(ctx, &indices, done);
+                        continue;
+                    }
+                    Err(()) => indices,
+                }
+            }
+        };
+        for i in singles {
+            on_step_start(ctx, i);
+            let Some(step) = steps.get(i) else { continue };
+            let cmd_raw = command(step);
+            match run_step(ctx, i, cmd_raw, step) {
+                Ok(done) => on_step(ctx, i, done),
+                Err(err) => return Some((i, cmd_raw.map(str::to_owned), err)),
+            }
+        }
+    }
+    None
+}
+
 /// Each step's result from the combined step's `result`: what it set, the value now, and what
 /// the one rebuild did (`coalesced`: how many steps it took). In the steps' order.
 pub fn step_results(steps: &[Value], indices: &[usize], result: &Value) -> Vec<Value> {
@@ -159,9 +203,12 @@ pub fn step_results(steps: &[Value], indices: &[usize], result: &Value) -> Vec<V
                 "restored": result.get("restored").cloned().unwrap_or(Value::Null),
                 "errors": result.get("errors").cloned().unwrap_or(Value::Null),
             });
-            // The features whose warning the run changed, as the combined step lists them.
-            if let (Some(w), Some(o)) = (result.get("warnings"), r.as_object_mut()) {
-                o.insert("warnings".into(), w.clone());
+            // The features whose warning the run changed and the sketches whose corners it turned
+            // over, as the combined step lists them.
+            for key in ["warnings", "sketch_notes"] {
+                if let (Some(v), Some(o)) = (result.get(key), r.as_object_mut()) {
+                    o.insert(key.into(), v.clone());
+                }
             }
             // So with what went with a sketch pattern's copies (#39672).
             if let (Some(lost), Some(o)) = (result.get("lost_with_copies"), r.as_object_mut()) {
@@ -264,9 +311,11 @@ mod tests {
     fn each_step_gets_its_own_result() {
         let steps = vec![edit("a", json!("2 mm")), json!({"command": "parameters.change", "params": {"changes": {"b": "3", "c": "4"}}})];
         let warnings = json!([{"feature": "Extrude1", "warning": null}]);
-        let result = json!({"changed": {"a": 2.0, "b": 3.0, "c": 4.0}, "recomputed": 5, "restored": 0, "errors": [], "warnings": warnings});
+        let notes = json!(["sketch `Profile`: a corner turned"]);
+        let changed = json!({"a": 2.0, "b": 3.0, "c": 4.0});
+        let result = json!({"changed": changed, "recomputed": 5, "restored": 0, "errors": [], "warnings": warnings, "sketch_notes": notes});
         let rows = step_results(&steps, &[0, 1], &result);
-        assert!(rows.iter().all(|r| r["warnings"] == warnings), "{rows:?}");
+        assert!(rows.iter().all(|r| r["warnings"] == warnings && r["sketch_notes"] == notes), "{rows:?}");
         assert_eq!(rows[0]["name"], "a");
         assert_eq!(rows[0]["value"], 2.0);
         assert_eq!(rows[0]["coalesced"], 2);

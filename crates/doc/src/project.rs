@@ -318,6 +318,7 @@ mod cache_test_hooks {
         static MISSES: Cell<usize> = const { Cell::new(0) };
         static BYPASS: Cell<bool> = const { Cell::new(false) };
         static STRETCHES: Cell<usize> = const { Cell::new(0) };
+        static WALL_SILHOUETTES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn bypassed() -> bool {
@@ -342,6 +343,18 @@ mod cache_test_hooks {
         STRETCHES.with(|c| c.set(0));
         let out = f();
         (out, STRETCHES.with(Cell::get))
+    }
+
+    /// The kernel gave `count` silhouettes for one face ([`super::closed_by_silhouettes`]).
+    pub(super) fn note_wall_silhouettes(count: usize) {
+        WALL_SILHOUETTES.with(|c| c.set(c.get() + count));
+    }
+
+    /// `f`'s result, and how many silhouettes it was given for the faces it asked for.
+    pub(super) fn wall_silhouettes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        WALL_SILHOUETTES.with(|c| c.set(0));
+        let out = f();
+        (out, WALL_SILHOUETTES.with(Cell::get))
     }
 
     pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -1481,10 +1494,7 @@ fn resolve_uncached(
         }
         LinkSource::Spun { body, origin, dir } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
-            let pts = crate::project3d::spun_outline(&b.mesh(), *origin, *dir, plane);
-            let mut g = Vec::new();
-            fit_chain(&pts, Some(b.mesh().bounds().diagonal().max(1e-9) * 2e-3), &mut g);
-            g
+            crate::project3d::spun_outline(b, *origin, *dir, plane)?
         }
         LinkSource::SketchPoint { sketch, point } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
@@ -3631,13 +3641,19 @@ fn resolve_named_face(
     Ok(resolved)
 }
 
+/// Whether `edge` of `body` has one face on both its sides ([`order::face_edges`]).
+fn is_slit(body: &crate::ModelBody, edge: usize) -> bool {
+    body.body.topology().edge_face_pair(edge).is_some_and(|[a, b]| a == b)
+}
+
 fn projection_face_edges(body: &crate::ModelBody, mesh: &Mesh, index: u32, plane: &Plane) -> Result<Vec<usize>> {
     let shell_plane = body
         .body
         .face_sources()
         .and_then(|sources| sources.get(index as usize))
         .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::ShellPlanar { .. })));
-    if shell_plane { order::raw_face_edges(mesh, index, plane) } else { order::face_edges(mesh, index, plane) }
+    let slit = |edge: usize| is_slit(body, edge);
+    if shell_plane { order::raw_face_edges(mesh, index, plane, &slit) } else { order::face_edges(mesh, index, plane, &slit) }
 }
 
 fn certified_planar_construction(body: &crate::ModelBody, index: usize) -> bool {
@@ -3790,7 +3806,7 @@ pub fn resolve_face_indices(
                 plane,
             )?
         } else {
-            order::family_edges(&mesh, &selected, plane)?
+            order::family_edges(&mesh, &selected, plane, &|edge| is_slit(body, edge))?
         };
         let edges: Vec<usize> = edges.into_iter().filter(|e| !skip.contains(e)).collect();
         if kind == LinkKind::Include
@@ -4934,6 +4950,9 @@ pub(crate) fn refresh_sketch_links_with(
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                 }
+            }
+            Err(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_))) if matches!(l.source, LinkSource::Spun { .. }) => {
+                return Err(e);
             }
             // The outline of the face the sketch is attached to that can't be read again fails the
             // sketch, as a projection lost by its name does: kept at its last geometry, it would
@@ -6472,7 +6491,9 @@ fn closed_by_silhouettes(
     let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
-    let Ok(silhouettes) = hlr::silhouettes(&def, &placed, &view, &opts) else { return outline(geom, names) };
+    let Ok(silhouettes) = hlr::face_silhouettes(&def, face, &placed, &view, &opts) else { return outline(geom, names) };
+    #[cfg(test)]
+    cache_test_hooks::note_wall_silhouettes(silhouettes.len());
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
@@ -7751,10 +7772,16 @@ pub(crate) fn fit_chain(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom
     fit_chain_with_arcs(raw, loose, out, ChainFit::Standard);
 }
 
+pub(crate) fn fit_spun_chain(raw: &[Vec2], tolerance: f64, out: &mut Vec<LinkGeom>) {
+    fit_chain_with_arcs(raw, Some(tolerance), out, ChainFit::Spun);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainFit {
     Standard,
     Close,
+    /// Keep a small section run between the shoulders of a much larger body.
+    Spun,
     /// Loose fit of a mesh body without shading normals.
     Scan,
 }
@@ -7772,6 +7799,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
         _ => return,
     };
     let exact = loose.is_none();
+    let loose = if mode == ChainFit::Spun { loose.map(|tol| tol.min(ext * 2e-3)) } else { loose };
     let tol = loose.unwrap_or(1e-6 * scale.max(ext)).max(1e-9);
     for q in raw {
         if !q.is_finite() {
@@ -8080,10 +8108,18 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
     }
     // A near-straight run is a line, not an arc of huge radius.
     let curved = |sw: f64| !preserve_arcs || exact || sw.abs() >= 20f64.to_radians();
+    let make_arc = |points: &[Vec2], c, r, sweep| {
+        let geom = arc_geom(points, c, r, sweep, tol)?;
+        if mode == ChainFit::Spun && matches!(geom, LinkGeom::Circle(..)) {
+            // A short open spun run can have ends closer than the fit tolerance.
+            return None;
+        }
+        Some(geom)
+    };
     let fitted_arc = || {
         fits_circle(p, tol, exact, preserve_arcs)
             .filter(|(_, _, sw)| curved(*sw) || (!fits_line(p, tol) && sw.abs() >= 2f64.to_radians()))
-            .and_then(|(c, r, sw)| arc_geom(p, c, r, sw, tol))
+            .and_then(|(c, r, sw)| make_arc(p, c, r, sw))
     };
     if preserve_arcs
         && (exact || p.len() >= 4)
@@ -8143,7 +8179,7 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
             && let Some((c, r, sw)) = arc.filter(|(_, _, sw)| curved(*sw))
             && let Some(run) = p.get(i..=jc)
             && (mode != ChainFit::Scan || scan_bend(run, c, r, sw, tol))
-            && let Some(g) = arc_geom(run, c, r, sw, tol)
+            && let Some(g) = make_arc(run, c, r, sw)
         {
             out.push(g);
             i = jc;
@@ -9359,6 +9395,37 @@ mod projection_cache_tests {
         let [face] = curved.as_slice() else { panic!("{curved:?}") };
         let prepared = body.outline_prepared_for(*face).unwrap();
         assert_eq!((0..body.face_count()).filter(|&f| prepared.prepared_face(f)).collect::<Vec<_>>(), curved);
+    }
+
+    /// The walls of a stepped shaft projected one after the other: the body keeps the walls
+    /// prepared before, and each is still given its own two silhouettes only (#45476).
+    #[test]
+    fn a_curved_face_is_given_no_silhouettes_of_the_faces_projected_before_it() {
+        let mut doc = Document::new("stepped shaft");
+        for (step, radius) in ["5", "4", "3"].into_iter().enumerate() {
+            doc.add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::X),
+                    radius: radius.into(),
+                    height: (20 * (step + 1)).to_string().into(),
+                    operation: if step == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        for at in [Vec3::new(10.0, 0.0, 5.0), Vec3::new(30.0, 0.0, 4.0), Vec3::new(50.0, 0.0, 3.0)] {
+            let wall = LinkSource::Face { body: "Body1".into(), at };
+            let project = || resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &wall).unwrap();
+            let (outline, given) = cache_test_hooks::wall_silhouettes(|| cache_test_hooks::without_cache(project));
+            assert_eq!(outline.geom.len(), 4, "two rims and two silhouettes at {at:?}: {:?}", outline.geom);
+            assert_eq!(given, 2, "silhouettes for the wall at {at:?}");
+        }
     }
 
     /// A body whose outline is left to the mesh for a free-form silhouette the kernel can only

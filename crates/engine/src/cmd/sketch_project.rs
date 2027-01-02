@@ -858,10 +858,10 @@ fn sketch_plane_with(
     id: u64,
     st: &solidcraft_doc::ModelState,
 ) -> Result<Plane> {
-    match doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { plane, sketch }) => {
+    match doc.feature(id).map(|f| (f, &f.kind)) {
+        Some((f, FeatureKind::Sketch { plane, sketch })) => {
             let component = doc.sketch_component(id);
-            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(st))?)
+            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(&doc.state_to_build(st, f)))?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
@@ -1028,39 +1028,47 @@ fn apply_placed_renames<'r>(
 fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
     let mut changed = false;
     for f in &mut doc.features {
-        match &mut f.kind {
-            FeatureKind::Sketch { sketch, .. } => {
-                for link in &mut sketch.links {
-                    if rename_link_body(&mut link.source, renames) {
-                        changed = true;
-                    }
-                }
-                // So do the model faces its 3D constraints hold points to (#9957).
-                for constraint in &mut sketch.wire_constraints {
-                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
-                        && rename_link_body(&mut plane.source, renames)
-                    {
-                        changed = true;
-                    }
-                }
-            }
-            // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
-            // a Bounding Solid is around (#44514).
-            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
-                for tool in tools {
-                    if let Some(new) = renames.get(tool.0.as_str()) {
-                        tool.0.clone_from(new);
-                        changed = true;
-                    }
-                }
-            }
-            _ => {}
-        }
+        changed |= rename_placed(f, renames);
     }
     changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
+/// Each placed body `f` names that `renames` has is called what it gives. Returns whether any was.
+pub(super) fn rename_placed(f: &mut solidcraft_doc::Feature, renames: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
+    match &mut f.kind {
+        FeatureKind::Sketch { sketch, .. } => {
+            for link in &mut sketch.links {
+                if rename_link_body(&mut link.source, renames) {
+                    changed = true;
+                }
+            }
+            // So do the model faces its 3D constraints hold points to (#9957).
+            for constraint in &mut sketch.wire_constraints {
+                if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
+                    && rename_link_body(&mut plane.source, renames)
+                {
+                    changed = true;
+                }
+            }
+        }
+        // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
+        // a Bounding Solid is around (#44514).
+        FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
+            for tool in tools {
+                if let Some(new) = renames.get(tool.0.as_str()) {
+                    tool.0.clone_from(new);
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Each body `source` reads that `renames` names is called what it gives. Returns whether any was.
+pub(super) fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -1601,6 +1609,9 @@ fn add_link_unless_present(
     let frame = sketch_frame(s, &doc, id);
     let r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
         Ok(r) => r,
+        Err(solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) if matches!(src, LinkSource::Spun { .. }) => {
+            return Err(EngineError::Cancelled("sketch.spun_profile".into()));
+        }
         Err(e) if skip_present && solidcraft_doc::project::plane_has_no_trace(&doc, &vals, &st, &plane, &src, frame.as_ref()) => {
             return Ok(Added::NoTrace(e.into()));
         }
@@ -1895,7 +1906,7 @@ fn world_to_sketch(s: &Session, doc: &Document, id: u64) -> Option<solidcraft_do
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
-fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
+pub(super) fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
     // The edge or vertex is picked in the world: into the sketch's frame first ([`world_to_sketch`]).
     let mut framed = v.clone();
     if let (Some(m), Some(o)) = (world_to_sketch(s, doc, id), framed.as_object_mut()) {
@@ -2020,7 +2031,10 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| match e {
+            EngineError::Cancelled(_) => e,
+            _ => bad(cmd, format!("{what}: {e}")),
+        })?;
         Ok(link_made(sk, link))
     })
 }

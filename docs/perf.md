@@ -1396,6 +1396,56 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## A long design: what keeps its commands fast and its memory small (2026-12-23, #27041)
+
+A command used to pay for every feature and every body its design already had, and each state and
+each undo step kept most of them again: the time and the memory of a session grew with the square
+of its commands. Eight measures end that. Each but S4, which has its own type, stands in the code
+under a marker (`git grep "Speed #27041"`), and a test fails when it is lost:
+
+| | Measure | Where | Without it | Test (`crates/doc`) |
+|---|---|---|---|---|
+| S1 | An evaluation goes on where the last one ended | `eval.rs`, `Tail` | every command walks every feature | `speed_27041_a_command_at_the_end_costs_what_it_adds` |
+| S2 | The states share their records of the features, in blocks of 32 | `shared_map.rs` | every state holds every record before it | `memory_27041_a_session_holds_each_body_once` |
+| S3 | The states share the bodies a feature left alone, also in a design opened again and after a rename | `eval.rs`, `BodyList`; `shared_list.rs`, `Together` | every state and undo step copies every body | the same, `memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more`, `memory_27041_a_rename_holds_the_body_and_the_sketch_once` |
+| S4 | The copies of a design share its features until a command changes one | `features.rs`, `Features` | every copy of a design copies every feature | `copies_of_a_design_share_their_features_until_one_changes_them` |
+| S5 | What the states hold is read along the timeline, by what two neighbours do not share | `eval_release.rs`, `apart` | every evaluation looks at every body of every state | `speed_27041_an_early_edit_costs_each_feature_a_few_reads` |
+| S6 | What a feature asks of all the bodies lies in rows, brought from state to state | `eval_along.rs` | every feature evaluated reads every body before it | the same |
+| S7 | The undo steps are measured along the timeline too | `state_steps.rs`; `eval.rs`, `StepEvaluationLedger` | every command reads every body of every undo step | `speed_27041_undo_and_redo_cost_each_feature_a_few_reads` |
+| S8 | A resumed evaluation caches a whole model once per 32 features | `eval.rs`, `RESUMED_CHECKPOINT` | every command caches a copy of the model | `features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` |
+
+The guards (`speed_27041_*`, `memory_27041_*`) count and do not time, so they give one answer on
+every machine. Each builds its designs at 16, 32 and 64 parts, of boxes moved, of components, of
+parameters and of extruded sketches, and allows a command a few reads for each feature, never one
+for each feature and body. A small design hides such a loss: at 800 parts it is the difference
+below.
+
+`solidcraft-cli run` of the scripts that `scripts/dev/long-design-cases.py` writes, `profiling`
+builds of `main` (684b27326a) and of this change run alternately, medians of three runs, on a Ryzen
+9 9950X3D2 (Windows). They were taken on 2026-12-23, with S4 and S7 in an earlier form: a command then
+copied only the features it changed, and now the whole list once. Time of the whole script and the
+most memory the process held:
+
+| Script | Time, `main` | Time, 2026-12-23 | Memory, `main` | Memory, 2026-12-23 |
+|---|---:|---:|---:|---:|
+| `boxes_moves_800` | 8.5 s | 3.9 s | 1990 MB | 462 MB |
+| `components_800` | 3.0 s | 1.8 s | 786 MB | 235 MB |
+| `edits_800` | 22.3 s | 3.5 s | 955 MB | 334 MB |
+| `params_800` | 17.7 s | 6.6 s | 683 MB | 332 MB |
+| `undo_redo_800` | 12.7 s | 5.9 s | 1599 MB | 422 MB |
+
+When a long design is slow again, or its memory grows:
+
+1. Run the guards: `cargo test -p solidcraft-doc --lib -- 27041
+   features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` (one line; the second name is
+   the guard of S8). A failure names the measure that was lost, and its marker says what it does.
+2. If they pass, the loss is in something they do not count. Write the scripts
+   (`python3 scripts/dev/long-design-cases.py target/long-design 400 800 1600`) and run each kind at
+   its three sizes (`solidcraft-cli run target/long-design/edits_800.json --quiet --timings`). The
+   kind whose time or memory grows four times when the design doubles shows the part that is lost.
+3. Bisect on that script between a build that was fast and the slow one, then profile it
+   ("Where the time goes", above). Add the count that would have caught it to the guards.
+
 ## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
 
 A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
@@ -2249,3 +2299,32 @@ Max, `profiling` builds, display on; a busy machine, load average 119 to 153). F
 | 30 views: a move, median | 40 to 47 ms | 33 ms |
 
 Screenshots of the drawn sheet from both builds are the same pixel for pixel.
+
+## What a filter or a hidden part leaves alone, counted (2026-12-30, #36651)
+
+`ui.inspect` gives `view_work`: how many scenes, bodies, shared parts and annotations the view made,
+and how many it kept. They count work, not time, so a test can compare them on any machine.
+
+The workload of `filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_was` and
+`a_warm_view_makes_little_and_keeps_only_what_it_shows` (`viewport_navigation_cache_tests.rs`) is 1,000
+copies of a bolt, 64 plates and 2,000 feature control frames on 100 annotation planes. Each runs
+twice: as the desktop draws, and as a browser without compute shaders does. No step meshes a body or
+evaluates a feature. "Before" is what the code did; it had no counters.
+
+| | Before | Now |
+|---|---|---|
+| first view | | 1,064 bodies, 2 shared parts and 2,000 annotations made |
+| filter the frames | the scene put together again | nothing made |
+| hide one of the 100 planes, undo it | the design evaluated again, 2,000 annotations worked out, the scene put together | 2,000 annotations kept, the scene kept |
+| edit one frame | the same | the 20 of its plane worked out, 1,980 kept, the scene kept |
+| hide one of the 1,000 bolts | the scene put together from kept blocks | the same: the bolt's block written again (64 bodies at most), over 990 bodies and both shared parts kept |
+| hide and show 20 bolts, one by one | | at most a tenth of the bodies made that are kept, no shared part made, no more held than after the first view |
+
+What changed:
+- An edit of only notes and annotations is known as one (`Document::differs_only_in_callouts`): the
+  model and the placed world stay, and the view moves its scene to the edited design
+  (`follow_callout_edit`).
+- Annotations are kept by plane (`PlaneWork`). One is worked out again when it, its standard or the
+  model changed.
+- The annotation filter is no part of the scene's key: annotations are drawn over the scene.
+- The pictures of render shots are kept while something is picked or annotations are filtered.

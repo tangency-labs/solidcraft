@@ -317,12 +317,14 @@ pub(crate) fn followed_face_feature(app: &SolveApp, model_body: &solidcraft_engi
 
 thread_local! {
     /// The thread working out the face names of what is picked or under the pointer
-    /// ([`name_in_background`]): one at a time. Nothing stops it early, so the world it names,
-    /// and with it a design closed meanwhile, stays in memory until it is done.
+    /// ([`name_in_background`]), or measuring faces for a feature's light: one at a time. Nothing
+    /// stops it early, so the world it names, and with it a design closed meanwhile, stays in
+    /// memory until it is done.
     static NAMING: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether face names are still being worked out ([`name_in_background`]).
+/// Whether face names or measurements are still being worked out ([`name_in_background`],
+/// [`measure_followed`]).
 pub(crate) fn naming_at_work() -> bool {
     NAMING.with(|naming| naming.borrow().as_ref().is_some_and(|thread| !thread.is_finished()))
 }
@@ -369,22 +371,41 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
     !cold.is_empty() && name_in_background(world, cold)
 }
 
+/// Has the faces measured that the light of a feature's row waits for
+/// ([`crate::viewport::FaceMeasures`]), on the same thread. `true` while the view has to draw again
+/// for them: bodies wait, the thread is at work, or it measured one since the highlight drawn now
+/// was begun (it can be done before this asks). The view asks after each highlight it draws, in
+/// whichever window.
+pub(crate) fn measure_followed(app: &SolveApp) -> bool {
+    let measures = &app.viewport.face_measures;
+    if measures.waiting() {
+        // Refused while the thread is at work, also by one just ending that no longer looks for
+        // more: the next frame asks again.
+        in_background(measures.work());
+        return true;
+    }
+    naming_at_work() || measures.measured_since()
+}
+
 /// Works out the face names of `bodies` in `world`, in that order, on a thread of its own;
 /// `false` when none was started (one is still at work, or no thread: the web build).
 fn name_in_background(world: std::sync::Arc<solidcraft_engine::doc::ModelState>, bodies: Vec<String>) -> bool {
+    in_background(move || {
+        for b in bodies.iter().filter_map(|name| world.body(name)) {
+            let _ = solidcraft_engine::doc::naming::face_names(b);
+        }
+    })
+}
+
+/// Runs `job` on the one thread that works for the lights ([`NAMING`]); `false` when none was
+/// started (one is still at work, or no thread: the web build).
+fn in_background(job: impl FnOnce() + Send + 'static) -> bool {
     if cfg!(target_arch = "wasm32") || naming_at_work() {
         return false;
     }
     NAMING.with(|naming| {
         let mut naming = naming.borrow_mut();
-        *naming = std::thread::Builder::new()
-            .name("pick-names".into())
-            .spawn(move || {
-                for b in bodies.iter().filter_map(|name| world.body(name)) {
-                    let _ = solidcraft_engine::doc::naming::face_names(b);
-                }
-            })
-            .ok();
+        *naming = solidcraft_engine::kernel::kernel_thread("pick-names").spawn(job).ok();
         naming.is_some()
     })
 }
@@ -474,7 +495,7 @@ fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
     match item {
         Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
-        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => true,
         _ => false,
     }
 }
@@ -656,6 +677,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",
+        FeatureKind::FrameJointPlate { .. } => "joint_plate",
         FeatureKind::FrameMember { .. } => "frame_member",
         FeatureKind::FrameCope { .. } => "frame_cope",
         FeatureKind::FrameMemberTurn { .. } => "rotate_member",
@@ -688,6 +710,9 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
 /// The icon a History folder takes from its features when Preferences says so: theirs, when every
 /// feature in it (and in the folders inside it) has the same icon and it holds no joints.
 pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static str> {
+    if weld_part_of(app, id).is_some() {
+        return Some("weld_part");
+    }
     if !app.preferences.history_folder_kind_icon {
         return None;
     }
@@ -722,7 +747,7 @@ fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
         PlaneRef::AxisPoint { .. } => "plane_axis_point",
-        PlaneRef::ThreePoints { .. } => "plane_three_points",
+        PlaneRef::ThreePoints { .. } | PlaneRef::BestFit { .. } => "plane_three_points",
         PlaneRef::Tangent { .. } => "plane_tangent",
         PlaneRef::AlongPath { .. } => "plane_along_path",
         PlaneRef::Perpendicular { .. } => "plane_perpendicular",
@@ -773,12 +798,11 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
-    let mut canvases = std::collections::BTreeSet::new();
+    // The images are asked for all of them together (`Document::canvases_lost_by_deleting`).
+    let canvases = app.session.doc.canvases_lost_by_deleting(&ids);
     let mut unchecked = Vec::new();
     for deps in reports {
         unchecked.extend(crate::delete::unchecked_to_name(app, deps));
-        // (a canvas is no feature: one with a deleted feature's name is still listed)
-        canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
             output.extend(
                 deps.get(key)
@@ -795,13 +819,7 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
         let params = crate::delete::checked_as_preferred(app, delete_params(&ids, &groups));
         let _ = app.run_heavy("timeline.delete", params);
     } else {
-        let asked = crate::dialogs::Dialog::confirm_delete_many(
-            ids,
-            groups,
-            with.into_iter().collect(),
-            fail.into_iter().collect(),
-            canvases.into_iter().collect(),
-        );
+        let asked = crate::dialogs::Dialog::confirm_delete_many(ids, groups, with.into_iter().collect(), fail.into_iter().collect(), canvases);
         app.dialog = Some(asked.naming_unchecked(unchecked));
     }
 }
@@ -1374,6 +1392,15 @@ pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
     app.tree.last_edited == Some((app.session.uid, id)) && editing_feature(app).is_none()
 }
 
+/// Whether a feature editor, opening, open or computing its OK, holds the design rolled back to its
+/// feature.
+pub(crate) fn holds_the_design(app: &SolveApp) -> bool {
+    app.pending_feature_edit.is_some()
+        || app.editing_state.is_some()
+        || app.applying.is_some()
+        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some())
+}
+
 /// A design that opened as another build's saved model is the user's at once, while this build
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
 /// the window has been idle a moment (no input, no file being read or saved, no feature editor
@@ -1390,10 +1417,7 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
     // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
     // then would change it (#29683). The window is not idle while one is open.
-    let editing = app.pending_feature_edit.is_some()
-        || app.editing_state.is_some()
-        || app.applying.is_some()
-        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
+    let editing = holds_the_design(app);
     let last = egui::Id::unique("sc_open_rebuild_last_activity");
     if busy || editing {
         ctx.data_mut(|d| d.insert_temp(last, now));
@@ -1846,12 +1870,40 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
     app.timeline_playback = Some(playback);
 }
 
-/// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them.
+/// The weld-on part whose features folder `id` holds, and nothing else: the user sees one step ("weld.part.place").
+pub(crate) fn weld_part_of(app: &SolveApp, id: ObjectId) -> Option<u64> {
+    let doc = &app.session.doc;
+    if doc.weld_parts.is_empty() {
+        return None;
+    }
+    let folder = doc.timeline_group(id)?;
+    let part = doc.feature(*folder.features.first()?)?.component;
+    let own = |id: &u64| doc.feature(*id).is_some_and(|f| f.component == part);
+    (doc.weld_parts.contains_key(&part) && folder.features.iter().all(own)).then_some(part)
+}
+
+/// Opens the weld-on part of folder `id`, all its places together; false for any other folder.
+pub(crate) fn edit_weld_part(app: &mut SolveApp, id: ObjectId) -> bool {
+    let Some(part) = weld_part_of(app, id) else { return false };
+    crate::dialogs_part_size::open(app, part);
+    true
+}
+
+/// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them; or that of the weld-on part it holds.
 pub(crate) fn edit_holes_item(app: &SolveApp, folder: ObjectId) -> Option<Item> {
+    if weld_part_of(app, folder).is_some() {
+        return Some(Item::action(EDIT_WELD_PART, "cmd.weld.part.edit", "weld_part").with(json!({"folder":folder})));
+    }
     crate::hole_folder::holes(app, folder).map(|_| Item::action("ui.history.editHoles", "Edit Holes", "hole").with(json!({"folder":folder})))
 }
 
+const EDIT_WELD_PART: &str = "ui.history.editWeldPart";
+
 pub(crate) fn run_holes_item(app: &mut SolveApp, item: &Item) -> bool {
+    if item.id == EDIT_WELD_PART {
+        let folder = item.params.as_ref().and_then(|p| p.get("folder")).and_then(ObjectId::from_json);
+        return folder.is_some_and(|folder| edit_weld_part(app, folder));
+    }
     if item.id != "ui.history.editHoles" {
         return false;
     }
@@ -2852,8 +2904,8 @@ mod tests {
             ("axis_point", PlaneRef::AxisPoint { axis: reference(), point: reference() }),
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
-            ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
-            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
+            ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None, sides: None }),
+            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), distance: None, chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));

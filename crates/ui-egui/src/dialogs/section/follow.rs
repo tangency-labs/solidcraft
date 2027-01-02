@@ -141,14 +141,25 @@ pub(in crate::dialogs) fn params(app: &super::SolveApp, d: &Dialog, cut: Plane, 
         return Err(tr!("section.pick_support").into());
     }
     if let Some(source) = &placement.follow {
+        // Known by a saved section that was deleted since, the support is picked by itself (#46082).
+        let own = match &source.pick {
+            Pick::Saved { saved, plane } if app.session.saved_section_plane(*saved, *plane).is_none() => {
+                app.session.section_support_pick(&source.support)
+            }
+            _ => None,
+        };
+        let pick = own.as_ref().unwrap_or(&source.pick);
         // The model may have changed since the pick. Refuse an index which
         // now denotes a different face, edge or copy before saving the draft.
         if source.lost_offset.is_some()
-            || !app.session.section_support(&source.pick).is_some_and(|(current, frame)| current == source.support && frame == source.frame)
+            || !app
+                .session
+                .section_support(pick)
+                .is_some_and(|(current, frame)| (own.is_some() || current == source.support) && frame == source.frame)
         {
             return Err(tr!("section.stale").into());
         }
-        p["follow"] = json!(source.pick);
+        p["follow"] = json!(pick);
         p["x_direction"] = json!(cut.x);
         if let Some(pivot) = super::super::section_pivot(d).or_else(|| super::section_shown(app, d).map(|(p, _)| p)) {
             p["pivot"] = json!(pivot);

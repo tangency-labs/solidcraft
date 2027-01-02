@@ -622,6 +622,8 @@ fn weld_identification_renders_end_dashes_and_a_real_gap_in_png() {
             contour: None,
             gap_mm: None,
             angle_deg: None,
+            fillet: None,
+            groove_depth_mm: None,
         }),
         other_side: None,
         all_round: false,
