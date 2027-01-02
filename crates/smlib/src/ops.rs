@@ -1060,6 +1060,12 @@ impl Brep {
         core::offset::curved_wall_at_four_face_corner(self.core())
     }
 
+    /// Whether two walls that each run on smoothly across an edge meet at a corner of four faces of
+    /// this body: only [`crate::ShellRules::SmoothWalls`] opens such a corner by its smooth edges.
+    pub fn smooth_walls_at_four_face_corner(&self) -> Result<bool> {
+        core::offset::smooth_walls_at_four_face_corner(self.core())
+    }
+
     /// The flat faces that are parts of the ends opened by the faces at the given indices in this
     /// body's face order, but are not among them, meeting them at corners only; and whether an
     /// inward wall of `wall` can hold no lid over those parts, whatever way the shell is made.

@@ -68,6 +68,7 @@ use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
 use solidcore::query::api_queries::unit_direction;
+use solidcore::query::edge_turn::convex_at;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
@@ -164,6 +165,19 @@ impl Body {
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
+        })
+    }
+
+    /// Whether at a corner of this body, where four faces meet, two smooth edges run out that
+    /// share no face: two walls meet there along a crease, each of them two faces that run on
+    /// into one another (an oval of tangent arcs, extruded on one side of a rim and lofted on the
+    /// other). Only [`ShellRules::SmoothWalls`] opens such a corner by its smooth edges.
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn smooth_walls_at_four_face_corner(&self) -> Result<bool> {
+        read_body("smooth_walls_at_four_face_corner", self, |k, b| {
+            smooth_walls_at_four_face_corner(k, b)
         })
     }
 
@@ -897,9 +911,11 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953): the pole there is found
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
 /// refused shell of a body with a curved wall at a corner of four faces is made once more by the
-/// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
-/// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
-/// once more by the usual rules with the marches going on there
+/// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776), and where that is
+/// refused too and two walls that each run on smoothly across an edge meet at such a corner, once
+/// more by the rules for those ([`ShellRules::SmoothWalls`], solidcraft#38943). Where those are
+/// refused too, and a march along a crossing curve turned aside where two branches meet, the shell
+/// is made once more by the usual rules with the marches going on there
 /// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
 /// the first refusal is the answer.
 ///
@@ -925,7 +941,11 @@ pub fn shell_with(
         if invalid && shells_leaving_a_closing_hair() != left {
             first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
         }
-        crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+        [ShellRules::TouchingWalls, ShellRules::SmoothWalls]
+            .into_iter()
+            .fold(first, |first, rules| {
+                crate::session::settling_by(first, || by(rules), stands)
+            })
     });
     if !turned_aside {
         return first;
@@ -955,6 +975,10 @@ pub enum ShellRules {
     /// ([`Kernel::with_touching_wall_rules`], solidcore#3776). They build shells the usual rules
     /// refuse and refuse or change others, so they are for a shell [`Self::Usual`] refused.
     TouchingWalls,
+    /// With those of [`Self::TouchingWalls`] and the rules for two walls that each run on smoothly
+    /// across an edge and meet at a corner of four faces ([`Kernel::with_smooth_wall_rules`],
+    /// solidcraft#38943), for a shell the others refused.
+    SmoothWalls,
     /// With each hair of a trimmed offset that closes to a point carried on until it does not
     /// ([`Kernel::with_closing_hairs`], solidcraft#40953). That moves where the walls beside it
     /// meet, and some shells the usual rules build are refused with it, so it is for a shell
@@ -967,7 +991,9 @@ pub enum ShellRules {
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
-/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
+/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]), and by
+/// [`ShellRules::SmoothWalls`] for one without such walls
+/// ([`Body::smooth_walls_at_four_face_corner`]).
 pub fn shell_noted(
     body: &Body,
     order: &Order,
@@ -982,10 +1008,16 @@ pub fn shell_noted(
     let mut notes = ShellNotes::default();
     let mut left = false;
     let touching = rules == ShellRules::TouchingWalls;
+    let smooth = rules == ShellRules::SmoothWalls;
     let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
+            )));
+        }
+        if smooth && !smooth_walls_at_four_face_corner(k, b)? {
+            return Ok(Err(Error::Unsupported(
+                "the rules for smooth walls, on a body with no two of them at a corner of four faces",
             )));
         }
         let open = match faces_of(b, order, open) {
@@ -1031,7 +1063,9 @@ pub fn shell_noted(
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
         k.narrow_gaps.close(crate::session::gap_closing());
-        let made = if touching {
+        let made = if smooth {
+            k.with_smooth_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
+        } else if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
@@ -1100,6 +1134,43 @@ fn curved_wall_at_four_face_corner(b: &Brep) -> solidcore::Result<bool> {
         for f in at {
             let surface = b.face(f)?.surface.as_ref();
             if surface.is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The angle in radians, half a degree, within which the shell takes two faces for tangent
+/// (`OffsetGeometryCreation::default_tangency_tol_radians`).
+const TANGENT_WALLS: f64 = 0.5 * std::f64::consts::PI / 180.0;
+
+/// Whether two smooth edges with no face in common run out of a corner of `b` where four faces
+/// meet by four edges ([`Body::smooth_walls_at_four_face_corner`]).
+fn smooth_walls_at_four_face_corner(k: &Kernel, b: &Brep) -> solidcore::Result<bool> {
+    use solidcore::topology::{edge, vertex};
+    let mut corners = Vec::new();
+    for &v in b.vertex_list() {
+        let mut edges = vertex::edges(b, v, None)?;
+        edges.sort_unstable();
+        edges.dedup();
+        if edges.len() == 4 && vertex::faces(b, v)?.len() == 4 {
+            corners.push((v, edges));
+        }
+    }
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    let mut work = b.clone_standing_for_self_keeping_definitions()?;
+    for (v, edges) in corners {
+        let mut smooth = Vec::new();
+        for e in edges {
+            if convex_at(k, &mut work, e, v, TANGENT_WALLS)?.is_none() {
+                smooth.push(edge::faces(&work, e, None)?);
+            }
+        }
+        if let [first, second] = &smooth[..] {
+            if !first.iter().any(|f| second.contains(f)) {
                 return Ok(true);
             }
         }
@@ -2214,7 +2285,8 @@ pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> 
 /// # Errors
 /// Those of [`thicken`] and [`thicken_by_joints`]; [`Error::Unsupported`] by
 /// [`ShellRules::TouchingWalls`] for a sheet they thicken as the usual rules do
-/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`], which are a shell's.
+/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`] and
+/// [`ShellRules::SmoothWalls`], which are a shell's.
 pub fn thicken_with(
     body: &Body,
     thickness: f64,
@@ -2252,6 +2324,9 @@ fn thicken_sheet(
         ))),
         ShellRules::ClosingHairs => Ok(Err(Error::Unsupported(
             "the rules for closing hairs, on a sheet: they are a shell's",
+        ))),
+        ShellRules::SmoothWalls => Ok(Err(Error::Unsupported(
+            "the rules for smooth walls at a corner, on a sheet: they are a shell's",
         ))),
     })?;
     if in_halves.get() {
