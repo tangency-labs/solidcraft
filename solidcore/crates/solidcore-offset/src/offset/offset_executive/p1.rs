@@ -910,9 +910,11 @@ impl OffsetExecutive {
     }
 
     /// Not upstream (#38089): a local operation's reach reads a face held as a net that is a torus
-    /// to its rounding as that torus, not as the net.
+    /// to its rounding as that torus, not as the net, and one that is a sphere as the sphere
+    /// (#45631). After [`Self::find_carries_round`].
     pub fn read_tori(&mut self) {
         self.reads_tori = true;
+        self.carries_round.carry_balls_on();
     }
 
     /// Not upstream (#37284): the revolved arcs that stay and are not proved tori run on straight

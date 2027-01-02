@@ -1032,6 +1032,19 @@ the whole open turn has grown until its two ends meet, so it cannot have shrunk 
 the result has no face of it (the side touches the disc from inside, along one line), the body is
 refused (`closed_wall_lost`, `offset_executive/p1.rs`), as it would be the plate without the disc.
 
+**Rounds that run on into each other.** At the end of a round over a corner, three faces touch at a
+vertex and cross nowhere: the corner's torus, the straight round beside it and the flat face, or the
+upright round. The reach is proved without a crossing. Where the vertex's three surfaces had one
+tangent plane there, and the new ones pass one point near it and have one tangent plane there as
+well, the vertex moves to that point (`touch_again`, `offset_executive/reach.rs`). The edge between
+the torus and the straight round is the circle across their common tube (`end_circle`). A corner as
+round as the edge beside it is a piece of a ball, and its circle is found in the same way
+(`ball_circle`). The round over an upright edge narrower than itself is a torus whose tube passes
+its axis. How far such a torus moves a point, and how near it is from outside its tube, are bounded as
+for a ring (`torus_move`, `tube_slack`). A ball without its label is carried on round itself, not
+straight along its ends (`turned_ball`), in the attempt that reads nets as tori
+(solidcraft#45631).
+
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
