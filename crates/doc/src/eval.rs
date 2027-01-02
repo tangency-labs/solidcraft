@@ -3491,9 +3491,7 @@ impl ModelState {
                     stock.names = crate::naming::NameCell::traced(Some(origin.clone()), Some(lineage));
                     stock.made = crate::lineage::Made::Before;
                     stock.bytes = stock.body.retained_bytes();
-                    if let Some(cell) = crate::naming::try_detach_for_cache(stock) {
-                        stock.names = cell;
-                    }
+                    let _ = crate::naming::try_detach_for_cache(stock);
                 }
             }
         }
@@ -5239,17 +5237,15 @@ fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> 
         if let Some(copy) = known.as_ref().filter(|copy| !copy.names.retains_ancestors()) {
             return copy.clone();
         }
-        match (crate::naming::try_detach_for_cache(b), known) {
-            (None, Some(copy)) => copy,
-            (names, _) => {
-                let mut copy = b.clone();
-                copy.cuts = Arc::default();
-                copy.sections = Arc::default();
-                if let Some(cell) = names {
-                    copy.names = cell;
-                    if !b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order) {
-                        copy.made = crate::lineage::Made::Before;
-                    }
+        let mut copy = b.clone();
+        copy.cuts = Arc::default();
+        copy.sections = Arc::default();
+        let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
+        match (crate::naming::try_detach_for_cache(&mut copy), known) {
+            (None, Some(known)) => known,
+            (detached, _) => {
+                if detached.is_some() && !keep_made {
+                    copy.made = crate::lineage::Made::Before;
                 }
                 Arc::new(copy)
             }
@@ -11697,7 +11693,7 @@ fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
     copy.sections = Arc::default();
     if matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
         if copy.names.retains_ancestors() {
-            copy.names = crate::naming::try_detach_for_cache(b)?;
+            crate::naming::try_detach_for_cache(&mut copy)?;
         }
     } else if !copy.names.is_saved() {
         copy.names = crate::naming::NameCell::default();
