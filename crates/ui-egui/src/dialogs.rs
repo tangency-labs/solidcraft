@@ -932,9 +932,10 @@ fn single_hole_inputs() -> Vec<SelInput> {
     v
 }
 
-/// The Multiple hole placement's inputs: sketch points and the optional bodies to cut (#25466).
+/// The Multiple hole placement's inputs: sketch points (or upstream Sketch features) and the
+/// optional bodies to cut (#25466).
 fn multiple_hole_inputs() -> Vec<SelInput> {
-    vec![SelInput::new("Points", selection::POINTS, true), hole_targets_input()]
+    vec![SelInput::new("Points", selection::POINT_OR_FEATURE, true), hole_targets_input()]
 }
 
 /// The rest of the Hole dialog: placement, extents, tap type and drill point.
@@ -2699,6 +2700,10 @@ impl Dialog {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
+            let feature_point_ok = match sel {
+                Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_points()),
+                _ => true,
+            };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
@@ -2709,6 +2714,7 @@ impl Dialog {
                     && takes_as_plane_or_cylinder(s, i, sel)
                     && construct_axis_takes(s, &d.kind, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
+                    && (feature_point_ok || i.accept & selection::POINTS == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
@@ -4051,24 +4057,27 @@ impl Dialog {
         true
     }
 
-    /// A sketch clicked in the Browser or History while a Hole waits for its place gives it the
-    /// sketch's points and circle centres, in Multiple placement (#18118), as a sketch selected
-    /// before the command does. Points already picked stay. False when the hole takes none.
+    /// A sketch clicked in the Browser or History while a Hole waits for its place adds that
+    /// sketch as a followed feature in Multiple placement (#18118, #35052) so points added to the
+    /// sketch later also get holes, while single points can still be taken out as exclusions.
+    /// Points already picked stay. False when the hole takes none.
     fn pick_hole_sketch(&mut self, s: &Session, id: u64) -> bool {
         let multiple = self.active == 0 && self.editing.is_none() && matches!(&self.kind, Kind::Hole { opts, .. } if opts.multiple);
         if !multiple && (self.editing.is_some() || !single_hole_takes_free_points(self)) {
             return false;
         }
-        let points = hole_points_of_sketch(s, id);
-        if points.is_empty() {
+        if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_points()) {
+            return false;
+        }
+        let has_points = s.model.state().sketch(id).is_some_and(|ss| !solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch).is_empty());
+        if !has_points {
             return false;
         }
         set_hole_placement(self, true);
         let Some(input) = self.inputs.first_mut() else { return false };
-        for point in points {
-            if !input.items.contains(&point) {
-                input.items.push(point);
-            }
+        let pick = Sel::Feature { id };
+        if !input.items.contains(&pick) {
+            input.items.push(pick);
         }
         self.drag_undo.picked();
         self.awaiting_pick = false;
@@ -4204,6 +4213,80 @@ impl Dialog {
                 let pick_name = s.doc.feature(id).map_or("This feature", |f| f.name.as_str());
                 let edit_name = s.doc.feature(eid).map_or("this feature", |f| f.name.as_str());
                 self.error = Some(format!("`{pick_name}` must come before `{edit_name}` in the timeline"));
+                return;
+            }
+        }
+        // A point-or-feature input only takes Sketch features, and while editing a feature it
+        // cannot reference itself or a later timeline feature.
+        if let Sel::Feature { id } = sel
+            && self.active_input().is_some_and(|i| i.accept & selection::POINTS != 0 && i.accept & selection::FEATURES != 0)
+        {
+            if let Some(f) = s.doc.feature(id)
+                && !f.kind.can_supply_points()
+            {
+                self.error = Some(format!("`{}` produces no sketch points", f.name));
+                return;
+            }
+            if let Some((eid, _)) = self.editing
+                && let (Some(pick_pos), Some(edit_pos)) =
+                    (s.doc.features.iter().position(|f| f.id == id), s.doc.features.iter().position(|f| f.id == eid))
+                && pick_pos >= edit_pos
+            {
+                let pick_name = s.doc.feature(id).map_or("This feature", |f| f.name.as_str());
+                let edit_name = s.doc.feature(eid).map_or("this feature", |f| f.name.as_str());
+                self.error = Some(format!("`{pick_name}` must come before `{edit_name}` in the timeline"));
+                return;
+            }
+        }
+        // In a Multiple Hole following a sketch (`Sel::Feature`), clicking one of that sketch's
+        // hole-site points toggles it in `excluded_points` by its own point id so it can be taken
+        // out (or restored) while the sketch stays in the list and tracks newly added points.
+        if self.active == 0
+            && matches!(&self.kind, Kind::Hole { opts, .. } if opts.multiple)
+            && let Some((sk, pid_raw)) = match &sel {
+                Sel::SketchPoint { id } => id.split_once(':').and_then(|(sk, pid)| Some((sk.parse::<u64>().ok()?, pid))),
+                Sel::ExternalSketchPoint { sketch, id } => Some((*sketch, id.as_str())),
+                _ => None,
+            }
+            && self.inputs.first().is_some_and(|i| i.items.contains(&Sel::Feature { id: sk }))
+        {
+            let st = match self.editing {
+                Some((eid, _)) => s.model.state_before(eid),
+                None => s.model.state(),
+            };
+            if let Some(ss) = st.sketch(sk)
+                && let Some(idx) = ss.sketch.resolve_point(pid_raw)
+                && let Some(pt) = ss.sketch.points.get(idx)
+                && solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch).iter().any(|h| ss.sketch.resolve_point(h) == Some(idx))
+            {
+                let key = format!("{sk}:{}", pt.id);
+                let mut list: Vec<String> = self
+                    .extra
+                    .get("excluded_points")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let matching = |entry: &str| {
+                    entry == key
+                        || entry
+                            .split_once(':')
+                            .is_some_and(|(esk, epid)| esk.parse::<u64>().ok() == Some(sk) && ss.sketch.resolve_point(epid) == Some(idx))
+                };
+                if list.iter().any(|e| matching(e)) {
+                    list.retain(|e| !matching(e));
+                } else {
+                    list.push(key);
+                }
+                if list.is_empty() {
+                    self.extra.remove("excluded_points");
+                } else {
+                    self.extra.insert("excluded_points".into(), json!(list));
+                }
+                self.drag_undo.picked();
+                self.awaiting_pick = false;
+                self.pick_refused = None;
+                self.focus = true;
+                self.error = None;
                 return;
             }
         }
@@ -6479,6 +6562,8 @@ pub(crate) fn hint(inp: &SelInput) -> &'static str {
         "click sketch lines"
     } else if a & CURVES != 0 {
         "click sketch curves"
+    } else if a & selection::POINTS != 0 && a & selection::FEATURES != 0 {
+        "click sketch points, or click sketches in History or the Browser to follow their points"
     } else if a & (selection::POINTS | selection::SKETCH_POINTS) != 0 {
         "click sketch points"
     } else if inp.label == "Components" {
@@ -6842,27 +6927,16 @@ fn hole_preselected_points(s: &Session, d: &Dialog, selection: &[Sel]) -> Vec<Se
     if !single_hole_takes_free_points(d) || d.editing.is_some() || selection.iter().any(|x| matches!(x, Sel::Face { .. })) {
         return Vec::new();
     }
-    let mut points: Vec<Sel> = Vec::new();
-    for x in selection.iter().filter(|x| !is_wire_point(s, x)) {
-        let taken = match x {
-            Sel::SketchPoint { id } if id.contains(':') => vec![x.clone()],
-            Sel::ExternalSketchPoint { sketch, id } => vec![Sel::SketchPoint { id: format!("{sketch}:{id}") }],
-            Sel::Feature { id } => hole_points_of_sketch(s, *id),
-            _ => Vec::new(),
-        };
-        for point in taken {
-            if !points.contains(&point) {
-                points.push(point);
-            }
-        }
-    }
-    points
-}
-
-/// The Points picks a whole sketch `id` stands for in a Multiple hole: what `solid.hole` drills at
-/// when it is given the sketch alone. None when it is no sketch.
-fn hole_points_of_sketch(s: &Session, id: u64) -> Vec<Sel> {
-    solidcraft_engine::cmd::sketch_hole_points(s, id).into_iter().map(|point| Sel::SketchPoint { id: format!("{id}:{point}") }).collect()
+    selection
+        .iter()
+        .filter(|x| !is_wire_point(s, x))
+        .filter_map(|x| match x {
+            Sel::SketchPoint { id } if id.contains(':') => Some(x.clone()),
+            Sel::ExternalSketchPoint { sketch, id } => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
+            Sel::Feature { id } if s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_points()) => Some(x.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Does a click on a sketch point with no face under the cursor start Multiple placement with
@@ -7133,6 +7207,9 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Feature { id } => {
             if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 {
                 let (name, detail, _) = feature_body_row(s, d, *id);
+                format!("{name} · {detail}")
+            } else if inp.accept & selection::POINTS != 0 && inp.accept & selection::FEATURES != 0 {
+                let (name, detail, _) = feature_point_row(s, d, *id);
                 format!("{name} · {detail}")
             } else {
                 s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"))
@@ -8181,10 +8258,10 @@ fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
         || (matches!(d.kind, Kind::Generator(_)) && crate::dialogs_generator::none_installed(app, error))
 }
 
-/// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
-/// edited feature in the timeline: guidance, not a failure of the design.
+/// A body-or-feature / point-or-feature input's refusal of an incompatible feature or one that
+/// comes at or after the edited feature in the timeline: guidance, not a failure of the design.
 fn feature_pick_refusal(error: &str) -> bool {
-    error.ends_with(" produces no bodies") || error.ends_with(" in the timeline")
+    error.ends_with(" produces no bodies") || error.ends_with(" produces no sketch points") || error.ends_with(" in the timeline")
 }
 
 /// Project's or Intersect's refusal of a pick the sketch already holds ("already intersected into
@@ -9062,9 +9139,56 @@ fn feature_body_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidc
     }
 }
 
+/// Per-point exclusions stored in a Hole dialog's `extra["excluded_points"]`.
+pub(crate) fn dialog_excluded_hole_points(d: &Dialog) -> Vec<solidcraft_engine::doc::ExcludedSketchPoint> {
+    d.extra
+        .get("excluded_points")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|entry| {
+                    let (sk, pid) = entry.split_once(':')?;
+                    Some(solidcraft_engine::doc::ExcludedSketchPoint {
+                        sketch: solidcraft_engine::doc::FeatureId(sk.parse::<u64>().ok()?),
+                        point: pid.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Feature name, status detail, and visual tone for a picked feature in a point-or-feature input.
+fn feature_point_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_ui_intent::form::PickTone;
+    let st = match d.editing {
+        Some((eid, _)) => s.model.state_before(eid),
+        None => s.model.state(),
+    };
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"));
+    match s.doc.feature(id) {
+        None => (name, "missing feature".into(), PickTone::Error),
+        Some(f) if f.suppressed => (name, "Sketch (suppressed)".into(), PickTone::Warning),
+        Some(_) => {
+            let excluded = dialog_excluded_hole_points(d);
+            let (active, excluded_count) = st.sketch(id).map_or((0, 0), |ss| {
+                let ids = solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch);
+                let ex = ids.iter().filter(|pid| solidcraft_engine::doc::sketch_point_is_excluded(&excluded, id, pid, &ss.sketch)).count();
+                (ids.len().saturating_sub(ex), ex)
+            });
+            let unit = if active == 1 { "point" } else { "points" };
+            let tone = if active == 0 { PickTone::Warning } else { PickTone::Normal };
+            let detail =
+                if excluded_count > 0 { format!("Sketch ({active} {unit}, {excluded_count} excluded)") } else { format!("Sketch ({active} {unit})") };
+            (name, detail, tone)
+        }
+    }
+}
+
 /// Structured `(label, detail, tone)` for a row in an expanded picked-item list.
 /// Missing static bodies and deleted features show in `PickTone::Error`, while suppressed or
-/// 0-body features, and a pattern's bodies that are left out for now, show in `PickTone::Warning`
+/// empty features, and a pattern's bodies that are left out for now, show in `PickTone::Warning`
 /// so broken inputs stand out for one-click removal.
 fn selection_row_parts(
     s: &Session,
@@ -9078,6 +9202,10 @@ fn selection_row_parts(
     match item {
         Sel::Feature { id } if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 => {
             let (name, detail, tone) = feature_body_row(s, d, *id);
+            (name, Some(detail), tone)
+        }
+        Sel::Feature { id } if inp.accept & selection::POINTS != 0 && inp.accept & selection::FEATURES != 0 => {
+            let (name, detail, tone) = feature_point_row(s, d, *id);
             (name, Some(detail), tone)
         }
         Sel::Body { name } if inp.accept & BODIES != 0 => {
@@ -9765,8 +9893,10 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
-        | FeatureKind::SheetTab { sketch, .. }
-        | FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, single: false, .. }), .. } => Some(**sketch),
+        | FeatureKind::SheetTab { sketch, .. } => Some(**sketch),
+        FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, point_features, single: false, .. }), .. } => {
+            (sketch.0 != 0).then_some(sketch.0).or_else(|| point_features.first().map(|id| id.0))
+        }
         _ => None,
     });
     // A new Extrude or Revolve remembers the sketch of the first profile picked in it (#27727).
@@ -13487,7 +13617,7 @@ fn commands_without_parameter(app: &SolveApp, d: &Dialog, preview: bool) -> Resu
     if let Some((id, _)) = d.editing {
         // An edit rebuilds one feature: a selection that makes several commands (places on a face
         // added to a hole at sketch points) is refused, not applied by its first command alone.
-        if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
+        if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. }) | Kind::Hole { .. }) {
             return Err("an edit changes one feature: pick the points of one sketch, or one place on a face".into());
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
@@ -15410,19 +15540,45 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                 }
+                let point_features = sel_feature_ids(sels(d, 0));
+                let excluded_points: Vec<String> = dialog_excluded_hole_points(d)
+                    .into_iter()
+                    .filter(|e| point_features.contains(&e.sketch.0))
+                    .map(|e| format!("{}:{}", e.sketch.0, e.point))
+                    .collect();
                 let all_points = d.extra.get("all_points").and_then(Value::as_bool).unwrap_or(false);
                 let flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
-                places.extend(
-                    by_sketch
-                        .into_iter()
-                        .map(|(sk, ids)| if all_points { json!({ "sketch": sk }) } else { json!({"sketch": sk, "points": ids}) })
-                        .map(|mut place| {
-                            if flip {
-                                place["flip"] = json!(true);
+                if by_sketch.is_empty() && !point_features.is_empty() {
+                    let mut place = json!({"point_features": point_features});
+                    if !excluded_points.is_empty() {
+                        place["excluded_points"] = json!(excluded_points);
+                    }
+                    if let Some((fid, _)) = d.editing
+                        && let Some(FeatureKind::Hole { points: Some(sp), .. }) = s.doc.feature(fid).map(|f| &f.kind)
+                        && sp.sketch.0 != 0
+                        && point_features.contains(&sp.sketch.0)
+                    {
+                        place["sketch"] = json!(sp.sketch.0);
+                    }
+                    if flip {
+                        place["flip"] = json!(true);
+                    }
+                    places.push(place);
+                } else {
+                    for (idx, (sk, ids)) in by_sketch.into_iter().enumerate() {
+                        let mut place = if all_points { json!({ "sketch": sk }) } else { json!({"sketch": sk, "points": ids}) };
+                        if idx == 0 && !point_features.is_empty() {
+                            place["point_features"] = json!(point_features);
+                            if !excluded_points.is_empty() {
+                                place["excluded_points"] = json!(excluded_points);
                             }
-                            place
-                        }),
-                );
+                        }
+                        if flip {
+                            place["flip"] = json!(true);
+                        }
+                        places.push(place);
+                    }
+                }
             } else {
                 // One hole per pick: a curved surface split at its seam is picked whole (both
                 // halves, the clicked one first), but the hole goes where it was clicked only. A
@@ -18938,7 +19094,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     let st = crate::open_meshing::session_world(s);
                     let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|ss| ss.sketch.point_by_ref(id).is_some());
                     if let Some(inp) = d.inputs.first_mut() {
-                        inp.items = sp.ids.iter().filter(kept).map(|id| Sel::SketchPoint { id: format!("{}:{id}", sp.sketch) }).collect();
+                        let mut items: Vec<Sel> = if sp.sketch.0 != 0 {
+                            sp.ids.iter().filter(kept).map(|id| Sel::SketchPoint { id: format!("{}:{id}", sp.sketch) }).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        items.extend(sp.point_features.iter().map(|id| Sel::Feature { id: id.0 }));
+                        inp.items = items;
+                    }
+                    if !sp.excluded_points.is_empty() {
+                        d.extra.insert(
+                            "excluded_points".into(),
+                            json!(sp.excluded_points.iter().map(|e| format!("{}:{}", e.sketch.0, e.point)).collect::<Vec<_>>()),
+                        );
                     }
                     if sp.flip {
                         d.extra.insert("flip".into(), json!(true));
@@ -19014,7 +19182,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             // A hole at every point of a sketch.
-            if points.as_ref().is_some_and(|sp| sp.ids.is_empty()) {
+            if points.as_ref().is_some_and(|sp| sp.ids.is_empty() && sp.point_features.is_empty()) {
                 d.extra.insert("all_points".into(), json!(true));
             }
             // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`

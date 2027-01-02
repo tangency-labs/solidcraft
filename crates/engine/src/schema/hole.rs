@@ -18,7 +18,9 @@ use serde_json::Value;
 
 use super::check::whole;
 use super::features::{ThreadRunoutParam, thread_series};
-use super::types::{AngleExpr, FeatureCommon, HoleToObject, IdOrName, LengthExpr, Point3, StringList, feature_common, present, whitespace_class};
+use super::types::{
+    AngleExpr, FeatureCommon, FeatureRefList, HoleToObject, IdOrName, LengthExpr, Point3, StringList, feature_common, present, whitespace_class,
+};
 use crate::cmd::named_picks::{On, named_pick};
 use crate::params;
 
@@ -49,6 +51,16 @@ pub struct HoleParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub points: Option<StringList>,
+    /// Upstream sketch features (by id or name) whose live hole-site points (standalone points and
+    /// circle centres) are resolved dynamically on every rebuild alongside `sketch` / `points`.
+    #[serde(default)]
+    pub point_features: Option<FeatureRefList>,
+    /// Individual points to exclude from sketches in `point_features`, each as
+    /// `"<sketch>:<point_id>"` (or `"<point_id>"` when `point_features` has one sketch). Stored by
+    /// each point's own id so excluded points stay out across sketch edits while new points still
+    /// get holes.
+    #[serde(default)]
+    pub excluded_points: Option<StringList>,
     /// Sketch points: drill to the other side of the sketch. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,

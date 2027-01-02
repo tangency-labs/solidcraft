@@ -550,7 +550,11 @@ impl TimelineKind {
             // An edge flange made from a profile sketch (#3516): the sketch is where its outline
             // is edited, so its menus offer Edit Profile Sketch as an extrude's do.
             FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
-            // A Hole at sketch points: the sketch is where its positions are edited (#43037).
+            // A Hole at sketch points: the sketch is where its positions are edited (#43037). One that
+            // only follows whole sketches keeps none of its own (0): the first it follows.
+            FeatureKind::Hole { points: Some(SketchPoints { sketch: SketchId(0), point_features, .. }), .. } => {
+                point_features.first().map_or(Self::Other, |id| Self::Profile(SketchId(id.0)))
+            }
             FeatureKind::Hole { points: Some(SketchPoints { sketch, .. }), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
