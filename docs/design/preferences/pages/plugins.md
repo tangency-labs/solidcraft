@@ -16,6 +16,7 @@ One card per installed plugin: 12 px padding inside its border, 36 px icon tile,
 
 | Part | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
+| Icon | 36 px tile | none | generic plug | none | the manifest's `extensions.x-solidcraft-icon` | Drawn in the theme's colours, as an entry's icon. |
 | Name, version, description | Text from the plugin manifest | none | n/a | none | none | Build from installed plugins. The current manifest has no permission metadata, so omit permission badges. |
 | Show in folder | Unframed action with folder icon | opens the plugin's folder | n/a | none | none | |
 | Enabled | Checkbox (16 px) | `Prefs.disabled_plugins` (a plugin is enabled when its id is not in the set) | enabled | none | none | |

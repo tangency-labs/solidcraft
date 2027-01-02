@@ -413,6 +413,8 @@ pub struct PluginCardLabels<'a> {
 /// Inert plugin metadata displayed by the host's card.
 pub struct PluginCardContent<'a> {
     pub key: &'a str,
+    /// The plugin's own icon, by the name it is drawn by; none: the generic plug.
+    pub icon: Option<&'a str>,
     pub name: &'a str,
     pub version: &'a str,
     pub description: &'a str,
@@ -428,7 +430,7 @@ pub fn settings_plugin_card(
     enabled: &mut bool,
     labels: &PluginCardLabels<'_>,
 ) -> egui::InnerResponse<(Response, Response)> {
-    let card = settings_plugin_card_with_actions(ui, PluginCardContent { key, name, version, description }, enabled, labels, |_| ());
+    let card = settings_plugin_card_with_actions(ui, PluginCardContent { key, icon: None, name, version, description }, enabled, labels, |_| ());
     let (folder, check, _) = card.inner.0;
     egui::InnerResponse { inner: (folder, check), response: card.response }
 }
@@ -442,7 +444,7 @@ pub fn settings_plugin_card_with_actions<R>(
     labels: &PluginCardLabels<'_>,
     host_actions: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<((Response, Response, Option<Response>), R)> {
-    let PluginCardContent { key, name, version, description } = content;
+    let PluginCardContent { key, icon: own_icon, name, version, description } = content;
     let t = Tokens::get();
     let container = super::Container::new(ui.ctx(), super::Surface::Navigation);
     let frame = container
@@ -481,8 +483,14 @@ pub fn settings_plugin_card_with_actions<R>(
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let header_center = rect.top() + content_height / 2.0;
         let tile = Rect::from_center_size(pos2(rect.left() + tile_side / 2.0, header_center), vec2(tile_side, tile_side));
-        ui.painter().rect_filled(tile, t.radius_lg, t.selected_bg);
-        crate::icons::paint_ink(ui.painter(), tile.shrink(t.space_8), "settings_plug", t.form_primary);
+        if let Some(icon) = own_icon {
+            // Its own colours read on a neutral tile; the accent's would swallow the accent in them.
+            ui.painter().rect_filled(tile, t.radius_lg, t.hover);
+            crate::icons::paint_icon(ui.painter(), tile.shrink(t.space_6), icon, 1.0);
+        } else {
+            ui.painter().rect_filled(tile, t.radius_lg, t.selected_bg);
+            crate::icons::paint_ink(ui.painter(), tile.shrink(t.space_8), "settings_plug", t.form_primary);
+        }
         solidcraft_ui_registry::publish_rect(&format!("prefs:plugin:{key}:icon"), tile);
         let at = pos2(tile.right() + t.space_12, header_center - text_height / 2.0);
         let title_rect = Rect::from_min_size(at, title.size());

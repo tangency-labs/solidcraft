@@ -1091,6 +1091,7 @@ mod tests {
             panel_entries: Default::default(),
             ribbon_groups: Vec::new(),
             images: Default::default(),
+            icon: None,
             declarations: runtime.ui.unwrap(),
             swatches: Default::default(),
             shaders: Vec::new(),
