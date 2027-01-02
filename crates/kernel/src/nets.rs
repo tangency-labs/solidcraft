@@ -11,9 +11,9 @@ use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FaceNet,
-    Falloff, FalloffShape, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair,
-    NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove,
-    RemovedKnot, RunGap, WeightedMove,
+    Falloff, FalloffShape, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, KnotTimes, MAX_NET_LINE_POINTS, MAX_NET_POINTS,
+    NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused,
+    PointMove, RemovedKnot, RunGap, WeightedMove,
 };
 
 use crate::{Which, which};

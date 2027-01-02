@@ -798,6 +798,613 @@ fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
     }
 }
 
+/// A knot edit `c` that is refused: its message.
+fn knots_refused(s: &mut Session, c: &str, p: Value) -> String {
+    match s.execute(c, &p) {
+        Ok(r) => panic!("{c} {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// #26034 step 4: knots inserted into the lens's wall (`lens`: u along the spline, degree 3 on
+/// the domain [0, 4]) are Boehm's insertion, so the surface does not move: two more points along
+/// u, a bound at roundoff, every edge held where it was or the seam, the volume 4880 mm³. Removing
+/// every removable knot then leaves the 7 × 2 net that holds the lens exactly (four even C2
+/// spans clamped: 4 + 3), whatever knots the extrusion wrote the wall on, with the volume and the
+/// face names as they were. A clamped net of degree p on n points has n − p spans where no inner
+/// knot repeats, so 7 × 2 at degree 3 × 1 is 4 spans by 1. Each edit is one undo step, and
+/// a cold reopen of the saved design evaluates both again to the same 7 × 2 wall.
+#[test]
+fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let before = names(&mut s, "Lens");
+    let (u, v) = count(&mut s, "Lens", LENS_WALL);
+    let r = run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5, "times": 2}));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": u + 2, "v": v}), "{r}");
+    assert!(face["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    assert!(r["edges"].as_array().unwrap().iter().all(|e| e["kind"] == "held" || e["kind"] == "seam"), "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-6, "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    assert_eq!(names(&mut s, "Lens"), before);
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    assert_eq!(r["faces"][0]["after"]["spans"], json!({"u": 4, "v": 1}), "{r}");
+    assert!(r["warning"].is_null(), "{r}");
+    // each edit one undo step; both saved and evaluated again from the file alone
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (u + 2, v));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (u, v));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(count(&mut cold, "Lens", LENS_WALL), (7, 2));
+    assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&cold, "Lens"));
+    assert_eq!(names(&mut cold, "Lens"), before);
+}
+
+/// #26034 step 4: a named knot comes out as it went in (0.5 inserted once along u and removed
+/// once: the count back, the bound at roundoff), and the refusals say what would work: a knot that
+/// is not one of the face's names the nearest, one at an end of its vector the ends, and a face on
+/// a rational surface (a revolve) Rebuild Surface.
+#[test]
+fn a_named_knot_is_removed_and_the_refusals_name_their_cause() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let (u, _) = count(&mut s, "Lens", LENS_WALL);
+    run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5}));
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"]["u"], json!(u), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    // the wall's u knots run from 0 to 4; the refusal names the one inside nearest 0.25, of those
+    // model.control_net lists
+    let net = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}));
+    let inside: Vec<f64> =
+        net["distinct_knots"]["u"].as_array().unwrap().iter().map(|k| k["value"].as_f64().unwrap()).filter(|&k| k > 0.0 && k < 4.0).collect();
+    let nearest = inside.iter().copied().min_by(|a, b| (a - 0.25).abs().total_cmp(&(b - 0.25).abs())).unwrap();
+    let named = |value: f64| json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": value}], "tolerance": 1e-6});
+    let why = knots_refused(&mut s, "surface.remove_knots", named(0.25));
+    assert!(why.contains("(not_a_knot)") && why.contains(&format!("the nearest is {nearest} ")), "{why}");
+    for value in [0.0, 4.0] {
+        let why = knots_refused(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": value}));
+        assert!(why.contains("(knot_outside)") && why.contains("from 0 to 4"), "{why}");
+    }
+    let curve = spline(&mut s, json!("XY"), "Profile", json!([[10, 0], [14, 5], [12, 10]]), false);
+    run(&mut s, "surface.revolve", json!({"sketch": "Profile", "curves": [curve], "axis": "y", "angle": "90 deg", "body_name": "Turned"}));
+    let why = knots_refused(&mut s, "surface.insert_knot", json!({"body": "Turned", "face": [14, 5, 0], "direction": "u", "value": 0.5}));
+    assert!(why.contains("(rational)") && why.contains("Rebuild Surface"), "{why}");
+}
+
+/// A Remove Knots with no knots named asks for no removable knot to be left, so with none to take
+/// it leaves the body as it is, with a warning, and a saved one stays good when an edit upstream
+/// takes away the knots it took. The lens's wall rebuilt to four even spans is 7 × 2 and needs
+/// every knot; 0.5 inserted makes 8 × 2 and the removal gives 7 × 2 back. With the insertion
+/// suppressed there is nothing to remove: the removal warns, the wall stays 7 × 2 and the solid
+/// 4880 mm³, also after a cold reopen; unsuppressed, it removes again with no warning. A knot
+/// named is still refused when it is not there.
+#[test]
+fn a_removal_with_nothing_to_remove_warns_and_changes_nothing() {
+    let mut s = Session::default();
+    lens(&mut s);
+    run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    let r = run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 8, "v": 2}), "{r}");
+    assert_eq!(r["faces"][0]["after"]["spans"], json!({"u": 5, "v": 1}), "{r}");
+    let inserted = r["feature"].clone();
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    let removal = r["feature"].as_u64().unwrap();
+    let warned = |s: &Session| {
+        let res = s.model.result(removal).unwrap();
+        assert!(res.error.is_none(), "{:?}", res.error);
+        res.warning.clone().is_some_and(|w| w.contains("no knot of the face can be removed"))
+    };
+    assert!(!warned(&s));
+    run(&mut s, "timeline.suppress", json!({"feature": inserted, "suppressed": true}));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut cold] {
+        assert!(warned(s));
+        assert_eq!(count(s, "Lens", LENS_WALL), (7, 2));
+        assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(s, "Lens"));
+    }
+    // asked for with nothing to remove: the same warning, the net the same before and after
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("no knot of the face can be removed")), "{r}");
+    let face = &r["faces"][0];
+    assert_eq!((&face["before"], &face["bound_mm"]), (&face["after"], &json!(0.0)), "{r}");
+    assert_eq!(face["after"], json!({"degree": {"u": 3, "v": 1}, "count": {"u": 7, "v": 2}, "spans": {"u": 4, "v": 1}}), "{r}");
+    let named = json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6});
+    let why = knots_refused(&mut s, "surface.remove_knots", named);
+    assert!(why.contains("(not_a_knot)"), "{why}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": inserted, "suppressed": false}));
+    assert!(!warned(&s));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+}
+
+/// Knots go into converted flat faces one after another, as often as asked: each edit leaves the
+/// face, and the converted wall beside it, its surface's whole box (`trimmed: false`), so the next
+/// takes it. An 8 mm tall prism on the quadrilateral (3.1, 2.7) (23.3, 4.9) (17.7, 15.1) (5.3, 11.9),
+/// 162.7 mm² by the shoelace sum, and one on the triangle with two sides of 20 at 60°, 100√3 mm²: a
+/// knot along u and along v of the top and one along u of the wall, then every knot of the top
+/// removed (its net 2 × 2 again) and one more. The solid keeps its volume, also after a cold reopen, and
+/// a hole of radius 1 drilled through takes 8π mm³ out.
+#[test]
+fn converted_faces_take_one_knot_edit_after_another() {
+    let quadrilateral = json!([[3.1, 2.7], [23.3, 4.9], [17.7, 15.1], [5.3, 11.9]]);
+    let triangle = json!([[0, 0], [20, 0], ["20*cos(60)", "20*sin(60)"]]);
+    for (what, points, area, wall) in
+        [("quadrilateral", quadrilateral, 162.7, [13.2, 3.8, 4.0]), ("triangle", triangle, 100.0 * 3.0_f64.sqrt(), [10.0, 0.0, 4.0])]
+    {
+        let top = [10.0, 6.0, 8.0];
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "P"}));
+        convert(&mut s, json!({"faces": [top, wall], "body": "P"}));
+        let whole = |s: &mut Session, step: &str| {
+            for at in [top, wall] {
+                let net = run(s, "model.control_net", json!({"body": "P", "face": at}));
+                assert_eq!(net["trimmed"], json!(false), "{what}, {step}: {net}");
+            }
+            assert!(near(volume(s, "P"), 8.0 * area), "{what}, {step}: {}", volume(s, "P"));
+        };
+        let insert = |s: &mut Session, at: [f64; 3], direction: &str, part: f64| {
+            let net = run(s, "model.control_net", json!({"body": "P", "face": at}));
+            let knots: Vec<f64> = serde_json::from_value(net["knots"][direction].clone()).unwrap();
+            let value = knots[0] + part * (knots[knots.len() - 1] - knots[0]);
+            run(s, "surface.insert_knot", json!({"body": "P", "face": at, "direction": direction, "value": value}));
+            whole(s, &format!("{direction} at {part} in {at:?}"));
+        };
+        insert(&mut s, top, "u", 0.3);
+        insert(&mut s, top, "v", 0.3);
+        insert(&mut s, wall, "u", 0.6);
+        let r = run(&mut s, "surface.remove_knots", json!({"body": "P", "face": top, "tolerance": 1e-6}));
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 2}), "{what}: {r}");
+        whole(&mut s, "all removed");
+        insert(&mut s, top, "u", 0.7);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        whole(&mut cold, "reopened");
+        let hole = json!({"base": [10, 6, -1], "radius": 1, "height": 20, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", hole);
+        let want = 8.0 * (area - std::f64::consts::PI);
+        assert!(near(volume(&s, "P"), want), "{what}: {}, not {want}", volume(&s, "P"));
+    }
+}
+
+/// The lens in a component moved 10 mm along X and turned 30 degrees about Z, a knot inserted
+/// and then every removable one removed, with the component or the root active: picked where it
+/// is shown, the wall is edited in the component's frame. The insertion adds one point along u;
+/// the removal leaves the 7 × 2 net that holds the lens exactly, the solid keeping its 4880 mm³
+/// where it is shown; undo, redo and a cold reopen agree.
+///
+/// Where it is shown, by hand: between two of its points the lens's spline is (70, 0) plus
+/// (10 c, 8 s) with c = 1 - 3t²/2 + t³/2 and s = 3t/2 - t³/2, t from 0 to 1, and the other three
+/// quarters are its mirror images (the periodic cubic through 1, 0, -1, 0 at whole parameters). The
+/// centre is shown at (10 + 70 cos 30°, 70 sin 30°), and along a direction in which the turned axes
+/// have the parts a and b the lens reaches the greatest a c + b s from it, where the derivative
+/// 3 (a - b) t²/2 - 3 a t + 3 b/2 is zero: a = 10 cos 30°, b = 8 sin 30° along X, a = 10 sin 30°,
+/// b = 8 cos 30° along Y. The exact box is compared, not `outline_bounds`: that one is a hull of
+/// control points, which a knot edit changes with the face where it was.
+#[test]
+fn a_face_of_a_moved_component_has_its_knots_edited_where_it_is_shown() {
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    let reach = |a: f64, b: f64| {
+        let t = (a - (a * a - b * (a - b)).sqrt()) / (a - b);
+        a * (1.0 - 1.5 * t * t + 0.5 * t * t * t) + b * (1.5 * t - 0.5 * t * t * t)
+    };
+    let (x, y) = (reach(10.0 * cos, 8.0 * sin), reach(10.0 * sin, 8.0 * cos));
+    let (cx, cy) = (10.0 + 70.0 * cos, 70.0 * sin);
+    let expected = [cx - x, cy - y, 0.0, cx + x, cy + y, 20.0];
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "LensPart:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "LensPart"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let at = solidcraft_doc::apply_point(&frame, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2]));
+        let shown = [at.x, at.y, at.z];
+        let stands = |s: &Session| {
+            let b = s.world_state().unwrap().body("Lens").unwrap().body.exact_bounds().unwrap();
+            let b = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+            assert!(b.iter().zip(&expected).all(|(a, e)| (a - e).abs() <= 1e-6), "root active {root}: {b:?} {expected:?}");
+        };
+        stands(&s);
+        let (u, v) = count(&mut s, "Lens", shown);
+        let r = run(&mut s, "surface.insert_knot", json!({"face": shown, "direction": "u", "value": 0.5}));
+        assert_eq!(r["body"], json!("Lens"), "root active {root}: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": u + 1, "v": v}), "root active {root}: {r}");
+        let r = run(&mut s, "surface.remove_knots", json!({"face": shown, "tolerance": 1e-6}));
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "root active {root}: {r}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (u + 1, v), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut cold] {
+            assert_eq!(count(s, "Lens", shown), (7, 2), "root active {root}");
+            assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(s, "Lens"));
+            stands(s);
+        }
+    }
+}
+
+/// #36719's sheet: the control-point cubics (0, 0) (10, 10) (20, -10) (30, 0) at z = 0 and (0, 5)
+/// (10, -3) (20, 7) (30, 0) at z = 30 lofted into `Skin`, one face on a net of 4 points along the
+/// cubics (degree 3, one span) by 2 across.
+fn skin(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let mut sections = Vec::new();
+    for (plane, name, points) in
+        [("XY", "S1", json!([[0, 0], [10, 10], [20, -10], [30, 0]])), ("Up", "S2", json!([[0, 5], [10, -3], [20, 7], [30, 0]]))]
+    {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let curve = run(s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+        run(s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": name, "curves": [curve]}));
+    }
+    run(s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
+}
+
+/// `Skin`'s net as `model.control_net` reads it.
+fn skin_net(s: &mut Session) -> Value {
+    run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}))
+}
+
+/// Which of u and v runs along the cubics of `Skin`'s net (the one of degree 3), and the middle
+/// of its knots.
+fn along_the_cubics(net: &Value) -> (&'static str, f64) {
+    let along = if net["degree"]["u"] == 3 { "u" } else { "v" };
+    assert_eq!(net["degree"][along], json!(3), "{net}");
+    let k: Vec<f64> = serde_json::from_value(net["knots"][along].clone()).unwrap();
+    (along, 0.5 * (k[0] + k[k.len() - 1]))
+}
+
+/// The points of `Skin`'s net on its section at z = 0, by x, and how many it has across.
+fn lower_section(net: &Value) -> (Vec<[f64; 3]>, usize) {
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap();
+    let all: Vec<[f64; 3]> = rows.into_iter().flatten().collect();
+    let mut low: Vec<[f64; 3]> = all.iter().copied().filter(|p| near(p[2], 0.0)).collect();
+    low.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let across = all.len() / low.len();
+    (low, across)
+}
+
+/// The lower cubic with a knot inserted once at its middle, by Boehm: its ends, and the midpoints
+/// of its three legs.
+const HALVED: [[f64; 3]; 5] = [[0.0, 0.0, 0.0], [5.0, 5.0, 0.0], [15.0, 0.0, 0.0], [25.0, -5.0, 0.0], [30.0, 0.0, 0.0]];
+
+fn is_lower_section(net: &Value, want: &[[f64; 3]]) {
+    let (low, across) = lower_section(net);
+    assert!(low.len() == want.len() && across == 2, "{} by {across}, not {} by 2: {net}", low.len(), want.len());
+    assert!(low.iter().zip(want).all(|(a, b)| a.iter().zip(b).all(|(x, y)| near(*x, *y))), "{low:?}");
+}
+
+/// A knot edit of a lofted sheet leaves the face's u and v and its sense as they were (a loft's
+/// record uses its face backward, so read back through SMLib they would come out swapped, #36719):
+/// a knot inserted along the cubics gives the lower one its halved points, on the same direction,
+/// and taking every removable knot out gives the loft's own net back. Undo and a cold reopen agree.
+#[test]
+fn a_knot_edit_of_a_loft_keeps_its_u_and_v() {
+    let mut s = Session::default();
+    skin(&mut s);
+    let before = skin_net(&mut s);
+    let (along, middle) = along_the_cubics(&before);
+    let loft = lower_section(&before).0;
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": middle}));
+    let halved = skin_net(&mut s);
+    assert_eq!((&halved["degree"], &halved["same_sense"]), (&before["degree"], &before["same_sense"]), "{halved}");
+    is_lower_section(&halved, &HALVED);
+    run(&mut s, "surface.remove_knots", json!({"face": [0, 0, 0], "tolerance": 1e-6}));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut cold] {
+        let back = skin_net(s);
+        for key in ["degree", "count", "same_sense"] {
+            assert_eq!(back[key], before[key], "{key}: {back}");
+        }
+        is_lower_section(&back, &loft);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    is_lower_section(&skin_net(&mut s), &HALVED);
+}
+
+/// The Rebuilds of the design as releases before `keeps_directions` saved them: they hand a loft's
+/// face back with its u and v swapped and its sense turned (#36719).
+fn rebuilds_saved_before(s: &mut Session) {
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut found = 0;
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::SurfaceRebuild { keeps_directions, .. } = &mut f.kind {
+            *keeps_directions = false;
+            found += 1;
+        }
+    }
+    assert!(found > 0, "no Rebuild");
+    *s = Session::new(doc);
+}
+
+/// A Rebuild to the same net and a knot edit after it both leave a loft's u, v and sense as they
+/// were: the knot goes in along the loft's own direction at the loft's own value and gives the
+/// lower cubic its halved points, and an Edit Face after them names its point (the third along the
+/// cubics, (15, 0, 0)) on that same net. With the Rebuild as older releases saved it, the face it
+/// hands on is swapped and turned, and a knot named on it keeps those.
+#[test]
+fn a_knot_edit_after_a_rebuild_keeps_the_loft_s_u_and_v() {
+    let mut s = Session::default();
+    skin(&mut s);
+    let loft = skin_net(&mut s);
+    let (along, middle) = along_the_cubics(&loft);
+    let rebuild =
+        json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": loft["degree"], "spans": {"u": 1, "v": 1}, "tolerance": 0.001, "name": "First"});
+    run(&mut s, "surface.rebuild", rebuild);
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": middle}));
+    let halved = skin_net(&mut s);
+    assert_eq!((&halved["degree"], &halved["same_sense"]), (&loft["degree"], &loft["same_sense"]), "{halved}");
+    is_lower_section(&halved, &HALVED);
+    let low = if near(halved["control_points"][0][0][2].as_f64().unwrap(), 0.0) { 0 } else { 1 };
+    let at = if along == "v" { [low, 2] } else { [2, low] };
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": at, "by": [0, 1, 0]}]}));
+    let edited = skin_net(&mut s);
+    assert_eq!((&edited["degree"], &edited["same_sense"]), (&loft["degree"], &loft["same_sense"]), "{edited}");
+    let mut moved = HALVED;
+    moved[2][1] += 1.0;
+    is_lower_section(&edited, &moved);
+
+    let mut s = Session::default();
+    skin(&mut s);
+    let rebuild = json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": loft["degree"], "spans": {"u": 1, "v": 1}, "tolerance": 0.001});
+    run(&mut s, "surface.rebuild", rebuild);
+    rebuilds_saved_before(&mut s);
+    let handed_on = skin_net(&mut s);
+    assert_ne!((&handed_on["degree"], &handed_on["same_sense"]), (&loft["degree"], &loft["same_sense"]), "{handed_on}");
+    let (across, middle) = along_the_cubics(&handed_on);
+    assert_ne!(across, along);
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": across, "value": middle}));
+    let halved = skin_net(&mut s);
+    assert_eq!((&halved["degree"], &halved["same_sense"]), (&handed_on["degree"], &handed_on["same_sense"]), "{halved}");
+    is_lower_section(&halved, &HALVED);
+}
+
+/// A saved knot stays along the cubics whatever an edit before it does to the face's u and v: a
+/// Rebuild to the same net, which keeps them, or gives a loft's face back swapped as older
+/// releases saved it (#36719), suppressed after the knot was named on it, or put before a knot
+/// named on the loft; and a Reverse Normal, which turns the sense and keeps u and v, suppressed. Each time the lower cubic has its halved points and
+/// two sections across, not five points across and four along; and a named removal after it
+/// takes the same knot out again.
+#[test]
+fn a_saved_knot_stays_along_its_direction_when_an_edit_before_it_changes() {
+    let same_net = |s: &mut Session| {
+        let net = skin_net(s);
+        let spans = json!({"u": 1, "v": 1});
+        run(
+            s,
+            "surface.rebuild",
+            json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": net["degree"], "spans": spans, "tolerance": 0.001, "name": "First"}),
+        );
+    };
+    let same_net_saved_before = |s: &mut Session| {
+        same_net(s);
+        rebuilds_saved_before(s);
+    };
+    let reverse = |s: &mut Session| {
+        run(s, "surface.reverse_normal", json!({"body": "Skin", "name": "First"}));
+    };
+    let insert = |s: &mut Session| {
+        let net = skin_net(s);
+        let (along, middle) = along_the_cubics(&net);
+        run(s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": middle}));
+        (along, middle)
+    };
+    let clean = |s: &Session, what: &str| {
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{what}: {:?}", r.error);
+        }
+    };
+    for (what, first) in [("rebuild", &same_net as &dyn Fn(&mut Session)), ("rebuild saved before", &same_net_saved_before), ("reverse", &reverse)] {
+        // the edit before, suppressed and back
+        let mut s = Session::default();
+        skin(&mut s);
+        let loft = lower_section(&skin_net(&mut s)).0;
+        first(&mut s);
+        insert(&mut s);
+        is_lower_section(&skin_net(&mut s), &HALVED);
+        for suppressed in [true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": suppressed}));
+            clean(&s, what);
+            is_lower_section(&skin_net(&mut s), &HALVED);
+        }
+        // a named removal of the same knot, the edit before suppressed again
+        let net = skin_net(&mut s);
+        let (along, middle) = along_the_cubics(&net);
+        run(&mut s, "surface.remove_knots", json!({"face": [0, 0, 0], "knots": [{"direction": along, "value": middle}], "tolerance": 1e-6}));
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        clean(&s, what);
+        is_lower_section(&skin_net(&mut s), &loft);
+        // the edit put before a knot named on the loft itself
+        let mut s = Session::default();
+        skin(&mut s);
+        insert(&mut s);
+        let at = s.doc.features.len() - 1;
+        run(&mut s, "timeline.rollback", json!({"position": at}));
+        first(&mut s);
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        clean(&s, what);
+        is_lower_section(&skin_net(&mut s), &HALVED);
+    }
+}
+
+/// `Skin` as a bicubic patch on 30 x 30 mm, one span each way with one point 5 mm up, u along x and
+/// v along y, both from 0 to 1.
+fn patch(s: &mut Session) {
+    let points: Vec<Vec<[f64; 3]>> =
+        (0..4).map(|i| (0..4).map(|j| [10.0 * f64::from(i), 10.0 * f64::from(j), if (i, j) == (1, 2) { 5.0 } else { 0.0 }]).collect()).collect();
+    let made = run(s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Skin"}));
+    assert_eq!(made["body"], json!("Skin"), "{made}");
+}
+
+/// The rebuild of `Skin` to a bicubic net of `spans`, exact for a patch of one span each way.
+fn patch_spans([u, v]: [u32; 2]) -> Value {
+    json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": u, "v": v}, "tolerance": 0.001})
+}
+
+/// A knot edit saved on a patch follows it as far as its u and v can be told. Reverse Normal turns
+/// the sense and keeps the net and the directions, so with it suppressed the knot stays along u,
+/// though the patch reads the same with u and v swapped. With the rebuild before it suppressed as
+/// well the net changed too, and the edit is refused by name; with only the rebuild suppressed it
+/// is along u again, on the net of one span.
+#[test]
+fn a_saved_knot_on_a_net_changed_and_turned_over_is_refused_by_name() {
+    let mut s = Session::default();
+    patch(&mut s);
+    let mut spans = patch_spans([2, 2]);
+    spans["name"] = json!("Refine");
+    run(&mut s, "surface.rebuild", spans);
+    run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+    let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.25}))["feature"].as_u64().unwrap();
+    assert_eq!(skin_net(&mut s)["count"], json!({"u": 6, "v": 5}));
+    for (feature, suppressed, count) in
+        [("Turn", true, Some([6, 5])), ("Refine", true, None), ("Turn", false, Some([5, 4])), ("Refine", false, Some([6, 5]))]
+    {
+        run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": suppressed}));
+        let error = s.model.result(id).unwrap().error.clone();
+        match count {
+            Some([u, v]) => {
+                assert!(error.is_none(), "{feature} {suppressed}: {error:?}");
+                assert_eq!(skin_net(&mut s)["count"], json!({"u": u, "v": v}), "{feature} {suppressed}");
+            }
+            None => {
+                let why = error.expect("refused");
+                assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
+            }
+        }
+    }
+}
+
+/// A net that is the same both ways does not say that its u and v were swapped. `Skin` as a loft
+/// through four cubics, 4 x 4 points and cubic both ways: a Rebuild to the same net as older releases
+/// saved it swaps its u and v and turns its sense (#36719), one made now keeps them, and with a Reverse Normal before it or after it the sense is as it
+/// was, and the net too. A knot named without the Reverse Normal, or with it, is refused where that
+/// changes (or stays, where the Rebuild swaps nothing), never put in the other way; with the
+/// Rebuild alone put in or taken out, or the Reverse Normal alone, it stays along the cubics, or
+/// across them. Named along u and along v.
+#[test]
+fn a_saved_knot_on_a_net_the_same_both_ways_keeps_its_direction_or_is_refused() {
+    // On or not: a Reverse Normal before the Rebuild, the Rebuild, a Reverse Normal after it.
+    let cases = [
+        ([false, true, false], [true, true, false], false),
+        ([true, true, false], [false, true, false], false),
+        ([false, false, false], [false, true, true], false),
+        ([false, false, false], [false, true, false], true),
+        ([false, true, false], [false, false, false], true),
+        ([false, false, false], [true, false, false], true),
+    ];
+    let sections = [
+        [[0, 0], [10, 10], [20, -10], [30, 0]],
+        [[0, 6], [10, -4], [20, 12], [30, 2]],
+        [[0, -3], [10, 9], [20, 1], [30, 8]],
+        [[0, 4], [10, 0], [20, -6], [30, -2]],
+    ];
+    for (way, saved_before) in [("u", false), ("v", false), ("u", true), ("v", true)] {
+        for (made, now, told) in cases {
+            let mut s = Session::default();
+            let mut through = Vec::new();
+            for (i, points) in sections.iter().enumerate() {
+                let (sketch, plane) = (format!("S{i}"), if i == 0 { "XY".to_string() } else { format!("P{i}") });
+                if i > 0 {
+                    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10 * i, "name": plane}));
+                }
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": sketch}));
+                let curve = run(&mut s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+                run(&mut s, "sketch.finish", json!({}));
+                through.push(json!({"sketch": sketch, "curves": [curve]}));
+            }
+            run(&mut s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+            let reverse = json!({"body": "Skin"});
+            let before = [("surface.reverse_normal", reverse.clone()), ("surface.rebuild", patch_spans([1, 1])), ("surface.reverse_normal", reverse)]
+                .map(|(command, params)| {
+                    run(&mut s, command, params);
+                    s.doc.features.last().map(|f| f.id)
+                });
+            if saved_before {
+                rebuilds_saved_before(&mut s);
+            }
+            let mut on = [true; 3];
+            let mut set = |s: &mut Session, want: [bool; 3]| {
+                for (feature, (on, want)) in before.iter().zip(on.iter().zip(want)) {
+                    if *on != want {
+                        run(s, "timeline.suppress", json!({"feature": feature, "suppressed": !want}));
+                    }
+                }
+                on = want;
+            };
+            // the points on the section at z = 0: 5 with the knot along the cubics, 4 with it across them
+            let along = |s: &mut Session| {
+                let net = skin_net(s);
+                let (low, across) = lower_section(&net);
+                assert_eq!(low.len() * across, 20, "{net}");
+                low.len()
+            };
+            let what = format!("{way}, saved before {saved_before}: {made:?} to {now:?}");
+            set(&mut s, made);
+            run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": way, "value": 0.37}));
+            let id = s.doc.features.last().map(|f| f.id).unwrap();
+            let was = along(&mut s);
+            set(&mut s, now);
+            // refused only for the net, and only where a swap can have been undone in the sense
+            let error = s.model.result(id).unwrap().error.clone();
+            match error {
+                Some(why) => assert!(!told && why.contains("(net_turned)"), "{what}: {why}"),
+                None => assert_eq!(along(&mut s), was, "{what}"),
+            }
+            set(&mut s, made);
+            let error = s.model.result(id).unwrap().error.clone();
+            assert!(error.is_none(), "{what} and back: {error:?}");
+            assert_eq!(along(&mut s), was, "{what} and back");
+        }
+    }
+}
+
+/// A Rebuild before a knot edit that is edited to trade its spans, 2 x 1 to 1 x 2, makes a net that
+/// reads as the old one with u and v swapped. Nothing was swapped: an inserted knot stays along u
+/// (5 x 5 points, where u taken as v gives 4 x 6), and a removal named along u finds no such knot
+/// there and is refused, where it would take the one along v.
+#[test]
+fn a_saved_knot_keeps_its_direction_when_a_rebuild_before_it_trades_u_and_v() {
+    for (command, value) in [("surface.insert_knot", 0.25), ("surface.remove_knots", 0.5)] {
+        let mut s = Session::default();
+        patch(&mut s);
+        let rebuild = run(&mut s, "surface.rebuild", patch_spans([2, 1]))["feature"].clone();
+        assert_eq!(skin_net(&mut s)["count"], json!({"u": 5, "v": 4}));
+        let insert = command == "surface.insert_knot";
+        let edit = if insert {
+            json!({"face": [0, 0, 0], "direction": "u", "value": value})
+        } else {
+            json!({"face": [0, 0, 0], "knots": [{"direction": "u", "value": value}], "tolerance": 1e-6})
+        };
+        let id = run(&mut s, command, edit)["feature"].as_u64().unwrap();
+        assert_eq!(skin_net(&mut s)["count"], if insert { json!({"u": 6, "v": 4}) } else { json!({"u": 4, "v": 4}) }, "{command}");
+        run(&mut s, "timeline.redefine", json!({"feature": rebuild, "command": "surface.rebuild", "params": patch_spans([1, 2])}));
+        let error = s.model.result(id).unwrap().error.clone();
+        assert_eq!(skin_net(&mut s)["count"], json!({"u": if insert { 5 } else { 4 }, "v": 5}), "{command}");
+        if insert {
+            assert!(error.is_none(), "{error:?}");
+        } else {
+            assert!(error.as_ref().is_some_and(|why| why.contains("Remove Knots") && why.contains("(not_a_knot)")), "{error:?}");
+        }
+    }
+}
+
 fn convert(s: &mut Session, p: Value) -> Value {
     run(s, "surface.convert_to_nurbs", p)
 }

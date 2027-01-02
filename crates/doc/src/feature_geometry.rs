@@ -103,6 +103,7 @@ impl FeatureKind {
             | FeatureKind::SurfaceRebuild { .. }
             | FeatureKind::SurfaceConvertToNurbs { .. }
             | FeatureKind::Pattern { .. } => &["faces"],
+            FeatureKind::SurfaceInsertKnot { .. } | FeatureKind::SurfaceRemoveKnots { .. } => &["face"],
             FeatureKind::SurfaceMorph { .. } => &["faces", "base_face", "control_face"],
             FeatureKind::PartingDraft { .. } => &["exclude"],
             FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
@@ -165,6 +166,8 @@ impl FeatureKind {
             | FeatureKind::SurfaceExtend { body, .. }
             | FeatureKind::SurfaceMatch { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
+            | FeatureKind::SurfaceInsertKnot { body, .. }
+            | FeatureKind::SurfaceRemoveKnots { body, .. }
             | FeatureKind::SurfaceConvertToNurbs { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
