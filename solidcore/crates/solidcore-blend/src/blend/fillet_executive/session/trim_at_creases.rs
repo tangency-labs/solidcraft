@@ -5028,9 +5028,10 @@ impl FilletSession<'_> {
             let rim = continued_walls.get(&f);
             // (SolidCraft #46596) the other pieces of a flat end face that lines cut in pieces: the
             // first piece a rail lies on is carried on to it for all of them. A face beside a
-            // blended edge is carried on alone: how far the blend goes past it is another choice
+            // blended edge is carried on alone: how far the blend goes past it is another choice.
+            // So is every face beside a concave blend, as its end is judged on its one face
             let ends_here = on_faces.iter().any(|on| on.contains(&f));
-            let mut beside = if ends_here && !blended_faces.contains(&f) {
+            let mut beside = if ends_here && !any_adds && !blended_faces.contains(&f) {
                 flat_pieces(k, self.objects.target, f, tol, face_tangency)?
             } else {
                 Vec::new()

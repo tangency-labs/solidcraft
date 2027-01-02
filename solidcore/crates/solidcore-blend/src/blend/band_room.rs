@@ -259,10 +259,9 @@ pub(crate) fn flat_pieces(
                 continue;
             }
             let mut in_plane = true;
-            for e in face_edges(target, other)? {
-                if let Some(p) = a_vertex_of(target, e)? {
-                    in_plane = in_plane && (p - origin).dot(normal).abs() <= tol;
-                }
+            for v in face::p4::vertices(target, other, None, false, None)? {
+                let p = vertex::point(target, v)?;
+                in_plane = in_plane && (p - origin).dot(normal).abs() <= tol;
             }
             if in_plane {
                 pieces.push(other);
