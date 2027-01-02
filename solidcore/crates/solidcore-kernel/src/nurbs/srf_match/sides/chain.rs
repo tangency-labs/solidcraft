@@ -88,7 +88,7 @@ impl<'a> Chain<'a> {
                 return Err(invalid("a picked edge that stands still"));
             }
             let step = (s - before - length(self.curves, curve, from, x)?) / speed;
-            x = (x + step).clamp(from, from + wide);
+            x = (x + step).max(from).min(from + wide);
             if step.abs() <= 1e-15 {
                 break;
             }
