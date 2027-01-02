@@ -347,32 +347,132 @@ fn places_off_a_wall_are_refused() {
     }
 }
 
-/// Faces that stretch when they are laid flat are refused for that, also before a place is picked: a wall that
-/// bulges both ways, and one that leans, as a tapered extrusion's does.
+/// A face that bulges both ways is refused for how much it stretches, also before a place is picked.
 #[test]
 fn faces_that_dont_unroll_are_refused() {
-    let bulging = |s: &mut Session| {
-        for (i, wide) in [1.0, 1.4, 1.0].into_iter().enumerate() {
-            let name = format!("S{i}");
-            run(s, "sketch.create", json!({"plane": PLAIN.plane(15.0 * i as f64), "name": name}));
-            outline(s, &PLAIN, wide);
-            run(s, "sketch.finish", json!({}));
+    let mut s = crate::session();
+    for (i, wide) in [1.0, 1.4, 1.0].into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": PLAIN.plane(15.0 * i as f64), "name": format!("S{i}")}));
+        outline(&mut s, &PLAIN, wide);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}], "body_name": "W"}));
+    drawn(&mut s, &PLAIN, &[[0.0, 0.0], [5.0, 3.0]], false);
+    let saved = s.doc.to_json();
+    let e = s.execute(WRAP, &json!({"source": "Flat", "face": [0, 0, 15]})).unwrap_err().to_string();
+    assert!(e.contains("the face stretches by up to about ") && e.contains(" % when it is laid flat"), "{e}");
+    assert_eq!(s.doc.to_json(), saved);
+}
+
+/// The areas of a body's faces.
+fn areas(s: &mut Session, body: &str) -> Vec<f64> {
+    let faces = run(s, "model.faces", json!({"body": body}));
+    faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect()
+}
+
+/// Has a face of the area `want`, to a share of `by`.
+#[track_caller]
+fn has_area(all: &[f64], want: f64, by: f64) {
+    assert!(all.iter().any(|a| (a - want).abs() < by * want), "{all:?} without {want}");
+}
+
+/// Splits the wall through `at` by the finished sketch `Marks`.
+fn split(s: &mut Session, body: &str, at: [f64; 3]) {
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.split_face", json!({"faces": [at], "body": body, "sketch": "Marks"}));
+}
+
+const RECTANGLE: [[f64; 2]; 4] = [[3.0, 0.0], [15.0, 0.0], [15.0, 10.0], [3.0, 10.0]];
+
+/// A loft from the parabola to itself at half the size is a cone's wall: the rectangle keeps its 120 mm² there.
+#[test]
+fn a_lofted_wall_that_unrolls_takes_a_wrap() {
+    let mut s = crate::session();
+    for (i, wide) in [1.0, 0.5].into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": PLAIN.plane(30.0 * i as f64), "name": format!("S{i}")}));
+        outline(&mut s, &PLAIN, wide);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}], "body_name": "W"}));
+    spot(&mut s, &PLAIN, [0.0, 0.0]);
+    drawn(&mut s, &PLAIN, &RECTANGLE, true);
+    let r = run(&mut s, WRAP, at_vertex(&PLAIN));
+    let points = along(&s, &wires(&r)[0], 100);
+    assert!((length(&points) - 44.0).abs() < 1e-2, "{}", length(&points));
+    for p in &points {
+        // The section at the height z is the parabola at the scale 1 - z / 60.
+        let k = 1.0 - p.z / 60.0;
+        assert!((p.y - p.x * p.x / (40.0 * k)).abs() < 1e-3, "{p:?} off the wall");
+    }
+    split(&mut s, "W", [-5.0, 25.0 / 30.0, 15.0]);
+    has_area(&areas(&mut s, "W"), 120.0, 2e-3);
+}
+
+/// The wall written to a STEP file and read again takes the wrap the first one does.
+#[test]
+fn an_imported_wall_takes_a_wrap() {
+    let mut s = crate::session();
+    wall(&mut s, &PLAIN);
+    let path = std::env::temp_dir().join(format!("solidcraft-wrap-wall-{}.step", std::process::id()));
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(path).unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    spot(&mut s, &PLAIN, [0.0, 0.0]);
+    drawn(&mut s, &PLAIN, &RECTANGLE, true);
+    let r = run(&mut s, WRAP, at_vertex(&PLAIN));
+    let points = along(&s, &wires(&r)[0], 100);
+    assert!((length(&points) - 44.0).abs() < 1e-2, "{}", length(&points));
+    assert!(points.iter().all(|p| (p.y - p.x * p.x / 40.0).abs() < 4e-4));
+    split(&mut s, &body, [0.0, 0.0, 15.0]);
+    has_area(&areas(&mut s, &body), 120.0, 2e-3);
+}
+
+/// A letter with a hole in it keeps its area, its ring and its counter each as on a flat face.
+#[test]
+fn text_with_a_hole_keeps_its_area_on_a_wall() {
+    let letter = |s: &mut Session| {
+        run(s, "sketch.text", json!({"text": "O", "at": [3, 0], "height": 10}));
+    };
+    let mut flat_one = crate::session();
+    run(&mut flat_one, "solid.box", json!({"length": 60, "width": 60, "height": 5, "center": [0, 0, 2.5], "body_name": "F"}));
+    run(&mut flat_one, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Marks"}));
+    letter(&mut flat_one);
+    split(&mut flat_one, "F", [-20.0, -20.0, 5.0]);
+    let mut want = areas(&mut flat_one, "F");
+    want.sort_by(f64::total_cmp);
+
+    let mut s = crate::session();
+    wall(&mut s, &PLAIN);
+    flat(&mut s, &PLAIN, letter);
+    run(&mut s, WRAP, at_vertex(&PLAIN));
+    split(&mut s, "W", [-10.0, 2.5, 15.0]);
+    let all = areas(&mut s, "W");
+    assert_eq!(all.len(), 6, "the wall, the ring, the counter, the back and the two ends: {all:?}");
+    for a in &want[..2] {
+        has_area(&all, *a, 2e-3);
+    }
+}
+
+/// A wall with a hole drilled through it and its corner cut off is still the one wall: beside them the sketch
+/// lies as on the whole one, and over the hole it says that it leaves the face.
+#[test]
+fn a_trimmed_wall_takes_a_wrap() {
+    for (points, past) in [(&RECTANGLE[..], false), (&[[-15.0, 2.0], [-3.0, 2.0]], true)] {
+        let mut ends_at = Vec::new();
+        for trimmed in [false, true] {
+            let mut s = crate::session();
+            wall(&mut s, &PLAIN);
+            if trimmed {
+                run(&mut s, "solid.cylinder", json!({"base": [-10, -5, 14], "axis": [0, 1, 0], "radius": 3, "height": 60, "operation": "cut"}));
+                run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 10, "corner": [25, -5, 22], "operation": "cut"}));
+            }
+            drawn(&mut s, &PLAIN, points, points.len() > 2);
+            let r = run(&mut s, WRAP, at_vertex(&PLAIN));
+            assert_eq!(r["past_face"], json!(trimmed && past), "{r}");
+            ends_at.push(along(&s, &wires(&r)[0], 20));
         }
-        run(s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}], "body_name": "W"}));
-    };
-    let leaning = |s: &mut Session| {
-        run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
-        outline(s, &PLAIN, 1.0);
-        run(s, "sketch.finish", json!({}));
-        run(s, "solid.extrude", json!({"sketch": "P", "profiles": [0], "distance": 30, "taper": 5, "body_name": "W"}));
-    };
-    for make in [&bulging as &dyn Fn(&mut Session), &leaning] {
-        let mut s = crate::session();
-        make(&mut s);
-        drawn(&mut s, &PLAIN, &[[0.0, 0.0], [5.0, 3.0]], false);
-        let saved = s.doc.to_json();
-        let e = s.execute(WRAP, &json!({"source": "Flat", "face": [0, 0, 15]})).unwrap_err().to_string();
-        assert!(e.contains("the face stretches when it is laid flat"), "{e}");
-        assert_eq!(s.doc.to_json(), saved);
+        assert!(ends_at[0].iter().zip(&ends_at[1]).all(|(a, b)| a.dist(*b) < 1e-9));
     }
 }
