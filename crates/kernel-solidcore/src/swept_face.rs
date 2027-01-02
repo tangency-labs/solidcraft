@@ -260,7 +260,9 @@ fn moves_with(body: &Body, (face, plane): (usize, &Plane), along: f64, walls: &[
     };
     let beside: BTreeSet<usize> = body.record().edges.iter().map(faces_of).filter(|f| f.iter().any(|f| walls.contains(f))).flatten().collect();
     let moved = beside.into_iter().filter(|f| *f != face && !walls.contains(f)).any(|f| {
-        let Some(other) = body.planar_face(f).filter(|p| p.normal().dot(plane.normal()) >= SAME_WAY) else { return false };
+        // (at any height)
+        let same_way = |p: &Plane| plane.matches_oriented_face(p.origin, p.normal(), SAME_WAY, f64::INFINITY);
+        let Some(other) = body.planar_face(f).filter(same_way) else { return false };
         (plane.height(other.origin) - along).abs() > tol && !stays(f, &other)
     });
     moved || !stays(face, plane)
