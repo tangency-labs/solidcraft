@@ -267,8 +267,9 @@ network_direction!(
 );
 network_direction!(
     /// A network's curves the other way, each crossing every `u` curve once: two each way give a
-    /// Coons patch, more a Gordon surface through every curve. A curve that misses another by
-    /// more than 0.01 mm is refused, naming the pair.
+    /// Coons patch, more a Gordon surface through every curve. Closed curves one way are rings
+    /// round a tube; closed curves both ways, two or more each, make a closed ring, as a torus is.
+    /// A curve that misses another by more than 0.01 mm is refused, naming the pair.
     VCurves,
     "v"
 );

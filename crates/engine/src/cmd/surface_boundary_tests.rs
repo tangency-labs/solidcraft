@@ -477,6 +477,59 @@ fn a_boundary_surface_and_a_loft_surface_on_one_curve_stitch() {
     assert_eq!(edges["edges"].as_array().map(Vec::len), Some(7), "{edges}");
 }
 
+/// #35149: the issue's four sections and four long circles of a ring, 20 from the axis to the
+/// tube's middle and 5 to its wall. One sheet with no open edge; stitched, a solid; thickened by 1,
+/// a closed wall. Area and volume are those of the closed form solidcore's
+/// `closed_curves_both_ways_build_the_ring_through_them` derives, by quadrature: 3947.429 mm² and
+/// 9867.539 mm³ (the torus has 3947.842 and 9869.604). The fit is within 1e-4 mm, so within that
+/// times 4π² · 20 = 789.6 mm of the area and times the area of the volume: 0.08 and 0.4. A wall
+/// of 1 on one side differs from the area by the integral of the mean curvature, half of that
+/// 789.6 mm (a ring's integral of the Gaussian curvature is 0). Saved and opened, it is the same.
+#[test]
+fn closed_curves_both_ways_make_a_ring_that_stitches_and_thickens() {
+    let mut s = Session::default();
+    let mut circle = |name: &str, plane: &str, offset: f64, x: f64, r: f64| {
+        run(&mut s, "sketch.create", json!({"plane": plane, "offset": offset, "name": name}));
+        let c = first(&run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": r}))["created"]["curves"]);
+        run(&mut s, "sketch.finish", json!({}));
+        json!({"sketch": name, "curves": [c]})
+    };
+    let u = [
+        circle("M1", "XZ", 0.0, 20.0, 5.0),
+        circle("M2", "YZ", 0.0, 20.0, 5.0),
+        circle("M3", "XZ", 0.0, -20.0, 5.0),
+        circle("M4", "YZ", 0.0, -20.0, 5.0),
+    ];
+    let v = [
+        circle("Outer", "XY", 0.0, 0.0, 25.0),
+        circle("Top", "XY", 5.0, 0.0, 20.0),
+        circle("Inner", "XY", 0.0, 0.0, 15.0),
+        circle("Bottom", "XY", -5.0, 0.0, 20.0),
+    ];
+    let alone = s.execute("surface.boundary", &json!({"u": u.clone(), "v": [v[0].clone()]})).unwrap_err().to_string();
+    assert!(alone.contains("V1 is the only curve in its direction"), "{alone}");
+    run(&mut s, "surface.boundary", json!({"u": u, "v": v, "body_name": "Ring"}));
+    let (face, total) = areas(&mut s, "Ring");
+    assert!((face - 3947.429).abs() < 0.08 && (total - 3947.429).abs() < 0.08, "{face} {total}");
+    let volume = |s: &mut Session, body: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let of = m["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == body).cloned().unwrap_or_default();
+        assert_eq!(of["closed"], true, "{m}");
+        of["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    };
+    run(&mut s, "surface.thicken", json!({"bodies": ["Ring"], "thickness": 1, "body_name": "Wall"}));
+    let wall = volume(&mut s, "Wall");
+    assert!(((wall - 3947.429).abs() - 394.784).abs() < 0.5, "{wall}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Ring"]}));
+    let solid = volume(&mut s, "Ring");
+    assert!((solid - 9867.539).abs() < 0.4, "{solid}");
+    let mut again = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    again.refresh();
+    assert!(again.model.results.iter().all(|f| f.error.is_none()), "{:?}", again.model.results);
+    let opened = volume(&mut again, "Ring");
+    assert!((opened - solid).abs() < 1e-6, "{opened} vs {solid}");
+}
+
 /// A long, tilted pair of curved sheets: the leave direction at the first corner crosses both
 /// parameter boundaries. Reading its shape must not shrink a finite-difference step and carry
 /// its round-off error into every station of the requested G3 blend.

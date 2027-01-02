@@ -380,7 +380,7 @@ pub fn boundary_surface(
 }
 
 /// [`boundary_surface`] with the curves the kernel placed at the surface's sides, and whether it
-/// is closed round ([`NetworkSides`]): the curves a caller proves the sides on, as the kernel
+/// is closed round, one way or both ([`NetworkSides`]): the curves a caller proves the sides on, as the kernel
 /// ordered them, so that caller and kernel agree on which curves are rings.
 ///
 /// # Errors
@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(
             open,
             NetworkSides {
-                closed: false,
+                closed: [false; 2],
                 u_ends: [u(0), u(1)],
                 v_ends: None
             }
@@ -654,7 +654,7 @@ mod tests {
         assert_eq!(
             tube,
             NetworkSides {
-                closed: true,
+                closed: [true, false],
                 u_ends: [u(0), u(2)],
                 v_ends: None
             }

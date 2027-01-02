@@ -263,10 +263,9 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         }
         R::CrossedOutOfOrder { curve } => invalid(format!("{} is crossed out of order", label(curve))),
         R::TooManyCurves => KernelError::TooLarge(format!("more than {MAX_NETWORK_CURVES} curves in one direction")),
-        R::ClosedBothWays { u: uc, v: vc } => unsupported(format!(
-            "{} and {} are both closed: closed curves in both directions (a surface closed both ways round, as a torus is)",
-            label(uc),
-            label(vc)
+        R::ClosedBothWaysOneCurve { curve } => invalid(format!(
+            "{} is the only curve in its direction: a surface closed both ways round, as a torus is, needs two closed curves or more in each",
+            label(curve)
         )),
         R::ClosedAndOpen { closed, open } => invalid(format!(
             "{} is closed and {} is open: the curves of one direction are all closed (rings round a tube) or all open",
@@ -403,8 +402,10 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<crate::surfaces::Chain> {
 /// [`CROSS_TOLERANCE`]) or cross twice, curves out of order, a continuity condition on anything
 /// but an open edge of a surface. Closed curves in one direction (sketch circles, closed chains
 /// of edges) are rings round a tube: the surface is closed round them, its face on one seam edge
-/// (the first curve across); closed curves both ways, a direction of closed and open curves, and
-/// continuity on a closed curve are refused (#34061). Conditions on curves of both directions
+/// (the first curve across). Closed curves in both directions, two or more each, are a network
+/// round a ring (a torus is one): the face is closed both ways, on two seam edges, the first curve
+/// each way (#35149), a sheet with no open edge, as a revolved ring is. A direction of closed and
+/// open curves, and continuity on a closed curve, are refused (#34061). Conditions on curves of both directions
 /// need two curves each way, and are refused where the two faces at a corner have no common
 /// tangent plane or, with G2 on both, bend differently there (#40199).
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
@@ -524,7 +525,8 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         let notes: Vec<BoundaryNote> = notes.into_iter().map(|n| side_note(n, u, v)).collect();
         let surface = nurbs_of(&record)?;
         // The sides are the curves the kernel placed there, and whether the surface is a tube
-        // (its u-curves rings, closed round in u, its seam the first curve across) is the
+        // (its u-curves rings, closed round in u, its seam the first curve across), or a ring
+        // (closed round both ways, its two seams the first curve each way), is the
         // kernel's word too: the kernel orders the curves (the end rings of a tube need not be
         // the first and last given) and decides which are rings, so the sides proved here are
         // the ones the face has.
@@ -532,21 +534,29 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         let ends = placed.u_ends.map(side_curve);
         let [low, high] = ends;
         let (low, high) = (low?, high?);
-        if placed.closed {
-            let starts = if placed.u_ends[0].family == Family::V { &starts_v } else { &starts_u };
-            corners.extend(starts.iter().flatten());
+        let [closed_u, closed_v] = placed.closed;
+        if closed_u {
+            let (along, across) = if placed.u_ends[0].family == Family::V { (&starts_v, &starts_u) } else { (&starts_u, &starts_v) };
+            corners.extend(along.iter().flatten());
+            if closed_v {
+                corners.extend(across.iter().flatten());
+            }
         }
-        let tube = placed.closed.then(|| [low, high].map(|c| matches!(c.source.curve(), CurveSource::Point(_))));
+        let closed = match placed.closed {
+            [false, _] => Closed::Open,
+            [true, false] => Closed::Tube([low, high].map(|c| matches!(c.source.curve(), CurveSource::Point(_)))),
+            [true, true] => Closed::Ring,
+        };
         // The surface is fitted to its curves (a non-rational surface cannot hold an arc
         // exactly), so each side's edges carry the proved distance of its input curve from the
         // surface as their tolerance: the B-rep states the construction's real error, and a
         // body built on the same curve is sewn to it within that tolerance.
-        let (made, tolerance) = face_of(&surface, &corners, &[], tube)?;
+        let (made, tolerance) = face_of(&surface, &corners, &[], closed)?;
         // The sides: the first and last curves each way; on a tube, its two end rings and its
-        // seam (the other curves across and rings lie inside it).
-        let mut sides: Vec<(&BoundaryCurve, bool)> = vec![(low, placed.closed), (high, placed.closed)];
+        // seam (the other curves across and rings lie inside it); on a ring, its two seams.
+        let mut sides: Vec<(&BoundaryCurve, bool)> = vec![(low, closed_u), (high, closed_u)];
         for id in placed.v_ends.into_iter().flatten() {
-            sides.push((side_curve(id)?, false));
+            sides.push((side_curve(id)?, closed_v));
         }
         let mut boundary: Vec<&BoundaryCurve> = Vec::new();
         let mut rings: Vec<bool> = Vec::new();
@@ -587,7 +597,7 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         for (c, ring) in boundary.into_iter().zip(rings) {
             let scale = if ring { zone.max(default_tolerance(surface.reach()) / 2.0) } else { zone };
             if let Some((mut ends, mut gap)) = input_gap(c, &made, scale, ring)? {
-                if placed.closed {
+                if closed_u {
                     // A line across that runs past the end rings is measured whole above: only the
                     // part between them is the seam (#40425), whose edge takes that part's distance.
                     if gap > CROSS_TOLERANCE
@@ -616,7 +626,7 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         if inputs.iter().all(|(_, needed)| *needed <= tolerance) {
             return Ok((made, notes));
         }
-        face_of(&surface, &corners, &inputs, tube).map(|(body, _)| (body, notes))
+        face_of(&surface, &corners, &inputs, closed).map(|(body, _)| (body, notes))
     }
 }
 
@@ -1151,18 +1161,31 @@ fn default_tolerance(size: f64) -> f64 {
     (size * 1e-6).max(1e-5)
 }
 
+/// How a network surface closes round, in the kernel's word ([`ops_net::NetworkSides`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closed {
+    /// Not at all: four sides.
+    Open,
+    /// In u, its first and last columns one curve: a tube, its two ends rings, or points where
+    /// this says so (a cone's apex).
+    Tube([bool; 2]),
+    /// In u and in v, its first and last rows one curve too: a ring, with no side but its seams.
+    Ring,
+}
+
 /// The face of a network surface: its four sides from the surface's boundary rows, each split
 /// at the `corners` that lie on it (inner vertices of edge chains), the pieces edges on the side's
 /// own curve over parts of its interval. A side collapsed to a point (a three-sided patch) is left
 /// out: the two sides beside it meet at one vertex there. Two sides shrunk to a point leave a
-/// lens of two edges; refused when fewer than two sides are left. A `tube` (the kernel's word: a
-/// surface closed round in u, its first and last columns one curve, [`ops_net::NetworkSides`])
-/// has one seam edge there, used by both sides along v, and its two sides along u are rings,
-/// each one edge from a vertex back to itself, or left out where `tube` says that end is a
-/// point (a cone's apex). A side between the ends of one of `inputs` takes at least its
-/// tolerance (record units), a ring the largest of the rings' (a tube's two end rings); the
+/// lens of two edges; refused when fewer than two sides are left. A tube (`closed`)
+/// has one seam edge where its columns meet, used by both sides along v, and its two sides along
+/// u are rings, each one edge from a vertex back to itself, or left out where that end is a
+/// point (a cone's apex). A ring has a second seam edge, used by both sides along u: two edges,
+/// each from the one vertex back to itself. A side between the ends of one of `inputs` takes at
+/// least its tolerance (record units), a closed one the largest of the closed inputs' (a tube's
+/// two end rings, a ring's two seams); the
 /// face and the default tolerance of its edges are returned.
-fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64)], tube: Option<[bool; 2]>) -> Result<(Body, f64)> {
+fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64)], closed: Closed) -> Result<(Body, f64)> {
     let fail = |m: &str| KernelError::Failed(format!("boundary surface: {m}"));
     let [nu, nv] = s.count();
     if nu < 2 || nv < 2 {
@@ -1172,7 +1195,12 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
     let [[u0, u1], [v0, v1]] = s.domain();
     let corner = |i: usize, j: usize| s.point(i, j).project().ok_or_else(|| fail("a corner has no position"));
     let c = [corner(0, 0)?, corner(nu - 1, 0)?, corner(nu - 1, nv - 1)?, corner(0, nv - 1)?];
-    let size = c.iter().map(|p| p.dist(c[0])).fold(0.0, f64::max).max(1.0);
+    // (the corners of a ring are one point, and say nothing of its size)
+    let size = match closed {
+        Closed::Ring => s.reach(),
+        Closed::Open | Closed::Tube(_) => c.iter().map(|p| p.dist(c[0])).fold(0.0, f64::max),
+    }
+    .max(1.0);
     let row = |j: usize| (0..nu).map(|i| s.point(i, j)).collect::<Vec<_>>();
     let column = |i: usize| (0..nv).map(|j| s.point(i, j)).collect::<Vec<_>>();
     // Bottom (v0) and top (v1) along u, left (u0) and right (u1) along v, each from its first
@@ -1184,13 +1212,18 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         (column(0), kv, [0, 3], false, [Some(u0), None]),
     ];
     // On a tube, the side across from each along v (the seam: the right side's edges are the
-    // left side's), and the rings along u, collapsed where they are points; on an open
-    // surface, sides whose ends meet are collapsed.
-    let (partner, collapsed): ([Option<usize>; 4], [bool; 4]) = match tube {
-        Some([low, high]) => ([None, Some(3), None, Some(1)], [low, false, high, false]),
-        None => ([None; 4], sides.each_ref().map(|(_, _, [a, z], ..)| c[*a].dist(c[*z]) <= size * 1e-9)),
+    // left side's), and the rings along u, collapsed where they are points; on a ring, the side
+    // across from each; on an open surface, sides whose ends meet are collapsed.
+    let (partner, collapsed): ([Option<usize>; 4], [bool; 4]) = match closed {
+        Closed::Tube([low, high]) => ([None, Some(3), None, Some(1)], [low, false, high, false]),
+        Closed::Ring => ([Some(2), Some(3), Some(0), Some(1)], [false; 4]),
+        Closed::Open => ([None; 4], sides.each_ref().map(|(_, _, [a, z], ..)| c[*a].dist(c[*z]) <= size * 1e-9)),
     };
-    let ring = |k: usize| tube.is_some() && matches!(k, 0 | 2);
+    let ring = |k: usize| match closed {
+        Closed::Open => false,
+        Closed::Tube(_) => matches!(k, 0 | 2),
+        Closed::Ring => true,
+    };
     // Two sides left at least: a lens (the two opposite sides, or two beside each other, shrunk).
     if collapsed.iter().filter(|x| !**x).count() < 2 {
         return Err(KernelError::Invalid("not supported yet: a boundary surface with fewer than two sides left".into()));
@@ -2815,6 +2848,75 @@ mod tests {
         assert!(widest(&body) <= 20.0 * FIT_TOLERANCE, "{}", widest(&body));
     }
 
+    /// #35149: the issue's network round a ring, its scale `k`: sketch circles of radius 5 `k` whose
+    /// middles are 20 `k` from the z-axis, at 0°, 90°, 180° and 270° round it, and the four circles
+    /// round the axis that run along the tube's outside, top, inside and bottom. The face is closed
+    /// both ways: two seam edges, each used twice, both from the one vertex where the two first
+    /// curves cross, (25, 0, 0) `k`. The kernel's check passes it and no edge is open.
+    /// Every point is within 0.00196 `k` of the torus of those radii, the most the closed form of
+    /// the periodic cubics through the quarters leaves (solidcore's
+    /// `closed_curves_both_ways_build_the_ring_through_them`), and the fit's 1e-4.
+    ///
+    /// The ring's four corners are one point, which says nothing of its size: each edge's tolerance
+    /// is at least the one a face that large has, a millionth of the 25 `k` it reaches.
+    #[test]
+    fn a_ring_of_circles_both_ways_is_closed_on_two_seams() {
+        use std::f64::consts::PI;
+        for k in [1.0, 100.0] {
+            let circle = |x: f64, r: f64| vec![Seg2::Arc { center: Vec2::new(x * k, 0.0), radius: r * k, start: 0.0, sweep: 2.0 * PI }];
+            let round = [(Plane::XZ, 20.0), (Plane::YZ, 20.0), (Plane::XZ, -20.0), (Plane::YZ, -20.0)];
+            let u: Vec<BoundaryCurve> = round.iter().enumerate().map(|(i, (p, x))| sketch(&format!("M{}", i + 1), *p, circle(*x, 5.0))).collect();
+            let v: Vec<BoundaryCurve> = [(0.0, 25.0), (5.0, 20.0), (0.0, 15.0), (-5.0, 20.0)]
+                .iter()
+                .enumerate()
+                .map(|(i, (z, r))| sketch(&format!("P{}", i + 1), Plane::XY.offset(z * k), circle(0.0, *r)))
+                .collect();
+            let body = boundary_surface(&u, &v).unwrap_or_else(|e| panic!("{k}: {e}"));
+            let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{k}: {check}");
+            let (points, edges, vertices) = tube_points(&body, 48);
+            assert_eq!((edges, vertices), (2, 1), "{k}: two seams from one corner");
+            assert_eq!(body.open_edge_count().unwrap(), 0, "{k}");
+            let corner = body.record().vertices[0].point;
+            assert!(Vec3::new(corner[0], corner[1], corner[2]).dist(Vec3::new(25.0 * k, 0.0, 0.0)) < CROSS_TOLERANCE, "{k}: {corner:?}");
+            for p in points {
+                let off = ((p.x.det_hypot(p.y) - 20.0 * k).det_hypot(p.z) - 5.0 * k).abs();
+                assert!(off < 0.00196 * k + FIT_TOLERANCE, "{k}: {off} at {p:?}");
+            }
+            for e in &body.record().edges {
+                assert!(e.tolerance >= 25e-6 * k, "{k}: a tolerance of {}", e.tolerance);
+            }
+        }
+    }
+
+    /// A ring whose first section is the rim of a sheet that starts 37° round it from where the
+    /// first long curve crosses: the seam there is split at the rim's vertex, as a tube's end ring
+    /// is, so there are three edges on two vertices.
+    #[test]
+    fn a_rings_seam_on_a_rim_is_split_at_the_rims_vertex() {
+        use std::f64::consts::PI;
+        let arc = |x: f64, r: f64, start: f64| vec![Seg2::Arc { center: Vec2::new(x, 0.0), radius: r, start, sweep: 2.0 * PI }];
+        let stub = crate::extrude_sheet(&Plane::XZ, &[arc(20.0, 5.0, 37f64.to_radians())], 3.0, 0.0).unwrap();
+        let rim = BoundaryCurve {
+            label: "rim".into(),
+            source: CurveSource::Edges { body: &stub, at: vec![Vec3::new(15.0, 0.0, 0.0)] },
+            continuity: Continuity::G0,
+            strength: 1.0,
+        };
+        let u = [
+            rim,
+            sketch("M2", Plane::YZ, arc(20.0, 5.0, 0.0)),
+            sketch("M3", Plane::XZ, arc(-20.0, 5.0, 0.0)),
+            sketch("M4", Plane::YZ, arc(-20.0, 5.0, 0.0)),
+        ];
+        let v = [(0.0, 25.0), (5.0, 20.0), (0.0, 15.0), (-5.0, 20.0)].map(|(z, r)| sketch("along", Plane::XY.offset(z), arc(0.0, r, 0.0)));
+        let body = boundary_surface(&u, &v).unwrap();
+        let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        assert_eq!((body.record().edges.len(), body.record().vertices.len()), (3, 2));
+        assert_eq!(body.open_edge_count().unwrap(), 0);
+    }
+
     /// The refusals of closed curves name them.
     #[test]
     fn closed_curve_refusals_are_described() {
@@ -2826,8 +2928,8 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(
-            words(NetworkSurfaceRefusal::ClosedBothWays { u: id(Family::U, 0), v: id(Family::V, 0) }),
-            "not supported yet: R1 and M1 are both closed: closed curves in both directions (a surface closed both ways round, as a torus is)"
+            words(NetworkSurfaceRefusal::ClosedBothWaysOneCurve { curve: id(Family::V, 0) }),
+            "M1 is the only curve in its direction: a surface closed both ways round, as a torus is, needs two closed curves or more in each"
         );
         assert_eq!(
             words(NetworkSurfaceRefusal::ClosedAndOpen { closed: id(Family::U, 0), open: id(Family::U, 1) }),
