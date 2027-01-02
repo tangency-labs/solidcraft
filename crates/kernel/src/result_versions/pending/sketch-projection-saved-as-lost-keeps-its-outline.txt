@@ -1,1 +1,0 @@
-sketch: a projection the design was saved with as lost keeps its saved outline where a profile is picked by its curves, and corners held on it stay (#11781, #11675, #11645)

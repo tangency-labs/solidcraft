@@ -747,6 +747,15 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     h.step(&json!({"key": "Y", "ctrl": true})).unwrap();
     h.frames_after_preview(3);
     assert_eq!(x1(&h, "redo both"), "60 mm");
+    // The Undo and Redo buttons step through the sketch's edits too, Redo although the design has
+    // none of its own.
+    assert!(h.app.session.redo.is_empty());
+    h.step(&json!({"click": {"handle": "titlebar:undo"}})).unwrap();
+    h.frames(2);
+    assert_eq!(x1(&h, "button undo"), "50 mm");
+    h.step(&json!({"click": {"handle": "titlebar:redo"}})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!(x1(&h, "button redo"), "60 mm");
     // H, then a click on the plate: a hole there.
     let spot = view.screen([-30.0, 30.0]);
     h.step(&json!({"move": [spot.x, spot.y]})).unwrap();
