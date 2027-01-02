@@ -4023,6 +4023,34 @@ fn picks_with_the_design_active_are_named_on_the_part_they_lie_on() {
     }
 }
 
+/// An axis along an edge of a part that an occurrence move has placed lies on that edge, though
+/// another part's edge runs 0.05 mm beside it (#40005). The pick was named in the model where
+/// every part lies as it was made: the leaf is not at the pick there, so its edge got the name of
+/// the bar's edge, and since the axis goes by the name (#30657) it lay on the bar, at x = 39.95,
+/// also with the leaf given as the pick's `body`.
+#[test]
+fn an_axis_on_a_moved_parts_edge_is_not_on_the_edge_of_the_part_beside_it() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Moved", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 3, "height": 30, "corner": [0, 0, 0], "body_name": "Leaf"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Moved:1", "translate": [0, 29, 7]}));
+    // The leaf now stands on the bar's top, z = 7, and ends 0.05 mm past the bar's end.
+    run(&mut s, "solid.box", json!({"length": 39.95, "width": 3, "height": 4, "corner": [0, 29, 3], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [40, 30.5, 7], "body": "Leaf"}, "name": "OnLeaf"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [40, 30.5, 7]}, "name": "NoBody"}));
+    // The leaf's lower edge at its far end: along Y through x = 40, z = 7.
+    let wrong: Vec<String> = ["OnLeaf", "NoBody"]
+        .into_iter()
+        .filter_map(|name| {
+            let (o, d) = axis(&s, name);
+            let right = parallel(d, Vec3::Y) && on_line(o, d, Vec3::new(40.0, 30.5, 7.0));
+            (!right).then(|| format!("{name}: through {o:?} along {d:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "not along Y through x = 40, z = 7: {}", wrong.join("; "));
+}
+
 /// Two placements of a component share the names of their faces and edges: a pick on the second
 /// stays on it. One where the same face of two placements lies goes by its place, and stays right
 /// when either of them moves away.
