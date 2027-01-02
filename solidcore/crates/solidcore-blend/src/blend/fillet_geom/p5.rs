@@ -1685,6 +1685,8 @@ impl FilletBrep {
     ///
     /// # Errors
     /// Missing records of the corner's edges, and those of the evaluations.
+    /// [`BlendFailure::FilletsNotIntersected`] where a trim of the rib is not proved within
+    /// `tol` of the edge.
     fn end_bevel_on_side_edge(
         &mut self,
         k: &Kernel,
@@ -1692,6 +1694,7 @@ impl FilletBrep {
         target: &Brep,
         tol: f64,
     ) -> Result<bool> {
+        use crate::blend::blend_corner::proved_trim::{lifted_trim, proved_trim_gap};
         let mut rib = None;
         for e in vertex::edges(self.brep(), v, None)? {
             if self.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace {
@@ -1761,21 +1764,28 @@ impl FilletBrep {
             piece.reverse_parameterization(k, &ivl)?;
         }
         let ivl = piece.natural_interval();
-        let on_round = super::p2::surface_drop_curve(k, round, &domain, &piece, &ivl, tol)?.pop();
         let side_face = self
             .fillet_edge(rib)?
             .original_face()
             .ok_or_else(|| broken_link(OP_INT_FILLET, FE_NO_ORIGINAL_FACE))?;
-        let on_face = match target.face(side_face)?.surface.as_ref() {
-            Some(s) => {
-                let domain = s.natural_uv_domain_with_nurb(k)?;
-                super::p2::surface_drop_curve(k, s, &domain, &piece, &ivl, tol)?.pop()
-            }
-            None => None,
-        };
-        if on_round.is_none() || on_face.is_none() {
+        let Some(face) = target.face(side_face)?.surface.as_ref() else {
             return Ok(false);
-        }
+        };
+        // the samples above chose this end; each trim is proved against the edge over all of it
+        let proved = |surface: &Surface, domain: &Extent2d| -> Result<Curve> {
+            let fitted =
+                super::p2::surface_drop_curve(k, surface, domain, &piece, &ivl, tol)?.pop();
+            if let Some(uv) = fitted {
+                if proved_trim_gap(k, surface, &uv, &piece, ivl, tol)?.is_some() {
+                    return Ok(uv);
+                }
+            }
+            lifted_trim(k, surface, &piece, tol)?.ok_or_else(|| {
+                Failure::new(OP_INT_FILLET, BlendFailure::FilletsNotIntersected).into_error()
+            })
+        };
+        let on_round = Some(proved(round, &domain)?);
+        let on_face = Some(proved(face, &face.natural_uv_domain_with_nurb(k)?)?);
         let (prim, mate) = self.p5_prim_mate(rib, OP_INT_FILLET)?;
         set_edge_curve(self.brep_mut(), rib, Some(piece))?;
         edge::set_interval(self.brep_mut(), rib, &ivl)?;

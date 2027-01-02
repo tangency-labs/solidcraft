@@ -141,6 +141,7 @@
 use crate::math::det;
 use std::collections::BTreeMap;
 
+use crate::blend::blend_corner::proved_trim::proved_trim_gap;
 use crate::blend::fillet_corner::p2::{
     is_b_spline_kind, no_cross_section_geom, no_curve, no_fillet_geom, no_fillet_surface,
     no_rail_curve, no_surface, patch_miss,
@@ -2439,8 +2440,9 @@ impl FilletCorner {
 
     /// Not upstream (#44221): which of the two rail ends of an End lies on the filleted vertex
     /// (`corner_point`), where the other is the same end of the round although it is past the
-    /// corner's tolerance: the faces turn tangent there, and the ball touches both, to within
-    /// [`TOUCHING_FACES_GAP`], anywhere between the two.
+    /// corner's tolerance: the faces turn tangent there, and the ball touches both between the
+    /// two. The offsets are within [`TOUCHING_FACES_GAP`] of each other at nine places on the
+    /// way, and proved within the corner's tolerance over all of it ([`proved_trim_gap`]).
     ///
     /// Faces that a sketch's rounding leaves 1e-5 radians off tangent cross twice beside the
     /// vertex, and the ball that touches both sits at either crossing: one rail's end was the
@@ -2546,6 +2548,29 @@ impl FilletCorner {
                 || apart.length() > self.approx_tol_3d
                 || n0.cross(n1).length() > crate::geom::tol::ANG_TOL_DEG * (PI / 180.0)
             {
+                return Ok(None);
+            }
+        }
+        // between the samples: each offset is proved within half the tolerance of one straight run,
+        // so the two are within the tolerance of each other all the way
+        let from = first.surface.surface.evaluate_point(k, one_uv[0])?;
+        let to = first.surface.surface.evaluate_point(k, other_uv[0])?;
+        let run = Curve::from(BSplineCurve::create_line_segment(3, from, to)?);
+        for ((offset, a), b) in offsets.into_iter().zip(one_uv).zip(other_uv) {
+            let way = BSplineCurve::create_line_segment(
+                2,
+                Point3::new(a.x, a.y, 0.0),
+                Point3::new(b.x, b.y, 0.0),
+            )?;
+            let proved = proved_trim_gap(
+                k,
+                &Surface::from(offset.surface.clone()),
+                &Curve::from(way),
+                &run,
+                run.natural_interval(),
+                0.5 * self.approx_tol_3d,
+            )?;
+            if proved.is_none() {
                 return Ok(None);
             }
         }

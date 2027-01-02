@@ -2869,11 +2869,19 @@ fn close_onto_touching_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     *closing.crv_deriv_mut() = run / length;
     super::p2::drop_crv_deriv(&mut closing)?;
     closing.curve_parameter = param;
+    // the curves the span is made of are cubics through the two points' derivatives, not the
+    // straight run above
+    let closing = v.intersector_mut().alloc_point(closing);
+    match v.test_span_accuracy(k, last, closing, None) {
+        Ok(found) if found.found_good_point => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    }
     let si = v.intersector_mut();
     si.through_points.retain(|&id| id != end_id);
     si.point_mut(end_id)?.curve_parameter = param;
     si.last_through_parameter = param;
-    let closing = si.alloc_point(closing);
     si.add_point_to_curve(closing)?;
     Ok(true)
 }
