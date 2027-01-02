@@ -9,7 +9,7 @@ The long form is `docs/book/src/dev/testing.md`.
 
 ## Placement
 - A regression test goes into its area's existing test file (booleans, blends, shell, STEP, naming, ...), never a new file named after the bug (#3226).
-- Engine tests sit next to the code or in `*_tests.rs` files, measured against a value you can derive.
+- Engine tests check a value you can derive. If they use internals: `src/`; if not: `crates/engine/tests/unit/`.
 - UI scenarios are JSON in `crates/ui-egui/tests/scenarios/*.json`. Put `{"pending": "why"}` in a scenario that records a bug before it is fixed, and remove it in the fixing PR.
 - Reference tests are `tests/oracle/<case>/recipe.json` with an `expected.json` beside it, run by `cargo xtask oracle`, expected values in closed form (`tools/oracle-analytic/`) or from FreeCAD as a separate program (`tools/freecad-oracle/`). A known failure names its issue (`"known_failure": "#123"`). Never change an expected value to match SolidCraft's output, and never take one from a commercial CAD product.
 - Crash fixes: a regression test from the report's `design.sc` and `replay.json` (`.agents/skills/solidcraft-crash-safety/SKILL.md`).
