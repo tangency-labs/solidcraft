@@ -7,7 +7,7 @@
 // The adapter's own tests and examples, written against the router's name for it.
 use cad_geom::det::DetMath;
 
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve, Surface};

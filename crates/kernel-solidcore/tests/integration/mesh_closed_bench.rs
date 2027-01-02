@@ -5,7 +5,7 @@
 //! volume to a thousandth.
 
 // The adapter's own tests and examples, written against the router's name for it.
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use std::collections::HashMap;
 

@@ -8,14 +8,14 @@ use solidcraft_kernel_solidcore::{Body, BoolOp, Validation, boolean, box_solid, 
 /// A prism 14.9434 mm high whose straight edges are bowed 0.00819 mm off their faces, so the
 /// import gives them a tolerance of twice that. Its base is the parallelogram on the two sides
 /// below, from the origin.
-const PRISM: &str = include_str!("fixtures/edges-off-their-faces.step");
+const PRISM: &str = include_str!("../fixtures/edges-off-their-faces.step");
 const SIDES: [[f64; 2]; 2] = [[4.177784, 19.558786], [-7.951541, 1.69846]];
 
 /// A four-sided prism 19.1981 mm high, four of its edges bowed up to 0.0035 mm off their faces.
-const FOUR_SIDED: &str = include_str!("fixtures/four-sided-prism-edges-off-their-faces.step");
+const FOUR_SIDED: &str = include_str!("../fixtures/four-sided-prism-edges-off-their-faces.step");
 
 /// A block, eight of its edges bowed up to 0.00415 mm off their faces.
-const BLOCK: &str = include_str!("fixtures/block-edges-bowed-off-their-faces.step");
+const BLOCK: &str = include_str!("../fixtures/block-edges-bowed-off-their-faces.step");
 
 /// `tool` combined with the part of `text` as a feature of a design does it, at `rigor`: the
 /// result's volume, its tolerance, and the widest tolerance of its edges and vertices.
@@ -113,7 +113,7 @@ fn a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before() {
 /// wholly inside the tool. Both survivors of that edge lie on both their faces.
 #[test]
 fn cutting_away_a_lids_local_edge_gap_remeasures_both_surviving_pieces() {
-    const LID: &str = include_str!("fixtures/domed-lid-local-edge-gap.step");
+    const LID: &str = include_str!("../fixtures/domed-lid-local-edge-gap.step");
     // The neighbour differs only at the lifted control point: its front edge lies on the
     // lid throughout and this cut already builds. No expected volume comes from a run.
     let clean = LID.replace("40.093953039329186", "40.0");

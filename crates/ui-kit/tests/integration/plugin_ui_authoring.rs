@@ -8,7 +8,7 @@ use solidcraft_ui_kit::plugin_ui::checked;
 #[allow(dead_code)]
 #[macro_use]
 mod author_types {
-    include!("../plugin-ui/solidcraft_ui.rs");
+    include!("../../plugin-ui/solidcraft_ui.rs");
 }
 use author_types::*;
 

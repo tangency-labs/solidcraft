@@ -1,6 +1,6 @@
 //! #40882: a fillet refused as too large names no size past the one asked.
 
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{fillet_radii, loft};

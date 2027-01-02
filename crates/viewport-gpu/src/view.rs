@@ -4459,7 +4459,7 @@ pub fn depth_bias(reversed: bool, b: wgpu::DepthBiasState) -> wgpu::DepthBiasSta
 /// GPU (Metal) the same values pushed less than on D3D12 and Vulkan: an edge lying on a face
 /// turned 60° kept 1 pixel row of its 2, the hidden copy of a visible edge showed through the face
 /// beside it, and an edge on a section's cut face lost a tenth of its pixels to the cap
-/// (`crates/gpu/tests/depth.rs`). Twice the slope draws what the other backends draw, with the
+/// (`crates/gpu/tests/integration/depth.rs`). Twice the slope draws what the other backends draw, with the
 /// washers and edges that lie behind a face still hidden.
 pub fn slope_gain(backend: wgpu::Backend) -> f32 {
     if backend == wgpu::Backend::Metal { 2.0 } else { 1.0 }
@@ -8893,7 +8893,7 @@ mod glass_tests {
     fn opengl_draws_grid_lines_in_every_direction_and_at_a_point() {
         let mut descriptor = crate::instance_descriptor_from_env();
         descriptor.backends = wgpu::Backends::GL;
-        // As in `crates/gpu/tests/capture.rs` (#5101): NVIDIA's GL answers wgpu's request for 3.3
+        // As in `crates/gpu/tests/integration/capture.rs` (#5101): NVIDIA's GL answers wgpu's request for 3.3
         // with exactly 3.3 yet lists GL_ARB_compute_shader, so wgpu builds its indirect-call
         // validation pipeline, naga cannot emit compute GLSL below 4.30, and request_device fails
         // as Device(Lost) (#15410). The test draws nothing indirect.

@@ -3,7 +3,7 @@
 // The adapter's own tests and examples, written against the router's name for it.
 use cad_geom::det::DetMath;
 
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+use solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
