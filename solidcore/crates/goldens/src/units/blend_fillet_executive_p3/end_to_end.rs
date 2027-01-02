@@ -4101,7 +4101,12 @@ mod wr459_sphere_rows {
     /// definitions' leader and seed curves and nets moved by at most 1.03e-13 relative when
     /// the offset's extension became the default, and for all four since the fillet trace's
     /// extension back from its start runs its full distance (#26569), each round
-    /// re-certified against its definition) and of main's other faces (`fnv1a64` of their sorted `geometry_text`s,
+    /// re-certified against its definition; and for all four since a support's partials are
+    /// formed from differences of its control points (#37430), which moved the net's numbers by
+    /// at most 1.4e-12 and the surface by at most 2.3e-14: worked out apart from the kernel, the
+    /// ball of radius r between the sphere of radius 48 and the bore of radius 22.0093536
+    /// leaves a tube about one curve, and each net lies within 1.28e-6 of it before and after)
+    /// and of main's other faces (`fnv1a64` of their sorted `geometry_text`s,
     /// joined by newlines); and main's one sphere face.
     struct Row {
         name: &'static str,
@@ -4156,7 +4161,7 @@ mod wr459_sphere_rows {
             added_on: 8,
             vertex: (27, [0x403627cf90d5c75d, 0xbe31ee9f830c0a25, 0xc0454a5b0aeac7b9], 4.2e-9),
             others: &[],
-            round_surface: 14411885937881842807,
+            round_surface: 14816266461935871385,
             main_faces: 14750437352760065621,
             main_sphere: 8,
         },
@@ -4166,7 +4171,7 @@ mod wr459_sphere_rows {
             added_on: 8,
             vertex: (27, [0x4036bf0d23081593, 0xbe56aa7ba247c332, 0xc0452256756ad4f1], 2.12e-8),
             others: &[],
-            round_surface: 8433355418762412174,
+            round_surface: 9687684801866513758,
             main_faces: 14750437352760065621,
             main_sphere: 8,
         },
@@ -4176,7 +4181,7 @@ mod wr459_sphere_rows {
             added_on: 1,
             vertex: (25, [0x403627cf90d5c76b, 0xbe31ee9f8404242c, 0x40454a5b0aeac7b6], 4.2e-9),
             others: &[E4_V2],
-            round_surface: 11575901589550942582,
+            round_surface: 8127424588624331175,
             main_faces: 16065100554185304934,
             main_sphere: 0,
         },
@@ -4186,7 +4191,7 @@ mod wr459_sphere_rows {
             added_on: 1,
             vertex: (25, [0x4036bf0d230815a1, 0xbe56aa7bab70d538, 0x40452256756ad4ed], 2.12e-8),
             others: &[E4_V2],
-            round_surface: 6337099935713463915,
+            round_surface: 1564447868034878490,
             main_faces: 16065100554185304934,
             main_sphere: 0,
         },
