@@ -271,3 +271,71 @@ fn a_cut_through_the_full_height_of_a_leaning_bend_within_its_relief_is_kept() {
     let left = volume(&mut s);
     assert!((left - (whole - took)).abs() < 1e-3, "the cut left {left}, not {} (9411.2933)", whole - took);
 }
+
+/// The corner of [`leaning_wide`] off in two cuts, both up to the bend's line, y = 4, and to z = 3,
+/// lower than the bend stands: first up to where the relief starts, x = 8.8, then up to the
+/// flange's end, x = 10.8 (#43134). The first takes the plate past the relief, 8.8 x 4 through 2
+/// (70.4), and the relief's slot goes from the plate's outline with it. The second takes nothing
+/// more of the plate, only what lies below z = 3 of the bend where it leans out over the relief,
+/// and finds no slot there to be asked about: it came out 0.35 lighter than the cut body without a
+/// message. It must weigh what the cut body does, or be refused and leave the sheet as the first
+/// cut left it.
+///
+/// What the second takes, 2.3911: the bend turns about the line y = 4, z = 4, from radius 2 to 4,
+/// and its end leans out evenly round its quarter turn, by 4 x 4 / 19.4 = 0.8247 where the flange
+/// starts: at the angle θ from the plate it lies 0.8247 θ / (π/2) past x = 10.8. Below z = 3 lies
+/// what is farther than 1 / cos θ from that line: all of the section up to θ = 60°, which weighs
+/// (4² - 2²) / 2 = 6 per radian, then (4² - 1 / cos² θ) / 2, down to nothing at cos θ = 1/4. With
+/// the integral of θ / cos² θ, θ tan θ + ln cos θ, that is 0.8247 / (π/2) times
+/// 3 (π/3)² + 4 (θ₁² - (π/3)²) - (θ₁ tan θ₁ + ln ¼ - (π/3) tan(π/3) - ln ½) / 2, θ₁ = acos ¼.
+///
+/// After both the sheet weighs 383181.5938, as the body the kernel cuts does (measured in
+/// [`a_cut_up_to_a_leaning_flanges_end_lower_than_its_bend_is_right_or_refused`]): 383254.3849
+/// whole (the plate, 571 x 320 x 2, less the strip under the bend, 549.4 x 4 x 2, and the two
+/// reliefs, 2 x 5 and half a circle of radius 1 each, through 2; the bend, 6 per radian over
+/// 549.4 π/2 and 0.8247 π/4 at each end; the flange from z = 4 to 19.4, on average 549.4 + 0.8247
+/// + 4 wide, through 2), less 70.4 and 2.3911. Kept, it may be off by what the weighing of such a
+/// cut allows, 2e-7 of that (0.077).
+#[test]
+fn a_second_cut_up_to_a_leaning_flanges_end_after_one_through_its_relief_is_right_or_refused() {
+    let lean = 4.0 * 4.0 / 19.4;
+    let (t0, t1) = (PI / 3.0, 0.25_f64.det_acos());
+    let under = |t: f64, cos: f64| t * t.det_tan() + cos.det_ln();
+    let tip = lean / (PI / 2.0) * (3.0 * t0 * t0 + 4.0 * (t1 * t1 - t0 * t0) - (under(t1, 0.25) - under(t0, 0.5)) / 2.0);
+    let corner = |s: &mut Session, to: f64| {
+        let cut = json!({"corner": [-5, -5, -5], "length": to + 5.0, "width": 9, "height": 8.0, "operation": "cut", "targets": ["E"]});
+        s.execute("solid.box", &cut)
+    };
+    let mut s = leaning_wide();
+    let whole = volume(&mut s);
+    let mut wrong = Vec::new();
+    if (whole - 383_254.384_9).abs() > 1e-3 {
+        wrong.push(format!("the sheet weighs {whole}, not 383254.3849"));
+    }
+    if let Err(e) = corner(&mut s, 8.8) {
+        wrong.push(format!("the first cut is refused: {e}"));
+    }
+    let first = volume(&mut s);
+    if (whole - first - 70.4).abs() > 1e-3 {
+        wrong.push(format!("the first cut took {}, not 70.4", whole - first));
+    }
+    match corner(&mut s, 10.8) {
+        Ok(_) => {
+            let took = first - volume(&mut s);
+            if (took - tip).abs() > 0.077 {
+                wrong.push(format!("the second cut took {took}, not {tip} (2.3911), without a message"));
+            }
+        }
+        Err(e) => {
+            let e = e.to_string();
+            if !e.contains("takes part of a bend where it leans out over its relief: not supported yet") {
+                wrong.push(format!("the second cut is refused with another message: {e}"));
+            }
+            let kept = volume(&mut s);
+            if (kept - first).abs() > 1e-6 {
+                wrong.push(format!("the refused second cut changed the sheet: {kept}, not {first}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}

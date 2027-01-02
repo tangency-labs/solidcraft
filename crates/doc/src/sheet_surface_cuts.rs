@@ -2200,8 +2200,9 @@ fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. A cut that took part
-/// of a bend where it leans out over its relief is weighed always, and closely (see [`weighed`]):
-/// the sheet holds some such cuts and not others, and only their weight tells which. The extrude `drawn`
+/// of a bend where it leans out over its relief, or reached a bend's leaning end, is weighed
+/// always, and closely (see [`weighed`]): the sheet holds some such cuts and not others, and only
+/// their weight tells which. The extrude `drawn`
 /// that made the cut, if one did, gives its pockets their depths. Also what is to be said
 /// of it (see [`Noted`]).
 pub(crate) fn cut(
@@ -2344,9 +2345,9 @@ const LEAN_SHARE: f64 = 2e-7;
 /// does, to a rounding and `slack` (mm³), where one is given. A shadow takes more than the cut did,
 /// and all the cut made lies in panels read.
 ///
-/// A cut that took part of a bend where it leans out over its relief (`leans`) is held to the cut
-/// both ways, shadow or not, and more closely than a rounding of a large sheet: the sheet built
-/// again came out lighter than the cut by what it lost of the bend there, 0.35 mm³ of 383181 mm³,
+/// A cut that took part of a bend where it leans out over its relief, or reached a bend's leaning
+/// end (`leans`), is held to the cut both ways, shadow or not, and more closely than a rounding of
+/// a large sheet: the sheet built again came out 0.35 mm³ lighter than the cut, of 383181 mm³,
 /// which a shadow is allowed and a millionth of the weight covers (#43134). It may be off by
 /// [`LEAN_OFF`] or by [`LEAN_SHARE`] of the weight, whichever is more.
 fn weighed(
@@ -2667,7 +2668,8 @@ struct Read {
     /// weighed whatever the checking asked for.
     joined: bool,
     /// Whether the cut took part, not all, of a bend where it leans out over its relief (see
-    /// [`bends_over_slots_whole`]): such a reading is weighed closely, both ways.
+    /// [`bends_over_slots_whole`]), or reached a bend's leaning end (see [`at_leaning_end`]): such
+    /// a reading is weighed closely, both ways.
     leans: bool,
 }
 
@@ -3951,7 +3953,9 @@ fn onto_panels(
         }
     }
     if strict {
-        taken.leans = !bends_over_slots_whole(&slots, &with_slots, out.sheet.cuts.get(known..).unwrap_or_default(), &from_panels, &dev, tol)?;
+        let made = out.sheet.cuts.get(known..).unwrap_or_default();
+        taken.leans =
+            !bends_over_slots_whole(&slots, &with_slots, made, &from_panels, &dev, tol)? || at_leaning_end(sk, &dev, made, &from_panels, tol);
     }
     out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?;
     if strict {
@@ -4254,6 +4258,35 @@ fn bends_over_slots_whole(
         }
     }
     Ok(true)
+}
+
+/// Whether a cut reached an end of a bend of `sk` where a flange's side leans across the bend (see
+/// [`SurfaceSheet::leaning`]): what it took (`cuts`, the sheet's cuts it made, in their panels'
+/// charts, and `from_panels`, in the flat `dev`) comes up to the zone's end there, or holds it.
+///
+/// Such a cut takes part of the bend's leaning end wherever it takes any of the bend, with or
+/// without a relief's slot beside it. Once an earlier cut has taken the panel past the slot, the
+/// flat has no slot there and the sheet no record that it had one, so [`bends_over_slots_whole`] is
+/// not asked: a second cut up to the flange's end, lower than the bend stands, then came out lighter
+/// than the cut body without a message, as the first would have alone (#43134). An end drawn with
+/// nothing of the panel past it is the same to the sheet. So such a cut is weighed as closely as
+/// one beside a slot (see [`weighed`]). Where it can't be told, it has reached one.
+fn at_leaning_end(sk: &SurfaceSheet, dev: &Development, cuts: &[Cut], from_panels: &[Region2], tol: f64) -> bool {
+    let ends: Vec<Seg2> = sk
+        .leaning
+        .iter()
+        .flat_map(|&(joint, at_end)| {
+            dev.zones.iter().filter(move |zone| zone.joint == joint).map(move |zone| {
+                let ([n0, n1], [f0, f1]) = (zone.near, zone.far);
+                if at_end { Seg2::Line { a: n1, b: f1 } } else { Seg2::Line { a: n0, b: f0 } }
+            })
+        })
+        .collect();
+    if ends.is_empty() {
+        return false;
+    }
+    let placed = cuts.iter().filter_map(|cut| Some(dev.placements.get(cut.panel).copied().flatten()?.region(&cut.region)));
+    from_panels.iter().cloned().chain(placed).any(|g| reaches(&g, &ends, tol * 10.0).unwrap_or(true))
 }
 
 /// The sheet's `cuts`, those past the first `known` with the slots and the corners that go with them
