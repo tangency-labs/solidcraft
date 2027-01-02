@@ -3798,6 +3798,153 @@ fn chamfer_refusals_name_what_builds(certify: bool) {
     valid_volume(&mut s, "Body1");
 }
 
+/// #43868. A picked face on another body than the picked edges' was looked for on theirs, and
+/// refused as gone. A round of radius r takes r²(1 - π/4) off each mm of an edge. Round a whole
+/// top face, the four rounds share at each corner the square of the inset r - √(r² - u²), whose
+/// integral over the height is r³(5/3 - π/2).
+#[test]
+fn faces_and_edges_of_different_bodies_round_in_one_fillet() {
+    let (length, width, height, r) = (40.0, 20.0, 10.0, 2.0);
+    let along = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let (one_edge, top) = (length * along, 2.0 * (length + width) * along - 4.0 * r * r * r * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2));
+    let (face_a, face_b) = (json!([20, 10, 10]), json!([70, 10, 10]));
+    let (edge_a, edge_b, edge_c) = (json!([20, 0, 0]), json!([70, 0, 0]), json!([120, 0, 0]));
+    for (faces, edges, gone, body) in [
+        (json!([face_a]), json!([edge_a]), [top + one_edge, 0.0, 0.0], Some("A")),
+        (json!([face_a]), json!([edge_b]), [top, one_edge, 0.0], None),
+        (json!([face_a, face_b]), json!([edge_c]), [top, top, one_edge], None),
+        (json!([face_a, face_b]), json!([edge_a]), [top + one_edge, top, 0.0], None),
+        (json!([face_a, face_b]), json!([edge_a, edge_c]), [top + one_edge, top, one_edge], None),
+    ] {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 50), ("C", 100)] {
+            run(&mut s, "solid.box", json!({"length":length,"width":width,"height":height,"corner":[x,0,0],"operation":"new","body_name":name}));
+        }
+        run(&mut s, "solid.fillet", json!({"faces":faces,"edges":edges,"radius":r}));
+        let solidcraft_doc::FeatureKind::Fillet { body: kept, .. } = &s.doc.features.last().unwrap().kind else { panic!("a fillet") };
+        assert_eq!(kept.as_ref().map(|b| b.0.as_str()), body, "{faces} {edges}");
+        let state = s.model.state();
+        for (name, gone) in ["A", "B", "C"].into_iter().zip(gone) {
+            let solid = state.body(name).unwrap();
+            assert!(solid.body.validity().is_empty(), "{faces} {edges} {name}: {:?}", solid.body.validity());
+            let volume = solid.measure().unwrap().volume;
+            assert!((length * width * height - gone - volume).abs() < 1e-3, "{faces} {edges} {name}: {volume}, {gone} gone");
+        }
+    }
+}
+
+/// #43868. Where the picks lie on several bodies the feature keeps none, so an edge that another
+/// body has in the same place cannot be told apart: refused, and not rounded on the wrong body.
+#[test]
+fn a_face_of_another_body_does_not_move_an_edge_to_the_body_it_touches() {
+    for (body, face) in [("A", [120, 10, 10]), ("B", [120, 10, 10]), ("B", [20, 10, 10])] {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 40), ("C", 100)] {
+            run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[x,0,0],"operation":"new","body_name":name}));
+        }
+        let picks = json!({"faces":[face],"edges":[{"point":[40,0,5],"body":body}],"radius":2});
+        let refusal = s.execute("solid.fillet", &picks).unwrap_err().to_string();
+        assert!(refusal.contains("the picks lie on 2 bodies"), "{body} {face:?}: {refusal}");
+        run(&mut s, "solid.fillet", json!({"edges":[{"point":[40,0,5],"body":body}],"radius":2}));
+        let state = s.model.state();
+        let gone = 10.0 * 4.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let volume = state.body(body).unwrap().measure().unwrap().volume;
+        assert!((8000.0 - gone - volume).abs() < 1e-3, "{body}: {volume}");
+    }
+}
+
+/// #43868. The same for the face: parts B and A are modelled in the same place in their own
+/// components, or touch where the face is picked, so without a body it could be the other's.
+#[test]
+fn a_face_that_two_bodies_have_in_one_place_is_refused_beside_an_edge_of_another() {
+    let block = |s: &mut Session, name: &str, x: i32, y: i32| {
+        run(s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[x,y,0],"operation":"new","body_name":name}));
+    };
+    let refused = |s: &mut Session, face: Value| {
+        let picks = json!({"faces":[face],"edges":[[120,50,0]],"radius":2});
+        let refusal = s.execute("solid.fillet", &picks).unwrap_err().to_string();
+        assert!(refusal.contains("A and B each have a face at"), "{refusal}");
+    };
+    let mut placed = Session::default();
+    for name in ["A", "B"] {
+        run(&mut placed, "component.create", json!({"name":format!("Part {name}"),"grounded":false}));
+        block(&mut placed, name, 0, 0);
+        run(&mut placed, "component.activate", json!({"component":"root"}));
+    }
+    run(&mut placed, "occurrence.move", json!({"occurrence":"Part B:1","translate":[50,0,0]}));
+    run(&mut placed, "component.capture_position", json!({}));
+    block(&mut placed, "C", 100, 50);
+    refused(&mut placed, json!([70, 10, 10]));
+    // Both tops are one point in their own frames, and each keeps the name it has on its own part. The
+    // edge is saved as a point only, and the second part has one in the same place.
+    let tops = json!({"faces":[[20,10,10],[70,10,10]],"edges":[[20,0,0]],"radius":2});
+    let refusal = placed.execute("solid.fillet", &tops).unwrap_err().to_string();
+    assert!(refusal.contains("B has an edge in the same place in its own component"), "{refusal}");
+
+    let mut touching = Session::default();
+    block(&mut touching, "A", 0, 0);
+    block(&mut touching, "B", 40, 0);
+    block(&mut touching, "C", 100, 50);
+    refused(&mut touching, json!([40, 10, 5]));
+}
+
+/// #43868. A face given by its name is that body's, also where another body touches it, before it
+/// or after it in the model: beside edges of other bodies, and on its own, where the body that was
+/// touched first was rounded instead without a word. The volumes are those of
+/// [`faces_and_edges_of_different_bodies_round_in_one_fillet`], round an end of 20 x 10 and round
+/// faces of 20 x 20.
+#[test]
+fn a_named_face_is_rounded_on_its_own_body_beside_one_that_touches_it() {
+    let block = |s: &mut Session, name: &str, size: [i32; 3], corner: [i32; 3]| {
+        run(s, "solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name}));
+    };
+    let along = |r: f64| r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let round_a_face = |a: f64, b: f64, r: f64| 2.0 * (a + b) * along(r) - 4.0 * r * r * r * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2);
+    let lost = |s: &Session, name: &str, whole: f64| {
+        let state = s.model.state();
+        let solid = state.body(name).unwrap();
+        assert!(solid.body.validity().is_empty(), "{name}: {:?}", solid.body.validity());
+        whole - solid.measure().unwrap().volume
+    };
+    for (c, name) in [(100, "F3:+x"), (180, "F3:-x")] {
+        let mut s = Session::default();
+        for (body, x) in [("A", 0), ("B", 50), ("C", c), ("D", 140)] {
+            block(&mut s, body, [40, 20, 10], [x, 0, 0]);
+        }
+        run(&mut s, "solid.fillet", json!({"faces":[name],"edges":[[20,0,0],[70,0,0]],"radius":2}));
+        for (body, gone) in [("A", 40.0 * along(2.0)), ("B", 40.0 * along(2.0)), ("C", round_a_face(20.0, 10.0, 2.0)), ("D", 0.0)] {
+            let lost = lost(&s, body, 8000.0);
+            assert!((lost - gone).abs() < 1e-3, "{name} {body}: {lost} for {gone}");
+        }
+    }
+    let face = round_a_face(20.0, 20.0, 0.5);
+    for (faces, gone) in [(json!(["F2:-z"]), [0.0, face]), (json!(["F1:+z"]), [face, 0.0]), (json!(["F1:+z", "F2:-z"]), [face, face])] {
+        let mut s = Session::default();
+        block(&mut s, "A", [20, 20, 2], [0, 0, 0]);
+        block(&mut s, "B", [20, 20, 8], [0, 0, 2]);
+        run(&mut s, "solid.fillet", json!({"faces":faces,"radius":0.5}));
+        for ((body, whole), gone) in [("A", 800.0), ("B", 3200.0)].into_iter().zip(gone) {
+            let lost = lost(&s, body, whole);
+            assert!((lost - gone).abs() < 1e-3, "{faces} {body}: {lost} for {gone}");
+        }
+        // An edit finds the same faces again: one that leaves them alone, and the two that send
+        // the saved points back, as the Fillet window does.
+        let (id, points) = s.doc.features.last().map(|f| (f.id, f.kind.face_points())).unwrap();
+        let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        for (edit, picks) in [
+            ("timeline.edit", json!({"feature":id,"set":{"radius":"0.4 mm"}})),
+            ("timeline.edit", json!({"feature":id,"set":{"faces":points}})),
+            ("timeline.redefine", json!({"feature":id,"command":"solid.fillet","params":{"faces":points,"radius":0.4}})),
+        ] {
+            run(&mut s, edit, picks.clone());
+            for ((body, whole), gone) in [("A", 800.0), ("B", 3200.0)].into_iter().zip(gone) {
+                let (lost, gone) = (lost(&s, body, whole), if gone > 0.0 { round_a_face(20.0, 20.0, 0.4) } else { 0.0 });
+                assert!((lost - gone).abs() < 1e-3, "{faces} {body}, {edit} {picks}: {lost} for {gone}");
+            }
+        }
+    }
+}
+
 /// #42253: the reported 60 x 40 x 30 part, R5 upright corner and R > 5 top round.
 /// Volumes are integrals of exact horizontal sections, not a kernel run's output.
 /// Write s=sin(a), c=cos(a), t=tan(a), b=30t, q=b+R(1-s)/c,
