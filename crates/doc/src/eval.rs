@@ -6736,6 +6736,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // so the square cut and both blanks reach the normal comparison with the saved bodies.
         "sheet-square-split-33859".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetPerforate { .. }) {
+        // Saved perforation fields predating rows laid out from a panel, not from the flat's corner
+        // (#34180), are laid out again once: the cached sheet has no rows.
+        "sheet-perforation-rows-34180".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Saved flanges predating a wall that runs on over the end of a flange standing far off its
         // own angle, a 90° one beside a 45° one (#34869), rebuild once, so a design that comes out

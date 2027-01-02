@@ -2634,6 +2634,11 @@ impl Model {
     /// ones, in the same order, and every record is well formed. A sheet feature that could
     /// have cleared a flat-pattern warning must also match before the model is editable.
     pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        // A perforation field with no start for its rows is given the one they have
+        // ([`Document::with_perforation_starts`]), read off this build's sheet: the other build's has no rows.
+        if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetPerforate { start: None, .. })) {
+            return Err(bad("saved model: a perforation's rows need reevaluation"));
+        }
         Self::adopt_inner(doc, saved, false, false)
     }
 
@@ -3321,10 +3326,12 @@ fn rim_records(doc: &Document) -> u64 {
 
 /// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
 /// a fold's or a jog's staying side or a numbered pick of an extension
-/// ([`Document::with_settled_sheet_picks`]), or the sheet a feature that names no body took
-/// ([`Document::with_sheet_bodies`]).
+/// ([`Document::with_settled_sheet_picks`]), the sheet a feature that names no body took
+/// ([`Document::with_sheet_bodies`]), or where a perforation field's rows start
+/// ([`Document::with_perforation_starts`]).
 fn has_unsettled_sheet_feature(doc: &Document) -> bool {
-    doc.has_unsettled_sheet_picks() || doc.features.iter().any(|f| f.sheet_by_order)
+    doc.has_unsettled_sheet_picks()
+        || doc.features.iter().any(|f| f.sheet_by_order || matches!(f.kind, FeatureKind::SheetPerforate { start: None, .. }))
 }
 
 /// A failing sketch's lost projections as its record keeps them.
