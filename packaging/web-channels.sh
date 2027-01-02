@@ -7,7 +7,8 @@
 #
 # It also adds app-transfer.html and app-transfer.js at the top of the site (packaging/web/transfer):
 # how designs saved at /app/ get to https://app.solidcraft.io/, in the browser's storage for this
-# address. It stays while people may still have designs here.
+# address. It stays while people may still have designs here. The page left at /app-rc/ links to it
+# for the designs people saved in a release candidate.
 #
 # Stable and the release candidate are not rebuilt: the release workflow already attaches
 # solidcraft-web-<version>.zip (packaging/web/package.sh, built by that tag's own workflow), and
@@ -53,7 +54,7 @@ placeholder() {
   local dir="$1" why="$2"
   mkdir -p "$dir"
   cat >"$dir/index.html" <<HTML
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>SolidCraft release candidate</title></head><body style="font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em"><h1>No release candidate right now</h1><p>$why</p><p><a href="../app/">Open SolidCraft (the latest release)</a> or <a href="../app-edge/">the edge build</a>.</p></body></html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>SolidCraft release candidate</title></head><body style="font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em"><h1>No release candidate right now</h1><p>$why</p><p>If you saved designs in a release candidate, this browser still has them: <a href="../app-transfer.html?channel=rc">save them as files</a>.</p><p><a href="../app/">Open SolidCraft (the latest release)</a> or <a href="../app-edge/">the edge build</a>.</p></body></html>
 HTML
 }
 

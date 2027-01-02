@@ -20,18 +20,22 @@
 <body>
 <main id="page" hidden>
   <h1>Save your SolidCraft designs as files</h1>
-  <p>This page is at the old address of the SolidCraft web app. It lists the designs this browser
+  <p data-channel="stable">This page is at the old address of the SolidCraft web app. It lists the designs this browser
   keeps for that address, so you can save each one as a file and open it at
   <a href="https://app.solidcraft.io/">app.solidcraft.io</a> with File &gt; Open. Nothing here is
   sent anywhere, and nothing at the old address is changed or deleted.</p>
+  <p data-channel="rc" hidden>These are the designs this browser keeps from SolidCraft's release candidates.
+  Each version stores its designs apart from the others, so the release doesn't list them. Save each one as a
+  file, then open it in <a href="app/">SolidCraft (the latest release)</a> with File &gt; Open. Nothing here is
+  sent anywhere, and nothing is changed or deleted.</p>
   <p id="status" role="status">Looking for designs…</p>
   <table id="table" hidden>
     <thead><tr><th>Design</th><th>Size</th><th></th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
-  <p>Chrome and Firefox can do this for you in one step:
+  <p data-channel="stable">Chrome and Firefox can do this for you in one step:
   <a href="https://app.solidcraft.io/move-designs.html">bring your designs over to the new address</a>.</p>
-  <p>The <a href="/app/">old app</a> can also do this: File &gt; Files in this browser…, then Download beside each design.</p>
+  <p data-channel="stable">The <a href="/app/">old app</a> can also do this: File &gt; Files in this browser…, then Download beside each design.</p>
 </main>
 <noscript>This page needs JavaScript to read the designs your browser keeps for this address.</noscript>
 <script src="app-transfer.js"></script>
