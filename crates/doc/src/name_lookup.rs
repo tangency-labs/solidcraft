@@ -1385,10 +1385,159 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
     let whole = whole.join("|");
     let hit = locate_edge(b, &whole, near)
         .ok()
-        .filter(|h| h.on_point && (h.verified || joins_wall_and_cap(b, h.edge, face, cap)))
+        .filter(|h| h.verified || (h.on_point && joins_wall_and_cap(b, h.edge, face, cap)))
         .or_else(|| recover_edge_of_merged_face(b, &whole, near))?;
-    solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
-    Some(hit)
+    // The only edge between the two faces is the rim, wherever an edit has moved it since the
+    // pick (a boss made taller, #4361). A pick on another edge says otherwise and isn't followed.
+    (hit.on_point || !on_another_edge(b, hit.edge, near)?).then_some(hit)
+}
+
+/// Whether `near` lies on an edge of `b` other than `edge`. `None` where the kernel can't tell.
+fn on_another_edge(b: &ModelBody, edge: usize, near: Vec3) -> Option<bool> {
+    let (distance, nearest) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
+    Some(nearest != edge && distance <= pick_reach(b))
+}
+
+/// A round edge that builds before format 14 kept in several arcs, each named by a numbered or
+/// neighbour-qualified piece of its wall (`F14:side:c1#[F14:side:l8]#2`, `F4:inner:F3:side#1`),
+/// where the wall is one face now and so has one edge there: that whole edge, when the arcs in
+/// `saved` (a blend's saved names with their picks) are all of it. A saved pick is the middle of
+/// its arc, so the picks tell exactly whether the arcs fill the edge from end to end
+/// ([`cad_geom::arc_middles::middles_fill_arc`]). Where one is missing, the feature need not have
+/// covered the whole edge, and each name asks for its edge again. On a whole circle two opposite
+/// quarters have the middles two halves have, so there the numbers of the pieces have to follow
+/// each other too ([`in_a_row`]).
+///
+/// The face on the other side keeps its own name, a number included, where a face still has it.
+/// The picks lie on the edge, or, where it is a whole circle and the only edge between the two
+/// faces, on one other circle about its axis and on no other edge: a radius edited since moves
+/// the edge off them.
+pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, saved: &[(&str, Vec3)]) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() || saved.len() > MAX_ARCS {
+        return None;
+    }
+    let faces = naming::names(b);
+    let ArcName { faces: pair, verified, .. } = arc_name(b, &faces, name).filter(ArcName::is_piece)?;
+    let arcs: Vec<(Vec3, [Named; 2])> = saved
+        .iter()
+        .filter_map(|(n, p)| arc_name(b, &faces, n).filter(|arc| arc.is_piece() && arc.faces == pair).map(|arc| (*p, arc.named)))
+        .collect();
+    let topology = b.body.topology();
+    let between = |i: &usize| topology.edge_face_pair(*i).is_some_and(|[p, q]| pair == sorted_pair(p as usize, q as usize));
+    let edges: Vec<usize> = (0..topology.edge_count()).filter(between).collect();
+    let reach = pick_reach(b);
+    let on = |i: usize, p: Vec3| solidcraft_kernel::edge_distance(&b.body, i, p).ok().flatten().is_some_and(|d| d <= reach);
+    let whole = |angle: f64| angle >= std::f64::consts::TAU - 1e-9;
+    let filled = |i: usize, arcs: &[(Vec3, [Named; 2])]| {
+        let middles: Vec<Vec3> = arcs.iter().map(|(p, _)| *p).collect();
+        solidcraft_kernel::edge_circle(&b.body, i).is_some_and(|c| {
+            (!whole(c.angle) || in_a_row(arcs.iter().map(|(_, named)| *named)))
+                && cad_geom::arc_middles::middles_fill_arc(c.center, c.axis.into(), c.start, c.angle, &middles, reach)
+        })
+    };
+    let mut through = edges.iter().copied().filter(|&i| on(i, near));
+    if let Some(edge) = through.next() {
+        let here: Vec<_> = arcs.iter().copied().filter(|(p, _)| on(edge, *p)).collect();
+        return (through.next().is_none() && filled(edge, &here)).then_some(EdgeHit { edge, point: near, verified, on_point: true });
+    }
+    let &[edge] = edges.as_slice() else { return None };
+    if !whole(solidcraft_kernel::edge_circle(&b.body, edge)?.angle) || !filled(edge, &arcs) {
+        return None;
+    }
+    // Picks that lie on another edge now may mean that one.
+    if on_another_edge(b, edge, near)? {
+        return None;
+    }
+    let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
+    Some(EdgeHit { edge, point, verified, on_point: false })
+}
+
+/// The most saved edges [`recover_edge_of_all_arcs`] looks through for the arcs of one edge.
+const MAX_ARCS: usize = 4096;
+
+fn sorted_pair(p: usize, q: usize) -> [usize; 2] {
+    [p.min(q), p.max(q)]
+}
+
+/// How a saved edge name says one of its faces: as the face it is, or as a piece of it, with the
+/// piece's number where it has one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Whole,
+    Piece(Option<u32>),
+}
+
+/// What a saved edge name says of an edge between two faces of today ([`arc_name`]).
+struct ArcName {
+    /// The faces, in order of their index.
+    faces: [usize; 2],
+    /// How it names each.
+    named: [Named; 2],
+    /// Whether both faces are named for certain.
+    verified: bool,
+}
+
+impl ArcName {
+    /// Whether it names a piece of a face that is whole now.
+    fn is_piece(&self) -> bool {
+        self.named.iter().any(|named| matches!(named, Named::Piece(_)))
+    }
+}
+
+/// Whether the pieces the arcs of one edge name follow each other: on each side every piece has a
+/// number and no number between two of them is missing (`#2`, `#3`, `#4`), and on one side at least
+/// there are two. Older builds numbered the pieces of a wall they split so. Pieces that a cut left
+/// are told apart by the faces around them, which says nothing of the arcs between them.
+fn in_a_row(arcs: impl Iterator<Item = [Named; 2]>) -> bool {
+    let mut numbers = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+    for named in arcs {
+        for (seen, named) in numbers.iter_mut().zip(named) {
+            match named {
+                Named::Whole => {}
+                Named::Piece(Some(number)) => {
+                    seen.insert(number);
+                }
+                Named::Piece(None) => return false,
+            }
+        }
+    }
+    let row = |seen: &std::collections::BTreeSet<u32>| seen.iter().zip(seen.iter().skip(1)).all(|(a, b)| b - a == 1);
+    numbers.iter().all(row) && numbers.iter().any(|seen| seen.len() > 1)
+}
+
+/// The two faces of today a saved edge name separates, and how it names them. A face with the very
+/// name is that face. Else the name has to be a piece's, and the face the only one of its stem,
+/// named exactly.
+fn arc_name(b: &ModelBody, faces: &Names, name: &str) -> Option<ArcName> {
+    let face = |part: &str| -> Option<(usize, Named)> {
+        let written = crate::persistent_name::written_now(part);
+        let mut own = (0..faces.faces.len()).filter(|&i| faces.faces.get(i).is_some_and(|n| crate::persistent_name::same_face(n, &written)));
+        if let Some(i) = own.next() {
+            return own.next().is_none().then_some((i, Named::Whole));
+        }
+        let numbered = numbered_name_now(part);
+        let mut whole = FaceName::parse(numbered.as_deref().unwrap_or(part)).ok()?;
+        let suffixes = whole.suffixes.len();
+        let number = whole.suffixes.iter().rev().find_map(|s| match s {
+            Suffix::Numbered(number) => Some(*number),
+            // Told apart by the faces around it, as a cut leaves it: the number it may have with
+            // that counts the pieces of the same neighbours alone, wherever the others lie.
+            Suffix::Copy { .. } | Suffix::Piece(_) => None,
+        });
+        whole.suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
+        if whole.suffixes.len() == suffixes {
+            return None;
+        }
+        let whole = whole.to_string();
+        let &[i] = faces_with_stem(b, &whole).as_slice() else { return None };
+        let same = faces.verified(i) && faces.faces.get(i).is_some_and(|n| crate::persistent_name::same_face(n, &whole));
+        same.then_some((i, Named::Piece(number)))
+    };
+    let parts = split_top_level_bars(name);
+    let &[x, y] = parts.as_slice() else { return None };
+    let (first, second) = (face(x)?, face(y)?);
+    let ((p, a), (q, c)) = if first.0 <= second.0 { (first, second) } else { (second, first) };
+    (p != q).then_some(ArcName { faces: [p, q], named: [a, c], verified: faces.verified(p) && faces.verified(q) })
 }
 
 /// Whether `edge` is the round edge between face `wall` and the face `cap` names but for the

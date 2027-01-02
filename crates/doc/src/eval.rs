@@ -24248,7 +24248,7 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
 /// The body (index) an edge name finds an edge on, when one does: the unique body holding that
 /// named edge, or when several copies share the same face names, the unique copy whose matching
 /// edge still runs through `p`. Never guesses between ambiguous copies by nearest distance.
-fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<usize> {
+fn named_body(st: &ModelState, name: &str, p: Vec3, saved: &[(&str, Vec3)]) -> Option<usize> {
     // Names start with the feature that made the face: only bodies with such a face can hold it.
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
     let token = bare.find(':').map(|k| &bare[..=k]);
@@ -24273,9 +24273,7 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
         if b.body.is_mesh() || token.is_some_and(|t| !held(t)) {
             continue;
         }
-        if let Ok(hit) = crate::name_lookup::locate_rounded_edge(b, name, p)
-            .or_else(|miss| crate::name_lookup::recover_complete_round_rim(b, name, p, names).ok_or(miss))
-        {
+        if let Ok(hit) = crate::name_lookup::locate_rounded_edge(b, name, p).or_else(|miss| arcs_of_one_edge(b, name, p, saved).ok_or(miss)) {
             hits.push((i, hit.on_point));
         } else if let Some(pieces) = crate::name_lookup::recover_split_edge(b, name, p) {
             let on_point = pieces.iter().any(|hit| {
@@ -24440,7 +24438,7 @@ fn blend_bodies(
     let mut notes = Vec::new();
     let mut lost = 0usize;
     let mut lines = PickLines::default();
-    let names: Vec<&str> = pts.iter().enumerate().filter_map(|(j, q)| trusted_edge_name(f, j, *q)).collect();
+    let names: Vec<(&str, Vec3)> = pts.iter().enumerate().filter_map(|(j, q)| Some((trusted_edge_name(f, j, *q)?, *q))).collect();
     for (i, &p) in pts.iter().enumerate() {
         if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
             let Some(name) = trusted_edge_name(f, i, p) else {
@@ -24800,8 +24798,15 @@ fn resolve_saved_picks(
     Ok((lost, found))
 }
 
-fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
-    edges.iter().enumerate().filter_map(|(i, p)| trusted_edge_name(f, i, p.0)).collect()
+/// The saved names a blend's edges are found by, each with its pick.
+fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<(&'a str, Vec3)> {
+    edges.iter().enumerate().filter_map(|(i, p)| Some((trusted_edge_name(f, i, p.0)?, p.0))).collect()
+}
+
+/// The one edge the saved edge `name` was an arc of, where `saved` holds the other arcs too.
+fn arcs_of_one_edge(b: &ModelBody, name: &str, p: Vec3, saved: &[(&str, Vec3)]) -> Option<crate::naming::EdgeHit> {
+    let names: Vec<&str> = saved.iter().map(|(name, _)| *name).collect();
+    crate::name_lookup::recover_complete_round_rim(b, name, p, &names).or_else(|| crate::name_lookup::recover_edge_of_all_arcs(b, name, p, saved))
 }
 
 fn locate_blend_edge(
@@ -24811,8 +24816,31 @@ fn locate_blend_edge(
     name: &str,
     p: Vec3,
 ) -> std::result::Result<crate::naming::EdgeHit, String> {
-    crate::name_lookup::locate_rounded_edge(mb, name, p)
-        .or_else(|miss| crate::name_lookup::recover_complete_round_rim(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
+    crate::name_lookup::locate_rounded_edge(mb, name, p).or_else(|miss| arcs_of_one_edge(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
+}
+
+/// An edge saved in several arcs, each with a radius of its own (`edge_radii`), that is one edge now
+/// takes one radius: refused where the arcs' radii differ, as one of them would silently win.
+fn arcs_agree_on_radius(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize], radii: &[f64]) -> Result<()> {
+    let of = |i: usize| radii.get(i).copied();
+    if idx.iter().all(|&i| of(i) == idx.first().and_then(|&i| of(i))) {
+        return Ok(());
+    }
+    let saved = trusted_blend_names(f, edges);
+    let mut arcs: BTreeMap<usize, Option<f64>> = BTreeMap::new();
+    for &i in idx {
+        let Some((name, p)) = edges.get(i).and_then(|p| Some((trusted_edge_name(f, i, p.0)?, p.0))) else { continue };
+        if crate::name_lookup::locate_rounded_edge(mb, name, p).is_ok() {
+            continue;
+        }
+        let Some(hit) = arcs_of_one_edge(mb, name, p, &saved) else { continue };
+        if *arcs.entry(hit.edge).or_insert(of(i)) != of(i) {
+            return Err(DocError::Invalid(
+                "edges with different radii (`edge_radii`) are one edge now, which takes one radius: pick it once and give its radius".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
@@ -48546,6 +48574,7 @@ fn eval_feature_kind(
                             "an edge given its own radius (`edge_radii`) no longer resolves to one edge: each radius needs its edge".into(),
                         ));
                     }
+                    arcs_agree_on_radius(mb, f, edges, idx, all)?;
                     for &(i, p) in &res.points {
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
                     }
