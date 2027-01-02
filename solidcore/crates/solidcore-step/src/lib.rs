@@ -19,6 +19,7 @@
 
 pub mod alternative;
 pub mod assembly;
+pub mod drawing;
 mod eval;
 pub mod geom;
 mod kernel;

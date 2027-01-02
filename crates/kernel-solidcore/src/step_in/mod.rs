@@ -8,6 +8,7 @@
 //! warning rather than a failure wherever the rest of the file is still usable.
 
 mod checks;
+mod drawings;
 mod flat;
 mod free_curves;
 pub mod p21;
@@ -22,13 +23,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use solidcore_step::read::R;
-use solidcore_step::{alternative, tessellated};
+use solidcore_step::{alternative, drawing, tessellated};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
+pub use drawings::step_read_drawings;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_callout_text, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
@@ -2031,6 +2033,8 @@ impl Reader {
                         material,
                     });
                 }
+                // An annotation's drawing is no part of the model: [`Self::draws`] counts them.
+                Err(_) if drawing::is_tessellated(e) => {}
                 Err(parallel::Failure { read, msg }) => {
                     let label = self.failure_label(item, at);
                     let kind = if read { IssueKind::NotImported } else { IssueKind::Refused };
@@ -2049,7 +2053,7 @@ impl Reader {
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
         let converted = self.plan.iter().enumerate().filter(|(i, _)| !self.set_aside.contains(i)).map(|(_, p)| p.item);
-        let parts = converted.filter(|i| !self.shown_exactly.items.contains_key(i)).collect::<HashSet<_>>().len();
+        let parts = converted.filter(|i| !self.shown_exactly.items.contains_key(i) && !self.draws(*i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -2082,18 +2086,26 @@ impl Reader {
         ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, checks: ImportChecks::default() }
     }
 
+    /// Whether a planned item is an annotation's drawing. It keeps its place in the plan, so that
+    /// a body index a design saved still means the same body, and is no part of the model.
+    fn draws(&self, item: u64) -> bool {
+        self.ex.get(item).is_some_and(drawing::is_tessellated)
+    }
+
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
-    /// item of each, and the planned solids that failed, at their place among `planned`.
+    /// item of each, and the planned solids that failed, at their place among the solids of
+    /// `planned`: an annotation's drawing is none and takes no place.
     fn remap(&self, planned: &[usize]) -> (Vec<usize>, Vec<u64>, Vec<LeftOut>) {
         let (mut bodies, mut items, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
-        for (at, i) in planned.iter().enumerate() {
+        for i in planned {
             let Some(p) = self.plan.get(*i) else { continue };
             match self.made.get(*i).copied().flatten() {
                 Some(b) => {
                     bodies.push(b);
                     items.push(self.bodies.get(b).map_or(p.item, |b| b.source_item));
                 }
-                None => left_out.push(LeftOut { at, item: p.item }),
+                None if self.draws(p.item) => {}
+                None => left_out.push(LeftOut { at: bodies.len() + left_out.len(), item: p.item }),
             }
         }
         (bodies, items, left_out)
@@ -2338,14 +2350,15 @@ impl Reader {
             .iter()
             .map(|(pd, assembly, world, planned)| {
                 worlds.entry(*pd).or_insert(*world);
-                let (bodies, items, left_out) = self.remap(planned);
+                // A shape set aside for another of its part is never converted: it is no body left out.
+                let used: Vec<usize> = planned.iter().copied().filter(|i| !self.set_aside.contains(i)).collect();
+                let (bodies, items, left_out) = self.remap(&used);
                 let shown = bodies
                     .iter()
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let aside = |l: &LeftOut| planned.get(l.at).is_some_and(|i| self.set_aside.contains(i));
-                let left_out = left_out.iter().filter(|l| !self.shown_exactly.items.contains_key(&l.item) && !aside(l));
+                let left_out = left_out.iter().filter(|l| !self.shown_exactly.items.contains_key(&l.item));
                 let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
             })
@@ -3444,6 +3457,9 @@ impl LiveReading {
                 warning.push_str(". No edition for consistent_uncertainty WR1, so it was not checked");
             }
             rd.warn(warning);
+        }
+        if rd.plan.iter().any(|p| rd.draws(p.item)) {
+            rd.warn(drawings::summary(&ex));
         }
         let step_tasks = match std::mem::take(&mut rd.tasks).read(&ex, declared.protocol) {
             Ok(records) => {

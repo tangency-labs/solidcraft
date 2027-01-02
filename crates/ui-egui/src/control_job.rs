@@ -280,6 +280,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Reads the whole text of every STEP file imported.
+    "annotation.graphics.list",
     // Repairs a mesh as Convert Mesh would, to report what that comes to: seconds on a large scan.
     // After a design change in a batch it is no answer of the batch's start ([`reads_ahead`]): it
     // runs ahead with the changes ([`AHEAD_AREAS`]), and the window's run finds its report kept

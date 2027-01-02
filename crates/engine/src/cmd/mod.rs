@@ -60,6 +60,7 @@ pub(crate) mod annotation;
 mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_coverage;
+pub(crate) mod annotation_graphics;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_query;
 pub(crate) mod annotation_rebind;
@@ -1234,6 +1235,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
+    v.extend(annotation_graphics::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_query::COMMANDS.iter());
     v.extend(annotation_rebind::COMMANDS.iter());

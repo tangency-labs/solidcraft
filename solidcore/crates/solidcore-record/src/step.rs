@@ -2,9 +2,10 @@
 //! of its representation contexts ([`units`]), its Part 42 curves and surfaces ([`geom`])
 //! as the entity reader ([`read`]) maps them, its product structure ([`product`]), the
 //! protocol its header declares ([`protocol`]), the length units a file is written in
-//! ([`length_unit`]), and the neutral plain-data B-rep model its bodies
-//! are mapped to ([`model`]). Building bodies from it
+//! ([`length_unit`]), the annotations it draws ([`drawing`]), and the
+//! neutral plain-data B-rep model its bodies are mapped to ([`model`]). Building bodies from it
 //! is `solidcore-ops`' job (docs/layers.md §2, "Importers are solidcore's").
+pub mod drawing;
 pub mod geom;
 pub mod length_unit;
 pub mod model;

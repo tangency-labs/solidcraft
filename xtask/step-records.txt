@@ -1246,7 +1246,7 @@ language helper 1-4 products and names
 language_dependent_product_definition_exchange_context helper 4-4 products and names
 large_aspect_ratio_triangle silent 4-4 quality reports
 large_number_of_triangles silent 4-4 quality reports
-leader_curve silent 1-4 drawn annotations
+leader_curve named 1-4 drawn annotations
 leader_directed_callout named 1-4 drawn annotations
 leader_directed_dimension named 1-4 drawing sheets
 leader_terminator silent 1-4 drawn annotations
