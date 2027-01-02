@@ -109,7 +109,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 return;
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, APPLY, &error),
         }
     }
     let (picked, browse) = asked;
@@ -238,7 +238,7 @@ pub(super) fn save(app: &mut SolveApp) {
                 let written = reply["path"].as_str().unwrap_or(&path);
                 app.set_status(solidcraft_ui_text::format("ui.drawing_template.saved", &[("path", written)]), false);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, SAVE, &error),
         }
     });
 }

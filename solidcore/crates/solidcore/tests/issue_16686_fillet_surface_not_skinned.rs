@@ -426,15 +426,20 @@ fn a_round_where_two_bores_meet_ends_its_trace_where_the_bores_come_tangent() {
     assert!(check.lines().is_empty(), "{:?}", check.lines());
     assert!(is_manifold_solid(&b).unwrap());
 
-    // two faces more: the round (the body's one spline face), and the flat end where the
-    // edge runs on unrounded (its one plane)
+    // two faces more: the round (the body's one spline or blend face), and the flat end
+    // where the edge runs on unrounded (its one plane)
     assert_eq!(counts(&b), (10, 44, 28));
     let faces = p1::faces(&b, None).unwrap();
     let kind = |f| face::surface(&b, f).unwrap().unwrap().kind();
     let rounds: Vec<_> = faces
         .iter()
         .copied()
-        .filter(|&f| matches!(kind(f), SurfaceKind::BSpline(_)))
+        .filter(|&f| {
+            matches!(
+                kind(f),
+                SurfaceKind::BSpline(_) | SurfaceKind::ProceduralBlend(_)
+            )
+        })
         .collect();
     let ends: Vec<_> = faces
         .iter()

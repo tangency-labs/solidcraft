@@ -28,16 +28,77 @@ macro_rules! slot {
     };
 }
 
-/// The engine's style ids in index order (`ui.visual_style` 0..3), with the English menu label.
-pub(crate) const VISUAL_STYLES: [(&str, &str); 4] = [
+/// The engine's style ids in index order (`ui.visual_style` 0..5), with the menu label.
+/// The legacy labels and the new message ids both resolve through `tr_label`.
+pub(crate) const VISUAL_STYLES: [(&str, &str); 6] = [
     ("shaded_with_edges", "Shaded with edges"),
     ("shaded", "Shaded"),
     ("wireframe", "Wireframe"),
     ("shaded_with_hidden_edges", "Shaded with hidden edges"),
+    ("shaded_with_sharp_edges", "navbar.style.shaded_with_sharp_edges"),
+    ("shaded_with_faint_tangents", "navbar.style.shaded_with_faint_tangents"),
 ];
 
+/// The navigation and ribbon menus share the same six saved styles. Showing hidden
+/// edges and changing the tangent stroke are alternatives, not independent layers.
+pub(crate) struct StyleChoice {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub style: &'static str,
+    pub icon: &'static str,
+    pub checked: bool,
+}
+
+pub(crate) struct StyleMenu {
+    pub modes: [StyleChoice; 3],
+    pub edges: Option<(StyleChoice, [StyleChoice; 3])>,
+}
+
+pub(crate) fn style_menu(current: u8) -> StyleMenu {
+    use solidcraft_engine::schema::view_navigation::VisualStyle::*;
+    let edged = ![Shaded.index(), Wireframe.index()].contains(&current);
+    let hidden = current == ShadedWithHiddenEdges.index();
+    let row = |key, label, style: solidcraft_engine::schema::view_navigation::VisualStyle, checked| StyleChoice {
+        key,
+        label,
+        style: VISUAL_STYLES[usize::from(style.index())].0,
+        icon: visual_style_icon(style.index()),
+        checked,
+    };
+    let modes = [
+        row("shaded", "navbar.style.shaded", Shaded, current == Shaded.index()),
+        row("shaded_with_edges", "navbar.style.shaded_with_edges", ShadedWithEdges, edged),
+        row("wireframe", "navbar.style.wireframe", Wireframe, current == Wireframe.index()),
+    ];
+    let edges = edged.then(|| {
+        let mut toggle = row("shaded_with_hidden_edges", "navbar.style.show_hidden", ShadedWithHiddenEdges, hidden);
+        if hidden {
+            toggle.style = VISUAL_STYLES[usize::from(ShadedWithEdges.index())].0;
+        }
+        let visible = row("tangents_visible", "navbar.style.tangents_visible", ShadedWithEdges, current == ShadedWithEdges.index() || hidden);
+        let tangents = [
+            StyleChoice { icon: "style_visible_tangents", ..visible },
+            row("shaded_with_faint_tangents", "navbar.style.tangents_faint", ShadedWithFaintTangents, current == ShadedWithFaintTangents.index()),
+            row("shaded_with_sharp_edges", "navbar.style.tangents_hidden", ShadedWithSharpEdges, current == ShadedWithSharpEdges.index()),
+        ];
+        (toggle, tangents)
+    });
+    StyleMenu { modes, edges }
+}
+
+/// The icon of the chosen row of `choices`, for the row that opens them.
+pub(crate) fn chosen_icon(choices: &[StyleChoice]) -> &'static str {
+    choices.iter().find(|choice| choice.checked).map_or("", |choice| choice.icon)
+}
+
 /// Each visual style's icon, in [`VISUAL_STYLES`] order.
-const VISUAL_STYLE_ICONS: [&str; 4] = ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges"];
+const VISUAL_STYLE_ICONS: [&str; VISUAL_STYLES.len()] =
+    ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style_sharp_edges", "style_faint_tangents"];
+
+/// The translated labels and icons of the Visual style dropdown.
+pub(crate) fn visual_style_options() -> [(&'static str, &'static str); VISUAL_STYLES.len()] {
+    std::array::from_fn(|i| (solidcraft_ui_text::tr_label(VISUAL_STYLES[i].1), VISUAL_STYLE_ICONS[i]))
+}
 
 /// The icon of visual style `style`; the first style's for an unknown one.
 pub(crate) fn visual_style_icon(style: u8) -> &'static str {
@@ -51,7 +112,7 @@ pub(crate) const SELECTION_MODE_ICONS: [&str; 6] =
 
 /// Each drag scope's icon on the Navigation Bar, in [`DragScope::ALL`] order: a flat robot arm
 /// with the parts that move filled (`crate::drag_scope::bar_icon`). The ribbon has its own.
-pub(crate) const DRAG_SCOPE_ICONS: [&str; 4] = ["drag_assembly", "drag_subassembly", "drag_joint", "drag_none"];
+pub(crate) const DRAG_SCOPE_ICONS: [&str; 5] = ["drag_assembly", "drag_subassembly", "drag_joint", "drag_active", "drag_none"];
 
 /// The selection modes with their icons, in the menu's order.
 pub(crate) fn selection_mode_icons() -> impl Iterator<Item = (PickMode, &'static str)> {

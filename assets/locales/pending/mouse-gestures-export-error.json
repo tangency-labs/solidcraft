@@ -1,0 +1,27 @@
+{
+  "en": {
+    "ui.mouse_gestures_export_failed": "Failed to export mouse gestures"
+  },
+  "ar": {
+    "ui.mouse_gestures_export_failed": "فشل تصدير إيماءات الماوس"
+  },
+  "de": {
+    "ui.mouse_gestures_export_failed": "Mausgesten konnten nicht exportiert werden"
+  },
+  "he": {
+    "ui.mouse_gestures_export_failed": "ייצוא מחוות העכבר נכשל"
+  },
+  "ja": {
+    "ui.mouse_gestures_export_failed": "マウスジェスチャーのエクスポートに失敗しました"
+  },
+  "ko": {
+    "ui.mouse_gestures_export_failed": "마우스 제스처를 내보내지 못했습니다"
+  },
+  "vi": {
+    "ui.mouse_gestures_export_failed": "Không thể xuất cử chỉ chuột"
+  },
+  "zh": {
+    "ui.mouse_gestures_export_failed": "导出鼠标手势失败"
+  }
+}
+

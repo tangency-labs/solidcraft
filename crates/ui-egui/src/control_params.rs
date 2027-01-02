@@ -128,13 +128,17 @@ impl IdOrName {
     }
 }
 
-/// `engine.execute {command, params?}` (`id` for `command` too).
+/// `engine.execute {command, params?, dry_run?}` (`id` for `command` too).
 #[derive(Deserialize)]
 pub(crate) struct Execute {
     #[serde(alias = "id")]
     pub command: String,
     #[serde(default, deserialize_with = "object_or_null")]
     pub params: Value,
+    /// A step of a dry run: the client puts the design back afterwards, and the app keeps the
+    /// user's library picks and places as they were.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// A command's parameters: an object, or null for none. Text or a list would run the command as
@@ -151,8 +155,8 @@ impl Execute {
     }
 }
 
-/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, discard?}`.
-#[derive(Deserialize)]
+/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, coalesce_edits?, discard?, dry_run?}`.
+#[derive(Clone, Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
     #[serde(default = "yes")]
@@ -163,9 +167,16 @@ pub(crate) struct Batch {
     pub profile: bool,
     #[serde(default)]
     pub coalesce_parameters: bool,
-    /// A dry run: the client puts the design back afterwards, and the app the user's library picks.
+    #[serde(default)]
+    pub coalesce_edits: bool,
+    /// A dry run: the client puts the design back afterwards, and the app the user's library picks
+    /// and places.
     #[serde(default)]
     pub discard: bool,
+    /// A dry run whose client reads the changed design before it puts it back: as `discard`, but
+    /// never run on a copy.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// `ui.move {x, y, shift?, ctrl?, alt?, cmd?}`.

@@ -3026,6 +3026,35 @@ fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name
     }
 }
 
+/// #12378: a hole through a sheet kept as its panels is measured on the sheet before it goes into
+/// a panel's outline: 4 mm wide, 3 mm from the sheet's end, it leaves 1 mm.
+#[test]
+fn a_hole_near_a_sheets_end_says_what_wall_it_leaves() {
+    let mut s = Session::default();
+    rule(&mut s, "Test", 2.0, 0.5, 3.0, 0.5);
+    chamfered_channel(&mut s);
+    run(&mut s, "sheet.convert", json!({"body": "Channel", "face": [20, 0, 80], "bends": [[0, 4, 50], [4, 0, 50], [36, 0, 50], [40, 4, 50]]}));
+    assert!(!s.model.state().surface_sheets.is_empty());
+    for (z, thin) in [(97.0, true), (50.0, false)] {
+        let made = run(&mut s, "solid.hole", json!({"position": [20, 0, z], "diameter": 4, "min_wall": 2}));
+        let id = made["feature"].as_u64().unwrap();
+        let said = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert_eq!(said.contains("the wall beside the hole is 1 mm, and 2 mm was asked for"), thin, "z {z}: {said:?}");
+    }
+}
+
+/// #42603: a solid plate that comes out thinner or thicker than it was says so.
+#[test]
+fn converting_a_plate_of_another_thickness_than_the_rule_says_so() {
+    for (height, told) in [(3.0, true), (2.5, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let out = run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [30, 20, height]}));
+        assert_eq!(out.to_string().contains("the body is 3.000 mm thick: the sheet is the rule's 2.500 mm"), told, "{height}: {out}");
+        assert_eq!(out.to_string().contains("mm thick"), told, "{height}: {out}");
+    }
+}
+
 /// #42684: builds up to 0.51.2 named the rims of a converted sheet's walls by where each lies to its
 /// bend (`F3:far:<wall>`, `F3:end0:<wall>`); later builds name each by the edge of the body it was.
 /// `converted-sheet-rims-0.51.2.json` has the designs 0.51.2 saved of one tray (100 mm long) with a

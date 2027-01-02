@@ -14,7 +14,7 @@
 #[path = "support/offset_fixture.rs"]
 mod offset_fixture;
 
-use offset_fixture::{original_key, Notifications};
+use offset_fixture::{original_key, volume, Notifications};
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::tol;
@@ -24,6 +24,7 @@ use solidcore::offset::offset_executive::p2::{OffsetOptions, ShellOptions};
 use solidcore::surface::plane::p1::Plane;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+use solidcore::topology::brep::validation::soundness;
 use solidcore::topology::edge::NotifyEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::topology_traverser::Marks;
@@ -113,4 +114,81 @@ fn walls_two_tolerances_wide_are_decided_alike() {
         shell.vertices().ids().count(),
     );
     assert_eq!(counts, (8, 14, 4), "faces, edges, vertices");
+}
+
+/// The same sheet and options as the signed tolerance-boundary golden.
+fn thicken_plane_sheet(k: &mut Kernel, distance: f64) -> solidcore::Result<Brep> {
+    let mut sheet = plane_sheet(k);
+    let mut notifications = Notifications::new(&mut sheet);
+    OffsetExecutive::shell_brep(
+        k,
+        sheet,
+        ShellOptions {
+            offset: OffsetOptions {
+                distance,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: true,
+            merge_sheet_side_walls: false,
+        },
+        &[],
+        &mut notifications.context(),
+    )
+    .result
+}
+
+/// #42483: a mate must not turn the two real rims into one and return broken pointers
+/// as success. The golden keeps the same refusal and checks restoration of `doing_boolean`.
+#[test]
+fn an_inward_sheet_two_tolerances_thick_is_refused() {
+    let mut k = Kernel::default();
+    let result = thicken_plane_sheet(&mut k, -2e-6);
+    assert!(
+        result.is_err(),
+        "a sheet with collapsed rims was returned as success"
+    );
+    assert!(!k.context.doing_boolean());
+}
+
+/// The rectangle has area 2 * 3 = 6 mm², so three tolerances give 18e-6 mm³ in
+/// either direction. The outward two-tolerance neighbour has 12e-6 mm³. The side walls of these
+/// are so narrow that the check of each surface takes their opposite sides for a seam: that is
+/// the only thing it may report of them. A sheet of 1e-4 mm passes every check.
+#[test]
+fn the_neighbouring_thin_sheets_are_whole_and_have_the_prism_volume() {
+    for (distance, full) in [
+        (-3e-6, false),
+        (3e-6, false),
+        (2e-6, false),
+        (-1e-4, true),
+        (1e-4, true),
+    ] {
+        let mut k = Kernel::default();
+        let mut body = thicken_plane_sheet(&mut k, distance).unwrap();
+        let checked = soundness(&mut k, &mut body).unwrap();
+        assert!(checked.manifold, "distance {distance}: {checked:?}");
+        assert!(
+            !full || checked.sound(true),
+            "distance {distance}: {checked:?}"
+        );
+        assert!(
+            checked.check.pointers.is_passed(),
+            "distance {distance}: {checked:?}"
+        );
+        for report in checked.check.failures() {
+            assert_eq!(
+                report.name, "Bad Surf Coincidence at Seam",
+                "distance {distance}: {report:?}"
+            );
+        }
+        let expected = 6.0 * distance.abs();
+        let got = volume(&k, &mut body).unwrap();
+        // The faces are planes; 1e-12 mm³ allows accumulated rounding of the planes
+        // near z = 1, much less than the 6e-6 mm³ added by one tolerance of wall.
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "distance {distance}: {got} vs {expected}"
+        );
+    }
 }

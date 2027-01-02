@@ -411,3 +411,67 @@ fn a_patterns_copies_follow_the_seeds_appearance_from_row_to_row() {
     run(&mut s, "config.activate", json!({"row": "Blue"}));
     assert_eq!(looks(&s), ["ABS - Blue", "ABS - Blue", "ABS - Yellow"]);
 }
+
+/// The appearances of a seed and its two copies, by name.
+fn three_looks(s: &Session) -> Vec<String> {
+    ["Seed", "Seed (2)", "Seed (3)"].iter().map(|b| s.doc.appearances.bodies.get(*b).map_or_else(String::new, |l| l.name.clone())).collect()
+}
+
+/// A red box and a pattern of three of it.
+fn row_of_three() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Seed"], "appearance": "ABS - Red"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25, "name": "Row"}));
+    s
+}
+
+/// Copies that a configuration leaves out have the seed's new appearance when they come back, whether it
+/// was given by hand there or by the row. (#43214)
+#[test]
+fn copies_left_out_by_a_row_come_back_with_the_seeds_appearance() {
+    let mut s = row_of_three();
+    run(&mut s, "config.configure", json!({"features": ["Row"]}));
+    run(&mut s, "config.row", json!({"name": "Single", "values": {"suppress:Row": "true"}}));
+    run(&mut s, "config.activate", json!({"row": "Single"}));
+    for look in ["ABS - Yellow", "ABS - Blue"] {
+        run(&mut s, "appearance.assign", json!({"bodies": ["Seed"], "appearance": look}));
+    }
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    assert_eq!(s.model.state().bodies.len(), 3);
+    assert_eq!(three_looks(&s), ["ABS - Blue"; 3]);
+
+    // Blue with the copies, then red without them, then red with them.
+    let mut s = row_of_three();
+    run(&mut s, "config.configure", json!({"features": ["Row"], "appearances": ["Seed"]}));
+    run(&mut s, "config.row", json!({"name": "Blue", "values": {"appearance:Seed": "ABS - Blue", "suppress:Row": "false"}}));
+    run(&mut s, "config.row", json!({"name": "Single", "values": {"appearance:Seed": "ABS - Red", "suppress:Row": "true"}}));
+    for (row, look) in [("Blue", "ABS - Blue"), ("Single", "ABS - Red"), ("Default", "ABS - Red")] {
+        run(&mut s, "config.activate", json!({"row": row}));
+        assert_eq!(three_looks(&s), [look; 3], "{row}");
+    }
+}
+
+/// The same for a pattern suppressed by hand and for one rolled back, also when the design was saved and
+/// opened meanwhile. A copy with an appearance of its own keeps it. (#43214)
+#[test]
+fn copies_switched_off_by_hand_come_back_with_the_seeds_appearance() {
+    let switches = [
+        ("timeline.suppress", json!({"feature": "Row", "suppressed": true}), json!({"feature": "Row", "suppressed": false})),
+        ("timeline.rollback", json!({"position": 1}), json!({"position": "end"})),
+    ];
+    for (command, off, on) in switches {
+        let mut s = row_of_three();
+        run(&mut s, "appearance.assign", json!({"bodies": ["Seed (3)"], "appearance": "ABS - Yellow"}));
+        run(&mut s, command, off);
+        assert_eq!(s.model.state().bodies.len(), 1, "{command}");
+        let mut back = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut back] {
+            run(s, "appearance.assign", json!({"bodies": ["Seed"], "appearance": "ABS - Blue"}));
+            run(s, command, on.clone());
+            assert_eq!(s.model.state().bodies.len(), 3, "{command}");
+            assert_eq!(three_looks(s), ["ABS - Blue", "ABS - Blue", "ABS - Yellow"], "{command}");
+        }
+    }
+}
