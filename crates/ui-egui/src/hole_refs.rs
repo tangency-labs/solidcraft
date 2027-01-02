@@ -99,6 +99,19 @@ fn offset_text(refs: &Refs, k: usize) -> &str {
     }
 }
 
+/// What a reference's `text` comes to in mm, where the hole goes by it. What is `typed` is read as in
+/// every window, a text kept from the feature as the feature reads it (a bare `5` there is 5 mm).
+fn text_value(s: &Session, text: &str, typed: &str) -> Option<f64> {
+    let value =
+        if text == typed { crate::length_input::eval(&s.doc, text, ValueKind::Length) } else { s.doc.eval_in_design_unit(text, ValueKind::Length) };
+    value.ok()
+}
+
+/// The distance from reference `k`, in mm.
+fn distance_value(s: &Session, refs: &Refs, k: usize) -> Option<f64> {
+    text_value(s, model_text(refs, k)?, refs.distance.get(k)?)
+}
+
 /// Offset `k` shown at the document's precision, its exact model text kept until it is edited.
 fn set_offset(s: &Session, refs: &mut Refs, k: usize, exact: String, value: f64, decimals: u8) {
     let shown = crate::prefs::format_length(value, &s.doc.units, decimals);
@@ -327,7 +340,7 @@ fn offset_values(s: &Session, refs: &Refs) -> Option<[f64; 2]> {
     let mut out = [0.0; 2];
     for (k, v) in out.iter_mut().enumerate() {
         let t = offset_text(refs, k);
-        *v = if t.is_empty() { 0.0 } else { s.doc.eval(t, ValueKind::Length).ok()? };
+        *v = if t.is_empty() { 0.0 } else { text_value(s, t, refs.offset.get(k)?.trim())? };
     }
     Some(out)
 }
@@ -449,7 +462,7 @@ pub(crate) fn drag_to(s: &Session, d: &mut Dialog, i: usize, near: Vec3) -> Resu
         return Err(Stuck::Not);
     }
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Err(Stuck::Not) };
-    let values: Option<Vec<f64>> = picked.iter().map(|k| model_text(refs, *k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+    let values: Option<Vec<f64>> = picked.iter().map(|k| distance_value(s, refs, *k)).collect();
     let Some(to) = values.and_then(|v| f.place(near, &v).ok()) else { return Err(Stuck::Not) };
     if !on_reference_face(&crate::open_meshing::session_world(s), &f, to) {
         return Err(Stuck::OffFace);
@@ -499,8 +512,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
         match same {
             // Typed: the hole goes to the distances.
             Some(sn) if sn.distance != refs.distance => {
-                let values: Option<Vec<f64>> =
-                    picked.iter().map(|k| model_text(refs, *k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+                let values: Option<Vec<f64>> = picked.iter().map(|k| distance_value(s, refs, *k)).collect();
                 if let Some(c) =
                     values.and_then(|v| f.place(at, &v).ok()).filter(|c| on_reference_face(&crate::open_meshing::session_world(s), f, *c))
                 {
@@ -679,7 +691,7 @@ pub(crate) fn restore(
     if let Some(f) = &found
         && let Some(refs) = refs(d)
     {
-        let values: Option<Vec<f64>> = (0..f.lines.len()).map(|k| model_text(refs, k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+        let values: Option<Vec<f64>> = (0..f.lines.len()).map(|k| distance_value(s, refs, k)).collect();
         if let Some(c) = values.and_then(|v| f.place(at, &v).ok()).filter(|c| on_reference_face(&st, f, *c)) {
             to = c;
         }
@@ -714,7 +726,7 @@ pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: 
         Some(o) => vec![&o.x, &o.y],
         None => references.iter().map(|r| &r.distance).collect(),
     };
-    let distances = texts.into_iter().map(|e| s.doc.eval(e.as_ref(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
+    let distances = texts.into_iter().map(|e| s.doc.eval_in_design_unit(e.as_ref(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
     let st = crate::open_meshing::session_world(s);
     let known = BASE_NOW.with_borrow(|known| {
         let (of, id, from, by, to) = known.as_ref()?;

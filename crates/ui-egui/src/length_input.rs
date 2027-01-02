@@ -118,8 +118,40 @@ pub(crate) fn no_definition(text: &str, label: &str) -> Result<(), String> {
     }
 }
 
+/// What a typed `text` comes to, in mm or radians. A length is read as the features read it: a bare
+/// number is in the design's unit, beside a parameter too (`w + 1/8`, #9015).
 pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    doc.eval_in_design_unit(&expression(doc, text, kind), kind)
+}
+
+/// How a command reads the text of a field: [`eval`], [`eval_joint`] or [`eval_bare_mm`].
+pub(crate) type Read = fn(&Document, &str, Kind) -> solidcraft_engine::doc::Result<f64>;
+
+/// [`eval`] for a command that reads a bare number beside a parameter in mm.
+pub(crate) fn eval_bare_mm(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
     doc.eval(&expression(doc, text, kind), kind)
+}
+
+/// [`eval`] of a joint's value, offset or limit, and of a distance a component is moved or copied
+/// by, read as their commands read it: a bare number beside a parameter is in mm. #37197 gives
+/// those commands the design's unit, and this with them.
+pub(crate) fn eval_joint(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    doc.eval(&expression(doc, text, kind), kind)
+}
+
+/// [`eval`] of a size typed while sketching. A sketch on a drawing sheet is on paper, where the
+/// sketch commands read a bare number beside a parameter in mm.
+pub(crate) fn eval_in_sketch(s: &solidcraft_engine::Session, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    let read: Read = if s.sheet_sketching() { eval_bare_mm } else { eval };
+    read(&s.doc, text, kind)
+}
+
+/// [`eval`] of a size that goes to its sketch command as text: the radius of a fillet, of a rounded
+/// rectangle's corners and of a 2-tangent circle, and the distances of an offset. The command reads a
+/// bare number in the design's unit only where the text names a parameter: the 1/8 of `1 in + 1/8` is
+/// in mm. When #43711 is fixed, [`eval`] takes the place of this.
+pub(crate) fn eval_sketch_size(s: &solidcraft_engine::Session, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    if solidcraft_engine::doc::expr::references(text).is_empty() { eval_bare_mm(&s.doc, text, kind) } else { eval_in_sketch(s, text, kind) }
 }
 
 /// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
@@ -669,6 +701,34 @@ mod tests {
             let mm = eval(&doc, text, Kind::Length).unwrap();
             assert!((mm - inches * 25.4).abs() < 1e-9, "{text}: {mm}");
         }
+    }
+
+    /// Every number typed for a length in an inch design is in inches, beside a parameter or a
+    /// length with its unit too, as in the features.
+    #[test]
+    fn a_number_beside_a_parameter_is_in_the_designs_unit() {
+        let mut doc = Document { units: "in".into(), ..Document::default() };
+        doc.set_param("w", "1/8 in", None, None).unwrap();
+        doc.set_param("n", "2", Some(""), None).unwrap();
+        for (text, mm) in [
+            ("0.25", 6.35),
+            ("1/4", 6.35),
+            ("w + 1/8", 6.35),
+            ("max(w, 1/4)", 6.35),
+            ("w * 2", 6.35),
+            ("n / 8", 6.35),
+            ("1/4 - w", 3.175),
+            ("1 in + 1/8", 28.575),
+            ("w + 1 mm", 4.175),
+        ] {
+            let got = eval(&doc, text, Kind::Length).unwrap();
+            assert!((got - mm).abs() < 1e-9, "{text}: {got} mm, not {mm}");
+        }
+        assert_eq!(eval(&doc, "n + 1", Kind::Unitless).unwrap(), 3.0);
+        assert!((eval(&doc, "45", Kind::Angle).unwrap().to_degrees() - 45.0).abs() < 1e-9);
+        doc.units = "mm".into();
+        let got = eval(&doc, "w + 1/8", Kind::Length).unwrap();
+        assert!((got - 3.3).abs() < 1e-9, "a millimetre design: {got}");
     }
 
     #[test]

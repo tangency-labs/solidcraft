@@ -1288,6 +1288,22 @@ mod tests {
         assert_eq!(said(&app, &k, &inputs)["typed"]["under"], 0.0);
     }
 
+    /// In an inch design the Spacing of a row is in inches beside a parameter too. The command gets the number.
+    #[test]
+    fn weld_part_panel_reads_a_number_beside_a_parameter_in_inches() {
+        let mut app = plate("in");
+        app.session.execute("parameters.add", &json!({"name": "w", "expression": "1/8"})).unwrap();
+        let (mut k, mut inputs) = panel(&app, "stud_pt", "M8");
+        inputs[0].items = vec![click(0.0)];
+        k.arrange = ROW;
+        for text in ["1.125", "9/8", "w + 1", "w * 9", "max(w, 9/8)"] {
+            k.pitch[0] = text.into();
+            let p = said(&app, &k, &inputs);
+            let pitch = p["layout"]["row"]["pitch"].as_f64().unwrap();
+            assert!((pitch - 28.575).abs() < 1e-9, "{text}: {pitch} mm");
+        }
+    }
+
     /// A listed screw welded on its head stays a listed one: it opens as it was placed, and goes back under its head.
     #[test]
     fn weld_part_panel_keeps_a_listed_screw_on_its_head() {

@@ -424,10 +424,10 @@ fn picked_direction(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
 
 /// `distance` along the unit `direction` as X, Y and Z lengths. A parameter in it stays, so the
 /// move still follows it; without one the lengths are exact millimetres.
-fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, String> {
+fn along(app: &SolveApp, d: &Dialog, direction: Vec3, distance: &str) -> Result<Value, String> {
     // Written into three lengths, a definition (`w = 30`) would be made three times.
     crate::length_input::no_definition(distance, "Distance")?;
-    let v = len(app, distance)?;
+    let v = move_len(app, d, distance)?;
     // Rounding left by a tilted frame is no part of the direction.
     let direction = Vec3::from(<[f64; 3]>::from(direction).map(|c| if c.abs() < 1e-12 { 0.0 } else { c }));
     if solidcraft_engine::doc::expr::references(distance).is_empty() {
@@ -538,7 +538,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     let made = if contact::active(app, d) {
         contact::reached(app, d)
     } else if let Ok(Step::Made(p)) = step(app, d) {
-        transform(app, &p).ok()
+        transform(app, d, &p).ok()
     } else {
         None
     };
@@ -581,14 +581,14 @@ fn picked_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
     if solidcraft_engine::doc::expr::references(x).is_empty() {
         return None;
     }
-    serde_json::from_value(along(app, picked_direction(app, d)?, x).ok()?).ok()
+    serde_json::from_value(along(app, d, picked_direction(app, d)?, x).ok()?).ok()
 }
 
 /// Refuses OK for a distance typed along a direction that is not picked yet. After an earlier
 /// type's move, OK would make that move alone and drop the distance without a word.
 fn check_direction_picked(app: &SolveApp, d: &Dialog) -> Result<(), String> {
     let Kind::Move { x, .. } = &d.kind else { return Ok(()) };
-    let typed = !x.trim().is_empty() && !(solidcraft_engine::doc::expr::references(x).is_empty() && len(app, x).is_ok_and(|v| v == 0.0));
+    let typed = !x.trim().is_empty() && !(solidcraft_engine::doc::expr::references(x).is_empty() && move_len(app, d, x).is_ok_and(|v| v == 0.0));
     if typed && along_picked(&d.kind, &d.inputs) && picked_direction(app, d).is_none() {
         return Err(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned());
     }
@@ -809,7 +809,7 @@ fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
     }
     let held = held_travel(app, d);
     match step(app, held.as_ref().unwrap_or(d)) {
-        Ok(Step::Made(p)) => transform(app, &p).ok(),
+        Ok(Step::Made(p)) => transform(app, d, &p).ok(),
         _ => None,
     }
 }
@@ -1310,7 +1310,7 @@ fn single_joint_deltas(app: &SolveApp, d: &Dialog, j: &SingleJointConstraint) ->
     }
     let clamp_t = |i: usize, text: &str| -> Result<f64, String> {
         let Some(idx) = j.free_translate[i] else { return Ok(0.0) };
-        Ok(clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, len(app, text)?))
+        Ok(clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, move_len(app, d, text)?))
     };
     let clamp_r = |i: usize, text: &str| -> Result<f64, String> {
         let Some(idx) = j.free_rotate[i] else { return Ok(0.0) };
@@ -1436,7 +1436,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     }
     let mut out = Vec::new();
     if !places.is_empty() {
-        let m = if coordinates::active(d) { coordinates::total(app, d)? } else { transform(app, &p)? };
+        let m = if coordinates::active(d) { coordinates::total(app, d)? } else { transform(app, d, &p)? };
         let capture = captures(d);
         let chained = chain(d).is_some();
         let has_expr = ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
@@ -1554,8 +1554,11 @@ pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)
                 *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies_of(app, d) }), &m))];
             }
             MoveConstraint::Free => {
-                let m =
-                    if coordinates::active(d) { coordinates::total(app, d).ok() } else { params(app, d).ok().and_then(|p| transform(app, &p).ok()) };
+                let m = if coordinates::active(d) {
+                    coordinates::total(app, d).ok()
+                } else {
+                    params(app, d).ok().and_then(|p| transform(app, d, &p).ok())
+                };
                 let Some(m) = m else { return };
                 let mut bodies = bodies_of(app, d);
                 for path in expanded_placements(app, &places) {
@@ -2179,6 +2182,74 @@ fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
+/// A distance of the move in mm, read as what makes the move reads it, so that the part is shown
+/// where OK puts it: a Move feature as every feature does ([`len`]), a move of whole components as
+/// [`components_read`] says.
+fn move_len(app: &SolveApp, d: &Dialog, s: &str) -> Result<f64, String> {
+    let as_feature = len(app, s);
+    if s.trim().is_empty() {
+        return as_feature;
+    }
+    let doc = &app.session.doc;
+    // Most texts read the same either way, and then nobody needs to know what moves.
+    if crate::length_input::eval_bare_mm(doc, s, ValueKind::Length).ok() == as_feature.as_ref().ok().copied() {
+        return as_feature;
+    }
+    let Some(read) = components_read(app, d) else { return as_feature };
+    read(doc, s, ValueKind::Length).map_err(|e| e.to_string()).and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
+}
+
+/// How the distances are read where whole components are moved or copied, not a Move feature made:
+/// as the joints' for components picked, unless a Move feature is edited, and with a bare number in mm
+/// for one part's bodies picked in two places ([`one_part_twice`]), which `solid.move` works out itself.
+fn components_read(app: &SolveApp, d: &Dialog) -> Option<crate::length_input::Read> {
+    let picks = items(d, 0);
+    let (copy, new) = (copies(d), d.editing.is_none());
+    if picks.iter().any(|s| matches!(s, Sel::Occurrence { .. })) {
+        return if copy || new { Some(crate::length_input::eval_joint) } else { None };
+    }
+    let twice = new && !copy && crate::dialogs::sel_feature_ids(picks).is_empty() && one_part_twice(&app.session, &picks.body_names());
+    if twice { Some(crate::length_input::eval_bare_mm) } else { None }
+}
+
+/// The bodies [`one_part_twice`] was last asked about, in which design, and its answer.
+struct PartTwice {
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    revision: u64,
+    bodies: Vec<String>,
+    twice: bool,
+}
+
+thread_local! {
+    static PART_TWICE: std::cell::RefCell<Option<PartTwice>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `bodies` name one part's body in two places: the move of such a list moves the
+/// components placed there, since a Move feature in the part would move it twice. Found once per
+/// design revision and picks: a window asks for each of its distances, on every frame.
+pub(crate) fn one_part_twice(s: &solidcraft_engine::Session, bodies: &[String]) -> bool {
+    if bodies.len() < 2 || s.doc.occurrences.is_empty() {
+        return false;
+    }
+    let known = PART_TWICE.with_borrow(|last| {
+        let last = last.as_ref()?;
+        let same = std::ptr::eq(last.doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc)) && last.revision == s.revision && last.bodies == bodies;
+        same.then_some(last.twice)
+    });
+    if let Some(twice) = known {
+        return twice;
+    }
+    let mut parts = std::collections::HashMap::new();
+    let twice = s
+        .placed_document()
+        .body_frames_with_source(&s.model.state())
+        .into_iter()
+        .filter(|(name, ..)| bodies.contains(name))
+        .any(|(_, source, component, path, _)| *parts.entry((source, component)).or_insert_with(|| path.clone()) != path);
+    PART_TWICE.set(Some(PartTwice { doc: std::sync::Arc::downgrade(&s.doc), revision: s.revision, bodies: bodies.to_vec(), twice }));
+    twice
+}
+
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
     crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
@@ -2206,7 +2277,7 @@ fn order(d: &Dialog) -> [usize; 3] {
 /// distances stay. Nothing moves.
 fn bake_turn(app: &SolveApp, d: &mut Dialog) {
     let (Some(m), Kind::Move { x, y, z, .. }) = (made(app, d), &d.kind) else { return };
-    let (Ok(tx), Ok(ty), Ok(tz)) = (len(app, x), len(app, y), len(app, z)) else { return };
+    let (Ok(tx), Ok(ty), Ok(tz)) = (move_len(app, d, x), move_len(app, d, y), move_len(app, d, z)) else { return };
     let keep = mat_mul(&rigid(Vec3::new(-tx, -ty, -tz), Vec3::ZERO, Vec3::Z, 0.0), &m);
     let total = chain(d).map_or(keep, |c| mat_mul(&keep, &c));
     d.extra.insert("chain".into(), json!(total));
@@ -2259,9 +2330,9 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
         (Step::Needs(e), None) => return Err(e),
         (Step::Made(_), Some(_)) if coordinates::active(d) => coordinates::with_motion(targets_json(app, d), &coordinates::total(app, d)?),
         (Step::Made(p), Some(c)) => {
-            let made = transform(app, &p)?;
+            let made = transform(app, d, &p)?;
             let total = mat_mul(&made, &c);
-            let lengths = p.get("angle").is_none().then(|| moved_on(app, &c, p.get("translate")?)).flatten();
+            let lengths = p.get("angle").is_none().then(|| moved_on(app, d, &c, p.get("translate")?)).flatten();
             let mut result = with_transform(p, &total);
             if let Some(lengths) = lengths {
                 result["translate"] = lengths;
@@ -2364,13 +2435,15 @@ enum Step {
     Needs(String),
 }
 
-/// The rigid transform of solid.move parameters: the turn about the supplied origin, then the translation.
-fn transform(app: &SolveApp, p: &Value) -> Result<Mat, String> {
-    let value = |v: &Value, f: fn(&SolveApp, &str) -> Result<f64, String>| match v {
-        Value::String(e) => f(app, e),
+/// The rigid transform of `d`'s solid.move parameters `p`: the turn about the supplied origin, then
+/// the translation.
+fn transform(app: &SolveApp, d: &Dialog, p: &Value) -> Result<Mat, String> {
+    let value = |v: &Value, f: &dyn Fn(&str) -> Result<f64, String>| match v {
+        Value::String(e) => f(e),
         Value::Number(n) => n.as_f64().ok_or_else(|| "not a number".to_string()),
         _ => Err("not a number".into()),
     };
+    let len = &|e: &str| move_len(app, d, e);
     let t = match p.get("translate").and_then(Value::as_array) {
         Some(a) if a.len() == 3 => Vec3::new(value(&a[0], len)?, value(&a[1], len)?, value(&a[2], len)?),
         _ => Vec3::ZERO,
@@ -2384,7 +2457,7 @@ fn transform(app: &SolveApp, p: &Value) -> Result<Mat, String> {
         Some(a) if a.len() == 3 => Vec3::new(value(&a[0], len)?, value(&a[1], len)?, value(&a[2], len)?),
         _ => Vec3::Z,
     };
-    Ok(rigid(t, origin, axis, value(angle, ang)?))
+    Ok(rigid(t, origin, axis, value(angle, &|e: &str| ang(app, e))?))
 }
 
 /// `p` with its translation and turn replaced by `m`'s. `m` turns about the world origin, so a
@@ -2408,7 +2481,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 
 /// The lengths of a translation made after the earlier types' move `c`, `c`'s own translation
 /// included, when one names a parameter: the whole move then still follows it.
-fn moved_on(app: &SolveApp, c: &Mat, translate: &Value) -> Option<Value> {
+fn moved_on(app: &SolveApp, d: &Dialog, c: &Mat, translate: &Value) -> Option<Value> {
     if !has_param_ref(translate) {
         return None;
     }
@@ -2419,7 +2492,7 @@ fn moved_on(app: &SolveApp, c: &Mat, translate: &Value) -> Option<Value> {
         crate::length_input::no_definition(text, "Distance").ok()?;
         let follows = !solidcraft_engine::doc::expr::references(text).is_empty();
         // A number alone counts as millimetres here.
-        *length = solidcraft_engine::doc::Expr::new(if follows { text.clone() } else { len(app, text).ok()?.to_string() });
+        *length = solidcraft_engine::doc::Expr::new(if follows { text.clone() } else { move_len(app, d, text).ok()?.to_string() });
     }
     let shift = rigid(Vec3::new(c[3][0], c[3][1], c[3][2]), Vec3::ZERO, Vec3::Z, 0.0);
     solidcraft_engine::doc::map_point_expr(&shift, &mut lengths);
@@ -2452,7 +2525,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             let Some(direction) = picked_direction(app, d) else {
                 return Ok(Step::Needs(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned()));
             };
-            p["translate"] = along(app, direction, x)?;
+            p["translate"] = along(app, d, direction, x)?;
         }
         TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
@@ -2559,7 +2632,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 Ok(from) => from,
                 Err(e) => return Ok(Step::Needs(e)),
             };
-            let at = Vec3::new(len(app, x)?, len(app, y)?, len(app, z)?);
+            let at = Vec3::new(move_len(app, d, x)?, move_len(app, d, y)?, move_len(app, d, z)?);
             p["translate"] = point_delta(at - from);
         }
     }
@@ -2599,11 +2672,11 @@ fn rotate_pivot(app: &SolveApp, d: &Dialog) -> Result<Option<(Vec3, Value)>, Str
         && let Some(origin) = d.extra.get("origin")
         && let Ok([x, y, z]) = serde_json::from_value::<[String; 3]>(origin.clone())
     {
-        let at = |e: &str| app.session.doc.eval(e, ValueKind::Length).map_err(|e| e.to_string());
+        let at = |e: &str| app.session.doc.eval_in_design_unit(e, ValueKind::Length).map_err(|e| e.to_string());
         return Ok(Some((Vec3::new(at(&x)?, at(&y)?, at(&z)?), origin.clone())));
     }
     let text = typed.map(|t| crate::length_input::expression(&app.session.doc, if t.is_empty() { "0 mm" } else { &t }, ValueKind::Length));
-    let p = Vec3::new(len(app, &text[0])?, len(app, &text[1])?, len(app, &text[2])?);
+    let p = Vec3::new(move_len(app, d, &text[0])?, move_len(app, d, &text[1])?, move_len(app, d, &text[2])?);
     Ok(Some((p, json!(text))))
 }
 
@@ -2637,7 +2710,7 @@ fn pivot_changed(inputs: &[SelInput], extra: &serde_json::Map<String, Value>) ->
 /// picked then runs where it is.
 fn show_saved_pivot(doc: &solidcraft_engine::doc::Document, d: &mut Dialog, origin: [String; 3], mode: usize) {
     let texts = origin.map(|e| crate::length_input::stored(doc, &e));
-    if mode == ROTATE && texts.iter().all(|t| doc.eval(t, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12)) {
+    if mode == ROTATE && texts.iter().all(|t| doc.eval_in_design_unit(t, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12)) {
         return;
     }
     for (key, text) in PIVOT_KEYS.into_iter().zip(&texts) {
@@ -2917,7 +2990,7 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
             }
             let clamp_t = |i: usize, text: &str| {
                 j.free_translate[i]
-                    .map(|idx| clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, len(app, text).unwrap_or(0.0)))
+                    .map(|idx| clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, move_len(app, d, text).unwrap_or(0.0)))
                     .unwrap_or(0.0)
             };
             let dt = [clamp_t(0, x), clamp_t(1, y), clamp_t(2, z)];
@@ -2938,7 +3011,7 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
         MoveConstraint::Free if along_picked(&d.kind, &d.inputs) => {
             let direction = picked_direction(app, d)?;
             let [side, across, _] = cad_geom::frame::z_frame(direction.into(), None).ok()?.map(Vec3::from);
-            let offset = cad_geom::vector::scaled(direction.into(), len(app, x).unwrap_or(0.0));
+            let offset = cad_geom::vector::scaled(direction.into(), move_len(app, d, x).unwrap_or(0.0));
             Some(gizmo::Triad {
                 center: cad_geom::affine::translated_point(bodies_center(app, d)?.into(), offset).into(),
                 translate: true,
@@ -2949,7 +3022,7 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
             })
         }
         MoveConstraint::Free => {
-            let t = Vec3::new(len(app, x).unwrap_or(0.0), len(app, y).unwrap_or(0.0), len(app, z).unwrap_or(0.0));
+            let t = Vec3::from([x, y, z].map(|v| move_len(app, d, v).unwrap_or(0.0)));
             let on_body = if kept_turn(d) { moved_centre(app, d) } else { None };
             let center = match on_body {
                 Some(at) => at,
@@ -3138,7 +3211,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     }
     let snapshot = |d: &mut Dialog| {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
-        let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
+        let v = [move_len(app, d, x), move_len(app, d, y), move_len(app, d, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
         d.extra.insert("drag0".into(), json!(v));
         d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
@@ -3431,7 +3504,7 @@ pub fn for_feature(
             }
         } else if angle.is_some() || origin.is_some() {
             let origin = origin.unwrap_or_else(|| solidcraft_engine::doc::point_expr(Vec3::ZERO));
-            let pivot = origin.iter().map(|e| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length)).collect::<Result<Vec<_>, _>>();
+            let pivot = origin.iter().map(|e| doc.eval_in_design_unit(e, ValueKind::Length)).collect::<Result<Vec<_>, _>>();
             if let Ok(pivot) = pivot {
                 d.extra.insert("pivot".into(), json!(pivot));
             }

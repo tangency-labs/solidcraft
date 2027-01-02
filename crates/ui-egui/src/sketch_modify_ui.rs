@@ -1341,6 +1341,12 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     }
 }
 
+/// Whether the window sends its distance or radius as text, which the sketch command then reads
+/// ([`crate::length_input::eval_sketch_size`]). Chamfer sends a number.
+pub(crate) fn sends_size_as_text(kind: &Kind) -> bool {
+    matches!(kind, Kind::SketchModify(Mod::Offset { .. } | Mod::Corner { chamfer: false, .. }))
+}
+
 /// Where Fillet's radius and Chamfer's distance have their drag arrow (#38923): the first picked
 /// corner, pointing into it halfway between its two sides. `None` while the picks make no corner,
 /// or where the sides run straight on into each other.
@@ -1681,20 +1687,18 @@ pub(crate) fn value(app: &SolveApp, text: &str, kind: ValueKind, label: &str) ->
         return Ok(0.0);
     }
     crate::length_input::no_definition(text, label)?;
-    let doc = &app.session.doc;
-    let v = crate::length_input::eval(doc, text, kind).map_err(|e| format!("{label}: {e}"))?;
+    let v = crate::length_input::eval_in_sketch(&app.session, text, kind).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() {
         return Err(format!("{label} must be a number"));
     }
     Ok(v)
 }
 
-/// A typed distance as the command wants it: the field evaluated against the document's
+/// A typed distance as the command reads it: the field evaluated against the document's
 /// parameters, with the sign reversed when Flip is set. A bare number means the design's units,
 /// as a typed sketch value does everywhere else.
 fn signed_length(app: &SolveApp, label: &str, text: &str, flip: bool) -> Result<f64, String> {
-    let doc = &app.session.doc;
-    let v = crate::length_input::eval(doc, text.trim(), ValueKind::Length).map_err(|e| format!("{label}: {e}"))?;
+    let v = crate::length_input::eval_sketch_size(&app.session, text.trim(), ValueKind::Length).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() || v.abs() <= 1e-9 {
         return Err(format!("{label} must be a non-zero number"));
     }
@@ -1754,8 +1758,7 @@ fn corner_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
 /// a radius or a chamfer leg, so this one is its own.
 fn corner_size(app: &SolveApp, label: &str, text: &str, kind: ValueKind) -> Result<f64, String> {
     crate::length_input::no_definition(text, label)?;
-    let doc = &app.session.doc;
-    let v = crate::length_input::eval(doc, text.trim(), kind).map_err(|e| format!("{label}: {e}"))?;
+    let v = crate::length_input::eval_in_sketch(&app.session, text.trim(), kind).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() || v <= 1e-9 {
         return Err(format!("{label} must be a positive number"));
     }

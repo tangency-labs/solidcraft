@@ -11,7 +11,6 @@ use cad_geom::sketch::{corner_at_width, width_across};
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::planar as arcs;
@@ -96,9 +95,7 @@ pub(crate) fn is_typed(b: &DimBox) -> bool {
 
 fn locked(app: &SolveApp, t: &Tool, label: &str) -> Option<f64> {
     let b = t.dims.iter().chain(&t.dim_history).find(|b| b.label == label && is_typed(b))?;
-    crate::length_input::eval_optional(&app.session.doc, definition(&b.value).map_or(b.value.as_str(), |(_, rhs)| rhs), b.kind)?
-        .ok()
-        .filter(|v| v.is_finite())
+    size(app, t, b).ok().filter(|v| v.is_finite())
 }
 
 /// The radius a typed Radius or Diameter box gives a circle or arc.
@@ -157,8 +154,14 @@ fn radial_live(t: &Tool, mut lv: Vec<(f64, Vec2)>) -> Vec<(f64, Vec2)> {
 
 /// A box value's size. `name = expression` is the right-hand side's: the size the parameter
 /// `name` will hold once the shape is placed.
-fn eval(doc: &Document, text: &str, kind: ValueKind) -> solidcraft_engine::doc::Result<f64> {
-    crate::length_input::eval(doc, definition(text).map_or(text, |(_, rhs)| rhs), kind)
+fn size(app: &SolveApp, t: &Tool, b: &DimBox) -> solidcraft_engine::doc::Result<f64> {
+    let text = definition(&b.value).map_or(b.value.as_str(), |(_, rhs)| rhs);
+    // These go to the shape's own command as text ([`sent_length`]), the others to a dimension.
+    if b.label == "Radius" && matches!(t.cmd, "sketch.rectangle.rounded" | "sketch.circle.two_tangent") {
+        crate::length_input::eval_sketch_size(&app.session, text, b.kind)
+    } else {
+        crate::length_input::eval_in_sketch(&app.session, text, b.kind)
+    }
 }
 
 /// Whether a box becomes one of the shape's dimensions. A rounded rectangle's radius is its own
@@ -847,7 +850,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
                 return Err(format!("{}: `{name} =` needs a value after the `=`", dimension.label));
             }
         }
-        let value = eval(&app.session.doc, &dimension.value, dimension.kind).map_err(|error| format!("{}: {error}", dimension.label))?;
+        let value = size(app, t, dimension).map_err(|error| format!("{}: {error}", dimension.label))?;
         if !value.is_finite() || value.abs() > 1e9 {
             return Err(format!("{} must be finite and within the model's size limits", dimension.label));
         }

@@ -22,6 +22,11 @@ fn move_dialog(mode: usize) -> Dialog {
     d
 }
 
+/// The transform of solid.move parameters that move bodies.
+fn transform(app: &SolveApp, p: &Value) -> Result<Mat, String> {
+    super::transform(app, &move_dialog(FREE), p)
+}
+
 #[test]
 fn move_from_pivot_uses_the_shown_point_and_replaces_the_destination() {
     let mut h = crate::scenario::Harness::new();
@@ -963,6 +968,157 @@ fn inch_move_lengths_agree_in_the_triad_and_every_numeric_move_route() {
         for (got, expected) in center.into_iter().zip(expected) {
             assert!((got - expected).abs() < 1e-6, "mode {mode}: {got}, expected {expected}");
         }
+    }
+}
+
+/// In an inch design with `w` at 1/8 in, `w + 1/8` is a quarter of an inch where the triad stands,
+/// in the quick preview and in the model. The command gets the text as typed.
+#[test]
+fn a_body_moves_by_a_number_beside_a_parameter_as_shown() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
+    s.execute("document.units", &json!({"units":"in"})).unwrap();
+    s.execute("parameters.add", &json!({"name":"w","expression":"1/8"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    for text in ["w + 1/8", "max(w, 1/4)"] {
+        let mut d = move_dialog(TRANSLATE);
+        d.kind = kind(TRANSLATE, &app.session.doc);
+        if let Kind::Move { x, .. } = &mut d.kind {
+            *x = text.into();
+        }
+        let (command, p) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+        assert_eq!((command.as_str(), &p["translate"][0]), ("solid.move", &json!(text)));
+        let center = triad(&app, &d).unwrap().center;
+        assert!(center.dist(Vec3::new(16.35, 10.0, 10.0)) < 1e-9, "{text}: {center:?}");
+        assert_shown_where_ok_puts_it(&mut app, &d);
+    }
+}
+
+/// A Translate after a turn in the same Move adds the turn's own shift to its lengths and keeps the
+/// parameter (#42374). `w + 1/8` is a quarter of an inch there too, along a picked direction and along
+/// the world's axes.
+#[test]
+fn a_body_moves_after_a_turn_by_a_number_beside_a_parameter_as_shown() {
+    for picked in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+        let world = |name: &str| Sel::Axis { name: name.into(), feature: None };
+        let mut d = rotate_dialog(&mut h, vec![body("Body1")], world("Z"), None, None, "90 deg");
+        switch_direction(&h.app, &mut d, picked);
+        if picked {
+            d.inputs[1].items = vec![world("Y")];
+            type_distance(&mut d, "w + 1/8");
+        } else if let Kind::Move { x, y, .. } = &mut d.kind {
+            (*x, *y) = ("1/4".into(), "w + 1/8".into());
+        }
+        // The turn puts the middle of the box at x = -10 mm, y = 10 mm.
+        near(triad(&h.app, &d).unwrap().center, Vec3::new(if picked { -10.0 } else { -3.65 }, 16.35, 10.0));
+        assert_shown_where_ok_puts_it(&mut h.app, &d);
+    }
+}
+
+/// An edited turn's saved point is read as the model reads it: in an inch design with `w` at 1/8 in,
+/// one through `w + 1/8` turns about 6.35 mm in the window too, and one through `w - 1/8` is about the
+/// origin. Rotate, where a turn about a tilted axis opens, leaves that one blank. Free Move, where one
+/// about Z opens, shows it.
+#[test]
+fn an_edited_turns_saved_point_is_in_the_designs_unit() {
+    for (x, mm) in [("w + 1/8", 6.35), ("w - 1/8", 0.0)] {
+        for (axis, free) in [([0.0, 0.6, 0.8], false), ([0.0, 0.0, 1.0], true)] {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
+            s.execute("document.units", &json!({"units":"in"})).unwrap();
+            s.execute("parameters.add", &json!({"name":"w","expression":"1/8"})).unwrap();
+            let turn = json!({"bodies": ["Body1"], "origin": [x, 0, 0], "axis": axis, "angle": "90 deg"});
+            let id = s.execute("solid.move", &turn).unwrap()["feature"].as_u64().unwrap();
+            let mut app = SolveApp::new(s, Services::default());
+            let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+            assert_eq!(matches!(d.kind, Kind::Move { mode: FREE, .. }), free, "{x} about {axis:?}");
+            if free {
+                let pivot: [f64; 3] = serde_json::from_value(d.extra["pivot"].clone()).unwrap();
+                near(pivot.into(), Vec3::X * mm);
+            }
+            let shown = free || mm != 0.0;
+            assert_eq!(d.extra.contains_key("pivot_x"), shown, "{x} about {axis:?}");
+            if shown {
+                near(rotate_pivot(&app, &d).unwrap().unwrap().0, Vec3::X * mm);
+            }
+            assert_shown_where_ok_puts_it(&mut app, &d);
+        }
+    }
+}
+
+/// An inch design with `w` at 1/8 in and a cube of 20 mm in a component, and what is picked to move: the
+/// component, or its cube in two places. With the component's placement.
+fn part_in_inches(twice: bool) -> (crate::scenario::Harness, u64, Vec<Sel>) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let part = h.app.session.doc.occurrences[0].id;
+    let mut picks = vec![Sel::Occurrence { path: vec![part] }];
+    if twice {
+        let second = h.app.run("occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        picks = [part, second].map(|id| body(&h.app.session.occurrence_bodies(&[id], true).unwrap()[0])).to_vec();
+    }
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+    (h, part, picks)
+}
+
+/// A component, its copy and a part's bodies picked in two places are moved by the components' own
+/// commands, which read `w + 1/8` another way than a Move feature. The window reads it as they do:
+/// the part is drawn where OK puts it.
+#[test]
+fn components_move_by_a_number_beside_a_parameter_as_shown() {
+    for (what, copy, twice) in [("a component", false, false), ("its copy", true, false), ("a part in two places", false, true)] {
+        let (mut h, part, picks) = part_in_inches(twice);
+        h.app.start("solid.move");
+        let mut d = h.app.dialog.take().unwrap();
+        d.kind = kind(TRANSLATE, &h.app.session.doc);
+        d.inputs = inputs(TRANSLATE);
+        d.inputs[0].items = picks;
+        d.extra.insert("copy".into(), json!(copy));
+        if let Kind::Move { x, .. } = &mut d.kind {
+            *x = "w + 1/8".into();
+        }
+        let read = super::transform(&h.app, &d, &params(&h.app, &d).unwrap()).unwrap()[3][0];
+        let cmds = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let preview = crate::move_preview::MovePreview::default().compute(&h.app, &cmds, colors);
+        let drawn = preview.expect("the fast preview takes it").expect("drawn").bounds.min.x;
+        apply_rotate(&mut h, &d);
+        let moved = if copy { h.app.session.doc.occurrences.iter().map(|o| o.id).max().unwrap() } else { part };
+        assert_eq!(moved != part, copy, "{what}");
+        let made = placement_x(&h, moved);
+        assert!(made > 1.0, "{what} moved {made} mm");
+        assert!((read - made).abs() < 1e-4 && (drawn - made).abs() < 1e-4, "{what}: read as {read}, drawn at {drawn}, made at {made}");
+    }
+}
+
+/// The same for a Translate after a turn in the same Move (#42374), beside a parameter and where a
+/// length names none (`1 in + 1/8`).
+#[test]
+fn components_move_after_a_turn_by_a_number_beside_a_parameter_as_shown() {
+    use solidcraft_engine::geom::Aabb3;
+    for twice in [false, true] {
+        let (mut h, _, picks) = part_in_inches(twice);
+        let mut d = rotate_dialog(&mut h, picks, Sel::Axis { name: "Z".into(), feature: None }, None, None, "90 deg");
+        switch_direction(&h.app, &mut d, false);
+        let Kind::Move { x, y, .. } = &mut d.kind else { panic!("not a move") };
+        (*x, *y) = ("w + 1/8".into(), "1 in + 1/8".into());
+        let shown = triad(&h.app, &d).unwrap().center;
+        let cmds = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let preview = crate::move_preview::MovePreview::default().compute(&h.app, &cmds, colors);
+        let drawn = preview.expect("the fast preview takes it").expect("drawn").bounds.center();
+        let names = bodies_of(&h.app, &d);
+        apply_rotate(&mut h, &d);
+        let world = h.app.session.world_state().unwrap();
+        let made = names.iter().fold(Aabb3::EMPTY, |bb, name| bb.union(&world.body(name).unwrap().mesh().bounds())).center();
+        assert!(shown.dist(made) < 1e-4 && drawn.dist(made) < 1e-4, "twice: {twice}: shown at {shown:?}, drawn at {drawn:?}, made at {made:?}");
     }
 }
 
@@ -3940,7 +4096,7 @@ fn assert_shown_where_ok_puts_it(app: &mut SolveApp, d: &Dialog) {
     let cmds = crate::dialogs::preview_commands(app, d).unwrap();
     let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
     let drawn = crate::move_preview::MovePreview::default().compute(app, &cmds, colors).expect("the fast preview takes it").expect("drawn").bounds;
-    let m = transform(app, &params(app, d).unwrap()).unwrap();
+    let m = super::transform(app, d, &params(app, d).unwrap()).unwrap();
     let names = bodies_of(app, d);
     let before = app.session.world_state().unwrap();
     let mut read = Aabb3::EMPTY;

@@ -86,7 +86,7 @@ struct RecalledOffset {
 
 impl RecalledOffset {
     fn new(doc: &Document, text: &str) -> Self {
-        let mm = expr::references(text).is_empty().then(|| length_input::eval(doc, text, expr::Kind::Length).ok()).flatten();
+        let mm = expr::references(text).is_empty().then(|| length_input::eval_joint(doc, text, expr::Kind::Length).ok()).flatten();
         Self { text: text.into(), unit: length_input::unit(doc).into(), mm }
     }
 

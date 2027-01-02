@@ -1010,6 +1010,28 @@ fn an_expression_and_a_bare_angle_are_evaluated() {
     assert!((out[0].1["angle"].as_f64().unwrap() - 45.0).abs() < 1e-9, "{}", out[0].1["angle"]);
 }
 
+/// In an inch design with `p` at 1/8 in, `p + 1/8` is a quarter of an inch in Move and in Chamfer, which
+/// send their command the number.
+#[test]
+fn move_and_chamfer_read_a_number_beside_a_parameter_in_the_designs_unit() {
+    let mut h = rectangle();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1/8"})).unwrap();
+    let out = commands(&h.app, &moved("p + 1/8", "max(p, 1/4)", ""), &move_inputs(&h), &serde_json::Map::new()).unwrap();
+    let by: Vec<f64> = serde_json::from_value(out[0].1["translate"].clone()).unwrap();
+    assert!(by.len() == 2 && by.iter().all(|mm| (mm - 6.35).abs() < 1e-9), "{by:?}");
+
+    let lines = curve_ids(&h);
+    h.step(&json!({"start": "sketch.chamfer.two_distance"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = lines.iter().take(2).map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    let Kind::SketchModify(Mod::Corner { size, distance2, .. }) = &mut d.kind else { panic!("the chamfer window") };
+    (*size, *distance2) = ("p + 1/8".into(), "1/2 - p".into());
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    let legs = ["distance", "distance2"].map(|key| p[key].as_f64().unwrap_or(f64::NAN));
+    assert!((legs[0] - 6.35).abs() < 1e-9 && (legs[1] - 9.525).abs() < 1e-9, "{p}");
+}
+
 #[test]
 fn an_empty_window_or_a_zero_move_is_an_error_instead_of_a_command() {
     let h = rectangle();
@@ -1442,6 +1464,111 @@ fn two_sided_offset_shows_a_dimension_for_each_distance() {
     let first = crate::scenario::handle_at("arrow").expect("Distance stays on the sketch");
     let second = crate::scenario::handle_at("arrow2").expect("Distance 2 gets its own dimension");
     assert!(first.distance(second) > 20.0, "the two dimensions sit on opposite sides: {first:?} {second:?}");
+}
+
+/// In an inch design both dimensions of a two-sided offset stand where its curves go: `p + 1/2` with `p`
+/// at 1/2 in is 25.4 mm, and not 13.2 mm.
+#[test]
+fn two_sided_offset_dimensions_read_a_number_beside_a_parameter_in_the_designs_unit() {
+    let (mut h, id) = open("sketch.offset");
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1/2"})).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
+    let mut at = |text: &str| {
+        let Some(Kind::SketchModify(Mod::Offset { distance, distance2, mode, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("the offset window")
+        };
+        (*mode, *distance, *distance2) = (1, text.into(), text.into());
+        h.settle();
+        ["arrow", "arrow2"].map(|name| crate::scenario::handle_at(name).unwrap_or_else(|| panic!("{text}: no {name}")))
+    };
+    let (want, shorter, got) = (at("25.4 mm"), at("13.2 mm"), at("p + 1/2"));
+    for ((want, shorter), got) in want.iter().zip(&shorter).zip(&got) {
+        assert!(want.distance(*shorter) > 5.0, "the arrows show their lengths: {want:?} and {shorter:?}");
+        assert!(got.distance(*want) < 0.5, "{got:?}, not {want:?}");
+    }
+}
+
+/// #43711: Offset, Fillet and the Rounded Rectangle send a size as text, and their commands read the
+/// 1/8 of `1 in + 1/8` in mm, but that of `w + 1/8` in inches. The arrows and the outline show the size
+/// that is made.
+#[test]
+fn a_sketch_size_sent_as_text_is_shown_as_its_command_reads_it() {
+    use cad_values::Vec2;
+    use solidcraft_engine::sketch::CurveKind;
+    // The radii of the arcs of the open sketch, and how far its level lines are from the bottom one.
+    let sizes = |s: &solidcraft_engine::Session| {
+        let state = s.world_state().unwrap();
+        let sk = &state.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        let (mut radii, mut away) = (Vec::new(), Vec::new());
+        for c in &sk.curves {
+            match c.kind {
+                CurveKind::Arc { c, a, .. } => radii.push(sk.points[c].pos.dist(sk.points[a].pos)),
+                CurveKind::Line { a, b } if (sk.points[a].pos.y - sk.points[b].pos.y).abs() < 1e-9 => away.push(sk.points[a].pos.y.abs()),
+                _ => {}
+            }
+        }
+        (radii, away)
+    };
+    let inches = |h: &mut Harness| {
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    };
+    let tips = |h: &mut Harness, text: &str| {
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::SketchModify(Mod::Offset { distance, distance2, mode, chain, .. })) => {
+                (*mode, *chain, *distance, *distance2) = (1, false, text.into(), text.into());
+            }
+            Some(Kind::SketchModify(Mod::Corner { size, .. })) => *size = text.into(),
+            other => panic!("the window is not open: {other:?}"),
+        }
+        h.settle();
+        ["arrow", "arrow2"].map(crate::scenario::handle_at)
+    };
+    for text in ["1/4", "1 in + 1/8", "w + 1/8"] {
+        for (command, picks) in [("sketch.offset", 1), ("sketch.fillet", 2)] {
+            let mut h = Harness::new();
+            inches(&mut h);
+            // Small enough that a quarter of an inch is longer on screen than the shortest arrow.
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 45]})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.view", json!({"view": "fit"}));
+            h.settle();
+            let lines = curve_ids(&h);
+            h.step(&json!({"start": command})).unwrap();
+            h.app.dialog.as_mut().unwrap().inputs[0].items =
+                lines.iter().take(picks).map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+            let shown = tips(&mut h, text);
+            let mut made = h.app.session.scratch();
+            for (id, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+                made.execute(&id, &params).unwrap();
+            }
+            let (radii, away) = sizes(&made);
+            // Besides the rectangle's own lines at 0 and 45: one each way of the bottom one.
+            let made: Vec<f64> = if picks == 2 { radii } else { away.into_iter().filter(|y| *y > 1e-6 && *y < 44.0).collect() };
+            assert!(made.len() == 3 - picks && made.iter().all(|v| (v - made[0]).abs() < 1e-6), "{command}, {text}: {made:?}");
+            assert!(text != "1/4" || (made[0] - 6.35).abs() < 1e-6, "{command}: {text} made {made:?}");
+            let (want, twice) = (tips(&mut h, &format!("{} mm", made[0])), tips(&mut h, &format!("{} mm", 2.0 * made[0])));
+            for i in 0..made.len() {
+                let [shown, want, twice] = [shown[i], want[i], twice[i]].map(|at| at.expect("the arrow"));
+                assert!(want.distance(twice) > 5.0, "{command}, {text}: the arrow shows its length: {want:?} and {twice:?}");
+                assert!(shown.distance(want) < 0.1, "{command}, {text}: drawn to {shown:?}, and {} mm is at {want:?}", made[0]);
+            }
+        }
+        let mut h = Harness::new();
+        inches(&mut h);
+        let mut tool = crate::tools::Tool::for_command("sketch.rectangle.rounded").unwrap();
+        tool.dims = crate::sketch_dims::boxes_for("sketch.rectangle.rounded", 1);
+        let radius = tool.dims.iter_mut().find(|b| b.label == "Radius").unwrap();
+        (radius.value, radius.locked) = (text.into(), true);
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(200.0, 150.0));
+        let shown = crate::sketch_dims::rounded_radius(&h.app, &tool, a, b);
+        let sent = crate::sketch_dims::rounded_radius_value(&h.app, &tool, a, b);
+        h.app.run("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [200, 150], "radius": sent})).unwrap();
+        let radii = sizes(&h.app.session).0;
+        assert!(radii.len() == 4 && radii.iter().all(|r| (r - shown).abs() < 1e-6), "{text}: drawn with {shown}, made with {radii:?}");
+    }
 }
 
 #[test]

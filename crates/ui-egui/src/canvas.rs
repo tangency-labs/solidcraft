@@ -1917,7 +1917,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let before = distance2.clone();
         // While its text does not evaluate (cleared, or a `-` typed first) there is no arrow,
         // but the box stays below the base so the typing can be finished there.
-        let ts = app.session.doc.eval(distance2, ValueKind::Length).ok().filter(|v| v.is_finite()).and_then(|l2| {
+        let ts = crate::length_input::eval_sketch_size(&app.session, distance2, ValueKind::Length).ok().filter(|v| v.is_finite()).and_then(|l2| {
             drag_arrow(
                 &app.session.doc,
                 ui,
@@ -2035,6 +2035,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         _ => None,
     };
     let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
+    let sketch_size = crate::sketch_modify_ui::sends_size_as_text(&d.kind);
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -2048,7 +2049,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         if to_span.is_some() && value.trim().is_empty() {
             Some(0.0)
         } else {
-            crate::length_input::eval(&app.session.doc, value, kind).ok().filter(|v| v.is_finite())
+            let read = if sketch_size {
+                crate::length_input::eval_sketch_size(&app.session, value, kind)
+            } else {
+                crate::length_input::eval(&app.session.doc, value, kind)
+            };
+            read.ok().filter(|v| v.is_finite())
         }
     });
     let before = value.clone();

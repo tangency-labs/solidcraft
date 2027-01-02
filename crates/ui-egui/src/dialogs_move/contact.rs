@@ -5,8 +5,8 @@
 //! browser runs both on the window's own thread, so the option is not available there.
 
 use super::{
-    Kind, MoveConstraint, OBJECT_BODIES, Step, TRANSLATE, captures, chain, constraint, copies, expanded_placements, is_grounded, items, len, object,
-    placements, step, transform,
+    Kind, MoveConstraint, OBJECT_BODIES, Step, TRANSLATE, captures, chain, constraint, copies, expanded_placements, is_grounded, items, move_len,
+    object, placements, step, transform,
 };
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -193,7 +193,7 @@ pub(super) fn active(app: &SolveApp, d: &Dialog) -> bool {
 fn clearance(app: &SolveApp, d: &Dialog) -> Result<f64, String> {
     let text = d.extra.get(CLEARANCE).and_then(Value::as_str).unwrap_or_default();
     crate::length_input::no_definition(text, tr_by_id("move.stop_clearance"))?;
-    let mm = len(app, text)?;
+    let mm = move_len(app, d, text)?;
     if mm < 0.0 { Err(tr_by_id("dialog.clearance_invalid").to_string()) } else { Ok(mm) }
 }
 
@@ -202,7 +202,7 @@ fn clearance(app: &SolveApp, d: &Dialog) -> Result<f64, String> {
 /// component left pending would go into its placement as numbers, without the parameters it follows.
 pub(super) fn commands(app: &SolveApp, d: &Dialog, p: &Value) -> Result<Vec<(String, Value)>, String> {
     let clearance = clearance(app, d)?;
-    let m = transform(app, p)?;
+    let m = transform(app, d, p)?;
     let mut out = Vec::new();
     if !app.session.uncaptured_moves().is_empty() || app.session.uncaptured_joint_count() > 0 {
         out.push(("component.capture_position".to_string(), json!({})));
@@ -359,7 +359,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     if placements(d).is_empty() {
         return enter;
     }
-    let still = matches!(step(app, d), Ok(Step::Made(p)) if transform(app, &p).is_ok_and(|m| is_identity(&m)));
+    let still = matches!(step(app, d), Ok(Step::Made(p)) if transform(app, d, &p).is_ok_and(|m| is_identity(&m)));
     if still {
         host.note([Field::content("stop_result", Content::Note(tr_by_id("move.stop_needs_distance")))]);
     } else if searching(app, d) {

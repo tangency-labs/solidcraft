@@ -241,6 +241,33 @@ fn inch_live_lengths_use_design_units_and_typed_four_digits_commit_in_inches() {
     assert!(sk.constraints.iter().any(|c| c.kind.value().is_some_and(|v| (v - 31.3563).abs() < 1e-6)));
 }
 
+/// A sketch on a drawing sheet is on paper, in an inch design too: its commands read `w + 1/8` as `w`
+/// and 1/8 mm, and so do the value box and the windows that send their command the number.
+#[test]
+fn a_size_typed_on_a_sheet_is_shown_as_its_command_reads_it() {
+    use solidcraft_engine::doc::expr::Kind::Length;
+    use solidcraft_engine::sketch::CurveKind;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5})).unwrap();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+    let made = h.app.run("drawing.create", json!({"name": "A"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.app.run("drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]})).unwrap();
+    assert!(h.app.session.sheet_sketching());
+    h.app.run("sketch.circle.center", json!({"center": [50, 50], "diameter": "w + 1/8"})).unwrap();
+    let entry = h.app.session.active_sheet_sketch.clone().unwrap();
+    let sketch = h.app.session.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).unwrap().sketch.clone();
+    let diameter = sketch.curves.iter().find_map(|c| if let CurveKind::Circle { r, .. } = c.kind { Some(2.0 * r) } else { None }).unwrap();
+
+    let mut tool = crate::tools::Tool::for_command("sketch.circle.center").unwrap();
+    tool.dims = crate::sketch_dims::boxes_for("sketch.circle.center", 1);
+    (tool.dims[0].value, tool.dims[0].locked) = ("w + 1/8".into(), true);
+    let shown = crate::sketch_dims::locked_value(&h.app, &tool, "Diameter").unwrap();
+    let sent = crate::sketch_modify_ui::value(&h.app, "w + 1/8", Length, "X").unwrap();
+    assert!((shown - diameter).abs() < 1e-9 && (sent - diameter).abs() < 1e-9, "{shown} and {sent}, not {diameter}");
+}
+
 /// A conic's fullness is a typed value as well as a drag. The Rho box takes the keyboard once
 /// the chord is down, shows the parabola the command would otherwise default to, and the value
 /// typed into it reaches the command when the apex is placed.
