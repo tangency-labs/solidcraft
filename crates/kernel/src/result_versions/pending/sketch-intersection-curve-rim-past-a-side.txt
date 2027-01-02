@@ -1,1 +1,0 @@
-sketch: Intersection Curve keeps the rim of a tube that reaches past a box's side when the tube is picked first (#43348)

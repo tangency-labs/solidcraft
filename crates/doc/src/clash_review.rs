@@ -131,6 +131,10 @@ pub struct SavedFinding {
     /// compared with the one decided on if it comes back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleared: bool,
+    /// Two cables that join at a split come this near each other away from it. The split itself is
+    /// a finding of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 /// How two bodies meet.
@@ -452,7 +456,7 @@ mod tests {
     }
 
     fn finding(a: SeenBody, b: SeenBody, value: Found) -> SavedFinding {
-        SavedFinding { a, b, value, clearance: 0.5, min_volume: 0.01, configuration: None, cleared: false }
+        SavedFinding { a, b, value, clearance: 0.5, min_volume: 0.01, configuration: None, cleared: false, elsewhere: false }
     }
 
     /// The 10 mm cube with its corner at `x`, 5 mm deep in the plate, moved there from x = 50.

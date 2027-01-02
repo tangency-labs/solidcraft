@@ -51,7 +51,8 @@
 #   jobs", which keeps the event. It counts only when bherbruck or jyviko adds it: from anyone else it
 #   starts no more than approved-for-ci does, and full-ci-label.yml takes it off again.
 # A push that only merges main into a change that already passed (scripts/ci/main_merge.py) carries that
-# result and runs the repository checks. Merge groups and batches test what their diff reaches, as
+# result and runs the repository checks, and the quick compile when main changed lines beside the change's
+# own (app changes only). Merge groups and batches test what their diff reaches, as
 # a pull request does (scripts/ci/affected.py: the changed packages and their dependents, or the
 # whole workspace for a change that can reach every package), and a group that reaches no code runs
 # the repository checks only. The nightly run and Run workflow always run the full suite.
@@ -232,7 +233,7 @@ jobs:
       # the designs a pull request changes (naming_designs).
       naming_corpus: ${{ steps.paths.outputs.naming_corpus }}
       naming_designs: ${{ steps.paths.outputs.naming_designs }}
-      # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
+      # A pull request that touches STEP code, STEP test files or curve and surface evaluation: Native Linux tests also runs the
       # STEP export byte test, which other pull requests leave to the merge queue.
       step_export: ${{ steps.paths.outputs.step_export }}
       doctests: ${{ steps.paths.outputs.doctests }}
@@ -366,6 +367,10 @@ jobs:
               solidcore_filter="$solidcore_filter | package(=$crate)"
               case "$crate" in solidcore-ops|solidcore) solidcore_split=true ;; esac
             done
+            # And a few tests by name of crates it doesn't change (solidcore_extra in scripts/ci/affected.py).
+            local more
+            more=$(sed -n 's/^solidcore_extra=//p' <<<"$own")
+            if [ -n "$more" ]; then solidcore_filter="$solidcore_filter | $more"; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2) reach what the Windows D3D12 jobs
           # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu),
@@ -452,10 +457,14 @@ jobs:
           }
           # Whether the NUL-separated paths in $1 reach the STEP export byte test (step_export): the
           # STEP reader and writer in solidcore/ and in the kernel crates, the STEP files and saved
-          # bodies it reads, and the test with its table. Only pull requests ask: the merge queue
-          # always runs the test.
+          # bodies it reads, the test with its table, and an entry for a changed import or export
+          # (result_versions/pending/exchange-*). Whether they reach the kernel's curve and surface
+          # evaluation, which computes the numbers the file holds (step_evaluation): that runs the test
+          # only beside others, see test_nothing below. Only pull requests ask: the merge queue always
+          # runs the test.
           step_export_paths() {
-            if grep -qzE '^(solidcore/crates/solidcore-step/|solidcore/crates/solidcore-record/src/step|solidcore/crates/solidcore-kernel/src/(curve|geom|surface)/step_|solidcore/crates/solidcore-ops/src/step_|crates/kernel-solidcore/src/step|crates/kernel-solidcore/tests/(step_export_bytes\.rs$|fixtures/step-export-inputs/)|tests/step-(regressions|conformance)/|tests/kernel-cases/import/)' "$1"; then step_export=true; fi
+            if grep -qzE '^(solidcore/crates/solidcore-step/|solidcore/crates/solidcore-record/src/step|solidcore/crates/solidcore-kernel/src/(curve|geom|surface)/step_|crates/kernel/src/result_versions/pending/exchange-|solidcore/crates/solidcore-ops/src/step_|crates/kernel-solidcore/src/step|crates/kernel-solidcore/tests/(step_export_bytes\.rs$|fixtures/step-export-inputs/)|tests/step-(regressions|conformance)/|tests/kernel-cases/import/)' "$1"; then step_export=true; fi
+            if grep -qzE '^solidcore/crates/solidcore-kernel/src/(curve|eval|surface)(\.rs$|/)' "$1"; then step_evaluation=true; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2..$3) change what the build jobs' caches
           # are keyed on, and which (cache_key): rust-cache hashes the toolchain file and the lockfile,
@@ -591,7 +600,7 @@ jobs:
                 native=false
                 windows=false
                 windows_shaders=false
-                deps=false
+                # Not deps: deny.toml reaches no package, and the dependency check reads it.
                 full=true
                 packages=
               elif [ "$full" != true ]; then
@@ -706,9 +715,12 @@ jobs:
           # result before it lands. Over 11 hours on 2026-11-26, 827 pull request runs covered 524
           # heads: one full run per head is the goal. Over three days, 872 of 1,241 such merges brought in nothing that
           # touched the pull request's files, and each restarted the whole run.
+          # When main changed the lines beside the change's own and git could not merge them by itself, a change
+          # to the app only still carries if its own lines are the same (`joined`); then the head is compiled.
           # Adding checks:refresh asks for fresh checks of this head (on today's main), so it never
           # carries an earlier pass.
           carried=
+          joined=
           merge_state() {
             python3 -I scripts/ci/main_merge.py --base "$BASE_SHA" --head "$HEAD_SHA" --repo "$REPO" \
               --pr "$PR_NUMBER" --head-repo "$HEAD_REPO" --head-ref "$HEAD_REF" \
@@ -724,16 +736,27 @@ jobs:
               # or reworded commit with the same files, and a merge of main that got fast checks of its own.
               state=$(merge_state --full-ci)
               carried=$(sed -n 's/^carried=//p' <<<"$state")
+              joined=$(sed -n 's/^joined=//p' <<<"$state")
               if grep -q '^again=' <<<"$state"; then
                 # In the summary to read, and as a notice, which the API lists, to count.
                 echo "Tests run again: clean merge had its own checks." >> "$GITHUB_STEP_SUMMARY"
                 echo "::notice title=full-ci::tests run again: clean merge had its own checks"
               fi
             else
-              carried=$(merge_state | sed -n 's/^carried=//p')
+              state=$(merge_state)
+              carried=$(sed -n 's/^carried=//p' <<<"$state")
+              joined=$(sed -n 's/^joined=//p' <<<"$state")
             fi
             if [ -n "$carried" ]; then
-              echo "This change already passed in $carried: repository checks only."
+              # The merge tooling reads "This change already passed in <run>".
+              if [ -n "$joined" ]; then
+                echo "This change already passed in $carried: repository checks and the quick compile."
+                echo "The tests of $carried count for this merge of main: the pull request's own added and removed lines are the same as in $joined, main changed lines beside them." | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "::notice title=Tests carried over a join::Same own lines as $joined, tested in $carried"
+                quick=$native
+              else
+                echo "This change already passed in $carried: repository checks only."
+              fi
               native=false
               solidcore=false
               python=false
@@ -875,6 +898,9 @@ jobs:
             case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
               " false false false false") test_nothing=true ;;
             esac
+            # Changed evaluation runs the STEP export test too, but not alone: for a pull request in
+            # solidcore/ only, the job would build the whole workspace for that one test.
+            if [ "$test_nothing" = false ] && [ "${step_evaluation:-false}" = true ]; then step_export=true; fi
           fi
           {
             echo "native=$native"
@@ -1068,7 +1094,8 @@ jobs:
     timeout-minutes: ${{ vars.CI_RUNNER && 75 || 25 }}
     steps: *repo-checks-steps
 
-  # Fast feedback for a pull request that has not been approved for the full CI yet.
+  # Fast feedback for a pull request that has not been approved for the full CI yet, and for a merge of main
+  # that carries its tests by the change's own lines (see `joined` in Select checks).
   quick-compile:
     name: Quick compile
     needs: changes
@@ -1542,7 +1569,8 @@ jobs:
             # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
-            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine); fi
+            # The packages of the further tests stand in their filter as package(=NAME).
+            while read -r p; do if [ -n "$p" ]; then pkgs+=("$p"); fi; done < <(grep -oP 'package\(=\K[\w-]+' <<< "$EXTRA" | sort -u)
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
@@ -1555,13 +1583,13 @@ jobs:
           if { [ "$EVENT_NAME" = pull_request ] || [ "$profile" = ci-merge ]; } && { [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ]; }; then
             base="($base) | (package(=solidcraft-cli) & binary(=naming_corpus))"
           fi
-          # A pull request that touches STEP code or STEP test files also runs the STEP export byte
+          # A pull request that step_export_paths picks also runs the STEP export byte
           # test (1 to 2.5 minutes), one of the heavy tests `default()` leaves out: a changed digest then
           # fails there and not in the batch it rides in.
           if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then
             base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
-          if [ -n "$EXTRA" ]; then base="($base) | (default() & $EXTRA)"; fi
+          if [ -n "$EXTRA" ]; then base="($base) | (default() & ($EXTRA))"; fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
           excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
@@ -2412,7 +2440,8 @@ jobs:
           else
             test "$CHECKS" = success
           fi
-          # An unapproved pull request: the heavy jobs are skipped on purpose.
+          # An unapproved pull request, or a merge of main whose tests are carried: the heavy jobs are skipped
+          # on purpose.
           if [ "$QUICK" = true ]; then
             test "$QUICK_COMPILE" = success
           fi
@@ -2542,7 +2571,7 @@ jobs:
       - name: Build the browser app
         working-directory: apps/solidcraft-web
         # No release LTO or wasm-opt: this gate checks runtime behavior, not package size.
-        run: trunk build --cargo-profile ci --public-url ./
+        run: trunk build --cargo-profile ci-web --public-url ./
       - name: Test browser startup, frames and opening a design
         run: cargo xtask web-api-test --smoke --site dist/web
 

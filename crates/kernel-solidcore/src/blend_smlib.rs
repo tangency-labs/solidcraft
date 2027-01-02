@@ -487,6 +487,11 @@ mod imp {
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
+        if let (Kind::Round(_), [radius, rest @ ..]) = (kind, sizes)
+            && rest.iter().all(|r| r == radius)
+        {
+            crate::blend::check_opposite_rounds(body, &picked.edges, *radius)?;
+        }
         let sizes_of = |group: &[usize]| -> Vec<f64> { group.iter().filter_map(|&i| sizes.get(i).copied()).collect() };
         let closing = crate::blend::closing_groups(body, &picked.edges)?;
         let turns = in_turns(body, &picked, closing, |b, group, at| blend_dropping(b, what, kind, at, &sizes_of(group), square_walls))?;
@@ -1187,6 +1192,10 @@ mod imp {
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
+                    if why == Some(solidcraft_smlib::RoomReason::TooLargeForRoundFace) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, TOO_LARGE_FOR_ROUND_FACE};
+                        return KernelError::TooLarge(format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, Some(TOO_LARGE_FOR_ROUND_FACE))));
+                    }
                     if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
                         use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
                         let mut message = format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, None));
@@ -1197,6 +1206,9 @@ mod imp {
                         return KernelError::TooLarge(message);
                     }
                     let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
+                    // The size at which the blend stays on its faces, which larger ones may pass (#36093).
+                    let stays = why.is_some_and(solidcraft_smlib::RoomReason::sized_on_its_faces);
+                    let noted = |note| if stays { crate::blend::on_its_faces(note) } else { note };
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
@@ -1204,9 +1216,11 @@ mod imp {
                             "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
                             kind.word(), crate::blend::trimmed_mm(limit)
                         )).unwrap_or_default(),
+                        // (no scale is built here: the caller's search names the largest that builds)
+                        solidcraft_smlib::FitKind::Scale if stays => String::new(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
-                        kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
-                        kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
+                        kind if builds => format!("; {}", noted(crate::blend::built_fit_note(kind.word(), size))),
+                        kind => format!("; {}", noted(crate::blend::largest_fit_note(kind.word(), size))),
                     };
                     KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}{fits}"))
                 }
