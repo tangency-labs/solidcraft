@@ -167,7 +167,8 @@ pub struct RibParams {
     #[schemars(with = "RibGrowthParam")]
     pub growth: Option<RibGrowthParam>,
     /// True: the curves' open ends run on in their own direction until they meet the part, so
-    /// the wall reaches the face beyond them. Default: false.
+    /// the wall reaches the face beyond them. Only with `direction: in_plane`: not used with
+    /// `normal`, which the reply's `warning` then says, and refused with `custom`. Default: false.
     #[serde(default)]
     pub extend: Option<bool>,
     /// Start of the chain (each Web curve). Default: auto.

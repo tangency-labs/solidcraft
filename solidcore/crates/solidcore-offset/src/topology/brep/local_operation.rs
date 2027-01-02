@@ -3099,6 +3099,11 @@ pub(super) fn refuse_unsound(
     if !added.is_empty() && validation::cover_rounding_gaps(k, b)? {
         (copy, found, added) = measure_result(k, b, input)?;
     }
+    // (not upstream, #8916) so is one whose edges end inside its ball past half its tolerance:
+    // the check passes an end only up to that half
+    if !added.is_empty() && validation::cover_ends_inside_vertices(k, b)? {
+        (copy, found, added) = measure_result(k, b, input)?;
+    }
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),

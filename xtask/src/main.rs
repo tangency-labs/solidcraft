@@ -55,6 +55,7 @@ mod typescript;
 mod ui_containers;
 mod ui_modules;
 mod ui_text_ids;
+mod wasm_compiler;
 mod web_offline;
 mod web_offline_test;
 mod web_size;
@@ -851,6 +852,7 @@ fn wasm_check() -> Result<(Command, usize), String> {
     for p in &set {
         c.args(["-p", p]);
     }
+    wasm_compiler::set(&mut c)?;
     Ok((c, set.len()))
 }
 

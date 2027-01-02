@@ -57,10 +57,14 @@ const OP: &str = "offset::offset_executive::open_splits";
 const GROWTH: f64 = 10.0;
 
 /// What a shell does with open faces that are pieces of one surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OpenSplits {
+#[derive(Clone, Copy)]
+pub(super) enum OpenSplits<'a> {
     /// Makes them one face where a wall ends on their surface ([`join`]).
     Joined,
+    /// Makes the cavity of this body, the input with the pieces already one face and its seams turned
+    /// clear after that, and of its open faces. The body the cavity is taken from is the input
+    /// (solidcraft#46240).
+    Of(&'a Brep, &'a [FaceId]),
     /// Takes them as they were picked.
     Apart,
     /// As [`Self::Joined`], the body completed first past the open faces its hollow does not reach

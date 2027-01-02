@@ -2228,7 +2228,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
         let mut entry = SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) };
         if let Some(first) = continuing {
-            entry.by_pick = first.by_pick.clone();
+            entry.name_marks = first.name_marks.clone();
         }
         s.sketch_entry = Some(entry);
         if restore_marker.is_some()
@@ -2263,7 +2263,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
-        by_pick: std::sync::Arc::new(s.counted_with_a_body_per_pick()),
+        name_marks: std::sync::Arc::new(s.name_marks()),
         warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
@@ -2329,14 +2329,18 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         // After a cancel or an undo the design's id counter is behind the ids given out, and
         // Create Sketch raises it before the entry is taken: that step then holds the entry's
         // design with the older counter (#30199). In an older design Create Sketch also marks the
-        // features whose bodies are named by pick from then on (#42077).
+        // features whose bodies are named by pick or by face from then on (#42077, #46046).
         let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
             std::sync::Arc::ptr_eq(doc, &entry.doc)
                 || (doc.next_id <= entry.doc.next_id && {
                     let mut raised = (**doc).clone();
                     raised.next_id = entry.doc.next_id;
                     for f in &mut raised.features {
-                        f.names_by_pick |= entry.doc.feature(f.id).is_some_and(|marked| marked.names_by_pick);
+                        let Some(marked) = entry.doc.feature(f.id) else { continue };
+                        f.names_by_pick |= marked.names_by_pick;
+                        if f.pieces_by_face.is_empty() {
+                            f.pieces_by_face.clone_from(&marked.pieces_by_face);
+                        }
                     }
                     raised == *entry.doc
                 })
