@@ -38,6 +38,9 @@ pub struct AddParams {
     pub view: ViewIdParam,
     pub edge: EdgeParam,
     pub overshoot_mm: f64,
+    /// Mark the whole slot that `edge` is a round end of, at its centre, instead of that end.
+    #[serde(default)]
+    pub slot: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

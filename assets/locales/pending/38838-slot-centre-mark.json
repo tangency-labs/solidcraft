@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.drawing_centre_mark_tool.slots": "Mark whole slots"
+  },
+  "en-GB": {
+    "ui.drawing_centre_mark_tool.slots": "Mark whole slots"
+  },
+  "ar": {
+    "ui.drawing_centre_mark_tool.slots": "وضع علامة على الشق كاملاً"
+  },
+  "de": {
+    "ui.drawing_centre_mark_tool.slots": "Ganze Langlöcher markieren"
+  },
+  "he": {
+    "ui.drawing_centre_mark_tool.slots": "סימון חריצים שלמים"
+  },
+  "ja": {
+    "ui.drawing_centre_mark_tool.slots": "長穴全体にマークを付ける"
+  },
+  "ko": {
+    "ui.drawing_centre_mark_tool.slots": "슬롯 전체를 표시"
+  },
+  "vi": {
+    "ui.drawing_centre_mark_tool.slots": "Đánh dấu cả rãnh"
+  },
+  "zh": {
+    "ui.drawing_centre_mark_tool.slots": "标记整个槽"
+  }
+}
