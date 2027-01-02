@@ -2,6 +2,8 @@
 use crate::{EngineError, Result, Sel, Session, Visibility};
 use solidcraft_doc::{FeatureKind, IDENTITY, Mat, PlaneRef, mat_mul};
 
+mod pages;
+
 #[derive(Clone, Debug)]
 pub struct OccurrenceBody {
     pub source: String,

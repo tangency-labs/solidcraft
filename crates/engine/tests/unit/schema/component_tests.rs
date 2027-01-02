@@ -377,6 +377,114 @@ fn body_visual_style_publishes_all_choices_and_returns_the_selected_style() {
 }
 
 #[test]
+fn placement_pages_keep_each_path_and_world_matrix_and_reject_old_cursors() {
+    assert_keys(input_schema_for::<super::PlacementPageParams>(), &["cursor", "limit"]);
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let schema = output_schema_for::<super::PlacementPage>();
+    let cmd = "assembly.placements";
+    let empty = s.execute(cmd, &json!({})).unwrap();
+    matches(&schema, cmd, &empty);
+    assert_eq!(empty["placements"], json!([]));
+    assert_eq!(empty["next"], Value::Null);
+    let parent = s.execute("component.create", &json!({"name":"Module","grounded":false})).unwrap();
+    let child = s.execute("component.create", &json!({"name":"Bolt","grounded":false})).unwrap();
+    s.execute("occurrence.copy", &json!({"component":child["component"],"parent":parent["component"],"translate":[0,3,0]})).unwrap();
+    s.execute("occurrence.copy", &json!({"component":parent["component"],"parent":0,"translate":[5,0,0]})).unwrap();
+    let original = s.design_token();
+    let expected: Vec<_> =
+        s.doc.placements().into_iter().skip(1).map(|(component, path, world)| json!({"component":component,"path":path,"world":world})).collect();
+    assert_eq!(expected.len(), 6);
+    for limit in [1, 2, 3, 4, 6, 10] {
+        let mut params = json!({"limit":limit});
+        let mut rows = Vec::new();
+        loop {
+            let page = s.execute(cmd, &params).unwrap();
+            matches(&schema, cmd, &page);
+            let items = page["placements"].as_array().unwrap();
+            assert!(!items.is_empty() && items.len() <= limit);
+            rows.extend_from_slice(items);
+            assert!(rows.len() <= expected.len());
+            if page["next"].is_null() {
+                break;
+            }
+            params["cursor"] = page["next"].clone();
+        }
+        assert_eq!(rows, expected);
+    }
+    assert_eq!(s.design_token(), original);
+    let first = s.execute(cmd, &json!({"limit":1})).unwrap();
+    let params = json!({"cursor":first["next"]});
+    let again = s.execute(cmd, &params).unwrap();
+    assert_eq!(again, s.execute(cmd, &params).unwrap());
+    for slots in [json!([]), json!([99]), json!([0, 0, 0]), json!(vec![0; 65])] {
+        let mut bad = params.clone();
+        bad["cursor"]["slots"] = slots;
+        assert!(s.execute(cmd, &bad).is_err());
+    }
+    for bad in [json!({"cursor":null}), json!({"cursor":{}}), json!({"limit":0}), json!({"limit":-2})] {
+        assert!(s.execute(cmd, &bad).is_err());
+    }
+    assert!(Session::default().execute(cmd, &params).is_err());
+    s.execute("component.create", &json!({"name":"New"})).unwrap();
+    assert!(s.execute(cmd, &params).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.execute(cmd, &params).is_err());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.execute(cmd, &params).is_err());
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn placement_pages_continue_past_the_world_walk_and_follow_memory_headroom() {
+    use solidcraft_kernel::with_available_memory_for_test as memory;
+    let mut s = Session::default();
+    let mut parent = 0;
+    // Just 32 stored occurrences, each pair doubles the number of copies below it.
+    for _ in 0..16 {
+        let component = s.doc_mut().add_component(None, parent).unwrap();
+        s.doc_mut().add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        parent = component;
+    }
+    let cmd = "assembly.placements";
+    let request = json!({"limit":10000});
+    let small = memory(Some(1 << 20), || s.execute(cmd, &request)).unwrap();
+    let entries = |page: &Value| page["placements"].as_array().unwrap().len();
+    assert!(entries(&small) > 0 && !small["next"].is_null());
+    let mut cursor = small["next"].clone();
+    let next = json!({"cursor":cursor,"limit":10000});
+    assert!(memory(Some(0), || s.execute(cmd, &next)).is_err());
+    let fallback = memory(None, || s.execute(cmd, &next)).unwrap();
+    let normal = memory(Some(16 << 30), || s.execute(cmd, &next)).unwrap();
+    assert!(entries(&small) < entries(&fallback) && entries(&fallback) < entries(&normal));
+    assert_eq!(fallback["placements"][0], normal["placements"][0]);
+    let mut total = entries(&small);
+    while !cursor.is_null() {
+        let params = json!({"cursor":cursor,"limit":4096});
+        let page = memory(Some(16 << 30), || s.execute(cmd, &params)).unwrap();
+        assert!(entries(&page) > 0);
+        total += entries(&page);
+        assert!(total <= 131070);
+        cursor = page["next"].clone();
+    }
+    assert_eq!(total, 131070);
+}
+
+#[test]
+fn placement_pages_do_not_issue_a_cursor_past_the_depth_limit() {
+    let mut s = Session::default();
+    let mut parent = 0;
+    for _ in 0..solidcraft_doc::MAX_PLACEMENT_DEPTH {
+        parent = s.doc_mut().add_component(None, parent).unwrap();
+    }
+    let params = json!({"limit":solidcraft_doc::MAX_PLACEMENT_DEPTH});
+    let page = s.execute("assembly.placements", &params).unwrap();
+    assert_eq!(page["placements"].as_array().unwrap().len(), solidcraft_doc::MAX_PLACEMENT_DEPTH);
+    assert_eq!(page["next"], Value::Null);
+    s.doc_mut().add_component(None, parent).unwrap();
+    assert!(s.execute("assembly.placements", &params).unwrap_err().to_string().contains("depth limit"));
+}
+
+#[test]
 fn component_list_reports_occurrence_context() {
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let schema = output_schema_for::<ListResult>();
