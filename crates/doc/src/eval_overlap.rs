@@ -782,7 +782,8 @@ mod tests {
             unchecked: None,
             results: None,
         };
-        CacheEntry { key, feature: 0, whole, bytes: 1, charged_from: std::sync::Weak::new(), kept_bytes: 1, cache_whole: true, change: None }
+        let charged_from = std::sync::Weak::new();
+        CacheEntry { key, feature: 0, whole, bytes: 1, charged_from, kept_bytes: 1, cache_whole: true, change: None, thread_cut: None }
     }
 
     fn checks() -> Checks {

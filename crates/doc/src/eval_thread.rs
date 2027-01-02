@@ -408,11 +408,15 @@ fn face_seam(doc: &Document, name: &str) -> Option<f64> {
     }
 }
 
-/// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
-/// bodies is the one meant, when it has one at `p`. Bodies of other components are in their own
-/// coordinates, so two parts built alike (two screws of one size) each have a face at the same
-/// point, and without this the second part's thread went on the first part's body.
-pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+/// The cylindrical faces at `p` that [`thread_on_in`] chooses from, each with the index of its
+/// body: the one of the body a tapped hole's wall names ([`ThreadAsk::wall`]), else those of the
+/// bodies of `component`, else those of the others, among the ones the thread may go on.
+pub(super) fn cylinders_at(st: &ModelState, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Vec<(usize, kernel::CylinderFace)> {
+    if let Some((i, ..)) = ask.wall {
+        #[cfg(test)]
+        super::cost_tests::count(|c| c.cylinder_search += 1);
+        return st.bodies.get(i).and_then(|b| kernel::cylinder_face_at(&b.body, p)).map(|c| (i, c)).into_iter().collect();
+    }
     // The component's own bodies are searched first; the others only when none of its own has
     // a face there (each body searched uses exact trimmed-face distances).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
@@ -429,15 +433,16 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             })
             .collect()
     };
-    let found: Vec<(usize, kernel::CylinderFace)> = if let Some((i, ..)) = ask.wall {
-        #[cfg(test)]
-        super::cost_tests::count(|c| c.cylinder_search += 1);
-        st.bodies.get(i).and_then(|b| kernel::cylinder_face_at(&b.body, p)).map(|c| (i, c)).into_iter().collect()
-    } else {
-        let own = search(true);
-        if own.is_empty() { search(false) } else { own }
-    };
-    let (bi, cyl) = found
+    let found = search(true);
+    if found.is_empty() { search(false) } else { found }
+}
+
+/// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
+/// bodies is the one meant, when it has one at `p`. Bodies of other components are in their own
+/// coordinates, so two parts built alike (two screws of one size) each have a face at the same
+/// point, and without this the second part's thread went on the first part's body.
+pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+    let (bi, cyl) = cylinders_at(st, component, p, ask)
         .into_iter()
         .min_by(|a, b| {
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
@@ -2743,6 +2748,39 @@ mod tests {
         let mut st = ModelState::default();
         st.bodies.push(ModelBody::new("Part".into(), body, 1));
         thread_on(&st, 1, Vec3::new(5.0, 0.0, z), &ask()).unwrap().ends
+    }
+
+    /// Three parts built alike, each with its bore in the same place. A thread that says nothing of its
+    /// body goes on its own part's. One whose wall names a body (#40892) goes on that one, whatever part
+    /// asks. The faces a kept cut is known by (#33792) are the ones it chooses from: that body alone.
+    #[test]
+    fn a_wall_that_names_its_body_is_the_only_one_a_thread_chooses_from() {
+        let mut st = ModelState::default();
+        for component in 1..=3 {
+            let block = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            let bore = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 2.5, 12.0).unwrap();
+            let mut part = ModelBody::new(format!("Part{component}"), kernel::boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap(), component);
+            part.component = component;
+            st.bodies.push(part);
+        }
+        let (p, ends) = (Vec3::new(2.5, 0.0, 5.0), (Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0)));
+        let tapped = ThreadAsk { designation: Some("M6"), tapped: true, ..ThreadAsk::default() };
+        for own in 0..3 {
+            let component = Some(own as u64 + 1);
+            for (wall, want) in [(None, own), (Some(0), 0), (Some(1), 1), (Some(2), 2)] {
+                let ask = ThreadAsk { wall: wall.map(|i| (i, ends.0, ends.1)), ..tapped };
+                let among: Vec<usize> = cylinders_at(&st, component, p, &ask).into_iter().map(|(i, _)| i).collect();
+                assert_eq!(among, [want], "part {own}, wall {wall:?}");
+                let on = thread_on_in(&st, 9, component, p, &ask).unwrap();
+                assert_eq!(on.info.body, st.bodies.as_slice()[want].name, "part {own}, wall {wall:?}");
+            }
+        }
+        // A body with no bore there is no reason to take another's.
+        let plain = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        st.bodies.push(ModelBody::new("Plain".into(), plain, 4));
+        let ask = ThreadAsk { wall: Some((3, ends.0, ends.1)), ..tapped };
+        assert!(cylinders_at(&st, Some(1), p, &ask).is_empty());
+        assert!(thread_on_in(&st, 9, Some(1), p, &ask).is_err());
     }
 
     /// A shoulder that stays beyond the face's end takes the trim. One rising back along the face
