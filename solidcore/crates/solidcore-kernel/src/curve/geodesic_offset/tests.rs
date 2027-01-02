@@ -1127,6 +1127,93 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     assert!((gap - 0.01).abs() <= 1e-12, "{gap}");
 }
 
+/// On a gently curved loft whose `u` and `v` tangents are not square at the corners (the sheet
+/// of #36460: 40 mm square, `y = 0, 40` rising `(0,0)-(20,4)-(40,0)`, `y = 20` rising
+/// `(0,1)-(20,5)-(40,1)`), the geodesics from the edge `y = 0` lean in `-x` into the `v < 0`
+/// box-tolerance rim (`(-EFF_ZERO_DEG, 0)`). Probing single geodesic ends (`geodesic_end`) inside
+/// that rim stays on the surface without reporting `Overrun::Folds`, while past the rim (`t = 0`)
+/// it returns `Overrun::Leaves`, and `geodesic_offset` over the staying runs at 0.4 mm and 2.0 mm
+/// stays within tolerance.
+#[test]
+fn a_gently_curved_loft_edge_offsets_across_its_staying_run() {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let k = Kernel::default();
+    let rows = [
+        [
+            (0.0, 0.0, 0.0),
+            (20.0 / 3.0, 0.0, 2.0),
+            (20.0, 0.0, 6.0),
+            (100.0 / 3.0, 0.0, 2.0),
+            (40.0, 0.0, 0.0),
+        ],
+        [
+            (0.0, 20.0, 2.0),
+            (20.0 / 3.0, 20.0, 4.0),
+            (20.0, 20.0, 8.0),
+            (100.0 / 3.0, 20.0, 4.0),
+            (40.0, 20.0, 2.0),
+        ],
+        [
+            (0.0, 40.0, 0.0),
+            (20.0 / 3.0, 40.0, 2.0),
+            (20.0, 40.0, 6.0),
+            (100.0 / 3.0, 40.0, 2.0),
+            (40.0, 40.0, 0.0),
+        ],
+    ];
+    let pw: Vec<Vec<CPoint>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&(x, y, z)| CPoint::new(x, y, z, 1.0))
+                .collect()
+        })
+        .collect();
+    let u_knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v_knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let s = Surface::from(
+        BSplineSurface::from_data(2, 4, 2, 3, 5, 8, &pw, &u_knots, &v_knots).unwrap(),
+    );
+    let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+    let edge = Curve::from(BSplineCurve::from_data(3, 4, 8, 3, &pw[0], &v_knots).unwrap());
+    let ivl = edge.natural_interval();
+
+    // At t = 0 the geodesic leaves the box past EFF_ZERO_DEG (`v_end ≈ -2.7e-4`).
+    assert!(matches!(
+        geodesic_offset(&k, &s, &dom, &edge, &ivl, 0.4, Side::Right, 1e-4),
+        Err(GeodesicError::Overrun(Overrun::Leaves))
+    ));
+    assert!(matches!(
+        geodesic_end(&k, &s, &dom, &edge, 0.0, 0.4, Side::Right, 0.4),
+        Err(GeodesicError::Overrun(Overrun::Leaves))
+    ));
+
+    // Inside the `-EFF_ZERO_DEG < v_end < 0` rim (`t ≈ 0.000244`, `v_end ≈ -2.7e-5`), single
+    // geodesic probes used to bisect the staying boundary stay on the surface cleanly.
+    for t in [0.000_244_140_625, 0.000_245_140_625] {
+        let (p, _) = geodesic_end(&k, &s, &dom, &edge, t, 0.4, Side::Right, 0.4)
+            .unwrap_or_else(|e| panic!("rim end t={t} failed: {e:?}"));
+        assert!(
+            p.x.abs() <= 1e-2 && (p.y - 0.4).abs() <= 0.05,
+            "t={t} p={p:?}"
+        );
+    }
+
+    // At both 0.4 mm and 2.0 mm, the staying run offsets cleanly within tolerance.
+    for (d, lo) in [(0.4, 0.0003), (2.0, 0.0015)] {
+        let run = Extent1d::from_min_max(lo, 1.0 - lo);
+        let off = geodesic_offset(&k, &s, &dom, &edge, &run, d, Side::Right, 1e-4)
+            .unwrap_or_else(|e| panic!("d={d} failed: {e:?}"));
+        assert!(off.worst <= 1e-4, "d={d} worst={}", off.worst);
+        let mid = off.curve.evaluate_point(&k, 0.5).unwrap();
+        assert!((mid.x - 20.0).abs() <= 1e-6, "d={d} mid={mid:?}");
+        // At x = 20, the sheet slopes dz/dy = 0.1 at y = 0, so a geodesic of length `d` along
+        // x = 20 reaches y ≈ d / sqrt(1.01) (slightly curved along the quadratic y-profile).
+        assert!((mid.y - d).abs() <= 0.05 * d, "d={d} mid={mid:?}");
+    }
+}
+
 /// On the cylinder of radius 5 the arc of radius 2 about (5, 0, 5) from straight down to round
 /// the cylinder (+y) is the quarter of the unrolled circle: at the angle `t` turned, 2 sin t
 /// round the wall and 2 cos t down, so `(5 cos(2 sin t / 5), 5 sin(2 sin t / 5), 5 - 2 cos t)`.
