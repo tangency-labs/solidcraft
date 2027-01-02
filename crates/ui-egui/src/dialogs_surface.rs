@@ -70,7 +70,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         // `by_direction`: Type Angle set by a fixed direction (Set by: Direction, #34043), picked in
         // its own input or kept from the feature (`commands` sends it), not by `angle`;
         // `direction_flip` turns it round. `round`: the strips' outside corners are rounded, not
-        // mitred, at an angle only: along one direction the strips meet at every corner.
+        // mitred, at an angle only: along one direction the strips meet at every corner. `face_left`:
+        // the edges picked left the saved face to measure from, which is back once they suit it again.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
             FeatureKind::SurfaceExtend { distance, up_to, mode, angle, corners, direction, extend_target, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
@@ -85,6 +86,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             by_direction: bool = false => direction.is_some() && angle.is_none(),
             direction_flip: bool = false => false,
             round: bool = false => *corners == RuledCorners::Round,
+            face_left: bool = false => false,
         } => {
             let mut p = if *to_object || *each_other || *bounds { json!({}) } else { json!({"distance": distance}) };
             let mode = extend_sent_mode(*mode, *level, *each_other, *bounds);
@@ -798,7 +800,7 @@ pub(crate) fn extend_strip_rows(
     drafts: &mut crate::dialogs::ModeDrafts,
     extra: &Map<String, Value>,
 ) -> bool {
-    let Surf::Extend { each_other, bounds, mode, level, angle, flip, by_direction, direction_flip, round, .. } = k else { return false };
+    let Surf::Extend { each_other, bounds, mode, level, angle, flip, by_direction, direction_flip, round, face_left, .. } = k else { return false };
     let mode = extend_sent_mode(*mode, *level, *each_other, *bounds);
     let strip = mode >= EXTEND_LAW;
     if mode == EXTEND_LAW {
@@ -812,14 +814,24 @@ pub(crate) fn extend_strip_rows(
     let along = extend_along(mode, *by_direction);
     let before = inputs.get(*active).map(|i| i.label);
     drafts.pick_as(inputs, active, EXTEND_DIRECTION, extend_direction_input, along);
-    // A saved face goes with the last edge round it; while no edge is picked it waits.
-    let left = !items(inputs, 0).is_empty()
-        && inputs.iter().any(|i| i.label == EXTEND_FROM && i.items.iter().any(|x| left_by_its_edges(extra, items(inputs, 0), x)));
-    if left && let Some(from) = inputs.iter_mut().find(|i| i.label == EXTEND_FROM) {
-        from.items.clear();
+    // A saved face goes when a chain of the edges has none round it, and is back when each has one
+    // again, unless another was picked: edges are picked one by one, and a chain can be joined up
+    // last. While no edge is picked it waits.
+    let edges = items(inputs, 0);
+    let (picked, suits) = (!edges.is_empty(), keeps_reference_face(extra, edges));
+    if picked && let Some(from) = inputs.iter_mut().find(|i| i.label == EXTEND_FROM) {
+        if !suits && from.items.first().is_some_and(|face| shown_reference_face(extra).as_ref() == Some(face)) {
+            from.items.clear();
+            *face_left = true;
+        } else if !from.items.is_empty() {
+            *face_left = false;
+        } else if suits && *face_left {
+            from.items = shown_reference_face(extra).into_iter().collect();
+            *face_left = false;
+        }
     }
     // Along a direction the strip takes nothing from the face, so only a face saved with one shows.
-    let measured = strip && (extra.contains_key("face") || (!along && measures_from_a_face(app, inputs)));
+    let measured = strip && (saved_face_stands(extra, inputs) || (!along && measures_from_a_face(app, inputs)));
     // An edge picked can bring this box up. It is optional, so the next click stays with the box
     // that had it.
     let was = *active;
@@ -1987,9 +1999,9 @@ pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
 /// window: the command gets `tool` or `plane`.
 const KEPT_TOOL: &str = "_kept_tool";
 
-/// The edges round the reference face Edit Feature kept for an Angle extension, the two vertices of
-/// each edge of its body, edge after edge, and the point Measure from shows it by, where it does:
-/// `{body, edges, vertices, face}`.
+/// What goes with the reference face Edit Feature found again for an Angle extension: the edges round
+/// it, the two vertices of each edge of its body, edge after edge, and the pick Measure from shows it
+/// by, where it does: `{body, edges, vertices, face}`.
 /// They stay in the window ([`keeps_reference_face`]).
 const KEPT_FACE_EDGES: &str = "_kept_face_edges";
 
@@ -2023,8 +2035,19 @@ fn keeps_reference_face(extra: &Map<String, Value>, picks: &[Sel]) -> bool {
 /// Whether `face`, picked in Measure from, is the saved one and the edges picked now have left it
 /// ([`keeps_reference_face`]). One picked in the window stays until it is taken out.
 fn left_by_its_edges(extra: &Map<String, Value>, picks: &[Sel], face: &Sel) -> bool {
-    let saved = extra.get(KEPT_FACE_EDGES).and_then(|kept| kept.get("face"));
-    matches!(face, Sel::Face { point, .. } if saved == Some(&pt(*point))) && !keeps_reference_face(extra, picks)
+    shown_reference_face(extra).as_ref() == Some(face) && !keeps_reference_face(extra, picks)
+}
+
+/// The pick Measure from shows the saved reference face by ([`KEPT_FACE_EDGES`]).
+fn shown_reference_face(extra: &Map<String, Value>) -> Option<Sel> {
+    serde_json::from_value(extra.get(KEPT_FACE_EDGES)?.get("face")?.clone()).ok()
+}
+
+/// Whether a reference face kept as saved, without a pick, stands: there is one, and it goes with the
+/// edges picked now ([`keeps_reference_face`]). While no edge is picked it waits.
+pub(crate) fn saved_face_stands(extra: &Map<String, Value>, inputs: &[SelInput]) -> bool {
+    let edges = items(inputs, 0);
+    extra.contains_key("face") && (edges.is_empty() || keeps_reference_face(extra, edges))
 }
 
 /// The command a surface dialog makes.
@@ -3509,8 +3532,7 @@ pub fn for_feature(
                     edges.iter().filter_map(edge).collect()
                 };
                 if let (false, Some(Sel::Edge { body: shown, .. })) = (round.is_empty(), inp.items.first()) {
-                    let face = measured.as_ref().and_then(|x| if let Sel::Face { point, .. } = x { Some(pt(*point)) } else { None });
-                    extra.insert(KEPT_FACE_EDGES.into(), json!({"body": shown, "edges": round, "vertices": vertices, "face": face}));
+                    extra.insert(KEPT_FACE_EDGES.into(), json!({"body": shown, "edges": round, "vertices": vertices, "face": measured}));
                 }
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {

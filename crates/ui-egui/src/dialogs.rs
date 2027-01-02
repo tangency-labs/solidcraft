@@ -7404,7 +7404,9 @@ fn pick_text(
     let stored_reference = stored_input_reference_key(d, i)
         .and_then(|key| d.extra.get(key))
         .or(alignment.as_ref())
-        .filter(|_| inp.items.is_empty() && !(i == 1 && unresolved_axis));
+        .filter(|_| inp.items.is_empty() && !(i == 1 && unresolved_axis))
+        // A strip's saved face its edges have left is not sent: Measure from reads Automatic.
+        .filter(|_| inp.label != crate::dialogs_surface::EXTEND_FROM || crate::dialogs_surface::saved_face_stands(&d.extra, &d.inputs));
     // A chip: "↖ Select" (outlined) while empty, "N selected" (filled) once picked.
     let custom_axis = i == 1 && inp.items.is_empty() && stored_revolve_axis(&d.kind).is_some();
     // Frame's Path counts its rows: a lone first point of a pair is none yet.

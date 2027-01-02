@@ -6195,8 +6195,11 @@ fn extend_dialog_measures_a_strips_angle_from_the_picked_face() {
     assert!(last_extend(&h).get("face").is_none(), "cleared, it stays cleared");
 }
 
-/// A saved face leaves Measure from as the last edge round it goes, and waits while no edge is
-/// picked. One picked in the window stays: only the saved one goes with its edges.
+/// A saved face leaves Measure from when a chain of the edges has none round it, is back once each
+/// has one again, and waits while no edge is picked: the top back edge with the bottom left one, two
+/// chains, and with the back's left edge too, which joins them into one. Once another face is picked
+/// or the box cleared, it stays away. One picked in the window stays: only the saved one goes with
+/// its edges.
 #[test]
 fn extend_dialog_empties_measure_from_when_its_edges_leave_the_saved_face() {
     let mut h = extend_on_a_box_edge();
@@ -6217,11 +6220,30 @@ fn extend_dialog_empties_measure_from_when_its_edges_leave_the_saved_face() {
         h.frames(2);
     };
     assert_eq!(faces(&h), 1);
+    let saved = extend_sent(&h)["face"].clone();
     pick_edges(&mut h, Vec::new());
     assert_eq!(faces(&h), 1, "no edge yet: it waits");
     let (front_top, front_bottom) = (edge(&h, Vec3::new(10.0, 0.0, 20.0)), edge(&h, Vec3::new(10.0, 0.0, 0.0)));
-    pick_edges(&mut h, vec![front_top]);
+    pick_edges(&mut h, vec![front_top.clone()]);
     assert_eq!(faces(&h), 1, "the top is beside this edge too");
+    let (back_top, back_left, left_bottom) =
+        (edge(&h, Vec3::new(10.0, 20.0, 20.0)), edge(&h, Vec3::new(0.0, 20.0, 10.0)), edge(&h, Vec3::new(0.0, 10.0, 0.0)));
+    pick_edges(&mut h, vec![back_top.clone(), front_top]);
+    assert_eq!(faces(&h), 1, "two chains, each with an edge round the top");
+    pick_edges(&mut h, vec![back_top.clone(), left_bottom.clone()]);
+    assert_eq!(faces(&h), 0, "the bottom left edge is a chain of its own, with none");
+    assert!(extend_sent(&h).get("face").is_none());
+    pick_edges(&mut h, vec![back_top.clone(), left_bottom.clone(), back_left]);
+    assert_eq!(faces(&h), 1, "one chain again: the saved face is back");
+    assert_eq!(extend_sent(&h)["face"], saved);
+    clear_box(&mut h, MEASURE_FROM);
+    pick_edges(&mut h, vec![back_top.clone(), left_bottom]);
+    pick_edges(&mut h, vec![back_top.clone()]);
+    assert_eq!(faces(&h), 0, "taken out by hand, it stays out");
+    h.app.dialog = None;
+
+    edit_last(&mut h);
+    assert_eq!(faces(&h), 1);
     pick_edges(&mut h, vec![front_bottom]);
     assert_eq!(faces(&h), 0);
     assert!(row_shown(MEASURE_FROM), "empty: Automatic");
@@ -6229,6 +6251,52 @@ fn extend_dialog_empties_measure_from_when_its_edges_leave_the_saved_face() {
     let pick = face(&h, Vec3::new(10.0, 0.0, 10.0));
     pick_into(&mut h, MEASURE_FROM, pick);
     assert_eq!(extend_sent(&h)["face"], json!([10.0, 0.0, 10.0]));
+    pick_edges(&mut h, vec![back_top]);
+    assert_eq!(extend_sent(&h)["face"], json!([10.0, 0.0, 10.0]), "the picked face stays, and the saved one doesn't come back over it");
+}
+
+/// A saved Angle strip changed to a direction in the window, and back: what OK runs names the new one
+/// alone, and the feature keeps nothing of the old one, which an edit by a script refuses beside it
+/// (#34043). 5 mm off the 10 mm square's edge at 30° reaches z = 2.5; along Z, 5.
+#[test]
+fn extend_dialog_changes_a_saved_angle_to_a_direction_and_back() {
+    let mut h = law_sheet();
+    h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": "5 mm", "mode": "law", "angle": "30 deg"})).unwrap();
+    h.frames(4);
+    let high = |h: &crate::scenario::Harness, z: f64| {
+        let m = sheet_measure(h);
+        assert!((m.area - 150.0).abs() < 1e-6 && (m.bbox.max.z - z).abs() < 1e-9, "{} {:?}, not {z} high", m.area, m.bbox);
+    };
+    high(&h, 2.5);
+    edit_last(&mut h);
+    choose_in(&mut h, SET_BY, "ui.direction");
+    pick_into(&mut h, "Direction", origin_axis("Z"));
+    let sent = extend_sent(&h);
+    assert!(sent.get("angle").is_none() && sent["direction"] == json!([0.0, 0.0, 1.0]), "{sent}");
+    press_ok(&mut h);
+    let saved = last_extend(&h);
+    assert!(saved.get("angle").is_none() && saved["direction"] == json!([0.0, 0.0, 1.0]), "{saved}");
+    high(&h, 5.0);
+
+    edit_last(&mut h);
+    choose_in(&mut h, SET_BY, "ui.angle");
+    type_extend(&mut h, "5 mm", "30 deg");
+    let sent = extend_sent(&h);
+    assert!(sent.get("direction").is_none() && sent["angle"] == "30 deg", "{sent}");
+    press_ok(&mut h);
+    let saved = last_extend(&h);
+    assert!(saved.get("direction").is_none() && saved["angle"] == "30 deg", "{saved}");
+    high(&h, 2.5);
+
+    // A design that holds both goes by its angle, and so does the window.
+    match h.app.session.doc_mut().features.last_mut().map(|f| &mut f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::SurfaceExtend { direction, .. }) => *direction = Some(solidcraft_engine::doc::Dir(Vec3::Z)),
+        k => panic!("{k:?}"),
+    }
+    edit_last(&mut h);
+    assert!(row_shown("Angle") && !row_shown("Direction"));
+    let sent = extend_sent(&h);
+    assert!(sent.get("direction").is_none() && sent["angle"] == "30 deg", "{sent}");
 }
 
 /// Two strips off neighbouring edges can have a round corner (#34043). Corners shows with two edges
@@ -6303,6 +6371,13 @@ fn extend_dialog_keeps_a_face_saved_with_a_direction() {
     press_ok(&mut h);
     assert_eq!(last_extend(&h), saved);
     edit_last(&mut h);
+    let edge = |h: &crate::scenario::Harness, at: Vec3| crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), at).expect("the box's edge");
+    for (at, kept) in [(Vec3::new(10.0, 0.0, 0.0), false), (Vec3::new(10.0, 20.0, 20.0), true)] {
+        let pick = edge(&h, at);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick];
+        h.frames(2);
+        assert_eq!((row_shown(MEASURE_FROM), extend_sent(&h).get("face").is_some()), (kept, kept), "{at:?}");
+    }
     clear_box(&mut h, MEASURE_FROM);
     let sent = extend_sent(&h);
     assert!(sent.get("face").is_none() && sent.get("direction").is_some(), "{sent}");
@@ -6417,6 +6492,8 @@ fn extend_dialog_places_a_strip_in_a_moved_and_turned_part() {
     press_ok(&mut h);
     let (x, z) = reach(&h);
     assert!((x - 20.0).abs() < 1e-6 && (z - 20.0).abs() < 1e-6, "OK without a change: {x} {z}");
+    let saved = last_extend(&h);
+    assert!(near(&saved["direction"], [0.0, 1.0, 0.0]), "the saved direction stays: {saved}");
 }
 
 /// The face to measure from goes with the edges' body: one on another body is refused in the window,
