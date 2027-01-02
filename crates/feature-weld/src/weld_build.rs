@@ -173,6 +173,7 @@ mod told;
 mod touching;
 mod tube_foot;
 mod tube_groove;
+mod unlike_corner;
 mod walls;
 mod whole_faces;
 
@@ -704,7 +705,7 @@ pub enum WeldNotice {
         asked: f64,
         built: f64,
     },
-    /// Blended toes all around a leaning foot: round a corner the throat, with the floor toe as far out as
+    /// All around a leaning foot: round a corner the throat, with the floor toe as far out as
     /// it goes, or the `leg` on the wall comes to `built`, less than `asked`. The corner that differs most
     /// (W502b). `legs_asked`: the weld is asked by its legs, and a throat `asked` is the one they give.
     CornerUnderSize {
@@ -883,7 +884,7 @@ impl WeldNotice {
                     (false, false) => format!("the throat is built {built:.2} mm instead of the {asked:.2} mm asked"),
                     (false, true) => format!("the throat is built {built:.2} mm, under the {asked:.2} mm that the legs asked give"),
                 };
-                Some(format!("Blended toes: round a corner of the foot {size}, the most that fits there. No other corner differs more."))
+                Some(format!("Round a corner of the foot {size}, the most that fits there. No other corner differs more."))
             }
             Self::CornerFaceFlush => Some(
                 "The weld fills this corner flush with the sheets: a convex, concave or blended face could not be laid on it."
@@ -7420,7 +7421,7 @@ fn joint_faces(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<([[f64; 3];
 }
 
 /// A point of face `face` of `body` at `p` (within `reach` of it) and the face's normal there.
-fn on_face(body: &Body, face: usize, p: [f64; 3], reach: f64) -> Option<([f64; 3], [f64; 3])> {
+pub(crate) fn on_face(body: &Body, face: usize, p: [f64; 3], reach: f64) -> Option<([f64; 3], [f64; 3])> {
     let v = body.point_lies_on_face(face, p.into(), reach).ok().flatten()?;
     let n = body.face_normal_at(face, v).ok().flatten()?;
     Some(([v.x, v.y, v.z], [n.x, n.y, n.z]))

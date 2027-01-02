@@ -502,6 +502,48 @@ pub struct LaidJoint {
     face: BeadFace,
 }
 
+/// A joint laid on a flat floor at a flat wall, at a corner with another one: how its bead stands there.
+pub(crate) struct AtCorner {
+    /// The way out of the wall.
+    pub(crate) out: [f64; 3],
+    /// The corners of the wall.
+    pub(crate) wall: Vec<[f64; 3]>,
+    /// Its legs up the wall, where that stands square on the floor, and out on the floor, and how high its face arches.
+    pub(crate) legs: [f64; 2],
+    pub(crate) bow: f64,
+}
+
+/// The joints `a` and `b` of two beads on one flat floor, each at a flat wall: the floor's place and normal and how each of them stands
+/// there. `None` for others.
+pub(crate) fn on_one_floor(a: &LaidJoint, b: &LaidJoint) -> Option<([f64; 3], [f64; 3], [AtCorner; 2])> {
+    let (fa, fb) = (faces_of(&a.joint)?, faces_of(&b.joint)?);
+    let same = |(p, f): (usize, usize), (q, g): (usize, usize)| f == g && a.parts.get(p).zip(b.parts.get(q)).is_some_and(|(p, q)| p.same_shape(q));
+    let (i, k) = [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().find(|&(i, k)| same(fa[i], fb[k]))?;
+    // (a flat face: its corners, and the way out of it)
+    let flat = |j: &LaidJoint, (part, face): (usize, usize)| {
+        let body = j.parts.get(part)?;
+        let edges = body.edge_faces_and_points().into_iter().filter(|(faces, _)| faces.contains(&(face as u32)));
+        let corners: Vec<[f64; 3]> = edges.flat_map(|(_, points)| points).map(|p| [p.x, p.y, p.z]).collect();
+        let plane = matches!(solidcraft_kernel::face_surface(body, face), Some(solidcraft_kernel::FaceSurface::Plane { .. }));
+        let (_, out) = crate::weld_build::on_face(body, face, *corners.first()?, 1e-6).filter(|_| plane)?;
+        Some((corners, out))
+    };
+    let side = |j: &LaidJoint, on: [(usize, usize); 2], floor: usize| {
+        let (wall, out) = flat(j, on[1 - floor])?;
+        let size = match j.joint {
+            Placed::Run { run, .. } => run.size,
+            Placed::Meet(meet) => meet.size,
+            Placed::Between(between) => between.size,
+            _ => return None,
+        };
+        let BeadFace::Arc(bow) = j.face else { return None };
+        let (legs, _) = bead::legs_and_throat(size, std::f64::consts::FRAC_PI_2, j.face)?;
+        Some(AtCorner { out, wall, legs: [legs[1 - floor], legs[floor]], bow })
+    };
+    let (floor, up) = flat(a, fa[i])?;
+    Some((*floor.first()?, up, [side(a, fa, i)?, side(b, fb, k)?]))
+}
+
 thread_local! {
     /// The joints laid on this thread, while [`joints_laid`] asks for them.
     static LAID: std::cell::RefCell<Option<Vec<LaidJoint>>> = const { std::cell::RefCell::new(None) };
@@ -3308,14 +3350,19 @@ mod tests {
 
     /// A flat fillet of throat `a` along the edge of `on` through `at`: its beads, and the joints noted.
     fn laid_alone(parts: &[(&str, &Body)], on: &str, at: [f64; 3], a: f64) -> (Vec<Body>, Vec<LaidJoint>) {
+        laid_shaped(parts, on, at, &[("a", a)], "flat")
+    }
+
+    /// [`laid_alone`] of a `size` and a `face`.
+    fn laid_shaped(parts: &[(&str, &Body)], on: &str, at: [f64; 3], size: &[(&str, f64)], face: &str) -> (Vec<Body>, Vec<LaidJoint>) {
         use crate::weld::{WeldPick, WeldSettings};
         let body = parts.iter().find(|(name, _)| *name == on).unwrap().1;
         let index = Some(body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0);
         let pick = WeldPick { point: None, edge: Some(at), face: None, body: Some(on.into()), index, name: None, from_edges: None, source: None };
         let settings = WeldSettings {
             weld_type: "fillet".into(),
-            face: "flat".into(),
-            size: [("a".to_owned(), a)].into(),
+            face: face.into(),
+            size: size.iter().map(|(name, mm)| ((*name).to_owned(), *mm)).collect(),
             picks: [("line".to_owned(), vec![pick])].into(),
             ..WeldSettings::default()
         };
@@ -3348,9 +3395,11 @@ mod tests {
         assert!(!laid.is_empty() && laid.iter().all(|one| matches!(one.joint, Placed::Run { part: 0, run } if run.edge == edge)));
     }
 
-    /// W622c: an a5 along a bar's front and an a3 at its end, 9 mm2 x 10: the corner between them is 47.657741 mm3 (k031).
-    /// A post whose corner stands 2 mm off the bar's both ways keeps its place: 6.105112 of that lie in it (integrated apart,
-    /// the height h (1 - r / R) over the post's foot). The joint of an a4 is not the a3's: no piece is laid with it.
+    /// W622c: an a5 along a bar's front and an a3 at its end, 9 mm2 x 10: the a5 goes round the corner and comes down over 4 of the end's 10
+    /// (W246). By hand with L = 5 √2, l = 3 √2 and Δ = 2 √2: a quarter cone, π L³ / 12 = 92.560060, and beside the a3
+    /// 4 ((l² + l Δ + 13/35 Δ²) / 2 - 9) = 29.942857, 122.502917 together. (47.657741 where the corner grew from the one to the other.)
+    /// A post whose corner stands 2 mm off the bar's both ways keeps its place: 22.144785 of the cone lie in it (integrated apart, the height
+    /// L - r over the post's foot). The joint of an a4 is not the a3's: no piece is laid with it.
     #[test]
     fn a_corner_between_two_sizes_fits_the_beads_and_stays_out_of_a_post_w622c() {
         let block = |lo: [f64; 3], hi: [f64; 3]| box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
@@ -3358,7 +3407,7 @@ mod tests {
         let post = block([22.0, -17.0, 0.0], [32.0, -7.0, 30.0]);
         let all = [("Bar", &bar), ("Plate", &plate), ("Post", &post)];
         for (what, parts, noted, corner) in
-            [("alone", &all[..2], 3.0, 47.657_741), ("beside a post", &all[..], 3.0, 47.657_741 - 6.105_112), ("of an a4", &all[..2], 4.0, 0.0)]
+            [("alone", &all[..2], 3.0, 122.502_917), ("beside a post", &all[..], 3.0, 122.502_917 - 22.144_785), ("of an a4", &all[..2], 4.0, 0.0)]
         {
             let (first, theirs) = laid_alone(parts, "Bar", [0.0, -5.0, 0.0], 5.0);
             let (mut drawn, _) = laid_alone(parts, "Bar", [20.0, 0.0, 0.0], 3.0);
@@ -3368,6 +3417,94 @@ mod tests {
             assert!((volume - 90.0 - corner).abs() < 1e-3, "{what}: {volume}, by hand {}", 90.0 + corner);
             assert_eq!(pieces.is_empty(), corner == 0.0, "{what}");
         }
+    }
+
+    /// A block under the outline `points`, 60 high on z 0.
+    fn standing(points: &[[f64; 2]]) -> Body {
+        use solidcraft_kernel::profiles::{ProfileCurve, extrude_curves};
+        let at = |k: usize| {
+            let [x, y] = points[k % points.len()];
+            [x, y, 0.0]
+        };
+        let outline: Vec<ProfileCurve> = (0..points.len()).map(|k| ProfileCurve::Line { start: at(k), end: at(k + 1) }).collect();
+        extrude_curves(&outline, [0.0, 0.0, 1.0], 60.0, true).unwrap()
+    }
+
+    /// W246: where an a5 and an a3 end at a corner of a part, the a5 goes round it at its full size and comes down to the a3 along the side
+    /// behind it, whichever of them is the later one. By hand: round the corner, by the angle θ, its section's moment about the edge, flat
+    /// θ L³ / 6 with L = 5 √2. Down the side, over the 7.071 the a5 is high, its legs and its face ease to the a3's with 3 t² - 2 t³: less
+    /// the a3's own metal there, flat 7.071 (l² + l Δ + 13/35 Δ²) / 2 - 9 x 7.071 with l = 3 √2 and Δ = 2 √2, 52.932; the arched ones summed
+    /// up over their sections. On a side of 8 it takes 3.2 of it. No line from the floor up has a crease (11 to 60 degrees before), the
+    /// kernel finds both beads sound, and it joins them with the parts.
+    #[test]
+    fn the_larger_of_two_fillets_goes_round_the_corner_and_comes_down_w246() {
+        let plate = box_solid(Vec3::new(-150.0, -150.0, -10.0), Vec3::new(150.0, 150.0, 0.0)).unwrap();
+        // (a side along x from the corner at the origin, and one 60 long that the part's own angle parts from it)
+        let part = |degrees: f64| {
+            let (x, y) = (60.0 * degrees.to_radians().det_cos(), 60.0 * degrees.to_radians().det_sin());
+            (standing(&[[0.0, 0.0], [60.0, 0.0], [60.0 + x.min(0.0).abs(), y], [x, y]]), [0.5 * x, 0.5 * y, 0.0])
+        };
+        let side_8 = (standing(&[[0.0, 0.0], [60.0, 0.0], [60.0, 8.0], [0.0, 8.0]]), [0.0, 4.0, 0.0]);
+        let flat = |a: f64| ("flat", vec![("a", a)]);
+        let arched = |face: &'static str, a: f64, h: f64| (face, vec![("a", a), ("h", h)]);
+        for (what, (part, other), large, small, corner) in [
+            ("flat", part(90.0), flat(5.0), flat(3.0), 145.4921),
+            ("a sharp corner", part(60.0), flat(5.0), flat(3.0), 176.3454),
+            ("a wide corner", part(120.0), flat(5.0), flat(3.0), 114.6387),
+            ("a short side", side_8, flat(5.0), flat(3.0), 116.5143),
+            ("convex", part(90.0), arched("convex", 5.0, 0.8), arched("convex", 3.0, 0.5), 188.2807),
+            ("concave", part(90.0), arched("concave", 5.0, 0.6), arched("concave", 3.0, 0.4), 166.8049),
+            ("flat to convex", part(90.0), flat(5.0), arched("convex", 3.0, 0.6), 138.5058),
+            ("concave to flat", part(90.0), arched("concave", 5.0, 1.2), flat(3.0), 192.2557),
+            ("one leg alike", part(90.0), ("flat", vec![("z1", 7.0), ("z2", 7.0)]), ("flat", vec![("z1", 7.0), ("z2", 4.0)]), 126.5472),
+        ] {
+            let parts = [("Part", &part), ("Plate", &plate)];
+            let along = [30.0, 0.0, 0.0];
+            let (a, theirs) = laid_shaped(&parts, "Part", along, &large.1, large.0);
+            let (b, mine) = laid_shaped(&parts, "Part", other, &small.1, small.0);
+            let v = |body: &Body| body.volume_at(1e-9).unwrap();
+            for later in ["the smaller one", "the larger one"] {
+                let what = format!("{what}, {later} later");
+                let (mut drawn, first, own) = if later == "the smaller one" { (b.clone(), &a, &b) } else { (a.clone(), &b, &a) };
+                let joints = if later == "the smaller one" { (&mine, &theirs) } else { (&theirs, &mine) };
+                let pieces = crate::weld_build::smooth_corners(&mut drawn, first, joints.0, joints.1, &parts);
+                assert_eq!((pieces.len(), drawn.len()), (1, 1), "{what}");
+                let got = v(&drawn[0]) - v(&own[0]);
+                assert!((got - corner).abs() < 1e-3 && (v(&pieces[0]) - corner).abs() < 1e-3, "{what}: {got}, by hand {corner}");
+                assert!(solidcraft_kernel::validity(&drawn[0]).ok(), "{what}: not sound");
+                let join = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).unwrap().unwrap();
+                let both = join(&first[0], &drawn[0]);
+                let all = join(&join(&both, &part), &plate);
+                let sum: f64 = [&first[0], &drawn[0], &part, &plate].map(v).iter().sum();
+                assert!(all.lumps().unwrap().len() == 1 && (v(&all) - sum).abs() < 1e-6 * sum, "{what}: {} joined, {sum} apart", v(&all));
+                no_crease(&what, &both);
+            }
+        }
+    }
+
+    /// That no line of `bead` from the floor on z 0 up to the part has a crease.
+    fn no_crease(what: &str, bead: &Body) {
+        use solidcraft_geom::Vec3Geom as _;
+        let mut lines = 0;
+        for e in 0..bead.edge_count() {
+            let (Some(curve), Some([f, g])) = (bead.edge_curve(e), bead.topology().edge_face_pair(e)) else { continue };
+            let [a, b] = curve.interval();
+            let place = |t: f64| curve.point(a + (b - a) * t).unwrap();
+            let high = [place(0.0).z, place(1.0).z];
+            let own = (1..10).map(|k| place(f64::from(k) / 10.0));
+            // (not along the floor, nor round the far ends of the two beads, flush with the part's)
+            let faces = own.clone().map(|p| [f, g].map(|f| bead.face_normal_at(f as usize, p).unwrap().unwrap())).collect::<Vec<_>>();
+            let upright = faces.iter().any(|pair| pair.iter().any(|n| n.z.abs() < 1e-6));
+            if high[0].min(high[1]) > 1e-6 || high[0].max(high[1]) < 1.0 || upright {
+                continue;
+            }
+            lines += 1;
+            for ([n, m], p) in faces.into_iter().zip(own) {
+                let crease = n.dot(m).clamp(-1.0, 1.0).det_acos().to_degrees();
+                assert!(crease < 0.01, "{what}: a crease of {crease} at {p:?}");
+            }
+        }
+        assert_eq!(lines, 3, "{what}: the turn's two lines, and where the way down ends");
     }
 
     /// An edge picked alone, sized by its throat or its legs, and the same joint picked by its

@@ -9,7 +9,7 @@ use solidcraft_kernel::{Body, BoolOp};
 use crate::weld_fillet::{LaidJoint, corner_between};
 
 use super::run_into::{length, middle_of, off_line, rejoined, split_by_flats};
-use super::{TOUCH, arr, boxes_cross, clear::clear, distance, out_of_parts, vadd, vsub, vunit};
+use super::{TOUCH, arr, boxes_cross, clear::clear, distance, out_of_parts, unlike_corner, vadd, vsub, vunit};
 
 /// What the welds laid before it leave of a weld ([`less_shared`]).
 #[derive(Clone, Default)]
@@ -73,11 +73,12 @@ pub fn round_corner(whole: &[Body], drawn: &mut [Body], other: &[Body], beside: 
     join_corners(pieces.collect(), drawn, other)
 }
 
-/// Run `drawn`, the beads of a weld, on round the corners to `other`, the beads of one of another size: the corner grows
-/// from the one size to the other (AlexanderMech, 24 Dec), between any of `mine` and `theirs`, the joints the two were laid
-/// along ([`crate::weld_fillet::joints_laid`]), that end at one; kept out of `parts`, as the beads are. The pieces laid;
-/// none where the kernel builds none, or one that does not end as the beads do (a root under them, toes run out, a leg
-/// that follows an edge, the joint of a bead of another size that was dropped).
+/// Run `drawn`, the beads of a weld, on round the corners to `other`, the beads of one of another size, between any of `mine` and
+/// `theirs`, the joints the two were laid along ([`crate::weld_fillet::joints_laid`]), that end at one; kept out of `parts`, as the
+/// beads are. The larger one goes round and comes down to the smaller one behind the corner ([`unlike_corner`], W246); where it
+/// does not, the corner grows from the one size to the other (AlexanderMech, 24 Dec). The pieces laid; none where the kernel
+/// builds none, or one that does not end as the beads do (a root under them, toes run out, a leg that follows an edge, the joint
+/// of a bead of another size that was dropped).
 pub fn smooth_corners(drawn: &mut [Body], other: &[Body], mine: &[LaidJoint], theirs: &[LaidJoint], parts: &[(&str, &Body)]) -> Vec<Body> {
     let _span = solidcraft_profile::span("weld", "smooth_corners");
     let mut turned = Vec::new();
@@ -87,11 +88,33 @@ pub fn smooth_corners(drawn: &mut [Body], other: &[Body], mine: &[LaidJoint], th
             // (against the beads as they are by now: a joint noted twice finds its end taken)
             let ends = |beads: &[Body]| beads.iter().any(|bead| end_to_end(bead, &piece));
             if ends(other) && ends(drawn) {
+                if let Some(pieces) = larger_round(drawn, other, [b, a], &piece, parts) {
+                    turned.extend(pieces);
+                    continue;
+                }
                 turned.extend(join_corners(out_of_parts(vec![piece], parts).0, drawn, other));
             }
         }
     }
     turned
+}
+
+/// Run the bead of `drawn` that ends at the corner `grows` fills, the one between the joints `mine` and `theirs`, round it to `other` with the
+/// larger of the two ([`unlike_corner::round`]), all of it or nothing.
+fn larger_round(drawn: &mut [Body], other: &[Body], [mine, theirs]: [&LaidJoint; 2], grows: &Body, parts: &[(&str, &Body)]) -> Option<Vec<Body>> {
+    let round = unlike_corner::round(theirs, mine, [other, drawn])?;
+    let bead = drawn.iter_mut().find(|bead| end_to_end(bead, grows))?;
+    let volume = |body: &Body| body.volume_at(1e-9);
+    let pieces = out_of_parts(vec![round.piece(false)?], parts).0;
+    let more = pieces.iter().map(volume).sum::<Option<f64>>()?;
+    // (beside the smaller bead it lies on that one's face as far as a line, which the kernel does not always join; its whole section does)
+    let whole = || out_of_parts(round.piece(true).into_iter().collect(), parts).0;
+    let onto = |pieces: &[Body]| {
+        let one = pieces.iter().try_fold(bead.clone(), |one, piece| joined(&one, piece))?;
+        ((volume(&one)? - volume(bead)? - more).abs() < 1e-3).then_some(one)
+    };
+    *bead = (!pieces.is_empty()).then(|| onto(&pieces).or_else(|| onto(&whole())))??;
+    Some(pieces)
 }
 
 /// Whether a face of `a` and one of `b` are the same all over, as the flat ends of two beads that run on into each other.
