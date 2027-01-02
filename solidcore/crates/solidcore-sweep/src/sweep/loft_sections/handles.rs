@@ -107,6 +107,9 @@ pub struct EndArrowsGiven {
     pub tangent: Option<[f64; 3]>,
     /// The section's outward normal in its plane at the foot.
     pub outward: Option<[f64; 3]>,
+    /// The draft (radians) the loft leaves with there at angle 0, from the direction above
+    /// towards the side a positive angle turns to: that of the walls beside the section.
+    pub draft: f64,
     /// The section's outline as a polyline.
     pub outline: Vec<[f64; 3]>,
     /// The outline's [`outline_lengths`].
@@ -130,6 +133,8 @@ pub struct EndArrows {
 ///   `direction`, on the side of the kernel's outward normal; without a tangent, the outward
 ///   normal made square to `direction`; without an outward normal, the side away from the
 ///   outline's middle.
+///
+/// Both are then turned by the `draft`, where there is a side to turn towards.
 ///
 /// `None` where no direction can be found.
 #[must_use]
@@ -183,6 +188,13 @@ pub fn end_arrows(given: &EndArrowsGiven) -> Option<EndArrows> {
             Some(if inward { -s } else { s })
         }
         (None, None) => None,
+    };
+    let (direction, side) = match side.filter(|_| given.draft != 0.0) {
+        Some(s) => {
+            let (cos, sin) = (det::cos(given.draft), det::sin(given.draft));
+            (direction * cos + s * sin, Some(s * cos - direction * sin))
+        }
+        None => (direction, side),
     };
     Some(EndArrows {
         direction: direction.to_array(),
@@ -288,5 +300,16 @@ mod tests {
             side,
         );
         assert_eq!(along, None);
+        // Walls that lean 30 degrees outward turn both arrows by that.
+        let given = EndArrowsGiven {
+            draft: 30.0_f64.to_radians(),
+            ..given
+        };
+        let arrows = end_arrows(&given).expect("arrows");
+        let (direction, side) = (arrows.direction, arrows.side.expect("side"));
+        let (half, most) = (0.5, 0.75_f64.sqrt());
+        for (got, want) in [(direction, [0.0, -half, -most]), (side, [0.0, -most, half])] {
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-12), "{got:?}");
+        }
     }
 }

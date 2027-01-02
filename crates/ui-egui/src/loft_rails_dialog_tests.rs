@@ -1480,6 +1480,11 @@ fn joining_sections_of_an_edited_loft_drops_its_connectors_and_leaves() {
     if let Kind::Loft { continuity, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
         *continuity = [Continuity::G1, Continuity::G1];
     }
+    // G1 ends take the angle and refuse the connector: that message shows first, as above.
+    h.frames_after_preview(4);
+    h.frames(60);
+    h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": 1000}));
+    h.frames(60);
     click(&mut h, "dialog:loft:section:3:up");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick(b, 0), pick(b, 1), pick(c, 0)]);
     ok(&mut h);

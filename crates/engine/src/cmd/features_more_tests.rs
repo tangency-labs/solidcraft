@@ -14427,7 +14427,7 @@ fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
     );
 }
 
-/// What a loft's continuity is refused with: a word past g3 or not two of them, and beside an end
+/// What a loft's continuity is refused with: a word past g3 or not two of them, and beside the
 /// angle or the strength of an end left at g0; the design is left as it was.
 #[test]
 fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
@@ -14438,7 +14438,7 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
         json!({"continuity": ["g1"]}),
         json!({"continuity": "g1"}),
         json!({"continuity": ["fast", "g0"]}),
-        json!({"continuity": ["g1", "g0"], "leave": [{"angle": 10}, null]}),
+        json!({"continuity": ["g1", "g0"], "leave": [null, {"angle": 10}]}),
         json!({"continuity": ["g1", "g0"], "leave": [null, {"strength": 1.5}]}),
         json!({"continuity": ["g0", "g1"], "leave": [{"strength": 1.5}, null]}),
     ] {
@@ -14562,20 +14562,107 @@ fn an_offset_loft_strength_that_crosses_the_cap_leaves_the_design_unchanged() {
     }
 }
 
-/// A loft with an end above g0 (#20545) shows no angle arrow at either end, which measures against
-/// the loft without a continuity. The end above g0 takes a strength (#33518), its arrow square to
-/// the section's plane as the loft leaves there; the end left at g0 takes none.
+/// The volume of the loft from a circle of radius `r0` to one of radius `r1` at `height` above it,
+/// with a first end at g1 that leaves `degrees` outward from square. Every point leaves along its
+/// meridian with length L = √((r1 - r0)² + height²), its straight way to the other circle:
+/// r = r0 + L sin u + (r1 - r0 - L sin) u², z = L cos u + (height - L cos) u². V = π ∫ r² z' du,
+/// whose powers of u are summed here.
+fn turned_loft_volume(r0: f64, r1: f64, height: f64, degrees: f64) -> f64 {
+    let (way, turn) = ((r1 - r0).det_hypot(height), degrees.to_radians());
+    let (q, b) = (way * turn.det_sin(), way * turn.det_cos());
+    let (s, c) = (r1 - r0 - q, height - b);
+    let powers = [r0 * r0, 2.0 * r0 * q, q * q + 2.0 * r0 * s, 2.0 * q * s, s * s];
+    std::f64::consts::PI * powers.iter().zip(1..).map(|(k, n)| k * (b / f64::from(n) + 2.0 * c / f64::from(n + 1))).sum::<f64>()
+}
+
+/// An end above g0 takes an angle (#46177), turned from square to its section: the loft between
+/// circles has the volume derived at [`turned_loft_volume`], at the first end or the last, and
+/// again after the design is saved and opened.
 #[test]
-fn a_loft_end_above_g0_has_a_strength_arrow_alone() {
+fn a_loft_end_above_g0_takes_an_angle() {
+    let mut s = Session::default();
+    for (name, z, radius) in [("Low", 0, 20), ("High", 40, 30)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for degrees in [15.0, -20.0] {
+        for (sections, continuity, leave, r0, r1) in [
+            (["Low", "High"], ["g1", "g0"], json!([{"angle": degrees}, null]), 20.0, 30.0),
+            (["Low", "High"], ["g0", "g1"], json!([null, {"angle": degrees}]), 30.0, 20.0),
+            (["High", "Low"], ["g0", "g1"], json!([null, {"angle": degrees}]), 20.0, 30.0),
+        ] {
+            let mut made = s.scratch();
+            let sections = sections.map(|name| json!({"sketch": name}));
+            run(&mut made, "solid.loft", json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"}));
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&made.doc.to_json()).unwrap());
+            let want = turned_loft_volume(r0, r1, 40.0, degrees);
+            for got in [volume(&mut made), volume(&mut reopened)] {
+                assert!((got / want - 1.0).abs() < 1e-6, "{continuity:?} {leave}: {got} for {want}");
+            }
+        }
+    }
+}
+
+/// On a body's face whose walls lean (a disc drawn with radius 10 and extruded 10 with a taper of
+/// -5°, so 5° inward on the way up), an end's angle (#46177) is added to theirs: 20 leaves 15°
+/// outward. The arrows stand along the walls. Past 85° together, and through sections with holes,
+/// the angle is refused and the design stays as it was.
+#[test]
+fn a_loft_end_s_angle_is_added_to_the_drafted_walls_beside_its_face() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "taper": "-5 deg", "operation": "new", "body_name": "Stock"}));
+    for (name, z) in [("Small", 30), ("Ring", 40), ("Ring above", 60)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        if name != "Small" {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let params = |angle: f64| {
+        json!({"sections": [{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}],
+            "continuity": ["g1", "g0"], "leave": [{"angle": angle}, null], "operation": "new", "body_name": "Neck"})
+    };
+    let mut made = s.scratch();
+    run(&mut made, "solid.loft", params(20.0));
+    let top = 10.0 * (1.0 - 5.0_f64.to_radians().det_tan());
+    let want = turned_loft_volume(top, 3.0, 20.0, 15.0);
+    let got = body_volume(&made, "Neck");
+    assert!((got / want - 1.0).abs() < 1e-6, "{got} for {want}");
+
+    let handles = s.loft_handles("solid.loft", &params(0.0)).unwrap();
+    let end = &handles.ends[0];
+    assert!(end.angle_refused.is_none(), "{end:?}");
+    let (up, out) = (Vec3::from(end.normal.unwrap()), Vec3::from(end.outward.unwrap()));
+    let lean = -5.0_f64.to_radians();
+    assert!(Vec3::from(end.direction.unwrap()).dist(up * lean.det_cos() + out * lean.det_sin()) < 1e-9, "{end:?}");
+
+    let before = s.doc.to_json();
+    let e = s.execute("solid.loft", &params(-82.0)).unwrap_err().to_string();
+    assert!(e.contains("first section") && e.contains("more than 85 degrees"), "{e}");
+    let holes = json!({"sections": [{"sketch": "Ring"}, {"sketch": "Ring above"}], "continuity": ["g1", "g0"], "leave": [{"angle": 10}, null], "operation": "new"});
+    let e = s.execute("solid.loft", &holes).unwrap_err().to_string();
+    assert!(e.contains("holes"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The end of a loft above g0 (#20545) takes an angle (#46177) and a strength (#33518), its
+/// strength arrow square to the section's plane as the loft leaves there; the end left at g0 beside
+/// it takes neither.
+#[test]
+fn a_loft_end_above_g0_has_both_arrows_and_the_other_end_none() {
     let s = square_and_circle();
     let plain = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
     assert!(plain.ends.iter().all(|e| e.angle_refused.is_none() && e.strength_refused.is_none()), "{:?}", plain.ends);
     for continuity in [json!(["g1", "g0"]), json!(["g0", "g3"])] {
         let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({"continuity": continuity}))).unwrap();
         assert_eq!(h.ends.len(), 2);
-        assert!(h.ends.iter().all(|e| e.angle_refused.is_some()), "{continuity}: {:?}", h.ends);
         for (end, g) in h.ends.iter().zip(continuity.as_array().unwrap()) {
-            assert_eq!(end.strength_refused.is_none(), g != "g0", "{continuity}: {end:?}");
+            assert_eq!([end.angle_refused.is_none(), end.strength_refused.is_none()], [g != "g0"; 2], "{continuity}: {end:?}");
             if g != "g0" {
                 let (arrow, normal) = (Vec3::from(end.direction.unwrap()), Vec3::from(end.normal.unwrap()));
                 assert!(arrow.dist(normal) < 1e-9, "{continuity}: {end:?}");

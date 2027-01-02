@@ -218,6 +218,8 @@ pub struct LoftArrowsGiven<'a> {
     pub normal: Option<Vec3>,
     pub tangent: Option<Vec3>,
     pub outward: Option<Vec3>,
+    /// The draft (radians) the loft leaves with there at angle 0: that of the walls beside it.
+    pub draft: f64,
     pub outline: &'a [Vec3],
     pub lengths: &'a [f64],
 }
@@ -423,8 +425,9 @@ pub struct LoftPoint {
 /// the direction it leaves in turned by `angle` (degrees, within 85 either way; positive from
 /// the section plane's normal towards the section's outward normal) and its strength scaled by
 /// `strength` (above 0, below 3). The default, angle 0 and strength 1, is the loft as without it.
-/// An end above `g0` takes a strength alone: it scales how far the loft runs on along the
-/// direction its continuity sets.
+/// At an end above `g0` the angle turns from the direction its continuity sets (square to the
+/// section, or along the drafted walls beside it), and the strength scales how far the loft runs
+/// on along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoftLeave {
     pub angle: f64,
