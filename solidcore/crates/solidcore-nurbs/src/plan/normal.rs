@@ -2,6 +2,7 @@
 //! dimensionless: scaling a valid surface must not turn its normal into +Z.
 use super::{Vec3, MAX_SPLINE_DEGREE};
 use crate::plan::vec::VecExt as _;
+use cad_geom::interval::gamma;
 fn direction(v: Vec3) -> Option<Vec3> {
     let scale = v.x.abs().max(v.y.abs()).max(v.z.abs());
     if !(scale > 0.0 && scale.is_finite()) {
@@ -29,6 +30,125 @@ pub(super) fn normal(a: Vec3, b: Vec3) -> Option<Vec3> {
         direction(n)
     } else {
         None
+    }
+}
+
+/// Whether a partial has no direction: each of its coordinates is within the largest `rounding` it
+/// can have ([`Rounding`]; zero where that was not worked out, a partial far longer).
+pub(super) fn lost(partial: Vec3, rounding: f64) -> bool {
+    rounding > 0.0 && largest(partial.x, partial.y, partial.z) <= rounding
+}
+
+/// The largest rounding at a point of a spline: of each coordinate of its two first partials, and of
+/// the distance between two points there that are one ([`Terms`]). Zeros where it was not worked out.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Rounding {
+    pub(super) partials: [f64; 2],
+    pub(super) points: f64,
+}
+
+fn largest(x: f64, y: f64, z: f64) -> f64 {
+    x.abs().max(y.abs()).max(z.abs())
+}
+
+/// What the rounding of a rational spline's partial `S_d = (X_d - p W_d) / W` is worked out from, added
+/// up beside its sum over the differences of neighbouring homogeneous control points `(X, W)`:
+/// `X_d = Σ c_k (X_b - X_a)` and `W_d = Σ c_k (W_b - W_a)`, with `p = X / W` the point. Below, `γ_n` is
+/// Higham's bound ([`gamma`]) of the relative error of a term rounded `n` times.
+///
+/// 1. The control points themselves. `X` is `W` times a coordinate of a point that was placed with
+///    its body: four products and three sums, one product with the weight, one rounding into
+///    storage. So no term of it is rounded more than six times. The terms of the placement
+///    `p' = R p + t` are together at most `1 + 2 sqrt(3)` times the largest coordinate where the body
+///    lay no farther out before: `|R p| <= sqrt(3) |p|` and `|t| <= |p'| + |R p|`. So `X` is off by at
+///    most `ρ |X|`, `ρ = γ_6 (1 + 2 sqrt(3))`, and both ends of each difference are:
+///    `ρ Σ c_k (|X_a| + |X_b|)`. The weight is not placed: it is exact here. (A body that was made
+///    farther out and moved back keeps the rounding from there, which its points do not tell: a
+///    tip of it can lie outside this bound, and then keeps the normal it had.)
+/// 2. The sums. The coefficients `c_k` are the same numbers in all four coordinates, so their own
+///    rounding only scales the differences. Beside it a term is rounded once in its difference, once
+///    in its product, and once in each sum: at most `n = (p_u + 1)(p_v + 1) + 1` times, and four
+///    times more in `(X_d - p W_d) / W`: `γ_(n+4) Σ c_k (|X_b - X_a| + |p| |W_b - W_a|)`.
+/// 3. The point `p`, in `p W_d`: `X` and `W` are sums over the same control points, of the terms
+///    `N_k X_k` and `N_k W_k`, so `p` is off by `δ = (ρ + 2 γ_n) q`, `q = Σ N_k |X_k| / |W|`, and the
+///    product by `δ Σ c_k |W_b - W_a|`. (`q` bounds `|p|` in 2, and with weights of one sign it is no
+///    larger than the largest coordinate, however much they differ.)
+///
+/// The three over `|W|` ([`Terms::rounding`]). No constant is chosen here: a partial that is zero but
+/// for its rounding is within it, and a partial above it is not all rounding.
+///
+/// Two points that are one can lie `2 sqrt(3) δ` apart: each is off by `δ` in each coordinate. A node
+/// on that point is placed no better: it can lie `sqrt(3) δ` beside it, where the circle of a cone is
+/// at most twice as wide. So a side is asked for as a pole up to `4 sqrt(3) δ` ([`Terms::points`]).
+/// (It is no bound for a surface that opens faster than a cone: there a node keeps the normal it
+/// had.) There are no knots in it: over a very short span a partial's rounding is as long as the
+/// face, and its points are as good as ever.
+#[derive(Clone, Copy)]
+pub(super) struct Terms {
+    /// The weight `W`, and `q`.
+    weight: f64,
+    point: f64,
+    /// The control points in the sums.
+    count: usize,
+    /// `Σ c_k (|X_a| + |X_b|)`, `Σ c_k |X_b - X_a|` and `Σ c_k |W_b - W_a|`.
+    ends: f64,
+    differences: f64,
+    weights: f64,
+}
+
+impl Terms {
+    /// For the partials at the homogeneous point `s`, whose terms are still to be given
+    /// ([`Terms::point`]).
+    pub(super) fn new(s: [f64; 4]) -> Terms {
+        Terms {
+            weight: s[3].abs(),
+            point: 0.0,
+            count: 0,
+            ends: 0.0,
+            differences: 0.0,
+            weights: 0.0,
+        }
+    }
+
+    /// The term `n c` of the point: the control point `c` at the basis function's value `n`.
+    pub(super) fn point(&mut self, n: f64, c: [f64; 4]) {
+        self.point += n.abs() * largest(c[0], c[1], c[2]) / self.weight;
+        self.count += 1;
+    }
+
+    /// The term `c (b - a)` of a partial.
+    pub(super) fn add(&mut self, c: f64, a: [f64; 4], b: [f64; 4]) {
+        self.ends += c.abs() * (largest(a[0], a[1], a[2]) + largest(b[0], b[1], b[2]));
+        self.differences += c.abs() * largest(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        self.weights += c.abs() * (b[3] - a[3]).abs();
+    }
+
+    /// How often a term of a sum is rounded, `n`.
+    fn n(&self) -> usize {
+        self.count + 1
+    }
+
+    /// `ρ`: how far off a control point's coordinate can be, relative to it.
+    fn placed() -> f64 {
+        gamma(6) * (1.0 + 2.0 * 3f64.sqrt())
+    }
+
+    /// `δ`: how far off a coordinate of the point can be.
+    fn off(&self) -> f64 {
+        (Self::placed() + 2.0 * gamma(self.n())) * self.point
+    }
+
+    /// The largest rounding of a coordinate of the partial.
+    pub(super) fn rounding(&self) -> f64 {
+        (Self::placed() * self.ends
+            + gamma(self.n() + 4) * (self.differences + self.point * self.weights)
+            + self.off() * self.weights)
+            / self.weight
+    }
+
+    /// How far apart rounding can put two points that are one, where a node may lie beside them.
+    pub(super) fn points(&self) -> f64 {
+        4.0 * 3f64.sqrt() * self.off()
     }
 }
 
