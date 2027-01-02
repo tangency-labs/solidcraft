@@ -144,6 +144,15 @@ fn lofts() -> Vec<Loft> {
             volume: 22_400.0 / 3.0,
             faces: 6,
         },
+        // At uneven heights the squares lie along the wall by how far their corners are from each other, so the second
+        // at 0.28436 of the way. The half width and the height are the parabolas through the three there, and the volume
+        // is 4 times the integral of the half width squared over the height.
+        Loft {
+            what: "three squares at uneven heights",
+            sections: [(0.0, 20.0), (5.0, 10.0), (40.0, 20.0)].map(|(z, half)| (up(0.0, 0.0, z), oblong(half, half, 0), false)).to_vec(),
+            volume: 24_462.767_521,
+            faces: 6,
+        },
     ]
 }
 
@@ -183,6 +192,16 @@ fn the_loft_features_lofts_are_right_and_named_as_solidcores() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Where the smooth wall through three squares would leave the space between the end ones, the Loft feature gets
+/// scx's own wall. The volumes are worked out beside the same lofts in `sweeps.rs`.
+#[test]
+fn through_three_close_squares_the_wall_is_scx_s_own() {
+    for (squares, volume) in [([(0.0, 5.0), (2.0, 20.0), (40.0, 5.0)], 59_931.291_676), ([(0.0, 30.0), (1.0, 3.0), (40.0, 10.0)], 5_177.942_857)] {
+        let sections = squares.map(|(z, half)| (up(0.0, 0.0, z), oblong(half, half, 0), false));
+        assert_eq!(off("three close squares", by_scx(|| built(&sections, &LoftShape::default())), volume, 6), None);
+    }
 }
 
 /// A circle drawn as two half circles stays two walls, one from each, where solidcore makes one of them.
