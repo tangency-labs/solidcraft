@@ -15100,7 +15100,7 @@ fn a_planar_surface_loft_without_connectors_shows_its_pairs() {
 
 #[cfg(feature = "solidcore")]
 /// A surface loft without connectors that builds is not warned about connectors (#34055). Through
-/// closed 3D sections, which take none yet, the handles are refused, as before, and the dialog
+/// closed 3D sections, whose handles are not shown yet, they are refused, as before, and the dialog
 /// shows nothing. Through open ones past the exact loft's 4096 pieces a section (nine 500-point
 /// splines, 4491 spans), which the loft blends instead, they are the two outlines, with no
 /// problem and no pairs.

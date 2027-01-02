@@ -4105,6 +4105,43 @@ fn a_matched_loft_with_a_square_end_keeps_where_its_circles_start() {
     assert!(rel(plain.volume(1e-8).unwrap(), 2000.0 * PI) < 1e-6);
 }
 
+/// The circles of [`a_matched_loft_with_a_square_end_keeps_where_its_circles_start`] at the height
+/// h: L = √(200 + h²), and z = L u + (h - L) u² passes h at u = h / (L - h) < 1 where L > 2h, which
+/// is h < √(200/3) = 8.165. The circle there is smaller than the cap, so the wall runs through it.
+#[test]
+fn a_matched_loft_is_refused_when_its_wall_passes_through_its_cap() {
+    rig_fixes();
+    let make = |h: f64| {
+        let sections = [
+            vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 10.0)],
+            vec![circle([0.0, 0.0, h], Z, [0.0, 1.0, 0.0], 10.0)],
+        ];
+        loft_matched_with_ends(&sections, true, [square_end(1.0), LoftEnd::Free], false)
+    };
+    let h = 8.3;
+    let want = 100.0 * PI * (2.0 * h / 3.0 + (200.0 + h * h).sqrt() / 15.0);
+    assert!(rel(make(h).unwrap().volume(1e-8).unwrap(), want) < 1e-6);
+    for h in [8.0, 7.0, 5.0, 2.0] {
+        let error = make(h).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Refused {
+                    operation: "loft",
+                    ..
+                }
+            ),
+            "{h}: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("pass through a cap or themselves"),
+            "{h}: {error}"
+        );
+    }
+}
+
 #[test]
 fn strengthened_lofts_keep_holes_tilted_sections_and_intermediate_sections() {
     rig_fixes();

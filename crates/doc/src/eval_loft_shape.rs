@@ -854,7 +854,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a surface loft along a centerline".into()));
             }
             // Open sections all drawn in 3D sketches, as the loft takes connectors on them
-            // (#34055): both ends g0, no rails. Closed ones are refused below, as they take none.
+            // (#34055): both ends g0, no rails. Closed ones are refused below, as this has no outlines
+            // and handles for them yet, though the loft takes their connectors.
             if !sections.is_empty()
                 && sections.iter().all(|s| super::surface::section_in_space(st, s) && s.profiles.is_none())
                 && rails.is_empty()

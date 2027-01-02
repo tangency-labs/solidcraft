@@ -1797,8 +1797,8 @@ pub(super) fn eval(
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
-            // Connectors and end angles (#16528) go where the plain loft does: planar sketch
-            // sections, both ends g0.
+            // End angles (#16528) go where the plain loft does: planar sketch sections, both ends g0.
+            // Connectors also go with an end above g0 (#33518).
             let leaving = crate::LoftEndLeave::any_set(leave);
             // Connectors on sections drawn in 3D sketches (#34055) pair as on planar ones: both
             // ends g0, no rails and no end angles there yet.
