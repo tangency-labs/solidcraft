@@ -7807,6 +7807,7 @@ mod lm_buffer_tests {
             status: SolveStatus::Solved,
             dof: 0,
             sliding: 0,
+            touching: 0,
             iterations: 1,
             max_residual: 0.0,
             failing: vec!["c1".into(), "c2".into()],
