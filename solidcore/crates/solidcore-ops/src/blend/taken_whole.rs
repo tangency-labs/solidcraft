@@ -378,10 +378,11 @@ fn each_alone(
     Ok(finished(&out, expect, options.contract)?.map(|made| (out, made)))
 }
 
-/// The blends of `size` on the convex edges of `sets`, no two sets meeting but at a mitre, each set
-/// blended alone on `snapshot` with the walls that stand at it, and the bodies intersected
-/// (tangency-labs/solidcraft#46312): a convex blend only takes material off, so that is the part less
-/// what each set takes. `None` where a set alone is refused.
+/// The blends of `size` on the convex edges of `sets`, no two sets meeting but at a mitre, or sharing
+/// edges whose corners are each whole in one of them, each set blended alone on `snapshot` with the
+/// walls that stand at it, and the bodies intersected (tangency-labs/solidcraft#46312): a convex
+/// blend only takes material off, so that is the part less what each set takes. `None` where a set
+/// alone is refused.
 ///
 /// # Errors
 /// As [`at_limit_apart`].
