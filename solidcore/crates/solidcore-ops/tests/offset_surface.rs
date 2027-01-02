@@ -2549,6 +2549,11 @@ fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from
     }
 }
 
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let square: f64 = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum();
+    square.sqrt()
+}
+
 /// What is left of an `l` × `w` × `h` block once its upright edges are rounded `corner` and the loop
 /// round its top `round`, by Pappus. The top round takes the square of side `round` less its quarter
 /// disc off the eight edges: along the four straight ones, and turned once about the uprights'
@@ -2572,9 +2577,10 @@ fn block_rounded_round_its_top([l, w, h]: [f64; 3], corner: f64, round: f64) -> 
 /// makes 35. Each has 3 loops of 8 vertices (48 in all) and of 8 edges, with 8 edges from each
 /// loop to the next (80 in all).
 ///
-/// The cavity's small rounds are 3e-7 mm³ of the volume, so the corners show them. Every loop has
-/// its arcs about the same four axes, 8 in from the sides, and a round of radius `r` runs from the
-/// end's loop to the one `r` below it, whose arcs are `r` larger.
+/// The cavity's small rounds are 3e-7 mm³ of the volume, so the corners show them, and the middle
+/// of the quarter arc at each end of each round. Every loop has its arcs about the same four axes,
+/// 8 in from the sides, and a round of radius `r` runs from the end's loop to the one `r` below
+/// it, whose arcs are `r` larger.
 #[test]
 fn a_block_rounded_round_its_top_just_over_the_wall_shells_alike_far_from_the_origin() {
     use solidcore_ops::blend::{blend, Blend, Corners};
@@ -2625,28 +2631,34 @@ fn a_block_rounded_round_its_top_just_over_the_wall_shells_alike_far_from_the_or
             11,
             "at {corner:?}"
         );
-        // each loop's height and the radius of its arcs, outside and then in the cavity
-        let round = wall + over;
-        for (z, r) in [
-            (0.0, 8.0),
-            (25.0 - round, 8.0),
-            (25.0, 8.0 - round),
-            (0.0, 5.0),
-            (22.0 - over, 5.0),
-            (22.0, 5.0 - over),
-        ] {
-            for (x, dx) in [(8.0, -r), (52.0, r)] {
-                for (y, dy) in [(8.0, -r), (32.0, r)] {
-                    for p in [[x + dx, y, z], [x, y + dy, z]] {
-                        // within the body's tolerance, a tenth of the cavity's round
-                        let there = |v: &&Vertex| {
-                            let off = [0, 1, 2].map(|i| (v.point[i] - at(p)[i]).powi(2));
-                            off.iter().sum::<f64>().sqrt() < 1e-5
-                        };
-                        let found = record.vertices.iter().filter(there).count();
-                        assert_eq!(found, 1, "at {corner:?}: corners at {p:?}");
-                    }
+        // the ends of the arcs of radius `r` about the four axes at the height `z`
+        let ends = |z: f64, r: f64| {
+            [(8.0, 8.0), (52.0, 8.0), (8.0, 32.0), (52.0, 32.0)]
+                .into_iter()
+                .flat_map(move |(x, y): (f64, f64)| {
+                    let (dx, dy) = (r.copysign(x - 30.0), r.copysign(y - 20.0));
+                    [[x + dx, y, z], [x, y + dy, z]]
+                })
+                .map(at)
+        };
+        let order = body.own_order();
+        let edges: Vec<usize> = (0..record.edges.len()).collect();
+        // outside and in the cavity: the top round's radius, the uprights' and the end's height;
+        // all within the body's tolerance, a tenth of the cavity's round
+        for (r, upright, end) in [(wall + over, 8.0, 25.0), (over, 5.0, 22.0)] {
+            for (z, arc) in [(0.0, upright), (end - r, upright), (end, upright - r)] {
+                for p in ends(z, arc) {
+                    let there = |v: &&Vertex| dist(v.point, p) < 1e-5;
+                    let found = record.vertices.iter().filter(there).count();
+                    assert_eq!(found, 1, "at {corner:?}: corners at {p:?}");
                 }
+            }
+            // the quarter arcs between the rounds, halfway: `e` in from the side and the end
+            let e = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            for p in ends(end - e, upright - e) {
+                let near = body.closest_to_point(&order, &[], &edges, p).unwrap();
+                let off = near.unwrap().distance;
+                assert!(off < 1e-5, "at {corner:?}: an arc {off} from {p:?}");
             }
         }
 
