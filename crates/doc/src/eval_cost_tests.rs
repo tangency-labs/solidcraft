@@ -11501,6 +11501,103 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
+    use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot};
+    let block = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+    let mut known = block("known", 1.0);
+    known.names = crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("F1:face:{i}")).collect()));
+    let unknown = block("unknown", 2.0);
+    let mut a = block("A", 3.0);
+    let mut b = block("B", 4.0);
+    a.names = crate::naming::NameCell::same(&known);
+    b.names = crate::naming::NameCell::same(&unknown);
+    let state = Arc::new(ModelState { bodies: vec![a, b].into(), ..Default::default() });
+    let pinned = unknown.body.retained_bytes();
+    assert!(pinned > 0);
+    let whole = CachedEval {
+        error: None,
+        error_code: None,
+        failed_itself: false,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        refused_faces: None,
+        tries_cut: false,
+        ms: 1.0,
+        state: state.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let previous = Arc::new(ModelState::default());
+    let entry = || {
+        let change = whole.with(Change::Import(ImportChange { bodies: Arc::from([]), threads: Arc::from([]), blocked: Arc::from([]) }));
+        CacheEntry {
+            key: 1,
+            feature: 2,
+            whole: whole.clone(),
+            bytes: 1,
+            kept_bytes: 1,
+            charged_from: Arc::downgrade(&previous),
+            cache_whole: true,
+            change: Some((3, change)),
+        }
+    };
+    let cache = std::sync::Mutex::new(EvalCache::with_budget(pinned));
+    let kept = KeptSlot(Some(Arc::new(KeptResults::default())));
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    assert_eq!(kept.0.as_ref().unwrap().len(), 1);
+    assert!(cache.lock().unwrap().change(3).is_some());
+    assert!(cache.lock().unwrap().state(1).is_none());
+    // A prior refused state can take even the last available byte. Its debt follows
+    // this refusal, and is charged just once to a state measured from it.
+    assert_eq!(super::take_owed(&mut cache.lock().unwrap().owed, &Arc::downgrade(&state)), 1);
+    cache.lock().unwrap().set_budget(pinned + 1);
+    cache.lock().unwrap().owed.push((Arc::downgrade(&previous), 1));
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    assert!(cache.lock().unwrap().state(1).is_none());
+    assert_eq!(super::take_owed(&mut cache.lock().unwrap().owed, &Arc::downgrade(&state)), 2);
+    assert!(cache.lock().unwrap().owed.is_empty());
+    entry().put(&cache, &kept);
+    let stored = cache.lock().unwrap().state(1).unwrap().state;
+    assert_eq!(super::pinned_ancestor_bytes(&stored), pinned);
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, pinned + 1);
+    assert_eq!(stored.bodies.len(), 2);
+    assert!(!stored.bodies[0].names.retains_ancestors());
+    assert!(stored.bodies[1].names.retains_ancestors());
+    assert!(state.bodies.iter().all(|body| body.names.retains_ancestors()));
+    for (before, after) in state.bodies.iter().zip(&stored.bodies) {
+        assert_eq!(before.name, after.name);
+        assert!(before.body.same_shape(&after.body));
+    }
+    assert_eq!(crate::naming::face_names(&state.bodies[0]), crate::naming::face_names(&stored.bodies[0]));
+
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    let again = cache.lock().unwrap().state(1).unwrap().state;
+    assert!(stored.bodies.shares(0, &again.bodies, 0));
+    assert!(stored.bodies.shares(1, &again.bodies, 1));
+    // Reusing both records adds no new shapes. This entry still needs the
+    // unresolved name's source even if the earlier snapshot is evicted.
+    assert_eq!(again.added_bytes(&stored), 0);
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, pinned + 1);
+
+    // Once the second body has names, its copy no longer needs the source.
+    let names = crate::naming::face_names(&state.bodies[1]);
+    cache.lock().unwrap().set_budget(1);
+    entry().put(&cache, &kept);
+    let detached = cache.lock().unwrap().state(1).unwrap().state;
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, 1);
+    assert!(stored.bodies.shares(0, &detached.bodies, 0));
+    assert!(!stored.bodies.shares(1, &detached.bodies, 1));
+    assert!(stored.bodies[1].names.retains_ancestors());
+    assert!(!detached.bodies[1].names.retains_ancestors());
+    assert_eq!(crate::naming::face_names(&detached.bodies[1]), names);
+}
+
+#[test]
 fn merged_side_candidates_keep_only_synonymous_sides_in_face_order() {
     use crate::history_names::{FaceInfo, Names};
     let alias = FaceInfo { synonyms: vec!["other".into()], ..Default::default() };
