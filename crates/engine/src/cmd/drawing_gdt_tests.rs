@@ -6009,6 +6009,64 @@ fn a_diameter_on_each_rim_of_a_chamfered_or_rounded_hole_is_in_step() {
     }
 }
 
+/// The R of a box's rounded corner was left out the same way (#46904): its arc's name holds the two
+/// sides' names as well. And in a shell, the edge between a round's inner side and the wall under it
+/// measures that wall, as its outer one does.
+#[test]
+fn a_rounded_corners_radius_and_a_shelled_rounds_inner_rim_are_in_step() {
+    let mut s = model_fixture();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    // the middle of the corner's arc on the top face, 5 mm from its centre (5, 5)
+    let middle = 5.0 - 12.5_f64.sqrt();
+    let arc = json!([{"edge": [middle, middle, 30.0], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": arc, "type": "radius", "text_at": [-10, -10]}));
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    let [(_, faces)] = written.as_slice() else { panic!("one size: {reply}") };
+    assert_eq!(faces, &["CYLINDRICAL_SURFACE 5"], "{reply}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -30, 0], "length": 80, "width": 60, "height": 4, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "base": [0, 0, 4], "operation": "join", "targets": ["Box"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 24]], "radius": 5}));
+    run(&mut s, "solid.shell", json!({"faces": [[30, 20, 0]], "thickness": 2}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [18, 0, 19], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [30, 40]}));
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    let [(_, faces)] = written.as_slice() else { panic!("one size: {reply}") };
+    assert_eq!(faces, &["CYLINDRICAL_SURFACE 18"], "{reply}");
+}
+
+/// A distance from the centre of a circle on a chamfer, a round or a cone isn't written, as only a
+/// cylinder's axis is: it is listed in `not_written`, and the file is written with the circle's Ø. The
+/// kernel refused the whole file for a hole cut as a cone.
+#[test]
+fn a_distance_from_a_centre_on_no_cylinder_is_left_out_of_step_and_the_rest_is_written() {
+    let cone = json!({"radius": 10, "top_radius": 7, "height": 40, "base": [40, 0, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+    let cases = [
+        ("solid.chamfer", json!({"edges": [[34, 0, 15]], "distance": 1}), [33, 0, 15], "CONICAL_SURFACE"),
+        ("solid.fillet", json!({"edges": [[34, 0, 15]], "radius": 1}), [33, 0, 15], "TOROIDAL_SURFACE"),
+        ("solid.cone", cone, [30, 0, 15], "CONICAL_SURFACE"),
+    ];
+    for (command, params, rim, surface) in cases {
+        let mut s = model_fixture();
+        run(&mut s, command, params);
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let entities = json!([{"edge": rim, "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [60, 30]}));
+        let curves = &s.doc.annotations.planes[0].sketch.curves;
+        let circle = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+        let ends = json!([format!("{circle}.center"), {"edge": [0, 0, 15], "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [20, -15]}));
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        let [(_, faces)] = written.as_slice() else { panic!("{command}, one size: {reply}") };
+        assert!(faces.len() == 1 && faces[0].starts_with(surface), "{command}: {faces:?}, {reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("only a cylinder's axis is written"), "{command}: {reply}");
+    }
+}
+
 /// A length of 0 (a bore in line with a step's wall) can't be a STEP dimension, whose length is above
 /// 0: it is listed in `not_written`, and the file is written with the bore's own size. The rounding a
 /// solve can leave of it is 0 too.
