@@ -715,6 +715,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   the far side and both run out. Where the crest past the groove stands past the plane, the move is
   refused naming that depth (`edge_runs_out`, `reach.rs`, `OffsetFailure::PastSide`), or without a
   distance (`OffsetFailure::FacesApart`) where shorter moves are refused too, as on a part turn.
+  The depth is read in sections across the edge. It is named only where the wall has the same
+  section all along the edge by its kind (`one_section_along`): a surface of revolution about a
+  line square to the plane, a surface of extrusion along the edge, or the offset of one. Any
+  other wall may have a groove that changes along the edge, whose least depth no number of
+  sections gives: it is read in fifteen sections instead of three, a groove found in any of them
+  refuses the move without a distance, and one that lies between them is not seen. Nor is a
+  groove whose bottom is not level along the edge, where its depth changes.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent
