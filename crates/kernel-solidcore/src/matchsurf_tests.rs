@@ -1650,7 +1650,8 @@ const UNEVEN: [(f64, f64); 3] = [(-2.25, -2.25), (-2.025, -2.475), (-1.50075, -2
 
 /// A match continues a curved edge whose two halves differ in length as it does an even one, at
 /// any size. The middle of the edge's 32 chords then lies between two of its points, up to
-/// (30/32)² / 8 · 0.01 = 0.0011 off the surface at size 1, and no face was found there.
+/// (30/32)² / 8 · 0.01 = 0.0011 off the surface at size 1, and no face was found there. So a match
+/// saved before (`edge_middle` off) was refused; it builds too, and the same.
 #[test]
 fn a_g2_match_continues_an_uneven_curved_edge() {
     for size in [0.01, 1.0, 100.0] {
@@ -1667,6 +1668,15 @@ fn a_g2_match_continues_an_uneven_curved_edge() {
             assert_eq!(off(chain_mid(&poly).unwrap()) < 1e-6, ends.0 == ends.1, "{what}");
             let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_continues_the_uneven_edge(&made, ends, size, &what);
+            if ends == UNEVEN[2] {
+                let on_chord = support_faces(&target, &chain, &poly, Vec3::X, Middle::Chord);
+                let why = on_chord.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains("no face of the target holds the picked edges"), "{what}: {why}");
+            }
+            let (saved, warning) = match_surface_with_warning(&sheet, &pick, &target, &picks, Continuity::G2, true, true, false)
+                .unwrap_or_else(|e| panic!("{what}, saved: {e}"));
+            assert_eq!(warning, None, "{what}, saved");
+            assert!(saved.record().faces[0].parameters() == made.record().faces[0].parameters(), "{what}: a saved match is the same");
             let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
             // `seam_continuity` measures the gap to the edge's chords, 0.0011 off the edge at most.
             assert!(gap < 0.0012 * size && deg < 0.01 && order.conditions() >= 2, "{what}: {gap} {deg} {order:?}");
