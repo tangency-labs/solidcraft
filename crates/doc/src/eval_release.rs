@@ -84,10 +84,10 @@ impl Noted {
     /// Notes what the last features and section views that cut `b` left of it, which it keeps
     /// ([`ModelBody::cut`], [`ModelBody::section`]).
     fn note_left(&mut self, b: &ModelBody) {
-        if let Ok(cuts) = b.cuts.try_lock() {
+        if let Ok(cuts) = b.cuts_and_sections.cuts.try_lock() {
             cuts.iter().filter_map(|cut| cut.left.as_ref()).for_each(|left| self.note_body(&left.body));
         }
-        if let Ok(sections) = b.sections.try_lock() {
+        if let Ok(sections) = b.cuts_and_sections.sections.try_lock() {
             sections.iter().filter_map(|(_, section)| section.as_ref()).for_each(|section| self.note_body(&section.body));
         }
     }

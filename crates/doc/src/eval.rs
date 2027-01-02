@@ -117,6 +117,107 @@ impl PlacementCell {
 
 type CamCurves = Vec<Vec<Vec3>>;
 
+/// Measurements also shared when reusing a placement.
+#[derive(Debug, Default)]
+struct PickMeasurements {
+    /// [`kernel::measure`] of `body` (with the body it was measured on), worked out once and
+    /// shared by clones: inspecting a design again measures only the bodies that changed.
+    /// Only successful measurements are cached so cancellation or transient errors never poison
+    /// the cell.
+    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
+    /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
+    /// the view goes over every body, and a placed copy's box moves every point of its part's
+    /// mesh. Shared by the copies of this body that keep its placement.
+    bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
+    /// Joint face measurements use their own tolerance, independent of display quality.
+    /// Shared by snapshots of this geometry; the body identity guards direct replacement.
+    joint_faces: OnceLock<JointFaces>,
+    /// [`ModelBody::joint_mesh_centre`] of every face, kept and guarded the same way.
+    joint_mesh_centres: OnceLock<JointMeshCentres>,
+    /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
+    /// measurement's body guards direct replacement.
+    faces: std::sync::Mutex<MeasuredFaces>,
+    /// [`ModelBody::edge_measures`] worked out so far. Shared by snapshots of this geometry;
+    /// each measurement's body guards direct replacement.
+    edge_measures: std::sync::Mutex<MeasuredEdges>,
+}
+
+/// Derived data shared across snapshots, but fresh for a new placement.
+#[derive(Debug, Default)]
+struct BodyDerived {
+    /// The body's edges as polylines ([`ModelBody::edge_lines`]), drawn once and shared by clones.
+    edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
+    /// Retained curve samples for cams, independent of display tessellation.
+    cam_curves: OnceLock<Arc<CamCurves>>,
+    /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
+    /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
+    /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
+    /// in this slot until the `ModelBody` is dropped (the box is then measured again beside it), so a
+    /// replaced body's geometry lives as long as its `ModelBody`. Nothing outlives the model, and it does
+    /// not grow with the number of threads or of edits.
+    exact: OnceLock<(Body, Option<solidcraft_geom::Aabb3>)>,
+    /// [`Body::outline_bounds`] of `body` (with the body it was measured on), worked out once
+    /// and shared by clones.
+    outline: OnceLock<(Body, solidcraft_geom::Aabb3)>,
+    /// [`ModelBody::volume`] (with the body it was measured on), measured once and shared by clones.
+    volume: OnceLock<(Body, Option<f64>)>,
+    /// Whether `body` is open (with the body it was measured on): a B-rep one a surface body
+    /// ([`Body::is_surface`]), a mesh one with a side only one triangle has
+    /// ([`Body::is_closed_mesh`]); worked out once and shared by clones.
+    surface: OnceLock<(Body, bool)>,
+    /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
+    iso: std::sync::Mutex<IsoLines>,
+    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
+    smooth: std::sync::Mutex<SmoothEdges>,
+}
+
+/// Cut results are cleared together when detaching a cache entry.
+#[derive(Debug, Default)]
+struct BodyCuts {
+    /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
+    /// shared like the mesh, so every unchanged copy of it in later models knows them too.
+    cuts: std::sync::Mutex<Vec<Cut>>,
+    /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
+    /// shared like the mesh.
+    sections: std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>,
+}
+
+/// Cloned together for snapshots, reused placements and frame changes.
+/// Placements can still keep just the reference plan and its CPU mesh.
+#[derive(Debug, Default)]
+struct BodyPlans {
+    /// The display plan (none when the body has no plan: a mesh body, or one the planner
+    /// refuses), shared like the mesh. A GPU viewport draws it directly.
+    plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
+    /// The plan evaluated on the CPU (none without a plan), shared like the mesh: the triangles a
+    /// GPU viewport draws, so a highlight over a face lies exactly on it.
+    plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+    /// The display plan the kernel holding the body gives, when another kernel holds it and
+    /// gives one ([`solidcraft_kernel::Body::display_plan`]), asked once per level and shared
+    /// like the mesh. `None` inside: it gives none, and the body is drawn from its mesh.
+    held_plan: [OnceLock<Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>>>; 4],
+}
+
+/// Snapshots share these handles as a unit. A placement or an edit may
+/// reuse only some cells, so those cells retain their own identities.
+/// Cut and section caches are cleared separately on cache insertion.
+#[derive(Clone, Debug, Default)]
+struct BodyCaches {
+    // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
+    // meshing any snapshot also warms every unchanged copy of this body.
+    mesh: Arc<MeshCell>,
+    picks: Arc<PickMeasurements>,
+    derived: Arc<BodyDerived>,
+    /// Where two pieces of one edge run on into each other ([`ModelBody::running_on`]), worked
+    /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
+    /// is worked out from, guard direct replacement, and the table of a replacing body takes
+    /// the old one's place.
+    running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
+    /// The first mirrored copy made of this body, shared by its clones.
+    opposite_hand: Arc<OnceLock<placed_mesh::OppositeHand>>,
+    plans: Arc<BodyPlans>,
+}
+
 /// The bodies of a model state: a state shares each body its feature left as it was with the state
 /// before it, so a feature costs the bodies it makes or changes, not all the design holds (#27041).
 ///
@@ -156,60 +257,15 @@ pub struct ModelBody {
     pub(crate) origin: Option<crate::BodyOrigin>,
     /// The input edge from which to walk a one-face sheet's boundary (#40131).
     pub(crate) rim_anchor: Option<Arc<crate::naming::RimAnchor>>,
-    // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
-    // meshing any snapshot also warms every unchanged copy of this body.
-    /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
-    /// the view goes over every body, and a placed copy's box moves every point of its part's
-    /// mesh. Shared by the copies of this body that keep its placement.
-    bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
-    mesh: Arc<MeshCell>,
-    /// Joint face measurements use their own tolerance, independent of display quality.
-    /// Shared by snapshots of this geometry; the body identity guards direct replacement.
-    joint_faces: Arc<OnceLock<JointFaces>>,
-    /// [`ModelBody::joint_mesh_centre`] of every face, kept and guarded the same way.
-    joint_mesh_centres: Arc<OnceLock<JointMeshCentres>>,
-    /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
-    /// measurement's body guards direct replacement.
-    faces: Arc<std::sync::Mutex<MeasuredFaces>>,
-    /// [`ModelBody::edge_measures`] worked out so far. Shared by snapshots of this geometry;
-    /// each measurement's body guards direct replacement.
-    edge_measures: Arc<std::sync::Mutex<MeasuredEdges>>,
+    caches: Arc<BodyCaches>,
     /// Lazy canonical reference triangles for a proper rigid occurrence placement.
     mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
     /// The definition's measure for a proper rigid occurrence placement: every placement of a
     /// body is measured from the one measure of the body it places (#27247).
     measure_placement: Option<Arc<placed_mesh::PlacedMeasure>>,
-    /// Retained curve samples for cams, independent of display tessellation.
-    cam_curves: Arc<OnceLock<Arc<CamCurves>>>,
-    /// The body's edges as polylines ([`ModelBody::edge_lines`]), drawn once and shared by clones.
-    edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
-    /// Where two pieces of one edge run on into each other ([`ModelBody::running_on`]), worked
-    /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
-    /// is worked out from, guard direct replacement, and the table of a replacing body takes
-    /// the old one's place.
-    running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
-    /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
-    /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
-    /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
-    /// in this slot until the `ModelBody` is dropped (the box is then measured again beside it), so a
-    /// replaced body's geometry lives as long as its `ModelBody`. Nothing outlives the model, and it does
-    /// not grow with the number of threads or of edits.
-    exact: Arc<OnceLock<(Body, Option<solidcraft_geom::Aabb3>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
-    /// The first mirrored copy made of this body, shared by its clones.
-    opposite_hand: Arc<OnceLock<placed_mesh::OppositeHand>>,
-    /// The display plan (none when the body has no plan: a mesh body, or one the planner
-    /// refuses), shared like the mesh. A GPU viewport draws it directly.
-    plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
-    /// The plan evaluated on the CPU (none without a plan), shared like the mesh: the triangles a
-    /// GPU viewport draws, so a highlight over a face lies exactly on it.
-    plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
-    /// The display plan the kernel holding the body gives, when another kernel holds it and
-    /// gives one ([`solidcraft_kernel::Body::display_plan`]), asked once per level and shared
-    /// like the mesh. `None` inside: it gives none, and the body is drawn from its mesh.
-    held_plan: Arc<[OnceLock<Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>>>; 4]>,
     /// Identity of this body's content for the evaluation cache: the key of the evaluation
     /// that produced it (kept while later features pass it through unchanged).
     key: u64,
@@ -253,30 +309,7 @@ pub struct ModelBody {
     bytes: usize,
     /// In a world state: the [`ModelBody::geometry_key`] of the model body this one places (0: none).
     source_key: u64,
-    /// [`Body::outline_bounds`] of `body` (with the body it was measured on), worked out once
-    /// and shared by clones.
-    outline: Arc<OnceLock<(Body, solidcraft_geom::Aabb3)>>,
-    /// [`ModelBody::volume`] (with the body it was measured on), measured once and shared by clones.
-    volume: Arc<OnceLock<(Body, Option<f64>)>>,
-    /// [`kernel::measure`] of `body` (with the body it was measured on), worked out once and
-    /// shared by clones: inspecting a design again measures only the bodies that changed.
-    /// Only successful measurements are cached so cancellation or transient errors never poison
-    /// the cell.
-    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
-    /// Whether `body` is open (with the body it was measured on): a B-rep one a surface body
-    /// ([`Body::is_surface`]), a mesh one with a side only one triangle has
-    /// ([`Body::is_closed_mesh`]); worked out once and shared by clones.
-    surface: Arc<OnceLock<(Body, bool)>>,
-    /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
-    iso: Arc<std::sync::Mutex<IsoLines>>,
-    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
-    smooth: Arc<std::sync::Mutex<SmoothEdges>>,
-    /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
-    /// shared like the mesh, so every unchanged copy of it in later models knows them too.
-    cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
-    /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
-    /// shared like the mesh.
-    sections: Arc<std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>>,
+    cuts_and_sections: Arc<BodyCuts>,
     /// Unresolved repair defect on a body produced by [`FeatureKind::Repair`] while SMLib still
     /// refuses it or its check still fails (`FaceSource::Imported` is cleared by repair).
     pub(crate) repair_issue: Option<Arc<kernel::ImportIssue>>,
@@ -500,7 +533,7 @@ impl ModelBody {
             (recipe, bop == BoolOp::Cut, &self.name, validation.id(), build_digest(kernel::rigor::rigor())).hash(&mut h);
             h.finish()
         });
-        let known = key.and_then(|k| self.cuts.lock().ok().and_then(|cuts| cuts.iter().find(|c| c.key == k).cloned()));
+        let known = key.and_then(|k| self.cuts_and_sections.cuts.lock().ok().and_then(|cuts| cuts.iter().find(|c| c.key == k).cloned()));
         // EachStep checked before insertion, and Off checks nothing. EachFeature stored the cut before
         // its check ran: reuse only a pass, never a refusal or a missing check.
         // failing_check shares the record's report and runs outside the cuts lock.
@@ -528,7 +561,7 @@ impl ModelBody {
             }
         }
         if let Some(key) = key
-            && let Ok(mut cuts) = self.cuts.lock()
+            && let Ok(mut cuts) = self.cuts_and_sections.cuts.lock()
         {
             cuts.retain(|c| c.key != key);
             cuts.insert(0, Cut { key, left: left.clone() });
@@ -632,7 +665,8 @@ impl ModelBody {
             }
             h.finish()
         });
-        let known = key.and_then(|k| self.sections.lock().ok().and_then(|s| s.iter().find(|(at, _)| *at == k).map(|(_, kept)| kept.clone())));
+        let known = key
+            .and_then(|k| self.cuts_and_sections.sections.lock().ok().and_then(|s| s.iter().find(|(at, _)| *at == k).map(|(_, kept)| kept.clone())));
         if let Some(kept) = known {
             return Ok(kept);
         }
@@ -647,7 +681,7 @@ impl ModelBody {
             ..ModelBody::new(self.name.clone(), body, self.feature)
         });
         if let Some(key) = key
-            && let Ok(mut sections) = self.sections.lock()
+            && let Ok(mut sections) = self.cuts_and_sections.sections.lock()
         {
             sections.retain(|(at, _)| *at != key);
             sections.insert(0, (key, section.clone()));
@@ -679,23 +713,10 @@ impl ModelBody {
             frame_member_line: None,
             origin: None,
             rim_anchor: None,
-            mesh: Arc::new(MeshCell::default()),
-            bounds: Arc::new(OnceLock::new()),
-            joint_faces: Arc::new(OnceLock::new()),
-            joint_mesh_centres: Arc::new(OnceLock::new()),
-            faces: Default::default(),
-            edge_measures: Default::default(),
+            caches: Arc::default(),
             mesh_placement: None,
             measure_placement: None,
-            cam_curves: Arc::new(OnceLock::new()),
-            edge_lines: Arc::new(OnceLock::new()),
-            running_on: Arc::new(std::sync::Mutex::new(None)),
-            exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
-            opposite_hand: Arc::new(OnceLock::new()),
-            plan: Arc::new(Default::default()),
-            plan_mesh: Arc::new(Default::default()),
-            held_plan: Arc::new(Default::default()),
             key: 0,
             names: Default::default(),
             made: Default::default(),
@@ -711,14 +732,7 @@ impl ModelBody {
             sheet: false,
             bytes: 0,
             source_key: 0,
-            outline: Arc::new(OnceLock::new()),
-            volume: Arc::new(OnceLock::new()),
-            measured: Arc::new(OnceLock::new()),
-            surface: Arc::new(OnceLock::new()),
-            iso: Default::default(),
-            smooth: Default::default(),
-            cuts: Default::default(),
-            sections: Default::default(),
+            cuts_and_sections: Arc::default(),
             repair_issue: None,
             mesh_inputs: None,
             #[cfg(test)]
@@ -730,13 +744,13 @@ impl ModelBody {
     /// body's measure depends on nothing else, so the bill of materials and the physical
     /// properties weigh it once however often they are asked. `None` when it can't be measured.
     pub fn volume(&self) -> Option<f64> {
-        if let Some((measured, m)) = self.measured.get()
+        if let Some((measured, m)) = self.caches.picks.measured.get()
             && measured.same(&self.body)
         {
             return Some(m.volume);
         }
         let measure = || kernel::measure_mass(&self.body).ok().map(|m| m.volume);
-        if self.volume.get().is_none() {
+        if self.caches.derived.volume.get().is_none() {
             let volume = measure();
             // A measure its watcher stopped (a cancelled job) is no answer: not kept, so the
             // next ask, not stopped, measures the body.
@@ -745,9 +759,9 @@ impl ModelBody {
             if volume.is_none() && stopped {
                 return None;
             }
-            let _ = self.volume.set((self.body.clone(), volume));
+            let _ = self.caches.derived.volume.set((self.body.clone(), volume));
         }
-        match self.volume.get_or_init(|| (self.body.clone(), measure())) {
+        match self.caches.derived.volume.get_or_init(|| (self.body.clone(), measure())) {
             (measured, v) if measured.same(&self.body) => *v,
             // The body was replaced in this cell's holder since: measure it again.
             _ => measure(),
@@ -756,12 +770,13 @@ impl ModelBody {
 
     /// Whether [`ModelBody::volume`] is already cached for the current body.
     pub(crate) fn has_cached_volume(&self) -> bool {
-        self.volume.get().is_some_and(|(b, _)| b.same(&self.body)) || self.measured.get().is_some_and(|(b, _)| b.same(&self.body))
+        self.caches.derived.volume.get().is_some_and(|(b, _)| b.same(&self.body))
+            || self.caches.picks.measured.get().is_some_and(|(b, _)| b.same(&self.body))
     }
 
     /// Whether [`ModelBody::measure`] is already cached for the current body.
     pub fn has_cached_measure(&self) -> bool {
-        self.measured.get().is_some_and(|(b, _)| b.same(&self.body))
+        self.caches.picks.measured.get().is_some_and(|(b, _)| b.same(&self.body))
     }
 
     /// Whether a feature `f` that names no bodies works on this one: a body of its component
@@ -824,7 +839,7 @@ impl ModelBody {
                 topo.edge_count() == 0 || (0..topo.edge_count()).any(|e| topo.edge_uses(e).is_some_and(|u| u.len() == 1))
             }
         };
-        match self.surface.get_or_init(|| (self.body.clone(), open(&self.body))) {
+        match self.caches.derived.surface.get_or_init(|| (self.body.clone(), open(&self.body))) {
             (measured, s) if measured.same(&self.body) => *s,
             // The body was replaced in this cell's holder since: look again.
             _ => open(&self.body),
@@ -849,13 +864,13 @@ impl ModelBody {
             centres => centres,
         };
         let at = |centres: &[Option<Vec3>]| centres.get(face).copied().flatten();
-        if let Some((_, centres)) = self.joint_mesh_centres.get().filter(|(body, _)| body.same(&self.body)) {
+        if let Some((_, centres)) = self.caches.picks.joint_mesh_centres.get().filter(|(body, _)| body.same(&self.body)) {
             return Ok(at(centres));
         }
         let centres = measure()?;
         let found = at(&centres);
         // Kept by another holder of this cell for the body it had, if it is taken.
-        let _ = self.joint_mesh_centres.set((self.body.clone(), centres));
+        let _ = self.caches.picks.joint_mesh_centres.set((self.body.clone(), centres));
         Ok(found)
     }
 
@@ -867,12 +882,12 @@ impl ModelBody {
             cost_tests::count(|c| c.joint_faces += 1);
             self.body.faces(self.joint_chord()).map(Arc::from)
         };
-        if let Some((body, faces)) = self.joint_faces.get() {
+        if let Some((body, faces)) = self.caches.picks.joint_faces.get() {
             return if body.same(&self.body) { faces.clone() } else { measure() }.map_err(Into::into);
         }
         let faces = measure();
         if !matches!(&faces, Err(kernel::KernelError::Stopped(_))) {
-            let _ = self.joint_faces.set((self.body.clone(), faces.clone()));
+            let _ = self.caches.picks.joint_faces.set((self.body.clone(), faces.clone()));
         }
         faces.map_err(Into::into)
     }
@@ -896,7 +911,7 @@ impl ModelBody {
         if matches!(&found, Err(kernel::KernelError::Stopped(_))) {
             return found;
         }
-        if let Ok(mut list) = self.faces.lock() {
+        if let Ok(mut list) = self.caches.picks.faces.lock() {
             list.retain(|(k, body, _)| !same(k, body));
             list.insert(0, (key, self.body.clone(), found.clone()));
             list.truncate(FACES_KEPT);
@@ -908,7 +923,7 @@ impl ModelBody {
     /// the window can ask while it draws.
     pub fn faces_at_ready(&self, tol: f64) -> Option<kernel::Result<Arc<[kernel::FaceInfo]>>> {
         let key = tol.to_bits();
-        let list = self.faces.lock().ok()?;
+        let list = self.caches.picks.faces.lock().ok()?;
         list.iter().find(|(k, body, _)| *k == key && body.same(&self.body)).map(|(_, _, found)| found.clone())
     }
 
@@ -925,7 +940,13 @@ impl ModelBody {
     pub fn edge_measures(&self, tol: f64) -> kernel::Result<Arc<[EdgeMeasure]>> {
         let key = tol.to_bits();
         let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
-        let known = self.edge_measures.lock().ok().and_then(|list| list.iter().find(|(k, body, _)| same(k, body)).map(|(_, _, found)| found.clone()));
+        let known = self
+            .caches
+            .picks
+            .edge_measures
+            .lock()
+            .ok()
+            .and_then(|list| list.iter().find(|(k, body, _)| same(k, body)).map(|(_, _, found)| found.clone()));
         if let Some(found) = known {
             return found;
         }
@@ -936,7 +957,7 @@ impl ModelBody {
             EdgeMeasure { index: e.index, mid, length, start: e.points.first().copied(), end: e.points.last().copied() }
         };
         let found: kernel::Result<Arc<[EdgeMeasure]>> = self.body.edges(tol).map(|edges| edges.iter().map(measure).collect());
-        if let Ok(mut list) = self.edge_measures.lock() {
+        if let Ok(mut list) = self.caches.picks.edge_measures.lock() {
             list.retain(|(k, body, _)| !same(k, body));
             list.insert(0, (key, self.body.clone(), found.clone()));
             list.truncate(EDGES_KEPT);
@@ -953,7 +974,7 @@ impl ModelBody {
 
     /// A box around the body without meshing it ([`Body::outline_bounds`]), worked out once.
     pub fn outline_bounds(&self) -> solidcraft_geom::Aabb3 {
-        match self.outline.get_or_init(|| (self.body.clone(), self.body.outline_bounds())) {
+        match self.caches.derived.outline.get_or_init(|| (self.body.clone(), self.body.outline_bounds())) {
             (measured, b) if measured.same(&self.body) => *b,
             // The body was replaced in this cell's holder since: measure it again.
             _ => self.body.outline_bounds(),
@@ -971,14 +992,14 @@ impl ModelBody {
             }
             let surface = self.exchange_body()?;
             let m = kernel::measure(&surface)?;
-            let _ = self.measured.set((self.body.clone(), m.clone()));
+            let _ = self.caches.picks.measured.set((self.body.clone(), m.clone()));
             Ok(m)
         })
     }
 
     /// [`ModelBody::measure`] of the body's record as it stands.
     fn measure_record(&self) -> kernel::Result<kernel::BodyMeasure> {
-        if let Some((body, m)) = self.measured.get()
+        if let Some((body, m)) = self.caches.picks.measured.get()
             && body.same(&self.body)
         {
             return Ok(m.clone());
@@ -989,13 +1010,13 @@ impl ModelBody {
         let saved = self.body.cached_measure_bits().0.is_some();
         if !saved && let Some(m) = self.measure_placement.as_deref().and_then(|placed| placed.measure(&self.body)) {
             let m = m?;
-            let _ = self.measured.set((self.body.clone(), m.clone()));
+            let _ = self.caches.picks.measured.set((self.body.clone(), m.clone()));
             return Ok(m);
         }
         #[cfg(test)]
         cost_tests::count(|c| c.measures += 1);
         let m = kernel::measure(&self.body)?;
-        let _ = self.measured.set((self.body.clone(), m.clone()));
+        let _ = self.caches.picks.measured.set((self.body.clone(), m.clone()));
         Ok(m)
     }
 
@@ -1042,8 +1063,8 @@ impl ModelBody {
     /// This body with `mesh` as its reference mesh, to show what does not depend on it.
     #[cfg(test)]
     pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
-        self.mesh = Arc::default();
-        let _ = self.mesh.ready.set(Arc::new(mesh));
+        Arc::make_mut(&mut self.caches).mesh = Arc::default();
+        let _ = self.caches.mesh.ready.set(Arc::new(mesh));
         self
     }
 
@@ -1066,12 +1087,12 @@ impl ModelBody {
         // finding their surface, picks naming their face, sketch planes), and a different
         // triangulation moved those and changed what designs build. A GPU viewport draws the
         // plan ([`ModelBody::display_plan`]).
-        if let Some(mesh) = self.mesh.get() {
+        if let Some(mesh) = self.caches.mesh.get() {
             return Ok(mesh.clone());
         }
         let (source, _) = self.read_mesh_in_place(read)?;
         match self.mesh_placement.as_deref() {
-            Some(placed) => Ok(self.mesh.ready.get_or_init(|| Arc::new(placed.moved(&source))).clone()),
+            Some(placed) => Ok(self.caches.mesh.ready.get_or_init(|| Arc::new(placed.moved(&source))).clone()),
             None => Ok(source),
         }
     }
@@ -1166,7 +1187,7 @@ impl ModelBody {
     fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
         match self.mesh_placement.as_deref() {
             Some(placed) => placed.running_on_cell(),
-            None => (&self.body, &self.running_on),
+            None => (&self.body, &self.caches.running_on),
         }
     }
 
@@ -1188,7 +1209,7 @@ impl ModelBody {
     /// state it is looked up in, and a design with a thread for each screw asks for them all many
     /// times over; a body that replaced this one's is measured on its own.
     pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
-        let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
+        let (body, measured) = self.caches.derived.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
         if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
     }
 
@@ -1254,7 +1275,7 @@ impl ModelBody {
 
     /// The display plan at a given display quality, made once per level.
     pub fn display_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<TessPlan>> {
-        let cell = self.plan.get(q.index())?;
+        let cell = self.caches.plans.plan.get(q.index())?;
         match self.mesh_placement.as_deref() {
             // A placed part shows its definition's plan, moved (planned once for every placement).
             Some(placed) => cell.get_or_init(|| placed.plan(q, &self.name)).clone(),
@@ -1284,7 +1305,9 @@ impl ModelBody {
         if self.body.held_body().is_none() || self.mesh_placement.is_some() {
             return self.display_plan_at(q).map(|plan| plan as Arc<dyn solidcraft_kernel::api::DisplayPlan>);
         }
-        self.held_plan
+        self.caches
+            .plans
+            .held_plan
             .get(q.index())?
             .get_or_init(|| self.body.display_plan(&solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) }))
             .clone()
@@ -1302,7 +1325,9 @@ impl ModelBody {
     /// reference mesh's own tolerance (Normal), it is [`ModelBody::mesh`] when that is made
     /// already: the same triangles, not evaluated a second time (#28219).
     pub fn plan_mesh_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
-        self.plan_mesh
+        self.caches
+            .plans
+            .plan_mesh
             .get(q.index())?
             .get_or_init(|| match self.mesh_placement.as_deref() {
                 Some(placed) => placed.plan_mesh(q, &self.name),
@@ -1322,7 +1347,7 @@ impl ModelBody {
                     // taken when made: making it here would plan the body a second time.
                     let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
                     let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
-                    if let Some(reference) = self.mesh.get()
+                    if let Some(reference) = self.caches.mesh.get()
                         && reference.triangle_count() != 0
                         && !self.body.is_mesh()
                         && self.body.held_body().is_none()
@@ -1343,19 +1368,19 @@ impl ModelBody {
     /// in, shared by every clone of the body (timeline snapshots, world states that place it
     /// unchanged) and, while it is held, by no other body.
     pub fn display_identity(&self) -> Arc<dyn std::any::Any + Send + Sync> {
-        self.mesh.clone()
+        self.caches.mesh.clone()
     }
 
     /// Weak reference to this body's display mesh cell, for O(1) cache identity checks without
     /// triggering tessellation or retaining computed meshes.
     pub(crate) fn mesh_cell(&self) -> std::sync::Weak<MeshCell> {
-        Arc::downgrade(&self.mesh)
+        Arc::downgrade(&self.caches.mesh)
     }
 
     /// Address key of this body's display mesh cell, for O(1) hashing without triggering
     /// tessellation.
     pub(crate) fn mesh_cell_id(&self) -> usize {
-        Arc::as_ptr(&self.mesh) as usize
+        Arc::as_ptr(&self.caches.mesh) as usize
     }
 
     /// Weak reference to this body's rigid mesh placement (when present), for O(1) cache identity
@@ -1392,7 +1417,7 @@ impl ModelBody {
     /// Identity of the display cells of the solid this body shows: its own, or for a rigidly
     /// placed copy its definition's (shared by every placement of it).
     fn solid_id(&self) -> usize {
-        self.mesh_placement.as_deref().map_or(Arc::as_ptr(&self.mesh) as usize, placed_mesh::PlacedMesh::definition_id)
+        self.mesh_placement.as_deref().map_or(Arc::as_ptr(&self.caches.mesh) as usize, placed_mesh::PlacedMesh::definition_id)
     }
 
     /// How this body is drawn moved from `before`: [`crate::IDENTITY`] when it is `before` where
@@ -1436,7 +1461,10 @@ impl ModelBody {
     fn read_mesh_in_place(&self, read: MeshRead) -> kernel::Result<(Arc<Mesh>, crate::Mat)> {
         match self.mesh_placement.as_deref() {
             Some(placed) => placed.source_mesh(read),
-            None => Ok((placed_mesh::reference_mesh(&self.body, &self.mesh, &self.plan, read, || self.display_tol())?, crate::IDENTITY)),
+            None => Ok((
+                placed_mesh::reference_mesh(&self.body, &self.caches.mesh, &self.caches.plans.plan, read, || self.display_tol())?,
+                crate::IDENTITY,
+            )),
         }
     }
 
@@ -1444,7 +1472,7 @@ impl ModelBody {
     /// points, moved. Worked out once (the background mesher works it out ahead, so framing a
     /// large design reads it).
     pub fn mesh_bounds(&self) -> solidcraft_geom::Aabb3 {
-        if let Some(bounds) = self.bounds.get() {
+        if let Some(bounds) = self.caches.picks.bounds.get() {
             return *bounds;
         }
         let (mesh, m) = match self.cached_mesh() {
@@ -1454,7 +1482,7 @@ impl ModelBody {
                 Err(_) => return self.outline_bounds(),
             },
         };
-        *self.bounds.get_or_init(|| {
+        *self.caches.picks.bounds.get_or_init(|| {
             if crate::is_identity(&m) {
                 return mesh.bounds();
             }
@@ -1467,7 +1495,7 @@ impl ModelBody {
 
     /// Whether [`ModelBody::mesh_bounds`] is worked out already.
     pub fn mesh_bounds_made(&self) -> bool {
-        self.bounds.get().is_some()
+        self.caches.picks.bounds.get().is_some()
     }
 
     /// The box of [`ModelBody::mesh`] seen on a plane, in the plane's own coordinates
@@ -1492,7 +1520,7 @@ impl ModelBody {
     pub fn mesh_in_place_made(&self) -> bool {
         match self.mesh_placement.as_deref() {
             Some(placed) => placed.definition_cell().get().is_some(),
-            None => self.mesh.get().is_some(),
+            None => self.caches.mesh.get().is_some(),
         }
     }
 
@@ -1501,7 +1529,7 @@ impl ModelBody {
     pub fn plan_mesh_in_place_made(&self, q: crate::display_quality::DisplayQuality) -> bool {
         let cells = match self.mesh_placement.as_deref() {
             Some(placed) => placed.plan_mesh_cells(),
-            None => &self.plan_mesh,
+            None => &self.caches.plans.plan_mesh,
         };
         cells.get(q.index()).is_some_and(|cell| cell.get().is_some())
     }
@@ -1522,14 +1550,14 @@ impl ModelBody {
     /// build has no threads: there it is made now. At `q`, the display quality the window asking
     /// draws at (another window in the process may have set the process-wide level since).
     pub fn plan_mesh_soon(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
-        let cell = self.plan_mesh.get(q.index())?;
+        let cell = self.caches.plans.plan_mesh.get(q.index())?;
         if let Some(mesh) = cell.get() {
             return mesh.clone();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             static WARMING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-            let key = Arc::as_ptr(&self.plan_mesh) as usize + q.index();
+            let key = Arc::as_ptr(&self.caches.plans.plan_mesh) as usize + q.index();
             let Ok(mut warming) = WARMING.lock() else { return None };
             if warming.contains(&key) {
                 return None;
@@ -1612,7 +1640,7 @@ impl ModelBody {
     pub fn refinement_identity(&self) -> Arc<dyn std::any::Any + Send + Sync> {
         match self.mesh_placement.as_deref() {
             Some(placed) => placed.definition_cell(),
-            None => self.mesh.clone(),
+            None => self.caches.mesh.clone(),
         }
     }
 
@@ -1624,24 +1652,24 @@ impl ModelBody {
 
     /// Already computed display geometry; saving must not trigger cold tessellation.
     pub fn cached_mesh(&self) -> Option<Arc<Mesh>> {
-        self.mesh.get().cloned()
+        self.caches.mesh.get().cloned()
     }
 
     /// The body's edges as polylines, for the edge nearest a point ([`kernel::Body::edge_lines`]):
     /// drawn once, as the display mesh is, not again for every point a design names.
     pub(crate) fn edge_lines(&self) -> &kernel::EdgeLines {
-        self.edge_lines.get_or_init(|| self.body.edge_lines())
+        self.caches.derived.edge_lines.get_or_init(|| self.body.edge_lines())
     }
 
     pub(crate) fn cam_curves(&self, make: impl FnOnce() -> kernel::Result<CamCurves>) -> Result<Arc<CamCurves>> {
-        if let Some(curves) = self.cam_curves.get() {
+        if let Some(curves) = self.caches.derived.cam_curves.get() {
             return Ok(curves.clone());
         }
         #[cfg(test)]
         cost_tests::count(|c| c.cam_meshes += 1);
         let curves = Arc::new(make()?);
         // Another thread may have made it first: the curves are the same either way.
-        Ok(self.cam_curves.get_or_init(|| curves).clone())
+        Ok(self.caches.derived.cam_curves.get_or_init(|| curves).clone())
     }
 
     /// The isoparametric curves of face `face` for Isocurve Analysis: `count` each way, evenly
@@ -1657,7 +1685,7 @@ impl ModelBody {
         }
         let key = (face, count, quality.index());
         let make = || kernel::iso_grid(&self.body, face, count, quality.chord(self.body.size())).map(Arc::from);
-        let Ok(mut cache) = self.iso.lock() else { return Ok(make()?) };
+        let Ok(mut cache) = self.caches.derived.iso.lock() else { return Ok(make()?) };
         if !cache.0.as_ref().is_some_and(|b| b.same(&self.body)) {
             // A body replaced in this cell's holder since: what was worked out was on another.
             *cache = (Some(self.body.clone()), Default::default());
@@ -1683,7 +1711,7 @@ impl ModelBody {
             cost_tests::count(|c| c.smooth_edges += 1);
             kernel::smooth_picks(&self.body, &edges.iter().map(|&e| at(e)).collect::<Vec<_>>()).ok()
         };
-        let Ok(mut cache) = self.smooth.lock() else { return work(edges) };
+        let Ok(mut cache) = self.caches.derived.smooth.lock() else { return work(edges) };
         // This body's answers first: a body replaced in a clone since has answers of its own.
         match cache.iter().position(|(body, _)| body.same(&self.body)) {
             Some(i) => cache.get_mut(..=i).into_iter().for_each(|latest| latest.rotate_right(1)),
@@ -5228,7 +5256,9 @@ impl CacheCopies {
 /// for the state cached before this one keeps that copy (`copies`), unless its names could not be
 /// detached then: they may have been worked out since.
 fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> Arc<ModelState> {
-    let held = |b: &ModelBody| b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty());
+    let held = |b: &ModelBody| {
+        b.cuts_and_sections.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.cuts_and_sections.sections.try_lock().is_ok_and(|s| !s.is_empty())
+    };
     if !state.bodies.iter().any(|b| b.names.retains_ancestors() || held(b)) {
         return state.clone();
     }
@@ -5238,8 +5268,7 @@ fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> 
             return copy.clone();
         }
         let mut copy = b.clone();
-        copy.cuts = Arc::default();
-        copy.sections = Arc::default();
+        copy.cuts_and_sections = Arc::default();
         let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
         match (crate::naming::try_detach_for_cache(&mut copy), known) {
             (None, Some(known)) => known,
@@ -5813,7 +5842,7 @@ impl ModelState {
     pub fn warm_meshes(&self, go_on: impl Fn() -> bool + Sync) {
         // Only bodies without a mesh: starting threads just to find every mesh made costs more
         // than looking (most bodies are unchanged from one command to the next).
-        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect());
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.caches.mesh.get().is_none()).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             if go_on() {
                 let _ = b.mesh();
@@ -5824,8 +5853,8 @@ impl ModelState {
     /// Prepare reference meshes and display plans at the current quality for ahead jobs.
     pub fn warm_display(&self) {
         let q = crate::display_quality::current();
-        let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
-        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect());
+        let planned = |b: &ModelBody| b.caches.plans.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.caches.mesh.get().is_none() || !planned(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             b.warm_plan_in_place(q);
             let _ = b.mesh();
@@ -5836,8 +5865,8 @@ impl ModelState {
     /// Prepare reference picking geometry and the GPU plan/highlight mesh at exactly the
     /// requested quality. The first viewport frame then consumes initialized caches only.
     pub fn warm_display_at(&self, quality: crate::display_quality::DisplayQuality, go_on: impl Fn() -> bool + Sync) {
-        let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
-        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect());
+        let plan_ready = |b: &ModelBody| b.caches.plans.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.caches.mesh.get().is_none() || !plan_ready(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |body| {
             if go_on() {
                 body.warm_plan_in_place(quality);
@@ -11692,8 +11721,7 @@ fn import_names_stored<'a>(f: &Feature, made: impl IntoIterator<Item = &'a Model
 /// be detached without meshing: such a change is not cached.
 fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
     let mut copy = b.clone();
-    copy.cuts = Arc::default();
-    copy.sections = Arc::default();
+    copy.cuts_and_sections = Arc::default();
     if matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
         if copy.names.retains_ancestors() {
             crate::naming::try_detach_for_cache(&mut copy)?;
@@ -18273,11 +18301,11 @@ impl Model {
             return None;
         }
         let at = self.results.iter().position(|r| r.state.body(old).is_some())?;
-        let (feature, made) = self.results.get(at).and_then(|r| r.state.body(old)).map(|b| (b.feature, Arc::as_ptr(&b.mesh)))?;
+        let (feature, made) = self.results.get(at).and_then(|r| r.state.body(old)).map(|b| (b.feature, Arc::as_ptr(&b.caches.mesh)))?;
         // Untouched from the feature that made it to the end: `body.rename` keeps the names of
         // its siblings and of later bodies named after it (`X (2)`, the solids of a STEP file
         // with one label), so evaluating the renamed design gives the same names.
-        let untouched = self.results.iter().skip(at).all(|r| r.state.body(old).is_some_and(|b| Arc::as_ptr(&b.mesh) == made));
+        let untouched = self.results.iter().skip(at).all(|r| r.state.body(old).is_some_and(|b| Arc::as_ptr(&b.caches.mesh) == made));
         // Or one body from the feature that made it until it is gone (joined into another), and
         // no other body's name comes from its name, unless the feature that made that body
         // stores the name (`body.rename` pins a split's other piece, `X (1)`, #12657): the
@@ -51185,7 +51213,7 @@ impl PlacedBodies {
         self.by_source
             .get(&placed_key(b, m))
             .filter(|(source, _)| {
-                Arc::ptr_eq(&source.mesh, &b.mesh)
+                Arc::ptr_eq(&source.caches.mesh, &b.caches.mesh)
                     && source.body.same(&b.body)
                     && source.body.color() == b.body.color()
                     && source.body.paint() == b.body.paint()
@@ -51222,20 +51250,14 @@ impl PlacedBodies {
     fn taken(&self, b: &ModelBody, m: &crate::Mat, name: &str) -> Option<ModelBody> {
         self.reused(b, m).map(|placed| {
             let mut fresh = ModelBody::new(name.to_string(), placed.body.clone(), b.feature);
-            fresh.mesh = placed.mesh.clone();
-            fresh.bounds = placed.bounds.clone();
-            fresh.measured = placed.measured.clone();
-            fresh.joint_faces = placed.joint_faces.clone();
-            fresh.joint_mesh_centres = placed.joint_mesh_centres.clone();
-            fresh.faces = placed.faces.clone();
-            fresh.edge_measures = placed.edge_measures.clone();
+            let caches = Arc::make_mut(&mut fresh.caches);
+            caches.mesh = placed.caches.mesh.clone();
+            caches.picks = placed.caches.picks.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.measure_placement = placed.measure_placement.clone();
-            fresh.plan = placed.plan.clone();
-            fresh.plan_mesh = placed.plan_mesh.clone();
-            fresh.held_plan = placed.held_plan.clone();
+            caches.plans = placed.caches.plans.clone();
             // the whole edges' table too, which a hover reads (#7961)
-            fresh.running_on = placed.running_on.clone();
+            caches.running_on = placed.caches.running_on.clone();
             fresh
         })
     }
@@ -51367,10 +51389,9 @@ impl FrameBodies {
 /// mesh and display plan), carrying `b`'s ownership and naming.
 fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     let mut moved = ModelBody::new(b.name.clone(), placed.body.clone(), b.feature);
-    moved.mesh = placed.mesh.clone();
-    moved.plan = placed.plan.clone();
-    moved.plan_mesh = placed.plan_mesh.clone();
-    moved.held_plan = placed.held_plan.clone();
+    let caches = Arc::make_mut(&mut moved.caches);
+    caches.mesh = placed.caches.mesh.clone();
+    caches.plans = placed.caches.plans.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;
     // Moving a body keeps what it is: a closed surface stays a surface (#35999).
@@ -51394,7 +51415,7 @@ fn placed_key(b: &ModelBody, m: &crate::Mat) -> (usize, [u64; 16]) {
     for (slot, v) in bits.iter_mut().zip(m.iter().flatten()) {
         *slot = v.to_bits();
     }
-    (Arc::as_ptr(&b.mesh) as usize, bits)
+    (Arc::as_ptr(&b.caches.mesh) as usize, bits)
 }
 
 /// Whether a world state shows `b`, placed by `m`, apart from the model's body. A mirrored copy
@@ -51777,6 +51798,93 @@ mod display_preparation_tests {
     }
 
     #[test]
+    fn reusing_display_cells_on_a_clone_keeps_the_snapshot_and_measurements() {
+        let original = state();
+        let body = &original.bodies[0];
+        let counts = || {
+            [
+                Arc::strong_count(&body.caches.mesh),
+                Arc::strong_count(&body.caches.plans),
+                Arc::strong_count(&body.caches.picks),
+                Arc::strong_count(&body.caches.derived),
+                Arc::strong_count(&body.caches.running_on),
+                Arc::strong_count(&body.caches.opposite_hand),
+            ]
+        };
+        let before = counts();
+        let mut edited = body.clone();
+        assert_eq!(counts(), before);
+        edited.keep_meshes_of(body);
+        assert!(Arc::ptr_eq(&body.caches, &edited.caches));
+
+        let old = ModelBody::new(body.name.clone(), body.body.clone(), 2);
+        let id = body.mesh_cell_id();
+        edited.keep_meshes_of(&old);
+        assert_eq!(body.mesh_cell_id(), id);
+        assert_ne!(id, old.mesh_cell_id());
+        assert_eq!(edited.mesh_cell_id(), old.mesh_cell_id());
+        assert!(Arc::ptr_eq(&edited.caches.plans, &old.caches.plans));
+        assert!(Arc::ptr_eq(&edited.caches.running_on, &old.caches.running_on));
+        assert!(Arc::ptr_eq(&edited.caches.opposite_hand, &old.caches.opposite_hand));
+        assert!(Arc::ptr_eq(&edited.caches.derived, &body.caches.derived));
+        assert!(Arc::ptr_eq(&edited.caches.picks, &body.caches.picks));
+        assert_eq!(body.name, edited.name);
+        assert!(body.body.same(&edited.body));
+    }
+
+    #[test]
+    fn copying_a_snapshot_does_not_clone_the_individual_cache_handles() {
+        let original = state();
+        let body = &original.bodies[0];
+        let counts = || {
+            [
+                Arc::strong_count(&body.caches.picks.bounds),
+                Arc::strong_count(&body.caches.picks.measured),
+                Arc::strong_count(&body.caches.derived.edge_lines),
+                Arc::strong_count(&body.caches.plans.plan),
+                Arc::strong_count(&body.caches.plans.plan_mesh),
+            ]
+        };
+        let before = counts();
+        let copy = original.clone();
+        // Cloning a state now shares its bodies. Exercise the body clone itself as well.
+        let other = ModelBody::clone(&copy.bodies[0]);
+        assert_eq!(counts(), before);
+        assert!(Arc::ptr_eq(&body.caches, &other.caches));
+        assert!(Arc::ptr_eq(&body.caches.picks, &other.caches.picks));
+        assert!(Arc::ptr_eq(&body.caches.derived, &other.caches.derived));
+        assert!(Arc::ptr_eq(&body.caches.plans, &other.caches.plans));
+        assert!(body.body.same(&other.body));
+        assert_eq!(body.name, other.name);
+    }
+
+    #[test]
+    fn snapshots_share_one_plan_handle_and_display_units_keep_only_their_cells() {
+        let original = state();
+        let body = &original.bodies[0];
+        let plans = Arc::downgrade(&body.caches.plans);
+        let counts = || (Arc::strong_count(&body.caches.plans.plan), Arc::strong_count(&body.caches.plans.plan_mesh));
+        let before = counts();
+        let copy = original.clone();
+        assert_eq!(counts(), before);
+        assert!(Arc::ptr_eq(&body.caches.plans, &copy.bodies[0].caches.plans));
+
+        let mut same = ModelBody::new(body.name.clone(), body.body.clone(), 2);
+        same.keep_meshes_of(body);
+        assert!(Arc::ptr_eq(&body.caches.plans, &same.caches.plans));
+        let changed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 4.0)).unwrap();
+        let mut edited = ModelBody::new(body.name.clone(), changed, 2);
+        edited.keep_meshes_of(body);
+        assert!(!Arc::ptr_eq(&body.caches.plans, &edited.caches.plans));
+
+        let units = original.display_units();
+        assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+        drop((same, copy, original));
+        assert!(plans.upgrade().is_none(), "display units must not retain the held kernel plans");
+        drop(units);
+    }
+
+    #[test]
     fn prepared_display_reads_all_three_caches_without_cold_geometry_or_quality_changes() {
         use crate::display_quality::{DisplayQuality, current};
         let state = state();
@@ -51785,19 +51893,21 @@ mod display_preparation_tests {
         let index = quality.index();
         let current = current();
         let tolerance = body.display_tol();
-        assert!(body.mesh.get().is_none() && body.plan[index].get().is_none() && body.plan_mesh[index].get().is_none());
+        assert!(
+            body.caches.mesh.get().is_none() && body.caches.plans.plan[index].get().is_none() && body.caches.plans.plan_mesh[index].get().is_none()
+        );
         state.warm_display_at(quality, || true);
         // Inspect the caches before invoking any consumer that could initialize them.
-        let reference = body.mesh.get().unwrap();
-        let plan = body.plan[index].get().unwrap().as_ref().unwrap();
-        let display = body.plan_mesh[index].get().unwrap().as_ref().unwrap();
+        let reference = body.caches.mesh.get().unwrap();
+        let plan = body.caches.plans.plan[index].get().unwrap().as_ref().unwrap();
+        let display = body.caches.plans.plan_mesh[index].get().unwrap().as_ref().unwrap();
         assert!(Arc::ptr_eq(reference, &body.mesh()));
         assert!(Arc::ptr_eq(plan, &body.display_plan_at(quality).unwrap()));
         assert!(Arc::ptr_eq(display, &body.plan_mesh_at(quality).unwrap()));
         assert_eq!(crate::display_quality::current(), current);
         assert_eq!(body.display_tol(), tolerance);
         for other in DisplayQuality::ALL.into_iter().filter(|other| *other != quality) {
-            assert!(body.plan[other.index()].get().is_none() && body.plan_mesh[other.index()].get().is_none());
+            assert!(body.caches.plans.plan[other.index()].get().is_none() && body.caches.plans.plan_mesh[other.index()].get().is_none());
         }
     }
 
@@ -51811,7 +51921,7 @@ mod display_preparation_tests {
             let state = state();
             let ((), taken) = cost_tests::planned_meshes(|| prepare(&state));
             let body = &state.bodies[0];
-            assert!(body.mesh.get().is_some() && body.plan[quality.index()].get().is_some());
+            assert!(body.caches.mesh.get().is_some() && body.caches.plans.plan[quality.index()].get().is_some());
             assert_eq!(taken, 1);
         }
     }
@@ -51821,9 +51931,9 @@ mod display_preparation_tests {
         let state = state();
         state.warm_display_at(crate::display_quality::DisplayQuality::Normal, || false);
         let body = &state.bodies[0];
-        assert!(body.mesh.get().is_none());
-        assert!(body.plan.iter().all(|slot| slot.get().is_none()));
-        assert!(body.plan_mesh.iter().all(|slot| slot.get().is_none()));
+        assert!(body.caches.mesh.get().is_none());
+        assert!(body.caches.plans.plan.iter().all(|slot| slot.get().is_none()));
+        assert!(body.caches.plans.plan_mesh.iter().all(|slot| slot.get().is_none()));
     }
 
     /// `copies` placements of `part` side by side, as a pattern's copies or a placed component's
@@ -51871,8 +51981,8 @@ mod display_preparation_tests {
     /// [`ModelState::warm_display`] before the copies were spread: the cold bodies in body order.
     fn warm_display_in_body_order(state: &ModelState) {
         let q = crate::display_quality::current();
-        let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        let planned = |b: &ModelBody| b.caches.plans.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.caches.mesh.get().is_none() || !planned(b)).collect();
         kernel::for_each_on_threads(&cold, 16, |b| {
             b.warm_plan_in_place(q);
             let _ = b.mesh();
@@ -51882,8 +51992,8 @@ mod display_preparation_tests {
 
     /// [`ModelState::warm_display_at`] (never stopped) before the copies were spread.
     fn warm_display_at_in_body_order(state: &ModelState, quality: crate::display_quality::DisplayQuality) {
-        let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        let plan_ready = |b: &ModelBody| b.caches.plans.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.caches.mesh.get().is_none() || !plan_ready(b)).collect();
         kernel::for_each_on_threads(&cold, 16, |body| {
             body.warm_plan_in_place(quality);
             let _ = body.mesh();
@@ -51893,7 +52003,7 @@ mod display_preparation_tests {
 
     /// [`ModelState::warm_meshes`] (never stopped) before the copies were spread.
     fn warm_meshes_in_body_order(state: &ModelState) {
-        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.caches.mesh.get().is_none()).collect();
         kernel::for_each_on_threads(&cold, 16, |b| {
             let _ = b.mesh();
         });
@@ -51938,7 +52048,7 @@ mod display_preparation_tests {
             let (now, before) = (open_scene(3, 2, 4, 6), open_scene(3, 2, 4, 6));
             new(&now);
             old(&before);
-            assert!(now.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+            assert!(now.bodies.iter().all(|b| b.caches.mesh.get().is_some()), "every body warmed");
             for (a, b) in now.bodies.iter().zip(&before.bodies) {
                 let bits = cost_tests::plan_mesh_once_tests::bits;
                 assert_eq!(bits(&a.mesh()), bits(&b.mesh()), "{}", a.name);
@@ -51982,7 +52092,7 @@ mod display_preparation_tests {
                 let started = std::time::Instant::now();
                 warm(&scene);
                 let ms = started.elapsed().as_secs_f64() * 1e3;
-                assert!(scene.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+                assert!(scene.bodies.iter().all(|b| b.caches.mesh.get().is_some()), "every body warmed");
                 println!("pass {} {name}: warm_display {ms:.1} ms", pass + 1);
                 times[side].push(ms);
             }
@@ -52168,7 +52278,7 @@ mod world_placement_cache_tests {
         let state = model.state();
         let source = &state.bodies[0];
         assert!(source.names.origin.is_some());
-        assert!(source.mesh.get().is_none());
+        assert!(source.caches.mesh.get().is_none());
         let world = world_state(&doc, &state).unwrap();
         let names = crate::naming::face_names(&world.bodies[0]);
         assert!(Arc::ptr_eq(&names, &crate::naming::face_names(source)));
@@ -52301,12 +52411,12 @@ mod world_placement_cache_tests {
         let first = world.body("Block").unwrap();
         let second_name = doc.world_body_name(&state, "Block", component, &[second]);
         let placed = world.body(&second_name).unwrap();
-        assert!(Arc::ptr_eq(&source.mesh, &first.mesh), "unchanged geometry must retain the shared display mesh cell");
+        assert!(Arc::ptr_eq(&source.caches.mesh, &first.caches.mesh), "unchanged geometry must retain the shared display mesh cell");
         assert_eq!(first.key, 0);
         assert_eq!(placed.key, 0);
         // Each placement has its own geometry identity, for work measured on it.
         assert!(first.geometry_key().is_some() && first.geometry_key() != placed.geometry_key());
-        assert!(!Arc::ptr_eq(&source.mesh, &placed.mesh), "a transformed mesh cannot be reused without mapping coordinates");
+        assert!(!Arc::ptr_eq(&source.caches.mesh, &placed.caches.mesh), "a transformed mesh cannot be reused without mapping coordinates");
         assert_eq!(first.source_name.as_deref(), Some("Block"));
         assert_eq!(placed.source_name.as_deref(), Some("Block"));
         assert_eq!(*placed.source_transform, matrix);
@@ -54107,13 +54217,13 @@ mod named_face_lookup_tests {
         let name = name_at(&st, "Part7", top);
         let hit = crate::name_lookup::locate_face_on_body(&st, Some("Part7"), &name, top);
         for b in st.bodies.iter().filter(|b| b.name != "Part7") {
-            assert!(b.mesh.get().is_none(), "{} was meshed", b.name);
+            assert!(b.caches.mesh.get().is_none(), "{} was meshed", b.name);
         }
         let h = hit.unwrap();
         assert_eq!(h.body, 7);
         assert_eq!(found(hit), found(crate::naming::locate_face(&st, &name, top)));
         // Looking over every body names (and so meshes) them all.
-        assert!(st.bodies.iter().all(|b| b.mesh.get().is_some()));
+        assert!(st.bodies.iter().all(|b| b.caches.mesh.get().is_some()));
     }
 
     /// A name the named body has no face of (it moved to another body: a combine took the face),
