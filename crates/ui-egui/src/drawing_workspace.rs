@@ -153,6 +153,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
             return Err("Finish the current operation before entering Drawing".into());
         }
         if !active(app) {
+            crate::plugin_workspaces::clear_pending_restore(app);
             app.drawing_workspace.previous_tab = Some(app.ui.tab.clone());
             app.ui.tab = "DRAWING LAYOUT".into();
             swap_selection(app);

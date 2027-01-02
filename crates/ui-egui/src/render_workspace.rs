@@ -1223,6 +1223,7 @@ pub fn enter(app: &mut SolveApp, render: bool) -> Result<(), String> {
             return Err(tr!("render.error_finish_operation").into());
         }
         app.run("render.scene", json!({}))?;
+        crate::plugin_workspaces::clear_pending_restore(app);
         // A look-only Inspect tool ends as Esc ends it; Isocurve's curves stay on (#14993).
         if app.tool.is_some() {
             crate::tools::finish(app);
