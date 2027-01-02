@@ -1,0 +1,27 @@
+{
+  "es": {
+    "browser.manual_order": "Orden manual",
+    "browser.name_asc": "Nombre de A a Z",
+    "browser.name_desc": "Nombre de Z a A",
+    "cmd.browser.name_order": "Ordenar colocaciones por nombre",
+    "nav.axis_orbit_keys.help": "Pulsa X, Y o Z mientras orbitas con el ratón para girar el modelo solo sobre ese eje. Suelta la tecla para volver a orbitar con normalidad.",
+    "nav.axis_orbit_keys.label": "Girar sobre X, Y o Z mientras se mantiene su tecla",
+    "prefs.sketch_line_thickness": "Grosor de las líneas del boceto",
+    "prefs.sketch_line_thickness_note": "Qué grosor tienen las curvas de un boceto al dibujarse. 100 % es el grosor habitual; súbelo si las líneas del boceto se ven mal en tu pantalla.",
+    "ui.boundary_curve_meets": "Se une a la cara contigua con una separación de {gap}, un ángulo de {angle} y una diferencia de curvatura de {curvature}.",
+    "ui.chamfer_keep_edges_not_yet": "Por ahora solo para un chaflán de una arista con distancias iguales: los demás chaflanes cortan más allá de la arista.",
+    "ui.chamfer_keep_edges_tip": "Un chaflán más grande que una cara contigua a su arista termina en la arista lejana de esa cara, así que la arista y la cara que hay más allá se quedan donde están. Desactivado: el chaflán corta más allá de la arista con su tamaño completo.",
+    "ui.dependents_none": "Ninguna otra operación usa {name}",
+    "ui.dependents_used_by": "{name} lo usan: {list}",
+    "ui.drawing_panel.thread_symbols": "Roscas modeladas como símbolos",
+    "ui.drawing_panel.thread_symbols_tip": "Dibuja las roscas cortadas en el modelo como símbolos de rosca, igual que dibuja las roscas cosméticas. El diseño conserva sus roscas modeladas.",
+    "ui.extrude_close_ends": "Cerrar extremos",
+    "ui.extrude_close_ends_tip": "Cierra el espacio dentro de una pared cerrada con una placa tan gruesa como la pared. Inicio es el extremo junto al boceto; con dos lados es el extremo del segundo lado, y con Simétrico el extremo de debajo del boceto. Extremo lejano es el otro",
+    "ui.extrude_ends_both": "Ambos",
+    "ui.extrude_ends_far": "Extremo lejano",
+    "ui.extrude_ends_none": "Ninguno",
+    "ui.extrude_ends_start": "Inicio",
+    "ui.palette_dimension_values_centred": "Valores en el centro",
+    "ui.palette_dimension_values_centred_tip": "Coloca el valor de cada cota nueva a medio camino entre los extremos de su línea de cota, a la distancia del puntero. Un radio o un diámetro se queda en el puntero. Arrastra un valor para moverlo después."
+  }
+}
