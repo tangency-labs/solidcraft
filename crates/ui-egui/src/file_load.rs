@@ -3341,7 +3341,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     let status = if count == 0 {
                         failure.text.clone()
                     } else {
-                        tr!("drawing_export.batch_outside", status = &failure.text, count = &count.to_string())
+                        crate::drawing_workspace::export::said_after(&failure.text, |status| {
+                            tr!("drawing_export.batch_outside", status = status, count = &count.to_string())
+                        })
                     };
                     app.set_status(crate::drawing_workspace::export::with_other_configuration(status, other), !running.cancelled());
                     request.answer_failure(&failure);
@@ -5714,18 +5716,22 @@ M30
             assert_eq!(response["error"], original_error);
             assert!(response.get("result").is_none());
             assert_batch_replies(&response["partial_result"], &written, &findings);
-            assert_eq!(h.app.status.as_ref().unwrap().0, format!("{original_error} Objects outside the sheet: 1."));
+            // The refusal has no full stop of its own, so it gets one before the next sentence.
+            let ended = if cancel { original_error } else { format!("{original_error}.") };
+            assert_eq!(h.app.status.as_ref().unwrap().0, format!("{ended} Objects outside the sheet: 1."));
         }
     }
 
     /// A batch lists, and its status says, that a sheet it wrote has the mass of another configuration than
     /// it shows, also when a later sheet can't be written (#43638). Here the first sheet shows `Thin`,
-    /// which isn't active, and the second the design as it is.
+    /// which isn't active, and the second the design as it is. The refusal of the second has no full stop:
+    /// it gets that of the language before the next sentence.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_selected_sheet_batch_says_when_a_sheet_is_of_another_configuration() {
-        for refused in [false, true] {
+        for (refused, language, stop) in [(false, "en", ""), (true, "en", "."), (true, "ja", "。")] {
             let mut h = crate::scenario::Harness::new();
+            let _language = solidcraft_ui_text::scope(language);
             let mut session = Session::default();
             for (command, params) in crate::drawing_workspace::export::tests::thick_and_thin() {
                 session.execute(command, &params).unwrap();
@@ -5766,7 +5772,10 @@ M30
             assert_eq!(result["other_configuration"], json!(found), "{response}");
             assert_eq!(result["exports"][0]["other_configuration"], json!(found), "{response}");
             let said = match before {
-                Some(error) => solidcraft_ui_text::format("drawing_export.status_other_configuration", &[("status", &error)]),
+                Some(error) => {
+                    assert!(error.ends_with("synthetic export refusal"), "{error}");
+                    solidcraft_ui_text::format("drawing_export.status_other_configuration", &[("status", &format!("{error}{stop}"))])
+                }
                 None => {
                     let folder = h.dir.to_string_lossy().into_owned();
                     let folder = crate::display_user_path(&folder);

@@ -140,10 +140,22 @@ pub(crate) fn shows_other_configuration(reply: &Value) -> bool {
     reply["other_configuration"].as_array().is_some_and(|found| !found.is_empty())
 }
 
-/// `status`, which ends its sentence, and after it, when `other`, that a title block or parts list
-/// isn't of the configuration its sheet shows.
+/// `text` of `status`: a sentence after what `status` says. A status can end in the reason of a refused
+/// command or of the system, which often has no full stop. It gets the one `text` ends with, so that of
+/// its language.
+pub(crate) fn said_after(status: &str, text: impl Fn(&str) -> String) -> String {
+    const ENDS: [char; 8] = ['.', '!', '?', '…', '。', '！', '？', '؟'];
+    let said = text(status);
+    match said.chars().next_back() {
+        Some(stop) if ENDS.contains(&stop) && !status.ends_with(ENDS) => text(&format!("{status}{stop}")),
+        _ => said,
+    }
+}
+
+/// `status` and after it ([`said_after`]), when `other`, that a title block or parts list isn't of the
+/// configuration its sheet shows.
 pub(crate) fn with_other_configuration(status: String, other: bool) -> String {
-    if other { tr!("drawing_export.status_other_configuration", status = &status) } else { status }
+    if other { said_after(&status, |status| tr!("drawing_export.status_other_configuration", status = status)) } else { status }
 }
 
 /// The status once an export is written to `path`, with `reply` what the command answered: where it
