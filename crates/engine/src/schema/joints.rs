@@ -3613,6 +3613,146 @@ impl<'de> Deserialize<'de> for GearParams {
     }
 }
 
+/// What the commands that make a whole mechanism return: the solve, then the joints and the motion
+/// link made.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MechanismResult {
+    #[serde(flatten)]
+    pub solved: SolveReport,
+    /// The mechanism's name, which its joints' names start with.
+    pub name: String,
+    /// The joints made, by id: the driving part's first.
+    pub joints: Vec<u64>,
+    /// The motion link made, by its index in `joint.list`'s `links`.
+    pub link: usize,
+    /// The ratio worked out: the driven joint's units per the driving one's, per degree.
+    pub ratio: f64,
+    /// What the joints made say, as `joint.as_built` gives it. Left out when there is nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The axis a part of a mechanism moves about or along: the z of a joint origin on it. It is read as
+/// [`JointOriginArg`] is; the schema names the forms that pick a place on the part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartAxisArg(pub Value);
+
+impl PartAxisArg {
+    fn read(v: &Value) -> Result<Self, String> {
+        JointOriginArg::read(v).map(|origin| PartAxisArg(origin.0))
+    }
+}
+
+impl JsonSchema for PartAxisArg {
+    fn schema_name() -> Cow<'static, str> {
+        "PartAxisArg".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<WorldPoint>();
+        let at = |description: &str| json!({"description": description, "anyOf": [point.clone()]});
+        let named = |description: &str| json!({"description": description, "anyOf": [point.clone(), {"type": "string"}]});
+        json_schema!({
+            "description": "The axis of a part: the z of a joint origin on it, by the origin's name (joint.origin makes one anywhere), or an object that says where it is, in world coordinates. Give one of circle, face, edge, point, plane or axis.",
+            "anyOf": [
+                {"type": "string", "description": "The name of a joint origin."},
+                {
+                    "type": "object",
+                    "properties": {
+                        "occurrence": {"description": "The part, by id or name. Default: the part found at the point.", "type": ["number", "string"]},
+                        "body": {"description": "The body picked, by name.", "type": "string"},
+                        "circle": named("A round face or edge: a point on it, or the face's name. Its axis."),
+                        "face": named("A planar face: a point on it, or its name. Its centre and normal."),
+                        "edge": at("An edge of a planar face: a point on it. Its middle, and the way out of that face. For the edge's own direction, give that as `z`."),
+                        "point": at("A point of its own, with `z`."),
+                        "z": at("The direction, for `point`; for a round face, which way along its axis; for an edge, the edge's own direction, when it runs that way."),
+                        "plane": {"description": "A construction or origin plane, by name. Its normal.", "type": "string"},
+                        "axis": {"description": "A construction or origin axis, by name.", "type": "string"}
+                    }
+                }
+            ]
+        })
+    }
+}
+
+/// Put two gears on joints of their own and link them, in one step: each part turns, where it
+/// stands, about the axis picked on it, and gear 2 turns with gear 1 by the ratio of the pitch
+/// radii, the other way round (the same way for an internal gear). One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = gear_pair_required)]
+pub struct GearPairParams {
+    // `gear1`, `gear2`, `ra` and `rb` are optional in the type and required in the schema: left
+    // out, the handler refuses them with its own message.
+    /// A joint origin on gear 1, the driving one, as joint.create takes it: it turns about its z.
+    /// Its round face or bore: {"circle": [x, y, z]}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub gear1: Option<PartAxisArg>,
+    /// A joint origin on gear 2, as `gear1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub gear2: Option<PartAxisArg>,
+    /// Gear 1's pitch radius (or tooth count), in mm, an expression, or the round face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CouplingSize")]
+    pub ra: Option<CouplingSize>,
+    /// Gear 2's, as `ra`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CouplingSize")]
+    pub rb: Option<CouplingSize>,
+    /// The occurrence both gears turn in, by id or name, such as a housing or a carrier. Default:
+    /// the design itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceKey")]
+    pub frame: Option<OccurrenceKey>,
+    /// One is a ring gear: both turn the same way. Default: false (they turn opposite ways).
+    #[serde(default)]
+    pub internal: Option<bool>,
+    /// Turn gear 2 the other way round. Default: false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+    /// The angle gear 2 starts turned by: degrees or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub phase: Option<JointValue>,
+    /// The limits of gear 1's turn: one [min, max] pair in a list. Default: none.
+    #[serde(default)]
+    pub limits: Option<JointLimits>,
+    /// The pair's name, which its joints' names start with. Default: Gear Pair and a number.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+fn gear_pair_required(schema: &mut Schema) {
+    for key in ["gear1", "gear2", "ra", "rb"] {
+        require(schema, key);
+    }
+}
+
+impl<'de> Deserialize<'de> for GearPairParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let m = keys(d)?;
+        Ok(GearPairParams {
+            gear1: given(&m, "gear1", PartAxisArg::read)?,
+            gear2: given(&m, "gear2", PartAxisArg::read)?,
+            ra: size(&m, "ra")?,
+            rb: size(&m, "rb")?,
+            frame: given(&m, "frame", OccurrenceKey::read)?,
+            internal: flag(&m, "internal")?,
+            reverse: flag(&m, "reverse")?,
+            phase: given(&m, "phase", JointValue::read)?,
+            limits: listed(&m, "limits", JointLimits::read)?,
+            name: text(&m, "name")?,
+            quiet: flag(&m, "quiet")?,
+        })
+    }
+}
+
 /// Couple a turning joint to a sliding one as a rack and pinion: the rack travels the pinion's
 /// radius times the turn in radians. b is driven by a, in either order of turning and sliding, and
 /// keeps where it is, so the teeth mesh at the pose they are in.
@@ -3657,6 +3797,83 @@ impl<'de> Deserialize<'de> for RackPinionParams {
         let (a, b) = joint_pair(&m)?;
         let radius = size(&m, "radius")?;
         Ok(RackPinionParams { a, b, radius, reverse: flag(&m, "reverse")?, link: link_index(&m, "link")?, quiet: flag(&m, "quiet")? })
+    }
+}
+
+/// Put a pinion and its rack on joints of their own and link them, in one step: the pinion turns
+/// and the rack slides, where they stand, about and along the axes picked on them, and the rack
+/// travels the pinion's pitch radius times its turn, the way the teeth push it. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = rack_and_pinion_required)]
+pub struct RackAndPinionParams {
+    // `pinion`, `rack` and `radius` are optional in the type and required in the schema: left out,
+    // the handler refuses them with its own message.
+    /// A joint origin on the pinion, the driving part, as joint.create takes it: it turns about its
+    /// z. Its round face or bore: {"circle": [x, y, z]}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub pinion: Option<PartAxisArg>,
+    /// A joint origin on the rack, as `pinion`: it slides along its z, such as an end face's normal
+    /// or a straight edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub rack: Option<PartAxisArg>,
+    /// The pinion's pitch radius: mm, an expression, or the round face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CouplingSize")]
+    pub radius: Option<CouplingSize>,
+    /// The occurrence both move in, by id or name, such as a housing. Default: the design itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceKey")]
+    pub frame: Option<OccurrenceKey>,
+    /// Move the rack the other way. Default: false (the way the teeth push it).
+    #[serde(default)]
+    pub reverse: Option<bool>,
+    /// The angle the pinion starts turned by: degrees or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub angle: Option<JointValue>,
+    /// The distance the rack starts moved by along its axis: mm or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub position: Option<JointValue>,
+    /// The limits of the pinion's turn: one [min, max] pair in a list. Default: none.
+    #[serde(default)]
+    pub limits: Option<JointLimits>,
+    /// The limits of the rack's travel, as `limits`. Default: none.
+    #[serde(default)]
+    pub rack_limits: Option<JointLimits>,
+    /// The mechanism's name, which its joints' names start with. Default: Rack and Pinion and a
+    /// number.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+fn rack_and_pinion_required(schema: &mut Schema) {
+    for key in ["pinion", "rack", "radius"] {
+        require(schema, key);
+    }
+}
+
+impl<'de> Deserialize<'de> for RackAndPinionParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let m = keys(d)?;
+        Ok(RackAndPinionParams {
+            pinion: given(&m, "pinion", PartAxisArg::read)?,
+            rack: given(&m, "rack", PartAxisArg::read)?,
+            radius: size(&m, "radius")?,
+            frame: given(&m, "frame", OccurrenceKey::read)?,
+            reverse: flag(&m, "reverse")?,
+            angle: given(&m, "angle", JointValue::read)?,
+            position: given(&m, "position", JointValue::read)?,
+            limits: listed(&m, "limits", JointLimits::read)?,
+            rack_limits: listed(&m, "rack_limits", JointLimits::read)?,
+            name: text(&m, "name")?,
+            quiet: flag(&m, "quiet")?,
+        })
     }
 }
 
@@ -3716,6 +3933,71 @@ impl<'de> Deserialize<'de> for ScrewParams {
         };
         let pitch = size(&m, "pitch")?;
         Ok(ScrewParams { joint, a, b, pitch, reverse: flag(&m, "reverse")?, link: link_index(&m, "link")?, quiet: flag(&m, "quiet")? })
+    }
+}
+
+/// Screw a part into or onto another in one step: a cylindrical joint, where the part stands, about
+/// the axis picked on it, whose turn carries it along by the pitch. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = threaded_required)]
+pub struct ThreadedParams {
+    // `part` and `pitch` are optional in the type and required in the schema: left out, the handler
+    // refuses them with its own message.
+    /// A joint origin on the part that moves, as joint.create takes it: its z is the thread's axis.
+    /// Its round face or bore: {"circle": [x, y, z]}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub part: Option<PartAxisArg>,
+    /// The travel for each turn: mm, or an expression, or the round face (its radius).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CouplingSize")]
+    pub pitch: Option<CouplingSize>,
+    /// The occurrence it screws into or onto, by id or name. Default: the design itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceKey")]
+    pub frame: Option<OccurrenceKey>,
+    /// A left-hand thread. Default: false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+    /// The angle the part starts turned by: degrees or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub angle: Option<JointValue>,
+    /// The distance the part starts moved by along the axis: mm or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub position: Option<JointValue>,
+    /// The limits of the turn, then of the travel: a [min, max] pair for each, or null for none.
+    #[serde(default)]
+    pub limits: Option<JointLimits>,
+    /// The joint's name. Default: Threaded Joint and a number.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+fn threaded_required(schema: &mut Schema) {
+    for key in ["part", "pitch"] {
+        require(schema, key);
+    }
+}
+
+impl<'de> Deserialize<'de> for ThreadedParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let m = keys(d)?;
+        Ok(ThreadedParams {
+            part: given(&m, "part", PartAxisArg::read)?,
+            pitch: size(&m, "pitch")?,
+            frame: given(&m, "frame", OccurrenceKey::read)?,
+            reverse: flag(&m, "reverse")?,
+            angle: given(&m, "angle", JointValue::read)?,
+            position: given(&m, "position", JointValue::read)?,
+            limits: listed(&m, "limits", JointLimits::read)?,
+            name: text(&m, "name")?,
+            quiet: flag(&m, "quiet")?,
+        })
     }
 }
 

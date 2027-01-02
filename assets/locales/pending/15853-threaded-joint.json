@@ -1,0 +1,110 @@
+{
+  "en": {
+    "cmd.joint_threaded": "Threaded Joint",
+    "mechanism.threaded_part": "Part that turns",
+    "mechanism.frame_thread": "Screws into (optional)",
+    "mechanism.turn_part": "Turn it by",
+    "mechanism.move_part": "Move it by",
+    "mechanism.left_hand": "Left-hand thread",
+    "mechanism.limits_turn": "Limit the turn",
+    "mechanism.limits_travel": "Limit the travel",
+    "mechanism.pick_threaded": "Pick the thread's axis on the part that turns, such as its round face or bore",
+    "help.joint.threaded": "Puts a nut, a cap or a lead screw on a joint that turns and slides together, in one step: each turn moves it along by the pitch. Pick its round face or bore and give the pitch."
+  },
+  "ar": {
+    "cmd.joint_threaded": "مفصل ملولب",
+    "mechanism.threaded_part": "الجزء الذي يدور",
+    "mechanism.frame_thread": "يُربط في (اختياري)",
+    "mechanism.turn_part": "تدويره بمقدار",
+    "mechanism.move_part": "تحريكه بمقدار",
+    "mechanism.left_hand": "سن لولب أيسر",
+    "mechanism.limits_turn": "تحديد الدوران",
+    "mechanism.limits_travel": "تحديد الحركة",
+    "mechanism.pick_threaded": "اختر محور السن على الجزء الذي يدور، مثل وجهه الدائري أو ثقبه",
+    "help.joint.threaded": "يضع صمولة أو غطاء أو برغي نقل على مفصل يدور وينزلق معًا في خطوة واحدة: كل دورة تحركه بمقدار الخطوة. اختر وجهه الدائري أو ثقبه وأدخل الخطوة."
+  },
+  "de": {
+    "cmd.joint_threaded": "Gewindegelenk",
+    "mechanism.threaded_part": "Drehendes Teil",
+    "mechanism.frame_thread": "Schraubt in (optional)",
+    "mechanism.turn_part": "Drehen um",
+    "mechanism.move_part": "Verschieben um",
+    "mechanism.left_hand": "Linksgewinde",
+    "mechanism.limits_turn": "Drehung begrenzen",
+    "mechanism.limits_travel": "Weg begrenzen",
+    "mechanism.pick_threaded": "Wählen Sie die Gewindeachse am drehenden Teil, etwa seine runde Fläche oder Bohrung",
+    "help.joint.threaded": "Setzt eine Mutter, eine Kappe oder eine Leitspindel in einem Schritt auf ein Gelenk, das zugleich dreht und gleitet: Jede Umdrehung verschiebt sie um die Steigung. Wählen Sie die runde Fläche oder Bohrung und geben Sie die Steigung an."
+  },
+  "fr": {
+    "cmd.joint_threaded": "Liaison filetée",
+    "mechanism.threaded_part": "Pièce qui tourne",
+    "mechanism.frame_thread": "Se visse dans (facultatif)",
+    "mechanism.turn_part": "Tourner de",
+    "mechanism.move_part": "Déplacer de",
+    "mechanism.left_hand": "Filetage à gauche",
+    "mechanism.limits_turn": "Limiter la rotation",
+    "mechanism.limits_travel": "Limiter la course",
+    "mechanism.pick_threaded": "Choisissez l'axe du filetage sur la pièce qui tourne, par exemple sa face ronde ou son alésage",
+    "help.joint.threaded": "Place un écrou, un bouchon ou une vis-mère sur une liaison qui tourne et coulisse à la fois, en une étape : chaque tour l'avance du pas. Choisissez sa face ronde ou son alésage et donnez le pas."
+  },
+  "he": {
+    "cmd.joint_threaded": "מפרק הברגה",
+    "mechanism.threaded_part": "החלק שמסתובב",
+    "mechanism.frame_thread": "מוברג אל (אופציונלי)",
+    "mechanism.turn_part": "סיבוב ב־",
+    "mechanism.move_part": "הזזה ב־",
+    "mechanism.left_hand": "הברגה שמאלית",
+    "mechanism.limits_turn": "הגבלת הסיבוב",
+    "mechanism.limits_travel": "הגבלת המהלך",
+    "mechanism.pick_threaded": "בחרו את ציר ההברגה על החלק שמסתובב, למשל הפאה העגולה או הקדח שלו",
+    "help.joint.threaded": "מציב אום, פקק או בורג הנעה על מפרק שמסתובב ומחליק יחד, בצעד אחד: כל סיבוב מקדם אותו בפסיעה אחת. בחרו את הפאה העגולה או הקדח והזינו את הפסיעה."
+  },
+  "ja": {
+    "cmd.joint_threaded": "ねじジョイント",
+    "mechanism.threaded_part": "回転する部品",
+    "mechanism.frame_thread": "ねじ込む相手（任意）",
+    "mechanism.turn_part": "初期回転",
+    "mechanism.move_part": "初期移動",
+    "mechanism.left_hand": "左ねじ",
+    "mechanism.limits_turn": "回転を制限",
+    "mechanism.limits_travel": "移動を制限",
+    "mechanism.pick_threaded": "回転する部品のねじの軸（円筒面や穴など）を選択してください",
+    "help.joint.threaded": "ナット、キャップ、送りねじを、回転と移動が連動するジョイントに 1 回の操作で載せます。1 回転ごとにピッチの分だけ進みます。円筒面または穴を選び、ピッチを入力します。"
+  },
+  "ko": {
+    "cmd.joint_threaded": "나사 관절",
+    "mechanism.threaded_part": "회전하는 부품",
+    "mechanism.frame_thread": "끼우는 상대 (선택)",
+    "mechanism.turn_part": "회전",
+    "mechanism.move_part": "이동",
+    "mechanism.left_hand": "왼나사",
+    "mechanism.limits_turn": "회전 제한",
+    "mechanism.limits_travel": "이동 제한",
+    "mechanism.pick_threaded": "회전하는 부품에서 나사의 축을 선택하세요(예: 둥근 면 또는 구멍)",
+    "help.joint.threaded": "너트, 뚜껑 또는 이송 나사를 회전과 이동이 함께 일어나는 관절에 한 번에 놓습니다. 한 바퀴마다 피치만큼 나아갑니다. 둥근 면이나 구멍을 선택하고 피치를 입력하세요."
+  },
+  "vi": {
+    "cmd.joint_threaded": "Khớp ren",
+    "mechanism.threaded_part": "Chi tiết quay",
+    "mechanism.frame_thread": "Vặn vào (tùy chọn)",
+    "mechanism.turn_part": "Xoay một góc",
+    "mechanism.move_part": "Dịch một đoạn",
+    "mechanism.left_hand": "Ren trái",
+    "mechanism.limits_turn": "Giới hạn góc quay",
+    "mechanism.limits_travel": "Giới hạn hành trình",
+    "mechanism.pick_threaded": "Chọn trục ren trên chi tiết quay, chẳng hạn mặt tròn hoặc lỗ của nó",
+    "help.joint.threaded": "Đặt đai ốc, nắp hoặc trục vít me lên một khớp vừa quay vừa trượt trong một bước: mỗi vòng đưa nó đi một bước ren. Chọn mặt tròn hoặc lỗ của nó và nhập bước ren."
+  },
+  "zh": {
+    "cmd.joint_threaded": "螺纹接头",
+    "mechanism.threaded_part": "转动的零件",
+    "mechanism.frame_thread": "旋入（可选）",
+    "mechanism.turn_part": "初始转角",
+    "mechanism.move_part": "初始位移",
+    "mechanism.left_hand": "左旋螺纹",
+    "mechanism.limits_turn": "限制转动",
+    "mechanism.limits_travel": "限制行程",
+    "mechanism.pick_threaded": "在转动的零件上选择螺纹轴线，例如其圆柱面或孔",
+    "help.joint.threaded": "一步完成：将螺母、瓶盖或丝杠放在同时转动和滑动的接头上，每转一圈前进一个螺距。选择其圆柱面或孔，并输入螺距。"
+  }
+}

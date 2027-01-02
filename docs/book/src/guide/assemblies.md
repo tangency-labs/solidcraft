@@ -463,6 +463,27 @@ ratio comes from the parts rather than a typed number:
   advances `pitch` per turn. A cylindrical joint is a screw on its own: its turn drives its travel.
   The thread is right-handed; **Reverse** makes it left-handed.
 
+**Gear Pair** (`joint.gear_pair {gear1, gear2, ra, rb}`) makes a pair of gears in one step. Place
+the two gears first, then pick the round face or the bore of each and give their pitch radii: each
+gets a revolute joint where it stands, and a Gear link ties the two. **Turns in** is the part they
+turn in, such as a housing that moves itself; left empty, they turn in the design. **Turn gear 2
+by** sets the teeth into mesh, and gear 1's turn can have limits, which gear 2 follows. The gears
+turn opposite ways whichever end each was picked from; **Internal gear** turns both the same way.
+What it makes are two ordinary joints (**Gear Pair1 gear 1** and **gear 2**) and an ordinary Gear
+link, which are listed, edited and deleted like any other.
+
+**Rack and Pinion Joint** (`joint.rack_pinion_joint {pinion, rack, radius}`) does the same for a
+pinion and its rack: the pinion gets a revolute joint about the axis picked on it, the rack a
+slider along the direction picked on it, such as its end face or a long edge, and a Rack and
+Pinion link ties them. The rack goes the way the teeth push it on the side of the pinion it lies;
+**Reverse** turns that round. Both can start turned or moved, and each can have limits.
+
+**Threaded Joint** (`joint.threaded {part, pitch}`) screws a part on in one step: a nut on a bolt, a
+cap, a lead screw. Pick the round face or the bore of the part that turns, and what it **Screws
+into**; it gets a cylindrical joint where it stands and a Screw link of that pitch, so 720° of a
+1.5 mm thread move it 3 mm. **Left-hand thread** turns the travel round, and the turn and the travel
+can each have limits, such as 0 to 12 mm for a bottle's cap.
+
 A radius or pitch may be an expression of the design's parameters, and a picked face is found
 again whenever the design changes. Change the parameter or the gear's diameter, and the ratio
 follows. The new link leaves the driven joint where it is, so teeth modelled in mesh stay in mesh.

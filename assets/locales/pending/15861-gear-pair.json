@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.joint_gear_pair": "Gear Pair",
+    "mechanism.frame_pick": "Turns in (optional)",
+    "mechanism.phase": "Turn gear 2 by",
+    "mechanism.limits": "Limit gear 1's turn",
+    "mechanism.pick_gears": "Pick the axis of both gears, such as their round faces or bores",
+    "help.joint.gear_pair": "Puts two gears on joints of their own and links them in one step, so driving one turns the other. Pick each gear's round face or bore and give the pitch radii."
+  },
+  "ar": {
+    "cmd.joint_gear_pair": "زوج تروس",
+    "mechanism.frame_pick": "يدوران داخل (اختياري)",
+    "mechanism.phase": "تدوير الترس 2 بمقدار",
+    "mechanism.limits": "تحديد دوران الترس 1",
+    "mechanism.pick_gears": "اختر محور كلا الترسين، مثل وجهيهما الدائريين أو ثقبيهما",
+    "help.joint.gear_pair": "يضع ترسين على مفصلين خاصين بهما ويربطهما في خطوة واحدة، فتدوير أحدهما يدير الآخر. اختر الوجه الدائري أو الثقب لكل ترس وأدخل نصفي قطر الخطوة."
+  },
+  "de": {
+    "cmd.joint_gear_pair": "Zahnradpaar",
+    "mechanism.frame_pick": "Drehen sich in (optional)",
+    "mechanism.phase": "Zahnrad 2 drehen um",
+    "mechanism.limits": "Drehung von Zahnrad 1 begrenzen",
+    "mechanism.pick_gears": "Wählen Sie die Achse beider Zahnräder, etwa ihre runden Flächen oder Bohrungen",
+    "help.joint.gear_pair": "Setzt zwei Zahnräder in einem Schritt auf eigene Gelenke und koppelt sie, sodass eines das andere dreht. Wählen Sie die runde Fläche oder Bohrung jedes Zahnrads und geben Sie die Teilkreisradien an."
+  },
+  "fr": {
+    "cmd.joint_gear_pair": "Paire d'engrenages",
+    "mechanism.frame_pick": "Tournent dans (facultatif)",
+    "mechanism.phase": "Tourner l'engrenage 2 de",
+    "mechanism.limits": "Limiter la rotation de l'engrenage 1",
+    "mechanism.pick_gears": "Choisissez l'axe des deux engrenages, par exemple leurs faces rondes ou leurs alésages",
+    "help.joint.gear_pair": "Place deux engrenages sur leurs propres liaisons et les relie en une étape : entraîner l'un fait tourner l'autre. Choisissez la face ronde ou l'alésage de chacun et donnez les rayons primitifs."
+  },
+  "he": {
+    "cmd.joint_gear_pair": "זוג גלגלי שיניים",
+    "mechanism.frame_pick": "מסתובבים בתוך (אופציונלי)",
+    "mechanism.phase": "סיבוב גלגל שיניים 2 ב־",
+    "mechanism.limits": "הגבלת הסיבוב של גלגל שיניים 1",
+    "mechanism.pick_gears": "בחרו את הציר של שני גלגלי השיניים, למשל הפאות העגולות או הקדחים שלהם",
+    "help.joint.gear_pair": "מציב שני גלגלי שיניים על מפרקים משלהם ומקשר ביניהם בצעד אחד, כך שהנעת אחד מסובבת את השני. בחרו את הפאה העגולה או הקדח של כל גלגל והזינו את רדיוסי החלוקה."
+  },
+  "ja": {
+    "cmd.joint_gear_pair": "ギアペア",
+    "mechanism.frame_pick": "回転の基準（任意）",
+    "mechanism.phase": "ギア 2 の初期回転",
+    "mechanism.limits": "ギア 1 の回転を制限",
+    "mechanism.pick_gears": "両方のギアの軸（円筒面や穴など）を選択してください",
+    "help.joint.gear_pair": "2 つのギアをそれぞれのジョイントに載せ、1 回の操作でリンクします。一方を動かすともう一方が回ります。各ギアの円筒面または穴を選び、ピッチ半径を入力します。"
+  },
+  "ko": {
+    "cmd.joint_gear_pair": "기어 쌍",
+    "mechanism.frame_pick": "회전 기준 (선택)",
+    "mechanism.phase": "기어 2 회전",
+    "mechanism.limits": "기어 1 회전 제한",
+    "mechanism.pick_gears": "두 기어의 축을 선택하세요(예: 둥근 면 또는 구멍)",
+    "help.joint.gear_pair": "두 기어를 각각의 관절에 놓고 한 번에 연결하여 하나를 구동하면 다른 하나가 회전합니다. 각 기어의 둥근 면이나 구멍을 선택하고 피치 반지름을 입력하세요."
+  },
+  "vi": {
+    "cmd.joint_gear_pair": "Cặp bánh răng",
+    "mechanism.frame_pick": "Quay trong (tùy chọn)",
+    "mechanism.phase": "Xoay bánh răng 2 một góc",
+    "mechanism.limits": "Giới hạn góc quay của bánh răng 1",
+    "mechanism.pick_gears": "Chọn trục của cả hai bánh răng, chẳng hạn mặt tròn hoặc lỗ của chúng",
+    "help.joint.gear_pair": "Đặt hai bánh răng lên khớp riêng và liên kết chúng trong một bước, để dẫn động bánh này thì bánh kia quay. Chọn mặt tròn hoặc lỗ của mỗi bánh răng và nhập bán kính vòng chia."
+  },
+  "zh": {
+    "cmd.joint_gear_pair": "齿轮副",
+    "mechanism.frame_pick": "所在部件（可选）",
+    "mechanism.phase": "齿轮 2 初始转角",
+    "mechanism.limits": "限制齿轮 1 的转动",
+    "mechanism.pick_gears": "选择两个齿轮的轴线，例如它们的圆柱面或孔",
+    "help.joint.gear_pair": "一步完成：为两个齿轮各建一个接头并将其关联，驱动其中一个，另一个随之转动。选择每个齿轮的圆柱面或孔，并输入节圆半径。"
+  }
+}
