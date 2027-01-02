@@ -30,6 +30,7 @@ pub(crate) mod attachment;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+pub(crate) mod field_takes;
 mod pick_list;
 pub(crate) mod section;
 pub(crate) mod section_box;
@@ -1460,6 +1461,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if matches!(&d.kind, Kind::Frame(m) if m.put_back) {
+        // The edit, and the tubes' own materials taken off.
+        prepared.coalesce_undo("Edit Frame Member");
     } else if d.align_matches.is_some() {
         // Each selected occurrence gets its own placement in the same Align transaction.
         prepared.coalesce_undo("Align");
@@ -2689,27 +2693,18 @@ impl Dialog {
                 .flatten();
             let curves_only = matches!(selected, Sel::ExternalSketchCurve { .. }) && d.inputs.iter().any(|i| i.accept & CURVES != 0);
             let sel = as_clicked.as_ref().unwrap_or(selected);
-            // Planar-only inputs take planar faces only.
-            let planar_ok = match sel {
-                Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
-                Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
-                _ => true,
-            };
             let feature_body_ok = match sel {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
             let takes = |i: &SelInput| {
-                fits(i.accept, sel)
+                field_takes::takes(s, &d.kind, i, sel, field_takes::Way::Selected)
                     && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
-                    && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && takes_as_plane_or_cylinder(s, i, sel)
                     && construct_axis_takes(s, &d.kind, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
-                    && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
                 if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
@@ -3778,16 +3773,10 @@ impl Dialog {
             return Some(Sel::Vertex { body: body.clone(), point: *point });
         }
         // The snap looked the face under the cursor up already, planar or not.
-        let sketch = matches!(self.kind, Kind::Sketch);
         let sel = inp.accepts(h, s.active_sketch, |body, face| {
-            snap.and_then(|f| f.planar(body, face))
-                .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
+            snap.and_then(|f| f.planar(body, face)).unwrap_or_else(|| field_takes::flat_face(s, &self.kind, body, face))
         })?;
-        if inp.rejects(&sel) || !construct_axis_takes(s, &self.kind, &sel) {
-            return None;
-        }
-        let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        if !takes_as_plane_or_cylinder(s, inp, &sel) {
+        if !construct_axis_takes(s, &self.kind, &sel) || !takes_as_plane_or_cylinder(s, inp, &sel) {
             return None;
         }
         // The cylinder a Tangent Plane is made on is not a second one beside it.
@@ -3797,7 +3786,7 @@ impl Dialog {
         {
             return None;
         }
-        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
+        field_takes::takes(s, &self.kind, inp, &sel, field_takes::Way::Pointer)
             .then_some(sel)
             .filter(|sel| !matches!(self.kind, Kind::InertiaAbout) || crate::inertia_about_row::takes(s, sel))
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
@@ -4532,7 +4521,7 @@ impl Dialog {
         split_trim::prepare_body_box(self, &sels, add);
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
-                self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
+                self.active_input().is_some_and(|input| field_takes::takes(s, &self.kind, input, sel, field_takes::Way::Boxed))
                     && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
             let Some(tool) = sels.first() else { return };
@@ -4598,9 +4587,6 @@ impl Dialog {
         }
         let mut accepted = false;
         for x in sels {
-            if inp.rejects(&x) {
-                continue;
-            }
             if takes_components {
                 let occ = match x {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path }),
@@ -4616,7 +4602,7 @@ impl Dialog {
                 continue;
             }
             let x = if measure { crate::viewport::measurement_selection(s, &x) } else { x };
-            if !fits(inp.accept, &x) {
+            if !field_takes::takes(s, &self.kind, inp, &x, field_takes::Way::Boxed) {
                 continue;
             }
             retain_profile_list_sketch(&self.kind, inp, &x);
@@ -11296,6 +11282,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             previous.ghost = fresh.ghost;
             previous.picked_tubes.clear();
             previous.overrides.clone_from(&fresh.overrides);
+            // The material is the last frame's in this design, and the tubes that have their own were that edit's.
+            previous.material.clone_from(&fresh.material);
+            previous.own_material.clone_from(&fresh.own_material);
+            previous.put_back = fresh.put_back;
         }
         _ => {}
     }
@@ -13644,6 +13634,12 @@ fn commands_without_parameter(app: &SolveApp, d: &Dialog, preview: bool) -> Resu
         if let Some(name) = rename {
             cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
+        if let Kind::Frame(m) = &d.kind
+            && m.put_back
+        {
+            // First: the edit can take away a tube that has its own.
+            cmds.insert(0, ("material.assign".into(), json!({"bodies": m.own_material, "follow": true})));
+        }
         return Ok(cmds);
     }
     Ok(cmds)
@@ -13749,6 +13745,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     }
     if let Kind::WeldPart(k) = &d.kind {
         crate::dialogs_weld_part::preview(k, &mut cmds);
+    }
+    if matches!(d.kind, Kind::Frame(_) | Kind::EndPlate(_)) {
+        crate::material_picker::strip(&mut cmds);
     }
     if let Kind::EndPlate(k) = &d.kind {
         crate::dialogs_end_plate::preview(app, k, &mut cmds);
@@ -15322,6 +15321,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let bodies = resolve_sel_body_names(&s.doc, &s.model.state(), sels(d, 0));
             if bodies.is_empty() {
                 return Err("select bodies first".into());
+            }
+            if editor.follows() && crate::material_picker::follow_row(&s.doc, &bodies).is_some() {
+                return Ok(vec![("material.assign".into(), json!({"bodies": bodies, "follow": true}))]);
             }
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": bodies, "material": name}))
@@ -16921,6 +16923,13 @@ pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
 pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
     let _world = WorldRefill::start();
     face_sel_on(s, Some(body), p0)
+}
+
+/// [`edge_sel_on`], on the body called `body` only, of a point already where the model shows it: the
+/// nearest edge, however far off, as an Untrim's holes are found.
+pub(crate) fn nearest_edge_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    edge_sel_on(s, Some(body), p0)
 }
 
 /// [`edge_sel_on`] of a point already where the model shows it, on the body called `body` only, as
@@ -20403,6 +20412,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_joint_plate::for_feature(app, id, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
+                .or_else(|| crate::dialogs_surface::untrim_for_feature(app, &f, &feature_frame(s, f.component)))
                 .or_else(|| {
                     let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
                     crate::dialogs_surface::for_feature(app, &kind, f.component, &feature_frame(s, f.component), &f.face_names)
