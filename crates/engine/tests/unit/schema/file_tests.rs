@@ -48,6 +48,7 @@ fn schemas_and_the_key_check_agree() {
             "path",
             "quality",
             "require_named_faces",
+            "require_watertight",
             "solids",
             "stamp",
             "units",
@@ -69,6 +70,7 @@ fn schemas_and_the_key_check_agree() {
             "path",
             "quality",
             "require_named_faces",
+            "require_watertight",
             "side_by_side",
             "solids",
             "units",
@@ -78,7 +80,19 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "side_by_side", "visible_only"],
+        &[
+            "bodies",
+            "chord",
+            "curved_faces",
+            "flat_faces",
+            "lay_on_print_faces",
+            "objects",
+            "path",
+            "quality",
+            "require_watertight",
+            "side_by_side",
+            "visible_only",
+        ],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -148,6 +162,7 @@ fn schemas_and_the_key_check_agree() {
             "read_back",
             "render_setup",
             "require_named_faces",
+            "require_watertight",
             "self_collision",
             "side_by_side",
             "simple_collisions",
@@ -289,6 +304,63 @@ fn export_step_accepts_a_list_of_named_selections_and_skips_unlisted_overlaps() 
         for name in ["bad_empty.step", "bad_blank.step", "bad_missing.step", "bad_struct.step"] {
             assert!(!d.join(name).exists(), "{name}");
         }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `require_watertight` reports per-body closure counts on STL, OBJ, and 3MF exports, refuses
+/// open surfaces before writing when true, and is refused on non-mesh formats.
+#[cfg(feature = "solidcore")]
+#[test]
+fn export_require_watertight_reports_topology_and_refuses_open_surface() {
+    let d = folder("mesh-watertight");
+    let at = |name: &str| d.join(name).to_string_lossy().to_string();
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let mut s = crate::schema::tests::session_at(level);
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"})).unwrap();
+
+        // Default export omits `mesh_topology`.
+        let default_reply = s.execute("file.export_obj", &json!({"path": at(&format!("default_{level:?}.obj"))})).unwrap();
+        assert!(default_reply.get("mesh_topology").is_none(), "{default_reply}");
+
+        // Closed solid with `require_watertight: true` passes across OBJ, STL, 3MF, and save_mesh.
+        for (cmd, file) in [
+            ("file.export_obj", format!("closed_{level:?}.obj")),
+            ("file.export_stl", format!("closed_{level:?}.stl")),
+            ("file.export_3mf", format!("closed_{level:?}.3mf")),
+            ("file.save_mesh", format!("saved_{level:?}.stl")),
+        ] {
+            let reply = s.execute(cmd, &json!({"path": at(&file), "require_watertight": true})).unwrap();
+            assert!(reply.get("param_warnings").is_none(), "{cmd}: {reply}");
+            assert_eq!(
+                reply["mesh_topology"],
+                json!([{"body": "Block", "watertight": true, "open_edges": 0, "non_manifold_edges": 0, "inverted_edges": 0}]),
+                "{cmd}: {reply}"
+            );
+        }
+
+        // Non-mesh format refuses `require_watertight` before writing.
+        let step_path = at(&format!("bad_{level:?}.step"));
+        assert!(s.execute("file.export", &json!({"path": step_path, "require_watertight": true})).is_err());
+        assert!(!std::path::Path::new(&step_path).exists());
+
+        // Unstitching one face opens the shell: `require_watertight: true` refuses before writing,
+        // while `require_watertight: false` writes and reports `watertight: false` with open edges.
+        s.execute("surface.unstitch", &json!({"body": "Block", "faces": [[10, 10, 20]]})).unwrap();
+        let refused_path = at(&format!("open_refused_{level:?}.obj"));
+        let err =
+            s.execute("file.export_obj", &json!({"path": refused_path, "bodies": ["Block"], "require_watertight": true})).unwrap_err().to_string();
+        assert!(err.contains("watertight") && err.contains("Block") && err.contains("open edge"), "{err}");
+        assert!(!std::path::Path::new(&refused_path).exists());
+
+        let report_path = at(&format!("open_report_{level:?}.obj"));
+        let report_reply = s.execute("file.export_obj", &json!({"path": report_path, "bodies": ["Block"], "require_watertight": false})).unwrap();
+        assert!(std::path::Path::new(&report_path).exists());
+        let topo = report_reply["mesh_topology"].as_array().unwrap();
+        assert_eq!(topo.len(), 1);
+        assert_eq!(topo[0]["body"], json!("Block"));
+        assert_eq!(topo[0]["watertight"], json!(false));
+        assert!(topo[0]["open_edges"].as_u64().unwrap() > 0, "{report_reply}");
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -693,6 +765,19 @@ fn the_export_type_reads_each_key_only_for_its_format() {
     assert_eq!(ok(json!({"path": "a.usda", "purpose": "distribution"})).purpose, Some(UsdPurpose::Distribution));
     let e = read(json!({"path": "a.usda", "purpose": "viewer"})).expect_err("a purpose OpenUSD does not have");
     assert!(e.contains("`purpose` must be interchange or distribution"), "{e}");
+    // `require_watertight`: true or false for STL, OBJ and 3MF only.
+    for path in ["a.stl", "a.obj", "a.3mf"] {
+        assert_eq!(ok(json!({"path": path, "require_watertight": true})).require_watertight, Some(true), "{path}");
+        assert_eq!(ok(json!({"path": path, "require_watertight": false})).require_watertight, Some(false), "{path}");
+    }
+    assert_eq!(ok(json!({"path": "a", "format": "stla", "require_watertight": true})).require_watertight, Some(true));
+    assert_eq!(ok(json!({"path": "a", "format": "3mf-tagged", "require_watertight": true})).require_watertight, Some(true));
+    for given in [json!(true), json!(false)] {
+        let e = read(json!({"path": "a.step", "require_watertight": given})).expect_err("STEP");
+        assert!(e.contains("STL, OBJ and 3MF"), "{given}: {e}");
+    }
+    let e = read(json!({"path": "a.stl", "require_watertight": "yes"})).expect_err("a string");
+    assert!(e.contains("must be true or false"), "{e}");
 }
 
 /// #40200: `sketch_curves` is every shown sketch or a list by name or id, for STEP and IGES by

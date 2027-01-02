@@ -560,4 +560,48 @@ mod tests {
             }
         }
     }
+
+    /// Saving a cosmetic tapped hole with `model_threads: "all"` and `require_watertight: true`
+    /// evaluates watertightness on the written `threads::modelled` copy (leaving the design
+    /// cosmetic) and reports both `mesh_topology` and `modelled_threads` in the reply.
+    #[test]
+    fn save_mesh_require_watertight_checks_the_modelled_threads_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = |modeled: bool| {
+            let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+            run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 12, "body_name": "Block"}));
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position": [15, 15, 12], "direction": [0, 0, -1], "diameter": 3.3, "depth": 8, "thread": "M4", "thread_depth": 6, "modeled": modeled, "name": "Tap1"}),
+            );
+            s
+        };
+        let mut cosmetic = build(false);
+        let before = serde_json::to_value(&*cosmetic.doc).unwrap();
+        let plain_path = tmp.path().join("plain.stl");
+        let plain = triangles(&std::fs::read(run(&mut cosmetic, "file.save_mesh", json!({"path": plain_path}))["path"].as_str().unwrap()).unwrap());
+
+        let wanted_path = tmp.path().join("wanted.stl");
+        let wanted =
+            triangles(&std::fs::read(run(&mut build(true), "file.save_mesh", json!({"path": wanted_path}))["path"].as_str().unwrap()).unwrap());
+        assert_ne!(plain, wanted, "modelled tapped hole changes the written mesh");
+
+        let saved_path = tmp.path().join("threaded_watertight.stl");
+        let reply = run(&mut cosmetic, "file.save_mesh", json!({"path": saved_path, "model_threads": "all", "require_watertight": true}));
+        assert!(saved_path.exists(), "{reply}");
+        assert!(reply.get("param_warnings").is_none(), "{reply}");
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert_eq!(
+            reply["mesh_topology"],
+            json!([{"body": "Block", "watertight": true, "open_edges": 0, "non_manifold_edges": 0, "inverted_edges": 0}]),
+            "{reply}"
+        );
+        let schema = crate::schema::output_schema_for::<crate::schema::save_mesh::SaveMeshResult>();
+        let schema = schema.as_value();
+        assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
+        let got = triangles(&std::fs::read(&saved_path).unwrap());
+        assert_eq!(got, wanted, "watertight check and written STL came from the modelled-threads copy");
+        assert_eq!(serde_json::to_value(&*cosmetic.doc).unwrap(), before, "the design keeps its thread cosmetic");
+    }
 }
