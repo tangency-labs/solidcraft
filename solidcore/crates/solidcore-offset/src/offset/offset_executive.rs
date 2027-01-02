@@ -19,6 +19,7 @@ pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 mod closed_short;
 pub mod closed_thicken;
+mod closing_run;
 pub(in crate::offset) mod consumed;
 mod consumed_thread;
 mod covered_opening;

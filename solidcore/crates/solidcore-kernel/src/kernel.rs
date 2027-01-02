@@ -2189,6 +2189,37 @@ impl CurvedStrips {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#41074): whether an inset takes out together the flat
+/// strips beside each other that close one after another, whether it took any, and whether the
+/// outline left of each section it took some from was proved not to cross itself. Only a shell
+/// asks for it: one that is refused, or is neither proved nor passes a check of its wall, is made
+/// again without.
+#[derive(Debug, Default)]
+pub struct ClosingRuns {
+    taken_out: Cell<bool>,
+    met: Cell<Option<bool>>,
+}
+
+impl ClosingRuns {
+    /// Whether such strips are taken out together.
+    #[must_use]
+    pub fn taken_out(&self) -> bool {
+        self.taken_out.get()
+    }
+
+    /// Notes that some were, from a section whose outline is `proved`.
+    pub fn note(&self, proved: bool) {
+        self.met.set(Some(proved && self.met.get().unwrap_or(true)));
+    }
+
+    /// Takes them out from here on, or not. Whether any were since this was last called, and if
+    /// so whether every section was proved.
+    pub fn take_out(&self, taken_out: bool) -> Option<bool> {
+        self.taken_out.set(taken_out);
+        self.met.replace(None)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -4897,6 +4928,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#41074): how a shell's inset takes flat strips beside
+    /// each other that close one after another.
+    pub closing_runs: ClosingRuns,
     /// Not upstream (tangency-labs/solidcraft#33240): how an inset takes the corner patches of a
     /// boss's foot round whose tube passes its axis.
     pub foot_corners: FootCorners,
@@ -5162,6 +5196,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            closing_runs: ClosingRuns::default(),
             foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
@@ -5374,6 +5409,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            closing_runs: ClosingRuns::default(),
             foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
