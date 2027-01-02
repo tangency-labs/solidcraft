@@ -988,7 +988,9 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - The toolbar's **Section Analysis** starts a new section on a plane or planar face; its arrow
   and **Distance** move the cut. A positive distance cuts more away: into the part from a face,
   against the normal of a plane (below XY, for instance). A negative one moves the cut the other
-  way. **Flip** hides the other side of the plane being edited and leaves it where it is.
+  way. Looking straight at the cut, the arrow would point at you: it is then a short one up and to
+  the left, and dragging it that way makes the distance larger. A slice's thickness arrow does the
+  same. **Flip** hides the other side of the plane being edited and leaves it where it is.
   While you type in **Distance** or use another field, the view offers no other plane or points,
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless

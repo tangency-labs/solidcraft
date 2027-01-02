@@ -100,7 +100,7 @@ impl Triad {
 }
 
 /// Where an arrow pointing (nearly) at the viewer is drawn: up and to the left.
-const HEAD_ON: egui::Vec2 = egui::Vec2::new(-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+pub(crate) const HEAD_ON: egui::Vec2 = egui::Vec2::new(-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
 
 #[derive(Clone, Copy, Debug)]
 struct State {

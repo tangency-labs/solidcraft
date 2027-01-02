@@ -156,6 +156,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             base_dot: false,
             rests: false,
             wall: None,
+            by_travel: false,
         };
         let id = egui::Id::unique("sc_rib_arrow").with(key);
         let mut text = String::new();
