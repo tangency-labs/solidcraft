@@ -38,6 +38,7 @@ pub use span::{basis_ders, basis_ders_into, basis_ders_upto, basis_funs, span_of
 mod knot_span;
 pub use knot_span::{find_span, reversed_metadata, DOMAIN_ROUNDING};
 
+pub mod bernstein;
 pub mod clamped;
 pub mod form_fill;
 pub mod interpolation;

@@ -113,6 +113,10 @@ impl Affine for Solidcore {
         prism::cubic_contains(source, piece)
     }
 
+    fn cubic_contains_with_joined_ends(&self, source: &Seg2, piece: &Seg2, endpoint_tol: f64) -> bool {
+        prism::cubic_contains_with_joined_ends(source, piece, endpoint_tol)
+    }
+
     fn loop_circle(&self, lp: &Loop2) -> Option<(Vec2, f64)> {
         prism::loop_circle(lp)
     }

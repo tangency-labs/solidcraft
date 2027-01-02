@@ -1,0 +1,1 @@
+sketch: keep a line on its carrier when a free-form curve ends within endpoint tolerance (#38113)

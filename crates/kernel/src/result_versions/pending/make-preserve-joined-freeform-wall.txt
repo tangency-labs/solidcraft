@@ -1,0 +1,1 @@
+make: preserve whole free-form walls and their persistent curve names after profile endpoint closure (#38113)
