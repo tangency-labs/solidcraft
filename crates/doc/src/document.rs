@@ -5400,6 +5400,11 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// How the rounds turn where the seam turns at a sharp edge of one surface (#32435), as a
+        /// Fillet's `turn`: a circular round of `radius` only. Unset, as designs saved before it,
+        /// they are mitred.
+        #[serde(default, skip_serializing_if = "FilletTurn::is_mitre")]
+        turn: FilletTurn,
         /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
         /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
         /// and both are read in the first surface's frame, as those designs were built.
