@@ -3011,7 +3011,8 @@ impl Dialog {
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
     /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
-    /// too, so a face pick goes on to the next face, not to the snap (#29708).
+    /// too, so a face pick goes on to the next face, not to the snap (#29708). Thicken's Start point
+    /// goes on to its End point, not back to the one of Surfaces and Faces left empty.
     fn advance(&mut self) {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
@@ -3022,6 +3023,7 @@ impl Dialog {
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
+                || crate::varying_places::other_surfaces(&self.kind, &self.inputs, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
@@ -9244,7 +9246,7 @@ pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Op
 
 /// The point a construction point pick stands for: the picked feature's by its id when the pick
 /// carries one (#28984), else by name.
-fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+pub(crate) fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
     let Some(id) = feature else { return point_by_name(s, name) };
     crate::open_meshing::session_world(s).construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
         solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),
@@ -11173,6 +11175,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             placement.faced = None;
         }
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
+        // The Thickness comes back; the places it varied between were that window's picks.
+        (Kind::Surface(crate::dialogs_surface::Surf::Thicken { varies, end, saved, .. }), _) => {
+            *varies = false;
+            end.clear();
+            *saved = None;
+        }
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
         // Sizes suggested for the old faces don't come back, typed ones do.
@@ -11922,7 +11930,7 @@ fn curve_point_at(app: &SolveApp, sketch: u64, curve: &str, at: Vec3) -> Option<
 }
 
 /// Where another sketch's point `id` is now, in the world.
-fn sketch_point_of_pick(s: &Session, sketch: u64, id: &str) -> Option<Vec3> {
+pub(crate) fn sketch_point_of_pick(s: &Session, sketch: u64, id: &str) -> Option<Vec3> {
     solidcraft_engine::doc::construct::sketch_point_position(&crate::open_meshing::session_world(s), sketch, id)
 }
 

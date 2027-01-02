@@ -399,7 +399,16 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 values
             }
             Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
-            Surf::Thicken { thickness, .. } => vec![thickness],
+            // An empty thickness at the end stands for the Thickness and stays so.
+            Surf::Thicken { thickness, end, saved, .. } => {
+                let mut values = vec![thickness];
+                values.extend(Some(end).filter(|end| !end.trim().is_empty()));
+                values.extend(saved.as_mut().into_iter().flat_map(|saved| {
+                    let crate::varying_places::SavedThickness { first, last, .. } = &mut **saved;
+                    [first, last]
+                }));
+                values
+            }
             Surf::Stitch { tolerance, .. } | Surf::Fair { tolerance, .. } => vec![tolerance],
             Surf::Fillet { radius, .. } => vec![radius],
             // The chamfer's angle is not a length.

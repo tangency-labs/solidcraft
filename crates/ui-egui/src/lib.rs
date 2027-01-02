@@ -566,6 +566,8 @@ use solidcraft_ui_kit::theme_options;
 #[cfg(test)]
 mod test_pictures;
 #[cfg(test)]
+mod thicken_varies_dialog_tests;
+#[cfg(test)]
 mod thin_extrude_tests;
 pub mod thread_sizes;
 pub mod tickets;
@@ -596,6 +598,7 @@ pub mod update;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;
 mod value_step;
+pub(crate) mod varying_places;
 pub(crate) mod view_angles;
 pub use solidcraft_ui_kit::view_compass;
 mod view_confirm;

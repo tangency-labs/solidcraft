@@ -5,6 +5,7 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Field, Numeric};
+use crate::varying_places::SavedThickness;
 
 pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
@@ -49,6 +50,12 @@ crate::dialog_descriptor::dialog_descriptors! {
         Thicken("surface.thicken", "THICKEN", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Thicken { thickness, symmetric, operation, .. }) {
             thickness: String = "2 mm".into() => thickness.to_string(),
+            // The thickness changes evenly from the start point to `end` at the end point, two pick
+            // boxes of their own ([`crate::varying_places`]); `saved`: what an edited feature was
+            // opened with. `for_feature` fills them in and `commands` sends what they make.
+            varies: bool = false => false,
+            end: String = String::new() => String::new(),
+            saved: Option<Box<SavedThickness>> = None => None,
             symmetric: bool = false => *symmetric,
             operation: usize = 0 => op_index(operation),
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
@@ -1065,7 +1072,7 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Thicken { thickness, symmetric, operation } => {
+        Surf::Thicken { thickness, symmetric, operation, .. } => {
             enter |= render(host, [Field::expr("thickness", "Thickness", thickness, "")]);
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
@@ -2398,12 +2405,12 @@ pub(crate) fn commands_in(
             }
             ("form.refined_weld", json!({"features":features}))
         }
-        Surf::Thicken { .. } => {
+        Surf::Thicken { thickness, varies, end, saved, .. } => {
             let faces = inputs.iter().find(|i| i.label == THICKEN_FACES).map(|i| i.items.as_slice()).unwrap_or_default();
             if faces.is_empty() {
                 need(0, "the surfaces to thicken")?;
             }
-            let mut p = json!({});
+            let mut p = json!({"thickness": crate::varying_places::thickness_sent(app, thickness, *varies, end, saved.as_deref(), inputs)?});
             crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
             let faces: Vec<Value> = faces
                 .iter()
@@ -3394,10 +3401,17 @@ pub fn for_feature(
         }
         FeatureKind::Thicken { bodies, body_features, targets, target_features, .. } => {
             // An edit keeps the bodies the Thicken was told to change, as Pipe's does.
-            let k = Surf::simple_restore(kind)?;
+            let mut k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 inp.items = crate::dialogs::body_and_feature_sels(bodies, body_features);
+            }
+            if let Surf::Thicken { varies, end, saved, .. } = &mut k
+                && let Some(opened) = crate::varying_places::saved_thickness(s, kind, frame)
+            {
+                (*varies, *end) = (true, opened.last.clone());
+                ins.extend(crate::varying_places::filled_inputs(opened.places));
+                *saved = Some(Box::new(opened));
             }
             let mut extra = Map::new();
             if !targets.is_empty() {
