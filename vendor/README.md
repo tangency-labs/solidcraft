@@ -186,6 +186,10 @@ SolidCraft changes:
 - `src/platform_impl/linux/wayland/seat/mod.rs`, `state.rs`, `seat/pointer/mod.rs`: the
   global bound with the connection, the gesture object of each seat's pointer, and the
   module wiring.
+- `src/platform_impl/linux/wayland/seat/pointer/mod.rs` (`axis_phase`): a mouse wheel's scroll is
+  only ever `Moved`. winit opened a `Started` for a hi-res wheel's frames between two notches,
+  which no `Ended` closed (#17871), and kept the wheel's `Moved` as the finger's, so the next
+  two-finger scroll had no `Started` (#46187). Tests: `cargo test -p winit --lib -- axis_phase`.
 - `Cargo.toml`: enable the `unstable` feature of `wayland-protocols` on the Linux dependency
   (the `wp::pointer_gestures` module); drop the example and test targets.
 - `src/event.rs`, `src/changelog/unreleased.md`: the platform notes of both events and the
