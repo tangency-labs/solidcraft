@@ -255,6 +255,40 @@ fn a_shared_session_answers_every_reader_and_repeat_alike() {
     assert_eq!(readout(construction_points(&app), construction_axis_segments(&app), construction_quads(&app)), first);
 }
 
+/// #35251: a joint preview moves B's plane with B, and the view draws it there, where it is after OK.
+/// The preview adds no second one, in an exploded view either, and a plane hidden in the Browser
+/// stays hidden.
+#[test]
+fn a_joint_preview_draws_a_plane_it_moves_once_and_never_while_hidden() {
+    for exploded in [false, true] {
+        let mut app = joint_preview();
+        if exploded {
+            app.run("explode.create", json!({"name": "Up", "scale": 1, "moves": [{"occurrence": "B:1", "translate": [0, 0, 30]}]})).unwrap();
+            app.run("explode.show", json!({"view": "Up"})).unwrap();
+            settle(&mut app);
+        }
+        assert!(app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some());
+        assert_eq!(app.preview.planes.len(), 1, "the preview moves the plane");
+        let regular = |app: &SolveApp| construction_quads(app).into_iter().filter(|q| q.0 == "MovingPlane").map(|q| q.2).collect::<Vec<_>>();
+        assert_eq!((regular(&app).len(), preview_plane_quads(&app).len()), (1, 0), "drawn once, exploded {exploded}");
+        if !exploded {
+            // The view's own stands where the preview has it.
+            app.preview.planes[0].drawn = false;
+            let (own, there) = (regular(&app)[0], preview_plane_quads(&app)[0].1);
+            assert!(own.iter().zip(&there).all(|(p, q)| p.dist(*q) < 1e-6), "drawn at {own:?}, previewed at {there:?}");
+        }
+
+        app.run("browser.visibility", json!({"items": ["MovingPlane"], "visible": false})).unwrap();
+        settle(&mut app);
+        assert!(app.preview.active && !app.preview.rolled_back);
+        assert_eq!(app.preview.planes.len(), 1, "the preview still moves the plane");
+        for drawn in [true, false] {
+            app.preview.planes[0].drawn = drawn;
+            assert_eq!((regular(&app).len(), preview_plane_quads(&app).len()), (0, 0), "hidden, exploded {exploded}");
+        }
+    }
+}
+
 // ---- Counts ----
 
 #[test]

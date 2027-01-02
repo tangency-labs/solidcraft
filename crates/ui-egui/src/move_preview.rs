@@ -458,7 +458,7 @@ impl MovePreview {
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
-            directions: Vec::new(),
+            planes: Vec::new(),
             axes: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
