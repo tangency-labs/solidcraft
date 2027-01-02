@@ -293,7 +293,9 @@ fn lower_band(kind: Blend, length: f64, wall: f64) -> f64 {
 /// one. It is carried on three sizes deep, so a plate of 20 had it there. In one of 30 or 40 it was
 /// the upper one that took too little, by 2.178 at its end for a round. So too with the plate's
 /// upright edge that joins the two: its section times the height, less what it shares with each in
-/// the corner, `(5/3 - pi/2) r^3` for a round and `r^3 / 3` for a chamfer.
+/// the corner, `(5/3 - pi/2) r^3` for a round and `r^3 / 3` for a chamfer. And with the plate's whole
+/// end, where three of the edges meet in each corner: together they take
+/// `(2 - 7 pi / 12) r^3` less there than alone (the round's corner is a ball), `3/4 r^3` for a chamfer.
 #[test]
 fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
     all_fixes();
@@ -318,15 +320,27 @@ fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
             // the upper one as it is blended alone, where no wall is carried on
             let want = off(&[upper]).unwrap() + lower_band(kind, length, wall);
             let pi = std::f64::consts::PI;
-            let upright = match kind {
-                Blend::Chamfer => 18.0 * height - 2.0 * 216.0 / 3.0,
-                _ => 36.0 * (1.0 - pi / 4.0) * height - 2.0 * 216.0 * (5.0 / 3.0 - pi / 2.0),
+            let (section, of_two, of_three) = match kind {
+                Blend::Chamfer => (18.0, 72.0, 162.0),
+                _ => (
+                    36.0 * (1.0 - pi / 4.0),
+                    216.0 * (5.0 / 3.0 - pi / 2.0),
+                    216.0 * (2.0 - 7.0 * pi / 12.0),
+                ),
             };
             let joins = [-60.0, 0.0, -height / 2.0];
+            let ends = [[-60.0, 10.0, 0.0], [-60.0, 10.0, -height]];
             for (picks, want) in [
                 (vec![upper, lower], want),
                 (vec![lower, upper], want),
-                (vec![upper, lower, joins], want + upright),
+                (
+                    vec![upper, lower, joins],
+                    want + section * height - 2.0 * of_two,
+                ),
+                (
+                    vec![upper, lower, joins, ends[0], ends[1]],
+                    want + section * (height + 40.0) - 2.0 * of_three,
+                ),
             ] {
                 match off(&picks) {
                     Ok(off) if (off - want).abs() < 1e-4 => {}
