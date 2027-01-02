@@ -432,7 +432,8 @@ fn climbs_over(
 /// Follows the end's faces over `region` (a convex polygon in the section plane), from
 /// `end_face` across the edges that run over it. Of each face only the part of `region` past the
 /// edge it is reached across counts. A curved face counts whole, where it is reached across a
-/// valley or climbs out of the end face smoothly.
+/// valley or climbs out of the end face smoothly. A valley past a curved end face is no fold of the
+/// end but the foot of a wall (a round notch's, over its floor): the wall carried on ends the blend.
 fn faces_over(
     k: &Kernel,
     target: &mut Brep,
@@ -496,6 +497,9 @@ fn faces_over(
             };
             let smooth = test_manifold_tangent_rollover(k, target, e, ANG_TOL_RAD)?.0;
             let valley = !smooth && is_concave_edge(k, target, e)?;
+            if valley && own.is_none() {
+                return Ok(Over::Wall); // a curved end face, carried on under what lies past it
+            }
             // a curved face that runs on smoothly out of the end, or the wall at its far side
             let climbs = smooth
                 && (slope.is_none() || beyond.is_none())
@@ -539,7 +543,7 @@ fn faces_over(
             }
             rises |= match own {
                 Some(own) => past.iter().any(|&q| to.height(q) > own.height(q) + tol),
-                None => valley,
+                None => false,
             };
             seen.insert(next);
             found.push(next);
@@ -550,23 +554,40 @@ fn faces_over(
 }
 
 /// Whether one of `past`, the faces a blend would run on onto past a valley at its end, belongs to
-/// another blend: one of the edges blended with it (`beside`) bounds the face, whose own blend the
-/// run-on would meet with no corner between the two, or the face goes on smoothly from one of the
-/// `supports` (the round of an edge blended before), where the blend's rail would leave its face
-/// over a smooth edge.
+/// another blend: one of the edges blended with it (`beside`) bounds the face, or ends on it no
+/// further from the edge than the blend's `region` reaches, and the run-on would meet that edge's
+/// blend with no corner between the two; or the face goes on smoothly from one of the `supports`
+/// (the round of an edge blended before), where the blend's rail would leave its face over a smooth
+/// edge.
+#[allow(clippy::too_many_arguments)] // the End, as `end_faces` holds it
 fn meets_another_blend(
     k: &Kernel,
     target: &mut Brep,
+    section: &Section,
+    region: &[Point3],
     past: &[FaceId],
     supports: &[FaceId],
     beside: &[EdgeId],
+    tol: f64,
 ) -> Result<bool> {
+    let reach = region
+        .iter()
+        .fold(0.0_f64, |r, q| r.max(q.distance(section.origin)));
     for &e in beside {
         if edge::faces(target, e, None)?
             .iter()
             .any(|f| past.contains(f))
         {
             return Ok(true);
+        }
+        let ends = edge::start_end_vertices(target, e)?;
+        for v in [ends.0, ends.1].into_iter().flatten() {
+            let at = section.flat(vertex::point(target, v)?);
+            if at.distance(section.origin) <= reach + 10.0 * tol
+                && vertex::faces(target, v)?.iter().any(|f| past.contains(f))
+            {
+                return Ok(true);
+            }
         }
     }
     for &f in past {
@@ -713,7 +734,18 @@ pub(super) fn end_faces(
         return Ok(None);
     };
     let past = faces.get(1..).unwrap_or_default();
-    if rises && meets_another_blend(k, target, past, &supports, beside)? {
+    if rises
+        && meets_another_blend(
+            k,
+            target,
+            &section,
+            &region(&at_rails),
+            past,
+            &supports,
+            beside,
+            tol,
+        )?
+    {
         return Ok(None);
     }
     let hollow = || {
@@ -1008,7 +1040,8 @@ pub(super) fn reach_past_valleys(
             let over = faces_over(k, target, &section, &region, end_face, &supports, tol)?;
             if let Over::Faces(faces, top, true) = over {
                 let past = faces.get(1..).unwrap_or_default();
-                if meets_another_blend(k, target, past, &supports, beside)? {
+                if meets_another_blend(k, target, &section, &region, past, &supports, beside, tol)?
+                {
                     continue;
                 }
                 let height = top + (d0 - d1).length() * width;

@@ -8511,7 +8511,8 @@ fn block_with_a_low_step(step: f64) -> Body {
 /// the end of the front edge. Its blend does not run on past it there, where the wall's own edge is
 /// blended: both end on the step's plane x = 20. The other ends lie on planes x = constant too, so
 /// each takes off its section times the length of its edge, whatever its size. So it is in two
-/// steps, in either order.
+/// steps, the leaning edge first. (The straight edge first, alone, its blend does run on onto the
+/// wall, and takes the near end of the other edge along.)
 #[test]
 fn blends_of_both_edges_beside_a_low_step_end_at_the_step() {
     use std::f64::consts::PI;
@@ -8525,15 +8526,15 @@ fn blends_of_both_edges_beside_a_low_step_end_at_the_step() {
                 1.0 - PI / 4.0
             }
     };
-    // the blend, the step, the sizes of the straight and of the leaning edge, and the order:
-    // together, the straight one first, the leaning one first
-    for (kind, step, front, behind, orders) in [
-        (Blend::Round, 1.0, 2.0, 2.0, &[0, 1, 2][..]),
-        (Blend::Chamfer, 1.0, 2.0, 2.0, &[0, 2]),
-        (Blend::Chamfer, 0.1, 0.5, 0.5, &[0, 2]),
-        (Blend::Round, 1.0, 2.0, 3.0, &[0]),
-        (Blend::Chamfer, 1.0, 2.0, 3.0, &[0]),
-        (Blend::Round, 1.0, 2.0, 1.0, &[0]),
+    // the blend, the step, the sizes of the straight and of the leaning edge, and the orders:
+    // together, or the leaning one first
+    for (kind, step, front, behind, in_steps) in [
+        (Blend::Round, 1.0, 2.0, 2.0, &[false, true][..]),
+        (Blend::Chamfer, 1.0, 2.0, 2.0, &[false, true][..]),
+        (Blend::Chamfer, 0.1, 0.5, 0.5, &[false, true][..]),
+        (Blend::Round, 1.0, 2.0, 3.0, &[false][..]),
+        (Blend::Chamfer, 1.0, 2.0, 3.0, &[false][..]),
+        (Blend::Round, 1.0, 2.0, 1.0, &[false][..]),
     ] {
         let whole = 10.0 * (20.0 * 20.0 + 20.0 * (18.0 - step));
         let want = whole - 20.0 * section(kind, front) - leaning * section(kind, behind);
@@ -8541,14 +8542,10 @@ fn blends_of_both_edges_beside_a_low_step_end_at_the_step() {
             ([10.0, 0.0, 10.0], front),
             ([30.0, step + 2.0, 10.0], behind),
         ];
-        for &order in orders {
-            let what = format!("{kind:?} {front} and {behind}, step {step}, order {order}");
+        for &stepped in in_steps {
+            let what = format!("{kind:?} {front} and {behind}, step {step}, in steps: {stepped}");
             let b = block_with_a_low_step(step);
-            let passes: &[&[usize]] = match order {
-                0 => &[&[0, 1]],
-                1 => &[&[0], &[1]],
-                _ => &[&[1], &[0]],
-            };
+            let passes: &[&[usize]] = if stepped { &[&[1], &[0]] } else { &[&[0, 1]] };
             for pass in passes {
                 let picks: Vec<usize> = pass.iter().map(|&i| edge_at(&b, edges[i].0)).collect();
                 let sizes: Vec<f64> = pass.iter().map(|&i| edges[i].1).collect();
@@ -8560,6 +8557,35 @@ fn blends_of_both_edges_beside_a_low_step_end_at_the_step() {
             assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
         }
     }
+}
+
+/// The edge picked with the front one ends on the leaning wall instead of bounding it: the right
+/// end's, at x = 35, where the wall (a step of 0.5, leaning back by 1 in 10) is as far back as the
+/// front round is wide. The front round ends at the step. The right one ends on the wall, which
+/// comes forward by 0.1 for each unit from x = 35, so it takes off 0.1 times its section's moment
+/// about that side more: the integral of u (r - sqrt(r^2 - (r - u)^2)) from 0 to r,
+/// r^3 (5 / 6 - pi / 4).
+#[test]
+fn a_round_ends_at_a_low_step_beside_the_round_of_an_edge_that_ends_on_the_wall_past_it() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let side = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 0.5),
+        (35.0, 2.0),
+        (35.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let b = prism(&side, 10.0);
+    let picks = [[10.0, 0.0, 10.0], [35.0, 11.0, 10.0]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &picks, &[2.0; 2], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let whole = 10.0 * (20.0 * 20.0 + 15.0 * (20.0 - 1.25));
+    let sections = (20.0 + 18.0) * 4.0 * (1.0 - PI / 4.0);
+    let want = whole - sections - 0.1 * 8.0 * (5.0 / 6.0 - PI / 4.0);
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
 }
 
 /// The same with the block's left and back edges picked too: four rounds of r = 2. At the two

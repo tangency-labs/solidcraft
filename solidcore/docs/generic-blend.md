@@ -1443,12 +1443,21 @@ with the height). A band that turns back before it comes to the end has no edge 
 would take all of the body past it with the end face, and is refused, whatever its box holds.
 Where one of the blend's rails ends before every cut over those faces, E cuts, and what lies past
 the valley stays.
+So it is where another blend lies past the valley: one of those faces is bounded by another edge of
+the same blend (the edges on both sides of a step lower than the blend each end at the step), or such
+an edge ends on it within the blend's reach, or the face goes on smoothly from one the blend rolls on
+(the round of an edge blended before). And so it is at a curved end face with a valley past it, a
+round notch's wall over its floor: the wall, carried on, ends the blend.
 Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
 `an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`,
 `a_corner_face_s_ridge_higher_than_the_edge_goes_with_the_chamfer`,
 `a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off`,
 `a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to`,
-`a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them`.
+`a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them`,
+`blends_of_both_edges_beside_a_low_step_end_at_the_step`,
+`a_round_ends_at_a_low_step_beside_the_round_of_an_edge_that_ends_on_the_wall_past_it`,
+`an_upright_edge_and_the_top_s_edge_past_a_fold_are_chamfered_together`,
+`an_upright_edge_s_round_ends_beside_a_round_past_the_fold`.
 
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
