@@ -19745,7 +19745,8 @@ fn all_around_a_leaning_brace_closes_its_four_corners() {
 /// W244: round each corner of a square tube that leans the bead's skin is one smooth face, tangent to both sides: no crease along any line
 /// from the floor up. It had three pieces with creases of up to 23, 25 and 30 degrees, round a point beside the tube's edge, and a throat of
 /// 2.46, 2.38 and 2.28 where the wall leans away. By hand (integrated from the corner over the ruled face, apart) with the throat of 2.5 held all the way
-/// round: 1556.586, 1649.773 and 2190.472 mm3, and upright, where the corner is a cone, 1546.280.
+/// round: 1556.586, 1649.773 and 2190.472 mm3, and upright, where the corner is a cone, 1546.280. A convex or a concave face is an arc in every
+/// section, along the sides too, where it lay in flat strips: 2187.633 and 2903.545 with one 0.6 high, 1848.470 and 2453.669 with one 0.5 deep.
 #[test]
 fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
     use solidcraft_geom::Vec3Geom as _;
@@ -19753,20 +19754,31 @@ fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
     let plate = block([-200.0, -200.0, -8.0], [200.0, 200.0, 0.0]);
     let tube = cut(&block([-30.0, -30.0, -150.0], [30.0, 30.0, 220.0]), &block([-26.0, -26.0, -151.0], [26.0, 26.0, 221.0]));
     let mut off = Vec::new();
-    for (degrees, want) in [(0.0_f64, 1546.280), (5.0, 1556.586), (20.0, 1649.773), (45.0, 2190.472)] {
+    for (degrees, shape, high, want) in [
+        (0.0_f64, "flat", 0.0, 1546.280),
+        (5.0, "flat", 0.0, 1556.586),
+        (20.0, "flat", 0.0, 1649.773),
+        (45.0, "flat", 0.0, 2190.472),
+        (20.0, "convex", 0.6, 2187.633),
+        (45.0, "convex", 0.6, 2903.545),
+        (20.0, "concave", 0.5, 1848.470),
+        (45.0, "concave", 0.5, 2453.669),
+    ] {
+        let size: &[(&str, f64)] = if shape == "flat" { &[("a", 2.5)] } else { &[("a", 2.5), ("h", high)] };
         let leans = solidcraft_kernel::transform(&tube, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), degrees.to_radians()).unwrap();
         let tube = cut(&leans, &block([-400.0, -400.0, -400.0], [400.0, 400.0, 0.0]));
         let at = [0.0, -30.0, 0.0];
         let edge = tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0;
-        let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| (s.face, s.all_around) = ("flat".into(), true));
+        let s = saved("fillet", size, vec![("line", vec![edge_pick("tube", edge, at)])], |s| (s.face, s.all_around) = (shape.into(), true));
         let got = build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap_or_else(|e| panic!("{degrees}: {e}"));
         let [bead] = &got.bodies[..] else { panic!("{degrees}: {} bodies, {:?}", got.bodies.len(), got.notices) };
         // (the climb up the tube's edge, from the lower side's height to the higher one's, is no toe cut short there)
         let told = |n: &WeldNotice| matches!(n, WeldNotice::CornerUnderSize { .. } | WeldNotice::Curved(_) | WeldNotice::FaceHeightReduced { .. });
-        assert!(!got.notices.iter().any(told), "{degrees}: {:?}", got.notices);
+        assert!(!got.notices.iter().any(told), "{degrees}, {shape}: {:?}", got.notices);
         let v = bead.volume_at(1e-9).unwrap();
-        if (v - want).abs() > 5e-3 {
-            off.push(format!("{degrees}: {v}, {want} by hand"));
+        // (the throat of an arched face is read to a ten-thousandth, which is so much metal)
+        if (v - want).abs() > 0.01 {
+            off.push(format!("{degrees}, {shape}: {v}, {want} by hand"));
         }
         let mut lines = 0;
         for e in 0..bead.edge_count() {
@@ -19784,10 +19796,10 @@ fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
                 let p = place(f64::from(k) / 10.0);
                 let [n, m] = [f, g].map(|f| bead.face_normal_at(f as usize, p).unwrap().unwrap());
                 let crease = n.dot(m).clamp(-1.0, 1.0).det_acos().to_degrees();
-                assert!(crease < 0.01, "{degrees}: a crease of {crease} at {p:?}");
+                assert!(crease < 0.01, "{degrees}, {shape}: a crease of {crease} at {p:?}");
             }
         }
-        assert_eq!(lines, 8, "{degrees}: two lines at each corner");
+        assert_eq!(lines, 8, "{degrees}, {shape}: two lines at each corner");
     }
     assert!(off.is_empty(), "{off:#?}");
 }
@@ -19858,12 +19870,14 @@ fn all_around_a_leaning_sheet_at_its_own_thickness_wraps_its_ends() {
 /// The side that leans over its bead has legs of 3 / cos 22.5 = 3.2472, so its toe would end (3.2472 + 2) x
 /// sin 45 = 3.7103 high; it meets the upright sides', 3 root 2 + 2 = 6.2426 high, all along, and that is told
 /// (24 Dec: "A but notify the user"). The upright sides, 6.9575 at the one end, differ less.
+///
+/// W244: convex, the crown is an arc in every section too, 3157.75 by hand. Its chords in strips lay under it, and had 3094.9.
 #[test]
 fn all_around_a_leaning_brace_is_shaped_convex_concave_and_blended() {
     let run = square_run();
     let plate = block([-60.0, -40.0, -8.0], [160.0, 80.0, 0.0]);
     let post = brace(0.0, 70.0);
-    for (name, volume) in [("convex", 3094.9), ("concave", 2552.1), ("blended", 2369.15)] {
+    for (name, volume) in [("convex", 3157.75), ("concave", 2552.1), ("blended", 2369.15)] {
         let (size, edit) = shaped(name);
         let on = if name == "concave" { &plate } else { &run };
         let got = round_the_feet(name, &[("post", &post), ("run", on)], &[("post", [28.0, 0.0, 0.0])], &size, edit);
@@ -20343,14 +20357,15 @@ fn a_bead_inside_a_leaning_box_section_stays_out_of_its_wall_w442() {
 }
 
 /// W143: a slanted box section, 60 x 40 x 3 with corners r6, leaning 45 degrees on a plate: one bead
-/// whose section turns with the wall round each corner, plain and shaped, from any straight side.
+/// whose section turns with the wall round each corner, plain and shaped, from any straight side. W244: concave, 3113.63 by hand. Its
+/// corners beside the side that leans away take a toe further out for the throat, which strips of the section asked did not have: 3065.3.
 #[test]
 fn all_around_a_leaning_box_section_wraps_its_rounded_corners() {
     let [tube, plate] = slanted_box_section();
     let parts = [("tube", &tube), ("plate", &plate)];
     let side = 30.0 * std::f64::consts::SQRT_2;
     // (W502b: blended, the integral over the exact faces, 40 of them: five a side and five a rounded corner)
-    for (name, volume) in [("flat", 2549.4), ("convex", 3711.8), ("concave", 3065.3), ("blended", 2849.76)] {
+    for (name, volume) in [("flat", 2549.4), ("convex", 3711.8), ("concave", 3113.63), ("blended", 2849.76)] {
         let (size, edit) = shaped(name);
         let at: &[[f64; 3]] = if name == "flat" { &[[0.0, -20.0, 0.0], [side, 0.0, 0.0], [-side, 0.0, 0.0]] } else { &[[0.0, -20.0, 0.0]] };
         for &p in at {

@@ -1753,13 +1753,16 @@ struct Bent {
     under: [Option<[f64; 2]>; 2],
 }
 
-/// The bead of `plan` round a foot with walls that lean, its toes blended: the skin from the section at each
+/// The bead of `plan` round a foot with walls that lean, its toes blended, or its face arched: the skin from the section at each
 /// corner to the next ([`skin_between`]), a rounded corner's in quarter turns at most (half a turn is no
 /// one conic), a large one's in more pieces ([`Bend::pieces`]).
 /// `None` where that does not close, or a corner's toe, further out than the strips' for its throat,
 /// runs off the floor: the bead is then laid in strips, and the user told.
 fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
-    if ask.run_out.is_none() || foot.open || plan.depth > 0.0 {
+    // (toes that do not run out: an arched face round sharp corners that both sides run up to, without a root in the skin)
+    let sharp = ask.run_out.is_none();
+    let arched = ask.bow != 0.0 && !carried(foot, plan, ask) && plan.corners.iter().flatten().all(Corner::is_round);
+    if foot.open || plan.depth > 0.0 || (sharp && !arched) {
         return None;
     }
     let (runs, m) = (&foot.runs, foot.m);
@@ -1784,7 +1787,7 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
                     return None;
                 }
                 let top = one.0.top().max(other.0.top());
-                [&one, &other].map(|(toes, out, _)| Place::new(c.root, *out, edge, toes, top))
+                [&one, &other].map(|(toes, out, _)| Place::new(c.root, *out, edge, toes, if sharp { toes.top() } else { top }))
             }
             Some(c) => [Place::mitred(c.root, [one.1, other.1], m, &one.0)?; 2],
             None => {
@@ -1801,6 +1804,8 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
     }
     let (mut skin, mut on_walls, mut on_floor): (Vec<RingFace>, Vec<Vec3>, Vec<Vec3>) = Default::default();
     let (mut toes, mut throats, mut climbs): (Vec<[f64; 2]>, Vec<[f64; 2]>, Vec<[f64; 2]>) = Default::default();
+    // where a corner's own skin ends along its edge, between two sides that are not as high
+    let mut edges: Vec<(P3, SpaceBezier)> = Vec::new();
     let mut cells: Vec<Vec<Vec3>> = Vec::new();
     let mut lay = |from: &Place, to: &Place, way: Way| -> Option<()> {
         let (faces, throat) = skin_between(from, to, way, m)?;
@@ -1813,6 +1818,10 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
         let curves = faces.iter().flat_map(|face| face.edges.iter().chain(face.rows.iter().flatten()));
         cells.push(curves.flat_map(|curve| curve.ctrl().iter().filter_map(|q| q.project())).collect());
         throats.push([from.throat().min(to.throat()), throat]);
+        if sharp && matches!(way, Way::Corner(_)) {
+            let end = faces.last().and_then(|face| face.rows.as_ref()?.last().copied());
+            edges.extend(end.filter(|end| !same(arr(end.start()), arr(end.end()))).map(|end| (from.root, end)));
+        }
         skin.extend(faces);
         Some(())
     };
@@ -1869,7 +1878,11 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
     if !on_faces(foot.post.1, &on_walls) || !on_faces(foot.floor.1, &on_floor) {
         return None;
     }
-    let skin = skin.into_iter().map(ring_skin);
+    let part = |face: RingFace| {
+        let flat = face.rows.is_none();
+        edges.iter().filter(|_| flat).try_fold(face, |face, (root, end)| face.parted(*root, end))
+    };
+    let skin = skin.into_iter().map(part).collect::<Option<Vec<RingFace>>>()?.into_iter().map(ring_skin);
     Some(Bent {
         bead: laid(foot, skin.collect(), 0.0).ok()?,
         clear: proved_clear(foot, &cells, slack_of(ask.size), false),
