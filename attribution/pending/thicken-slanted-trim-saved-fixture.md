@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/thicken-slanted-trim-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a folded sheet cut at a slant and thickened, one wall of which ran on past the fold, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
