@@ -691,7 +691,7 @@ pub fn has_round_hole(k: &Kernel, b: &Brep) -> Result<bool> {
 /// What one try of [`shell_filling_holes`] comes to.
 enum Filling<N> {
     /// The shell, with what `shell` said of it.
-    Made(Brep, N),
+    Made(Box<Brep>, N),
     /// The hollow comes too near to the holes with these faces: they are not to be filled.
     Leave(Vec<FaceId>),
     /// There is no hole to fill, or a wall elsewhere is too thin.
@@ -722,7 +722,7 @@ pub fn shell_filling_holes<N>(
         match shelling_filled(k, b, wall, (open, &leave), &mut shell) {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) | Ok(Filling::Nothing) => return Ok(None),
-            Ok(Filling::Made(made, said)) => return Ok(Some((made, said))),
+            Ok(Filling::Made(made, said)) => return Ok(Some((*made, said))),
             Ok(Filling::Leave(faces)) => leave.extend(faces),
         }
     }
@@ -842,7 +842,7 @@ fn shelling_filled<N>(
     }
     let whole = is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?;
     Ok(if whole {
-        Filling::Made(made, said)
+        Filling::Made(Box::new(made), said)
     } else {
         Filling::Nothing
     })
