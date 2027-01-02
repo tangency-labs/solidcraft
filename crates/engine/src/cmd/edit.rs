@@ -4188,7 +4188,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
-            note: note(s),
+            note: note(s).into_iter().chain(super::features::grown_note(s, id)).reduce(|a, b| format!("{a}. {b}")),
             failing_joints: Vec::new(),
             notice: super::features::kept_separate_notice(s, id),
             param_warnings: Vec::new(),
@@ -8973,7 +8973,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         NamesByProfile::Unknown(left) => Some(stays_with_the_names(left)),
         _ => None,
     });
-    let note = [unbuilt, resized, moved, table, untold].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
+    let grown = if rolled_back { None } else { super::features::grown_note(s, id) };
+    let note = [unbuilt, resized, moved, table, untold, grown].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,

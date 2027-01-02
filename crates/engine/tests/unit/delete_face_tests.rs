@@ -1474,6 +1474,29 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
     }
 }
 
+/// The reply of `face.delete`, and of an edit of the feature, says that more faces went than were picked
+/// and how many, so a script sees it too. With every face picked it says nothing.
+#[test]
+fn the_reply_says_which_faces_went_along() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 20, "corner": [-10, -10, -20], "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[20, 0, 10], [20, 40, 10], [0, 20, 10], [40, 20, 10]], "distance": 2}));
+    let picked = [[20, 0, 4], [20, 40, 4], [0, 20, 4], [40, 20, 4], [20, 20, 10]];
+    let chamfers = [[20, 1, 9], [20, 39, 9], [1, 20, 9], [39, 20, 9]];
+    let went = "Delete Face: also removed 4 faces (the rest of this boss or pocket)";
+    let all: Vec<[i32; 3]> = picked.into_iter().chain(chamfers).collect();
+    let made = run(&mut s, "face.delete", json!({"body": "P", "faces": picked, "name": "Gone"}));
+    assert_eq!(made["note"], went, "{made}");
+    let edited = run(&mut s, "timeline.edit", json!({"feature": "Gone", "set": {"faces": all}}));
+    assert!(edited.get("note").is_none(), "{edited}");
+    let edited = run(&mut s, "timeline.edit", json!({"feature": "Gone", "set": {"faces": picked}}));
+    assert_eq!(edited["note"], went, "{edited}");
+    let again = run(&mut s, "timeline.redefine", json!({"feature": "Gone", "command": "face.delete", "params": {"body": "P", "faces": picked}}));
+    assert_eq!(again["note"], went, "{again}");
+    assert_eq!(faces(&s, "P"), 6);
+}
+
 /// #46681: a 48 x 78 boss 20 high on a 108 x 138 x 30 plate, or a pocket as deep in a block with 30
 /// (or 10) under its floor, with its top or floor edges, its upright corners or its foot chamfered.
 /// Its walls and its top or floor picked, or what of them and the corners leaves nothing but

@@ -2368,7 +2368,10 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: [r.as_ref().and_then(|r| r.hole_start_note_in(&s.doc)), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
+        note: [r.as_ref().and_then(|r| r.hole_start_note_in(&s.doc)), split, grown_note(s, id)]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| format!("{a} {b}")),
         ms: r.as_ref().and_then(solidcraft_doc::FeatureResult::time_ms),
         param_warnings: Vec::new(),
         picks,
@@ -2379,6 +2382,12 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         entry: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What Delete Face `id` removed beyond its pick, as the app's status line says it. `None` for one that
+/// removed just its pick, and for any other feature.
+pub(crate) fn grown_note(s: &Session, id: u64) -> Option<String> {
+    s.model.result(id)?.state.grown_faces(id).map(solidcraft_doc::GrownFaces::notice)
 }
 
 /// The notice for a join feature `id` that kept touching bodies separate, with the edit that
