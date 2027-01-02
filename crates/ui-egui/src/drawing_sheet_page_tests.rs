@@ -2087,6 +2087,80 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
     assert!(!crate::dim_view::editing(), "the projection symbol has no text");
 }
 
+/// Editing a GOST cell that another sheet also shows asks whether to synchronize all sheets:
+/// No keeps it on this sheet, Yes copies it to the other sheet, Cancel drops the edit, and a cell
+/// absent from the later Form 2a sheet (Form 2's title) is edited without asking.
+#[test]
+fn double_click_on_a_shared_gost_cell_asks_about_synchronizing_all_sheets() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20})).unwrap();
+    h.app.run("drawing.create", json!({"template": "gost-a3-part"})).unwrap();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "gost", "title_block": "gost-form-2"})).unwrap();
+    h.app.run("drawing.sheet.add", json!({})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let (drawing_id, sheet) = (drawing.id, drawing.sheets[0].id);
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    crate::sheet_views::open_in(&mut h.app, drawing_id, sheet, false).unwrap();
+    crate::drawing_sheet_page::select_sheet(&mut h.app, sheet);
+    h.frames(4);
+    settle(&mut h);
+    assert_eq!(crate::drawing_sheet_page::active_sheet(&h.app), Some(sheet), "the first Form 2 sheet is shown");
+    let centre = |h: &Harness, name: &str| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let record = drawing.sheets.iter().find(|record| record.id == sheet).unwrap();
+        let (block, placed) = (record.title_block.as_ref().unwrap(), record.title_block_layout().unwrap().unwrap());
+        let at = block.cells.iter().position(|cell| cell.name == name).unwrap();
+        placed.cells[at].rect.center()
+    };
+    let typed = |h: &Harness, sheet_at: usize, name: &str| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        drawing.sheets[sheet_at].title_block_overrides.get(name).and_then(|text| text.typed_text()).map(str::to_owned)
+    };
+    let type_in = |h: &mut Harness, name: &str, text: &str| {
+        let point = centre(h, name);
+        assert!(crate::drawing_workspace::edit_title_cell(&mut h.app, sheet, point, egui::Pos2::new(200.0, 200.0)), "the editor opens on {name}");
+        h.frames(4);
+        assert!(crate::dim_view::editing(), "the editor stays open on {name}");
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": text})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(4);
+        assert!(!crate::dim_view::editing());
+    };
+    type_in(&mut h, "identification_number", "DOC-ONE");
+    assert!(h.widget("Synchronize all sheets?").is_some(), "the shared designation asks");
+    assert_eq!((typed(&h, 0, "identification_number"), typed(&h, 1, "identification_number")), (None, None), "nothing is written before the answer");
+    h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+    h.frames(4);
+    assert_eq!((typed(&h, 0, "identification_number"), typed(&h, 1, "identification_number")), (Some("DOC-ONE".to_owned()), None));
+    assert!(h.widget("Synchronize all sheets?").is_none());
+
+    type_in(&mut h, "identification_number", "DOC-TWO");
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.frames(4);
+    assert_eq!(
+        (typed(&h, 0, "identification_number"), typed(&h, 1, "identification_number")),
+        (Some("DOC-TWO".to_owned()), Some("DOC-TWO".to_owned())),
+        "Yes copies it to the other sheet"
+    );
+
+    type_in(&mut h, "identification_number", "DOC-THREE");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.frames(4);
+    assert_eq!(
+        (typed(&h, 0, "identification_number"), typed(&h, 1, "identification_number")),
+        (Some("DOC-TWO".to_owned()), Some("DOC-TWO".to_owned())),
+        "Cancel drops the edit"
+    );
+    assert!(h.widget("Synchronize all sheets?").is_none());
+
+    type_in(&mut h, "title", "NOTE");
+    assert!(h.widget("Synchronize all sheets?").is_none(), "Form 2a has no title cell to synchronize");
+    assert_eq!(typed(&h, 0, "title").as_deref(), Some("NOTE"));
+}
+
 /// ISO 7200's cells (#20121) are edited where the others are: a double-click on each of the six opens
 /// the box, and Enter types the text over the cell, which shows it on the sheet.
 #[test]

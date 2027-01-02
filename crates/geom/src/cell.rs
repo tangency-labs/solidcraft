@@ -112,6 +112,11 @@ pub struct Fit {
     /// The value breaks between words to fit the box's width, its lines running down from the top.
     #[serde(default)]
     pub wrap: bool,
+    /// The value's lines are centred top to bottom in the value box, also when wrapped. Off when
+    /// not given, as every block before GOST's title, material and owner cells kept its rows at
+    /// the top.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub middle: bool,
 }
 
 /// Where a line sits across its box.
@@ -423,7 +428,13 @@ pub fn value_box(cell: Aabb2, label_cap_mm: Option<f64>) -> Aabb2 {
 /// under it. The box lies within the paper's coordinates ([`MAX_COORDINATE_MM`]), so the anchor is
 /// always finite.
 pub fn place_lines(value_box: Aabb2, lines: usize, cap_mm: f64, pitch_mm: f64, align: HAlign, wrap: bool) -> Result<(Vec2, Option<Warning>)> {
-    place_lines_over(value_box, lines, cap_mm, pitch_mm, align, wrap, PADDING_MM)
+    place_lines_in(value_box, lines, cap_mm, pitch_mm, align, wrap, PADDING_MM, false)
+}
+
+/// [`place_lines`] with the block of lines centred top to bottom in `value_box`, however many
+/// lines it has: the cell rule of GOST 2.104's name, material and manufacturer cells.
+pub fn place_lines_middle(value_box: Aabb2, lines: usize, cap_mm: f64, pitch_mm: f64, align: HAlign) -> Result<(Vec2, Option<Warning>)> {
+    place_lines_in(value_box, lines, cap_mm, pitch_mm, align, false, PADDING_MM, true)
 }
 
 /// [`place_lines`] where `below_mm` of padding is under the box, not [`PADDING_MM`]: a sheet table has
@@ -437,6 +448,19 @@ pub(crate) fn place_lines_over(
     wrap: bool,
     below_mm: f64,
 ) -> Result<(Vec2, Option<Warning>)> {
+    place_lines_in(value_box, lines, cap_mm, pitch_mm, align, wrap, below_mm, false)
+}
+
+fn place_lines_in(
+    value_box: Aabb2,
+    lines: usize,
+    cap_mm: f64,
+    pitch_mm: f64,
+    align: HAlign,
+    wrap: bool,
+    below_mm: f64,
+    middle: bool,
+) -> Result<(Vec2, Option<Warning>)> {
     let Aabb2 { min, max } = value_box;
     let on_paper = [min.x, min.y, max.x, max.y].into_iter().all(|v| v.abs() <= MAX_COORDINATE_MM);
     require(on_paper && min.x <= max.x && min.y <= max.y, "a value box is not inside out and lies within the paper's coordinates")?;
@@ -446,11 +470,17 @@ pub(crate) fn place_lines_over(
         HAlign::Centre => value_box.center().x,
         HAlign::Right => max.x,
     };
-    let y = if lines == 1 && !wrap { value_box.center().y - cap_mm / 2.0 } else { max.y - cap_mm };
+    let y = if middle {
+        cad_geom::label_place::middle_baseline_y(value_box.center().y, lines, cap_mm, pitch_mm)
+    } else if lines == 1 && !wrap {
+        value_box.center().y - cap_mm / 2.0
+    } else {
+        max.y - cap_mm
+    };
     let last = y - lines.saturating_sub(1) as f64 * pitch_mm;
     // How far above the box's bottom the last baseline must be for its descenders to stay in the padding.
     let reach = (cap_mm * DESCENDER_OF_CAP - below_mm).max(0.0);
-    let overflows = lines > 0 && last - reach < min.y - EPS;
+    let overflows = lines > 0 && (last - reach < min.y - EPS || (middle && y + cap_mm > max.y + EPS));
     Ok((Vec2::new(x, y), overflows.then_some(Warning::Height)))
 }
 

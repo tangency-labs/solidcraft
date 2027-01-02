@@ -16,10 +16,11 @@ use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
-use solidcraft_doc::drawing::{self, Drawing, OnSheet, SheetComponent, Source, template};
+use solidcraft_doc::drawing::{self, Drawing, OnSheet, SheetComponent, Source, gost, template};
 use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
+use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
 use solidcraft_geom::drawing_view::ProjectedSide;
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pen, Weight};
@@ -48,7 +49,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); line_weights?: {layer: width}, a width for any of its layers of lines (visible, hidden, tangent, centre, dimension, section_line, hatching, section_outline: the outline of the material a section cuts, drawn only with a weight of its own, sketch) drawn instead of the line group's: a number of millimetres from 0.05 to 2.11, or text such as \"0.014 in\" (default: the template's); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; first_sheet_border?: \"iso\" for ISO 5457 or \"gost\" for GOST 2.104's border, instead of the template's; first_sheet_title_block?: a definition, a named block (built-in, iso-7200, compact, gost-form-1, gost-form-1-assembly, gost-form-2, gost-form-2a) or null for none, instead of the template's; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the ISO built-ins and ru for the GOST ones); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); line_weights?: {layer: width}, a width for any of its layers of lines (visible, hidden, tangent, centre, dimension, section_line, hatching, section_outline: the outline of the material a section cuts, drawn only with a weight of its own, sketch) drawn instead of the line group's: a number of millimetres from 0.05 to 2.11, or text such as \"0.014 in\" (default: the template's); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -77,7 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_LIST_CONTRACT)
         .output(output_schema_for::<TemplateListResult>)
         .params(
-            "→ templates: [{name, title, assembly: whether it is an assembly's, default: whether drawing.create starts from it for this design}], the built-ins: ISO A4 to A0 for a part and for an assembly, each with the ISO border, the built-in title block and its kind's general tolerances",
+            "→ templates: [{name, title, assembly: whether it is an assembly's, default: whether drawing.create starts from it for this design}], the built-ins: ISO A4 to A0 for a part and for an assembly, each with the ISO border, the built-in title block and its kind's general tolerances, and GOST A4 to A0 the same way, in Russian, with GOST 2.104's frame and Form 1 (A4 upright)",
         ),
     CommandSpec::new("drawing.list", "List Drawings", list)
         .any_part()
@@ -102,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
-        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, line_weights: {layer: mm} (the layers it sets; the rest are the line group's), tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, show_units: whether its dimensions write the unit after a length, alternate_unit: {unit, decimals, place} or null, dates: how its revision dates show, as drawing.set takes it, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides ({cell: the text typed over it, or {message: id} for a built-in template's words, as the title block's labels}), dpi, line_group (its own, or null for the drawing's), line_weights (its own, over the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id, gdt: {frames: [{id, view, text?: as ⌖ | ⌀0.1Ⓜ | A | B, none while its standard or pick refuses it}], datums: [{id, view, letters}]}, the feature control frames and datum features in its views, by id (drawing.gdt.frame.inspect and drawing.gdt.datum.inspect say what each controls and where it sits): what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
+        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, line_weights: {layer: mm} (the layers it sets; the rest are the line group's), tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, show_units: whether its dimensions write the unit after a length, alternate_unit: {unit, decimals, place} or null, dates: how its revision dates show, as drawing.set takes it, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), frame_cells: [{name, text, value?, notes?}] (on a GOST sheet, the duplicate designation at the upper left and the seven value fields in the additional columns; `value` when typed text hides it; `notes` as for a title-block cell when the text doesn't fit its field), title_block_overrides ({cell: the text typed over it, or {message: id} for a built-in template's words, as the title block's labels}), dpi, line_group (its own, or null for the drawing's), line_weights (its own, over the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id, gdt: {frames: [{id, view, text?: as ⌖ | ⌀0.1Ⓜ | A | B, none while its standard or pick refuses it}], datums: [{id, view, letters}]}, the feature control frames and datum features in its views, by id (drawing.gdt.frame.inspect and drawing.gdt.datum.inspect say what each controls and where it sits): what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
     ),
     CommandSpec::new("drawing.set", "Drawing Settings", crate::checked!("drawing.set", set))
         .in_drawing()
@@ -224,7 +225,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = s.undo.iter().chain(&s.redo).filter_map(|step| step.part);
     let taken: BTreeSet<u64> = s.doc.drawings.iter().map(|d| d.id).chain(steps).collect();
     let mut d = template::instantiate(&chosen, &name, &taken, &mut s.ids).map_err(fail)?;
-    if (request.omit_first_sheet_title_block || request.first_sheet_name.is_some() || request.first_sheet_paper.is_some())
+    if (request.omit_first_sheet_title_block
+        || request.first_sheet_name.is_some()
+        || request.first_sheet_paper.is_some()
+        || request.first_sheet_border.is_some()
+        || request.first_sheet_title_block.is_some())
         && let Some(sheet) = d.sheets.first_mut()
     {
         let sheet = Arc::make_mut(sheet);
@@ -236,10 +241,28 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             sheet.sheet.orientation = paper.orientation;
             sheet.dpi = paper.dpi;
         }
-        if request.omit_first_sheet_title_block {
-            sheet.title_block = None;
-            sheet.title_block_overrides.clear();
+        if let Some(border) = request.first_sheet_border.as_deref() {
+            sheet.border = Some(if border == "gost" { gost::border() } else { DrawingBorderProfile::iso() });
         }
+        if let Some(block) = request.first_sheet_title_block {
+            let block = if block.is_null() {
+                None
+            } else {
+                Some(match block.as_str().and_then(template::named_block) {
+                    Some(made) => made,
+                    None => serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(block)
+                        .map_err(|e| bad(cmd, format!("`first_sheet_title_block`: {e}")))?,
+                })
+            };
+            sheet.set_title_block(block);
+        }
+        if request.omit_first_sheet_title_block {
+            sheet.set_title_block(None);
+        }
+        // Re-filter after every first-sheet setting (especially a border-only change) against
+        // the block and frame that remain, dropping overrides neither can show.
+        let block = sheet.title_block.clone();
+        sheet.set_title_block(block);
     }
     if let Some(language) = request.language {
         d.language = language;
@@ -691,6 +714,8 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         let size = sheet.sheet.size_mm().map_err(|e| bad(cmd, e.to_string()))?;
         let cells = title_block_cells(s, &mut tree, d, at)?;
         texts.extend(cells.iter().filter_map(|cell| cell["text"].as_str()).map(str::to_string));
+        let frame_cells = frame_cells(s, &mut tree, d, at);
+        texts.extend(frame_cells.iter().filter_map(|cell| cell["text"].as_str()).map(str::to_string));
         let labels = sheet.title_block.iter().flat_map(|block| &block.cells).filter_map(|cell| cell.label.as_ref());
         texts.extend(labels.map(|label| crate::paper_words::resolve(&d.language, &label.text).into_owned()));
         let mut listed = json!({
@@ -702,6 +727,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
             "filing_margin": sheet.border.map(|b| b.filing_margin),
             "title_block": sheet.title_block,
             "title_block_cells": cells,
+            "frame_cells": frame_cells,
             "title_block_overrides": sheet.title_block_overrides,
             "dpi": sheet.dpi,
             "scale": sheet.scale,
@@ -809,26 +835,62 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
             title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), &shown, &d.language, d.dates, d.prints_as_saved).notes
         })
         .unwrap_or_default();
-    let note = |note: &Note| match note {
-        Note::Fit(Warning::Chars { count, max }) => json!({"fit": "chars", "count": count, "max": max}),
-        Note::Fit(Warning::Height) => json!({"fit": "height"}),
-        Note::Fit(Warning::Width) => json!({"fit": "width"}),
-        Note::Fit(Warning::Clipped) => json!({"fit": "clipped"}),
-        Note::Fit(Warning::TooLong) => json!({"fit": "too_long"}),
-        Note::Refused(why) => json!({"refused": why}),
-    };
     let cell = |shown: &CellText| {
         let mut cell = json!({"name": shown.name, "text": shown.text});
         if let Some(value) = &shown.replaced {
             cell["value"] = json!(value);
         }
-        let notes: Vec<Value> = notes.iter().filter(|(cell, _)| *cell == shown.name).map(|(_, n)| note(n)).collect();
+        let notes = notes_json(&notes, &shown.name);
         if !notes.is_empty() {
             cell["notes"] = json!(notes);
         }
         cell
     };
     Ok(shown.iter().map(cell).collect())
+}
+
+/// The notes of cell `name`, as `drawing.inspect` lists what doesn't fit on paper or why its text
+/// is off the sheet.
+fn notes_json(notes: &[(String, Note)], name: &str) -> Vec<Value> {
+    notes
+        .iter()
+        .filter(|(cell, _)| cell == name)
+        .map(|(_, note)| match note {
+            Note::Fit(Warning::Chars { count, max }) => json!({"fit": "chars", "count": count, "max": max}),
+            Note::Fit(Warning::Height) => json!({"fit": "height"}),
+            Note::Fit(Warning::Width) => json!({"fit": "width"}),
+            Note::Fit(Warning::Clipped) => json!({"fit": "clipped"}),
+            Note::Fit(Warning::TooLong) => json!({"fit": "too_long"}),
+            Note::Refused(why) => json!({"refused": why}),
+        })
+        .collect()
+}
+
+/// The value fields of a GOST sheet's frame as it shows them (`drawing.inspect`): the duplicate
+/// designation upside down at the upper left and the additional columns' value cells, each with
+/// the text shown, when typed text hides it the value it hides, and what doesn't fit in its field.
+fn frame_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> Vec<Value> {
+    let shown = title_block_text::shown_frame(s, tree, d, at);
+    let notes = d
+        .sheets
+        .get(at)
+        .and_then(|sheet| d.sheet_border_layout(sheet).ok().flatten())
+        .map(|layout| title_block_text::lay_frame(&layout, &PaperFonts::new(&d.font, &d.language, true), &shown, &d.language).notes)
+        .unwrap_or_default();
+    shown
+        .into_iter()
+        .map(|shown| {
+            let mut cell = json!({"name": shown.name, "text": shown.text});
+            if let Some(value) = shown.replaced {
+                cell["value"] = json!(value);
+            }
+            let notes = notes_json(&notes, &shown.name);
+            if !notes.is_empty() {
+                cell["notes"] = json!(notes);
+            }
+            cell
+        })
+        .collect()
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {

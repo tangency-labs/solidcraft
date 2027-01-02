@@ -29,7 +29,7 @@ use std::sync::LazyLock;
 
 use solidcraft_doc::DEFAULT_MATERIAL;
 use solidcraft_doc::bom::Unmade;
-use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::{Drawing, gost};
 use solidcraft_doc::hardware_catalog::HardwareKind;
 use solidcraft_doc::sheet::BendWords;
 use solidcraft_geom::cell::{CellAlign, PaperText};
@@ -218,7 +218,8 @@ pub fn given_name<'t>(language: &str, text: &'t str) -> Cow<'t, str> {
 /// `block` as it prints in English, each label typed and each start or end at the side English puts
 /// it (#22084): two blocks that print the same in English are the same block, whichever of them
 /// types its labels and whichever names built-in messages, and whichever saves its words at their
-/// start and whichever at the left, as a block saved before starts did.
+/// start and whichever at the left, as a block saved before starts did. A cell's image is the
+/// sheet's own picture, not part of the block's words, so it is left out of this comparison too.
 pub(crate) fn in_english(block: &TitleBlock) -> TitleBlock {
     let in_english = |align: CellAlign| CellAlign::from(align.on_paper(false));
     let mut english = block.clone();
@@ -229,6 +230,7 @@ pub(crate) fn in_english(block: &TitleBlock) -> TitleBlock {
         }
         if let CellKind::Text(text) = &mut cell.kind {
             text.align = in_english(text.align);
+            text.image = None;
         }
     }
     english
@@ -241,16 +243,28 @@ pub enum BuiltInBlock {
     /// The built-in one until #22084, with every ISO 7200 cell.
     Iso7200,
     Compact,
+    /// GOST 2.104's Form 1 for a part.
+    GostForm1,
+    /// GOST 2.104's Form 1 for an assembly, without the material.
+    GostForm1Assembly,
+    /// GOST 2.104's Form 2 for a text document's first sheet.
+    GostForm2,
+    /// GOST 2.104's Form 2a for a later sheet.
+    GostForm2a,
 }
 
 /// Which built-in block `block` is, as a drawing has it now or as the last release saved it: its words
 /// as messages or as their English. None for a block of someone's own.
 pub fn built_in_block(block: &TitleBlock) -> Option<BuiltInBlock> {
-    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 3]> = LazyLock::new(|| {
+    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 7]> = LazyLock::new(|| {
         [
             (BuiltInBlock::Standard, in_english(&title_block::default_block())),
             (BuiltInBlock::Iso7200, in_english(&title_block::iso_7200_block())),
             (BuiltInBlock::Compact, in_english(&title_block::compact_block())),
+            (BuiltInBlock::GostForm1, in_english(&gost::form_1(false))),
+            (BuiltInBlock::GostForm1Assembly, in_english(&gost::form_1(true))),
+            (BuiltInBlock::GostForm2, in_english(&gost::form_2())),
+            (BuiltInBlock::GostForm2a, in_english(&gost::form_2a())),
         ]
     });
     // Most blocks of someone's own differ in their size or their cells already.
@@ -324,8 +338,35 @@ pub(crate) fn install_test_catalogs() {
             "drawing.paper.callout.through": "通孔"}"#,
     );
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", r#"{"drawing.paper.view_label.view": "視圖"}"#);
+    static RUSSIAN: Catalog = Catalog::new(
+        "ru",
+        "Русский",
+        r#"{
+            "drawing.paper.frame.duplicate_inventory": "Инв. № дубл.",
+            "drawing.paper.frame.first_used": "Перв. примен.",
+            "drawing.paper.frame.format": "Формат",
+            "drawing.paper.frame.original_inventory": "Инв. № подл.",
+            "drawing.paper.frame.reference_number": "Справ. №",
+            "drawing.paper.frame.replacement_inventory": "Взам. инв. №",
+            "drawing.paper.frame.signature_date": "Подп. и дата",
+            "drawing.paper.gost.change.document": "№ докум.",
+            "drawing.paper.gost.change.number": "Изм.",
+            "drawing.paper.gost.change.signature": "Подп.",
+            "drawing.paper.gost.date": "Дата",
+            "drawing.paper.gost.letter": "Лит.",
+            "drawing.paper.gost.role.approved": "Утв.",
+            "drawing.paper.gost.role.checked": "Пров.",
+            "drawing.paper.gost.role.developed": "Разраб.",
+            "drawing.paper.gost.role.standards_check": "Н.контр.",
+            "drawing.paper.gost.role.technical_check": "Т.контр.",
+            "drawing.paper.gost.sheets": "Листов",
+            "drawing.paper.cell.mass": "Масса",
+            "drawing.paper.cell.scale": "Масштаб",
+            "drawing.paper.cell.sheet": "Лист"
+        }"#,
+    );
     static WRAPPED: OnceLock<Catalog> = OnceLock::new();
-    static LOCALES: OnceLock<[&Catalog; 7]> = OnceLock::new();
+    static LOCALES: OnceLock<[&Catalog; 8]> = OnceLock::new();
     let locales = LOCALES.get_or_init(|| {
         let numbered = NUMBERED_NAMES.map(|(prefix, id)| (id, format!("{prefix}{NUMBER}")));
         let english = MESSAGES.iter().map(|(id, english)| (*id, english.to_string())).chain([(UNTITLED.1, UNTITLED.0.to_string())]).chain(numbered);
@@ -333,7 +374,7 @@ pub(crate) fn install_test_catalogs() {
         let wrapped: BTreeMap<&str, String> = english.map(|(id, english)| (id, format!("{PSEUDO_OPEN}{english}{PSEUDO_CLOSE}"))).collect();
         let json = serde_json::to_string(&wrapped).unwrap_or_default();
         let pseudo = WRAPPED.get_or_init(|| Catalog::new(PSEUDO, "Pseudo", Box::leak(json.into_boxed_str())));
-        [&ENGLISH, &FRENCH, &GERMAN, &HEBREW, &CHINESE, &CHINESE_TRADITIONAL, pseudo]
+        [&ENGLISH, &FRENCH, &GERMAN, &HEBREW, &CHINESE, &CHINESE_TRADITIONAL, &RUSSIAN, pseudo]
     });
     solidcraft_ui_text::pin_system_language();
     solidcraft_ui_text::install(locales);
@@ -383,8 +424,10 @@ mod tests {
         }
         // And nothing here that nothing names.
         let mut ids: std::collections::BTreeSet<&str> = named.iter().filter_map(PaperText::message).collect();
-        // And the words no record holds: a callout's, press-in hardware's, a bend's and First Issue.
-        let read = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.hardware.", "revision."];
+        // And the words no record holds: a callout's, press-in hardware's, a bend's, First Issue,
+        // and the GOST captions whose Russian form words are rendered as messages when laid out.
+        let read =
+            ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.frame.", "drawing.paper.gost.", "drawing.paper.hardware.", "revision."];
         ids.extend(MESSAGES.iter().map(|(id, _)| *id).filter(|id| read.iter().any(|start| id.starts_with(start))));
         assert!(ids.contains(crate::drawing_hardware_callout::THROUGH));
         assert_eq!(ids.len(), MESSAGES.len());

@@ -58,6 +58,24 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.cell.sheet", "Sheet"),
     ("drawing.paper.cell.title", "Title"),
     ("drawing.paper.cell.units", "Dimensions in"),
+    ("drawing.paper.frame.duplicate_inventory", "Duplicate inv."),
+    ("drawing.paper.frame.first_used", "First used"),
+    ("drawing.paper.frame.format", "Format"),
+    ("drawing.paper.frame.original_inventory", "Original inv."),
+    ("drawing.paper.frame.reference_number", "Ref. no."),
+    ("drawing.paper.frame.replacement_inventory", "Replacement inv."),
+    ("drawing.paper.frame.signature_date", "Sign. and date"),
+    ("drawing.paper.gost.change.document", "Doc. no."),
+    ("drawing.paper.gost.change.number", "Chg."),
+    ("drawing.paper.gost.change.signature", "Sign."),
+    ("drawing.paper.gost.date", "Date"),
+    ("drawing.paper.gost.letter", "Letter"),
+    ("drawing.paper.gost.role.approved", "Appr."),
+    ("drawing.paper.gost.role.checked", "Checked"),
+    ("drawing.paper.gost.role.developed", "Drawn"),
+    ("drawing.paper.gost.role.standards_check", "Norm."),
+    ("drawing.paper.gost.role.technical_check", "Tech."),
+    ("drawing.paper.gost.sheets", "Sheets"),
     ("drawing.paper.hardware.flush_nut", "Flush nut"),
     ("drawing.paper.hardware.nut", "Self-clinching nut"),
     ("drawing.paper.hardware.standoff", "Standoff"),
@@ -232,6 +250,11 @@ pub(super) fn set_aside(d: &Drawing) -> (Cow<'_, Drawing>, Asides) {
             }
             keep(sheet.id, &cell.name, aside);
         }
+        // A frame-only override names no cell in the title block: keep its message identity too,
+        // so reopening restores what it shows in the drawing's language.
+        for (name, said) in over {
+            keep(sheet.id, &name, Aside { value: Some(said), ..Aside::default() });
+        }
     }
     for table in out.tables.iter_mut() {
         let table = Arc::make_mut(table);
@@ -275,6 +298,11 @@ pub(super) fn take_back(d: &mut Drawing, mut asides: Asides) {
                 }
             }
             if let Some(over) = sheet.title_block_overrides.get_mut(&cell.name) {
+                unsay(over, aside.value);
+            }
+        }
+        for (name, over) in &mut sheet.title_block_overrides {
+            if let Some(aside) = asides.remove(&key(sheet.id, name)) {
                 unsay(over, aside.value);
             }
         }

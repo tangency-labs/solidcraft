@@ -378,6 +378,30 @@ fn first_sheet_overrides_apply_in_one_undo_step() {
     assert_eq!(s.undo.len(), undo_steps + 1);
 }
 
+/// A blank first sheet can take GOST's border and Form 1 instead of the ISO template's, in the same
+/// single undo step; an unknown border or block changes nothing.
+#[test]
+fn first_sheet_border_and_title_block_are_chosen_by_name() {
+    let mut s = design();
+    let undo_steps = s.undo.len();
+    let made = run(&mut s, "drawing.create", json!({"first_sheet_border": "gost", "first_sheet_title_block": "gost-form-1"}));
+    let sheet = &open_one(&s).sheets[0];
+    assert_eq!(sheet.border, Some(solidcraft_doc::drawing::gost::border()));
+    assert_eq!(sheet.title_block, Some(solidcraft_doc::drawing::gost::form_1(false)));
+    assert_eq!(made["sheets"][0]["title_block_cells"].as_array().map(Vec::len), Some(63));
+    assert_eq!(s.undo.len(), undo_steps + 1);
+    for (params, why) in [
+        (json!({"first_sheet_border": "ansi"}), "`first_sheet_border` is \"iso\" or \"gost\""),
+        (json!({"first_sheet_title_block": "gost-form-3"}), "`first_sheet_title_block`"),
+    ] {
+        run(&mut s, "drawing.close", json!({}));
+        let (drawings, undo) = (s.doc.drawings.len(), s.undo.len());
+        let refusal = refused(&mut s, "drawing.create", params);
+        assert!(refusal.contains(why), "{refusal}");
+        assert_eq!((s.doc.drawings.len(), s.undo.len()), (drawings, undo));
+    }
+}
+
 /// A template applied to the drawing open: a dry run answers what would change and changes nothing;
 /// applying it is one undo step, and applying it again none. The views the new paper leaves
 /// outside are listed and stay where they were.
@@ -1183,6 +1207,28 @@ fn a_drawings_tangent_edges_reach_its_views_and_its_templates() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
     assert!(refused(&mut s, "drawing.set", json!({"tangent_edges": "thin"})).contains("thin"));
+}
+
+/// Saving a GOST template with a frame override and creating from it with only the border changed
+/// to ISO drops the now-incompatible frame value instead of refusing the drawing.
+#[test]
+fn creating_from_a_gost_template_with_only_an_iso_border_drops_frame_overrides() {
+    let folder = Folder::new("drawing-gost-template-iso-border");
+    let (mut s, _) = crate::cmd::drawing_view::tests::three_views();
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "border": "gost", "title_block": "gost-form-1", "title_block_overrides": {
+            "frame_first_used": "24-117"
+        }}),
+    );
+    let path = folder.path("gost-a3.scdwgt");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.create", json!({"template": path, "first_sheet_border": "iso"}));
+    let drawing = open_one(&s);
+    assert_eq!(drawing.sheets[0].border, Some(solidcraft_geom::drawing_sheet::DrawingBorderProfile::iso()));
+    assert_eq!(drawing.sheets[0].title_block_overrides.get("frame_first_used"), None);
 }
 
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";

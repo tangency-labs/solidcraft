@@ -149,6 +149,25 @@ fn a_built_in_block_is_known_as_any_release_saved_it() {
     }
 }
 
+/// A logo in a built-in cell is the sheet's own picture: it does not turn the form into a custom
+/// block or make choosing that form again replace the picture.
+#[test]
+fn a_logo_leaves_a_built_in_block_recognizable() {
+    use crate::paper_words::{BuiltInBlock, built_in_block};
+    use solidcraft_doc::drawing::gost;
+    for (mut block, name) in [
+        (gost::form_1(false), BuiltInBlock::GostForm1),
+        (gost::form_1(true), BuiltInBlock::GostForm1Assembly),
+        (gost::form_2(), BuiltInBlock::GostForm2),
+        (gost::form_2a(), BuiltInBlock::GostForm2a),
+    ] {
+        let cell = block.cells.iter_mut().find(|cell| cell.name == "identification_number").unwrap();
+        let CellKind::Text(text) = &mut cell.kind else { panic!("a text cell") };
+        text.image = Some(7);
+        assert_eq!(built_in_block(&block), Some(name));
+    }
+}
+
 /// A built-in template's note writes its tolerances with the drawing's decimal mark, as the dimensions
 /// under it (#22084); the same words typed over the cell stay as typed.
 #[test]
@@ -839,7 +858,8 @@ fn a_templates_note_and_type_print_in_the_drawings_language_and_typed_ones_as_ty
     // The open drawing's first sheet's block, its runs one space apart: a note wraps to several runs.
     let sheet = |s: &Session| s.drawing("test").unwrap().sheets[0].id;
     let printed = |s: &Session| runs(s, sheet(s)).into_iter().map(|r| r.text).collect::<Vec<_>>().join(" ");
-    for name in template::BUILT_INS {
+    let iso: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| name.starts_with("iso-")).collect();
+    for name in iso {
         run(&mut s, "drawing.close", json!({}));
         run(&mut s, "drawing.create", json!({"template": name, "name": name, "language": "fr"}));
         let (note, kind) = if template::assembly(name) == Some(true) {
@@ -1631,17 +1651,17 @@ fn the_narrowest_box_and_the_longest_text_are_whole_and_noted() {
     };
     let value_box = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.2, 14.0) };
     let mut notes = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, false, &mut notes).unwrap();
+    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, false, false, &mut notes).unwrap();
     assert_eq!(lines.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["WWWWW"]);
     assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::TooLong)), "{notes:?}");
     // A drawing that prints as an older release saved it draws nothing there, as that release did, and says so.
     let mut as_saved = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, true, &mut as_saved).unwrap();
+    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, true, false, &mut as_saved).unwrap();
     assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
     assert!(as_saved.contains(&Note::Fit(Warning::Width)) && as_saved.contains(&Note::Fit(Warning::Clipped)), "{as_saved:?}");
     let longest = "Wm ".repeat(MAX_TEXT_BYTES / 3);
     let (value_box, mut notes) = (Aabb2 { min: Vec2::ZERO, max: Vec2::new(3.0, 1.8) }, Vec::new());
-    let (lines, at) = value_lines(text, value_box, &fonts, longest.trim(), false, false, &mut notes).unwrap();
+    let (lines, at) = value_lines(text, value_box, &fonts, longest.trim(), false, false, false, &mut notes).unwrap();
     assert_eq!(lines.lines.iter().map(|(t, _)| t.split_whitespace().count()).sum::<usize>(), MAX_TEXT_BYTES / 3);
     assert!(widest(&lines) <= 3.0 + 1e-6 && at.y - lines.pitch * (lines.lines.len() - 1) as f64 >= -1e-6, "{} rows", lines.lines.len());
 }
@@ -1657,7 +1677,7 @@ fn runs_of_spaces_make_no_letters_smaller() {
     for words in [18, 300] {
         let set = |space: &str| {
             let mut notes = Vec::new();
-            let (lines, _) = value_lines(text, value_box, &fonts, &vec!["Wm"; words].join(space), false, false, &mut notes).unwrap();
+            let (lines, _) = value_lines(text, value_box, &fonts, &vec!["Wm"; words].join(space), false, false, false, &mut notes).unwrap();
             (lines.lines, lines.pitch, notes)
         };
         let one = set(" ");
@@ -1684,16 +1704,16 @@ fn japanese_and_chinese_text_takes_the_second_row_of_its_cell() {
     ] {
         let fonts = solidcraft_sketch::PaperFonts::in_dirs(dirs.clone(), "", language, true);
         let mut notes = Vec::new();
-        let (lines, at) = value_lines(text, value_box, &fonts, value, false, false, &mut notes).unwrap();
+        let (lines, at) = value_lines(text, value_box, &fonts, value, false, false, false, &mut notes).unwrap();
         let rows: Vec<&str> = lines.lines.iter().map(|(row, _)| row.as_str()).collect();
         assert_eq!((rows.len(), rows.concat().as_str()), (2, value), "{rows:?}");
         assert!(widest(&lines) <= 65.5 + 1e-6 && at.y - lines.pitch >= -1e-6, "{rows:?} from {at:?}");
         assert_eq!(notes, [Note::Fit(Warning::Width)], "{language}: smaller, and not too long");
-        let (saved, _) = value_lines(text, value_box, &fonts, value, false, true, &mut Vec::new()).unwrap();
+        let (saved, _) = value_lines(text, value_box, &fonts, value, false, true, false, &mut Vec::new()).unwrap();
         assert_eq!(saved.lines.len(), 1, "{language}: {:?}", saved.lines);
 
         let (longest, mut notes) = (value.repeat(MAX_TEXT_BYTES / value.len()), Vec::new());
-        let (lines, _) = value_lines(text, value_box, &fonts, &longest, false, false, &mut notes).unwrap();
+        let (lines, _) = value_lines(text, value_box, &fonts, &longest, false, false, false, &mut notes).unwrap();
         assert_eq!(lines.lines.iter().map(|(row, _)| row.as_str()).collect::<String>(), longest);
         assert!(notes.contains(&Note::Fit(Warning::TooLong)) && widest(&lines) <= 65.5 + 1e-6, "{notes:?}");
     }
@@ -1903,10 +1923,14 @@ fn every_built_in_word_fits_its_cell() {
         for cell in cells(&mut s) {
             let fit: Vec<&Value> = cell["notes"].as_array().into_iter().flatten().filter(|note| note.get("fit").is_some()).collect();
             let assembly_note = cell["name"] == "general_tolerances" && template.ends_with("assembly") && fit == [&json!({"fit": "width"})];
+            let gost_caption = template.starts_with("gost-") && cell["name"] == "change_number_heading" && fit == [&json!({"fit": "width"})];
             if assembly_note {
                 let sheet = s.drawing("test").unwrap().sheets[0].id;
                 let row = runs(&s, sheet).into_iter().find(|r| r.text.starts_with("Unless stated")).unwrap();
                 assert!(row.scale * 1409.0 > 2.45, "{template}: {} mm high", row.scale * 1409.0);
+            } else if gost_caption {
+                // GOST 2.304's smallest caption "Изм." is narrower than its 7 mm column at 1.8 mm until a
+                // narrow GOST lettering font exists; it is set smaller to fit, whole, and noted.
             } else if !fit.is_empty() {
                 over.push(format!("{template} {}: {:?} {fit:?}", cell["name"], cell["text"]));
             }
@@ -2153,9 +2177,122 @@ fn a_twenty_letter_name_stays_whole_in_the_name_cells() {
         ] {
             assert_eq!(person.chars().count(), 20);
             let mut notes = Vec::new();
-            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, false, &mut notes).unwrap();
+            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, false, false, &mut notes).unwrap();
             assert_eq!(lines.lines.len(), 1, "{person} in {name}: on one line");
             assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))), "{person} in {name}: {notes:?}");
         }
     }
+}
+
+/// A GOST drawing (#20015) sets Form 1's Russian captions in the drawing font, which has Cyrillic, and reads its
+/// fields as the ISO block does (graph 7 the sheet's number, graph 8 the count). Nothing is refused. The one note is
+/// "Изм.": at 1.8 mm, GOST 2.304's smallest size, it is wider than its 7 mm column leaves inside the cell padding, so
+/// it is set smaller to fit, whole, and noted, until a narrow GOST font comes.
+#[test]
+fn a_gost_drawing_sets_its_russian_captions() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let made = run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    assert_eq!(made["language"], json!("ru"));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let drawn = runs(&s, sheet);
+    for caption in
+        ["Изм.", "№ докум.", "Подп.", "Дата", "Разраб.", "Пров.", "Т.контр.", "Н.контр.", "Утв.", "Лит.", "Масса", "Масштаб", "Лист 1", "Листов 1"]
+    {
+        find(&drawn, caption);
+    }
+    let noted: Vec<(Value, Value)> =
+        cells(&mut s).into_iter().filter(|c| !c["notes"].is_null()).map(|c| (c["name"].clone(), c["notes"].clone())).collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, json!("change_number_heading"), "{noted:?}");
+    assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("clipped"), "{noted:?}");
+}
+
+/// A GOST Form 2 drawing (#20015) sets its Russian captions, reads the sheet and its count from the
+/// sheet, and fits every cell at its own size; a later sheet added after it takes Form 2a.
+#[test]
+fn a_gost_form_2_sets_its_russian_captions() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "gost-form-2"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let drawn = runs(&s, sheet);
+    for caption in ["Изм.", "Лист", "№ докум.", "Подп.", "Дата", "Разраб.", "Пров.", "Н.контр.", "Утв.", "Лит.", "Листов"]
+    {
+        find(&drawn, caption);
+    }
+    let cells = cells(&mut s);
+    let noted: Vec<(&Value, &Value)> = cells.iter().filter(|cell| !cell["notes"].is_null()).map(|cell| (&cell["name"], &cell["notes"])).collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, &json!("change_number_heading"), "{noted:?}");
+    assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("too_long"), "{noted:?}");
+    let text = |name: &str| cells.iter().find(|cell| cell["name"] == name).unwrap()["text"].clone();
+    assert_eq!((text("sheet"), text("sheet_count")), (json!("1"), json!("1")));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    assert_eq!(s.drawing("test").unwrap().sheets[1].title_block, Some(solidcraft_doc::drawing::gost::form_2a()));
+}
+
+/// Fit notes on a GOST frame value reach `drawing.inspect` and `drawing.check`: a text too tall
+/// for its field is clipped with an ellipsis, reporting both the width and clipping notes, and
+/// the check names the field.
+#[test]
+fn gost_frame_value_fit_notes_reach_inspection_and_check() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    typed(&mut s, json!({"frame_original_inventory_number": "W\n".repeat(1000)}));
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    let field =
+        read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "frame_original_inventory_number").unwrap().clone();
+    let said = field["notes"].to_string();
+    assert!(said.contains("clipped") && said.contains("width"), "{field}");
+    let check = run(&mut s, "drawing.check", json!({}));
+    let named = check["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["kind"] == "text_too_long" && finding["cell"] == "frame_original_inventory_number");
+    assert!(named, "{check}");
+}
+
+/// The smaller threshold belongs to built-in GOST captions only: a long override in the 1.8 mm
+/// heading is reported too long, not silently shrunk below the smallest lettering.
+#[test]
+fn a_long_override_in_the_smallest_gost_heading_is_reported_too_long() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    typed(&mut s, json!({"change_number_heading": "Изм. ".repeat(20)}));
+    let noted = notes(&mut s, "change_number_heading");
+    assert!(noted.to_string().contains("width") && noted.to_string().contains("too_long"), "{noted}");
+}
+
+/// GOST's rotated captions use the drawing's language. Their cell's length is their width limit,
+/// so a longer English word is set smaller inside the rules, while the Russian original keeps its
+/// 2.5 mm lettering. The built-in and the installed GOST faces both respect the same room.
+#[test]
+fn gost_frame_captions_fit_the_length_of_their_cells() {
+    let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
+    // The shortest caption cell is 25 mm long, with 0.4 mm clearance at each end.
+    let room = 25.0 - 2.0 * 0.4;
+    for family in ["", solidcraft_doc::drawing::gost::FONT_FAMILY] {
+        let fonts = PaperFonts::new(family, "en", true);
+        for caption in ["Replacement inv.", "Duplicate inv.", "Original inv.", "First used", "Ref. no.", "Sign. and date"] {
+            let cap = frame_caption_cap(&fonts, caption, 2.5, Some(room), &style).unwrap();
+            let width = widest(&fonts.lines(caption, cap, None, &style).unwrap());
+            assert!(width <= room + EPS, "{family:?} `{caption}` is {width} mm wide in {room} mm at {cap} mm cap height");
+        }
+        for caption in ["Взам. инв. №", "Инв. № дубл.", "Инв. № подл.", "Перв. примен.", "Справ. №", "Подп. и дата"]
+        {
+            assert_eq!(frame_caption_cap(&fonts, caption, 2.5, Some(room), &style).unwrap(), 2.5, "{family:?} `{caption}` keeps its cap height");
+        }
+    }
+    let fonts = PaperFonts::new("", "en", true);
+    let cap = frame_caption_cap(&fonts, "Replacement inv.", 2.5, Some(room), &style).unwrap();
+    assert!(cap < 2.5, "the long English caption is reduced below 2.5 mm, got {cap}");
 }

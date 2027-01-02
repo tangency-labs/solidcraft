@@ -25,8 +25,10 @@ fn profile_settings_accept_ids_or_complete_validated_copies() {
 #[test]
 fn schemas_and_the_key_check_agree() {
     let create = [
+        "first_sheet_border",
         "first_sheet_name",
         "first_sheet_paper",
+        "first_sheet_title_block",
         "font",
         "language",
         "line_group",
@@ -113,6 +115,8 @@ fn strict_keeps_todays_errors() {
         ("drawing.create", json!({"line_group": "0.6"})),
         ("drawing.create", json!({"font": "a.ttf"})),
         ("drawing.create", json!({"template": "iso-b2-part"})),
+        ("drawing.create", json!({"first_sheet_border": "ansi"})),
+        ("drawing.create", json!({"first_sheet_title_block": "gost-form-3"})),
         ("drawing.set", json!({"updates": "later"})),
         ("drawing.set", json!({"line_group": null})),
         ("drawing.set", json!({"name": null})),
@@ -179,7 +183,7 @@ fn the_template_list_matches_its_output_schema() {
     let schema = schema.as_value();
     let r = s.execute("drawing.template.list", &json!({})).unwrap();
     assert!(conforms(schema, schema, &r) && r.get("param_warnings").is_none(), "{r} doesn't match {schema}");
-    assert_eq!(r["templates"].as_array().map(Vec::len), Some(10));
+    assert_eq!(r["templates"].as_array().map(Vec::len), Some(20), "ISO and GOST A4 to A0, for a part and for an assembly");
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("drawing.template.list", &json!({"kind": "part"})).is_err());
 }

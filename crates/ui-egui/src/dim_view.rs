@@ -228,11 +228,22 @@ pub(crate) enum SheetText {
     /// `drawing.sheet.set`'s `title_block_overrides` (nothing, or the cell's own value typed back,
     /// shows that value again).
     TitleCell { sheet: u64, cell: String },
+    /// A value field of a GOST sheet's frame (its duplicate designation or an additional column),
+    /// by the sheet and the field's name, typed through the same `title_block_overrides`.
+    FrameCell { sheet: u64, cell: String },
     /// A dimension's text: `drawing.dimension.edit`'s `override_text` (nothing, or its measured
     /// number typed back, shows the number again).
     Dimension(u64),
     /// A note's text: `drawing.note.edit`'s `content`.
     Note(u64),
+}
+
+/// A typed title-block or frame text waiting for the answer to "Synchronize all sheets?".
+#[derive(Clone, Debug)]
+struct PendingSheetSync {
+    owner: (u64, u64),
+    target: SheetText,
+    typed: String,
 }
 
 /// A reference click not yet acted on (see [`Edit::pending`]).
@@ -394,6 +405,7 @@ fn shown_error(id: &str, e: &str) -> String {
 /// too, so that a later dimension of the same curves does not take their side from here.
 pub fn cancel() {
     close_live();
+    SHEET_SYNC.with(|pending| *pending.borrow_mut() = None);
     PICKED_AT.with(|picked| picked.borrow_mut().clear());
 }
 
@@ -1314,6 +1326,8 @@ thread_local! {
     /// pointer pressed (sketch, or paper for a drawing's).
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
+    /// A title-block edit waiting for the "Synchronize all sheets?" answer.
+    static SHEET_SYNC: RefCell<Option<PendingSheetSync>> = const { RefCell::new(None) };
     /// Solves made for drafts so far: each preview's number, which the sketch scene is keyed on.
     static SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PLACEMENT: RefCell<Option<Placement>> = const { RefCell::new(None) };
@@ -1860,15 +1874,136 @@ pub(crate) fn sheet_editing() -> Option<SheetText> {
     EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.sheet.clone()))
 }
 
-/// The inline editor's box on a drawing's sheet (a sketch's is drawn by [`show`]).
+/// The inline editor's box on a drawing's sheet (a sketch's is drawn by [`show`]), or the
+/// "Synchronize all sheets?" question waiting for its answer.
 pub(crate) fn show_sheet_editor(app: &mut SolveApp, ctx: &egui::Context) {
     if sheet_editing().is_some() {
         edit_box(app, ctx);
+        return;
+    }
+    show_pending_sheet_sync(app, ctx);
+}
+
+/// The sheet a title-block or frame edit belongs to.
+fn sheet_of(target: &SheetText) -> Option<u64> {
+    match target {
+        SheetText::TitleCell { sheet, .. } | SheetText::FrameCell { sheet, .. } => Some(*sheet),
+        SheetText::Dimension(_) | SheetText::Note(_) => None,
+    }
+}
+
+/// Whether another sheet of the drawing can show `cell` from `sheet`, so the synchronize question
+/// matters. A sheet-only cell such as scale or the sheet number, or one absent from every other
+/// sheet (such as Form 2's title on a drawing whose later sheets are Form 2a), cannot be shared.
+fn sheet_cell_can_share(app: &SolveApp, sheet: u64, cell: &str) -> bool {
+    use solidcraft_engine::doc::drawing::{fields, gost};
+    use solidcraft_engine::geom::cell::{Part, Source};
+    use solidcraft_engine::geom::title_block::CellKind;
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return false };
+    if drawing.sheets.len() < 2 {
+        return false;
+    }
+    let Some(source) = drawing.sheets.iter().find(|record| record.id == sheet) else { return false };
+    if let Some(text) = source.title_block.as_ref().and_then(|block| {
+        block.cells.iter().find(|entry| entry.name == cell).and_then(|entry| match &entry.kind {
+            CellKind::Text(text) => Some(text),
+            _ => None,
+        })
+    }) && text.content.0.iter().any(|part| matches!(part, Part::Field { source: Source::Sheet, .. }))
+    {
+        return false;
+    }
+    let source_block = gost::is_gost_block(source.title_block.as_ref());
+    let source_frame = source.gost_frame();
+    let frame_field = solidcraft_engine::geom::drawing_sheet::is_gost_frame_field(cell);
+    drawing.sheets.iter().any(|target| {
+        if target.id == sheet {
+            return false;
+        }
+        let target_block = gost::is_gost_block(target.title_block.as_ref());
+        let target_frame = target.gost_frame();
+        ((source_block && target_block) || (frame_field && source_frame && target_frame))
+            && fields::overridable(source.title_block.as_ref(), source_frame, cell)
+            && fields::overridable(target.title_block.as_ref(), target_frame, cell)
+    })
+}
+
+/// Whether typing `typed` into `target` would change the sheet (not merely type back what it shows).
+fn sheet_cell_would_change(app: &mut SolveApp, target: &SheetText, typed: &str) -> bool {
+    let encode = solidcraft_engine::doc::ids::encode;
+    let (sheet, cell, cells) = match target {
+        SheetText::TitleCell { sheet, cell } => (*sheet, cell.as_str(), "title_block_cells"),
+        SheetText::FrameCell { sheet, cell } => (*sheet, cell.as_str(), "frame_cells"),
+        SheetText::Dimension(_) | SheetText::Note(_) => return false,
+    };
+    let Ok(read) = app.run("drawing.inspect", json!({})) else { return false };
+    let typed = typed.trim();
+    let sheet = encode(sheet);
+    let shown = read["sheets"]
+        .as_array()
+        .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(sheet.as_str())))
+        .and_then(|s| s[cells].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell)))
+        .cloned()
+        .unwrap_or_default();
+    !(shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()))
+}
+
+/// Ask whether a title-block or frame edit goes to every sheet that shows the cell, or this one
+/// alone, or is cancelled (the edit is dropped). An answer applies the same `drawing.sheet.set`
+/// with `sync_sheets` set to that choice.
+fn show_pending_sheet_sync(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(pending) = SHEET_SYNC.with(|slot| slot.borrow().clone()) else { return };
+    let Some(sheet) = sheet_of(&pending.target) else {
+        SHEET_SYNC.with(|slot| *slot.borrow_mut() = None);
+        return;
+    };
+    let alive = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .is_some_and(|drawing| (app.session.uid, drawing.id) == pending.owner && drawing.sheets.iter().any(|record| record.id == sheet));
+    if !alive {
+        SHEET_SYNC.with(|slot| *slot.borrow_mut() = None);
+        return;
+    }
+    let question = tr!("ui.drawing_sheet.sync_all_question").to_string();
+    let yes = tr!("ui.yes").to_string();
+    let no = tr!("ui.no").to_string();
+    let cancel = tr!("ui.cancel").to_string();
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("sc_sheet_sync_all"), "status_warning", &question)
+        .actions(&yes, &cancel, Some(&no))
+        .secondary_left()
+        .show(ctx, true, |_ui| {});
+    let answer = if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        app.esc_handled = true;
+        Some(None)
+    } else if action == crate::ui_kit::Action::Ok {
+        Some(Some(true))
+    } else if action == crate::ui_kit::Action::Apply {
+        Some(Some(false))
+    } else if action == crate::ui_kit::Action::Cancel || closed {
+        Some(None)
+    } else {
+        None
+    };
+    let Some(sync_sheets) = answer else { return };
+    SHEET_SYNC.with(|slot| *slot.borrow_mut() = None);
+    let PendingSheetSync { target, typed, .. } = pending;
+    if let Some(sync_sheets) = sync_sheets
+        && let Err(err) = change_sheet_text_with(app, target, &typed, Some(sync_sheets))
+    {
+        app.set_status(err, true);
     }
 }
 
 /// Enter in the box on a sheet: the typed text becomes the dimension's or the note's.
 fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Result<serde_json::Value, String> {
+    change_sheet_text_with(app, target, typed, None)
+}
+
+/// Enter with the answer to the synchronize question: `Some(true)` sends the edit to every other
+/// sheet that shows the cell, `Some(false)` keeps it on this sheet, `None` uses the default sharing.
+fn change_sheet_text_with(app: &mut SolveApp, target: SheetText, typed: &str, sync_sheets: Option<bool>) -> Result<serde_json::Value, String> {
     let encode = solidcraft_engine::doc::ids::encode;
     let typed = typed.trim();
     match target {
@@ -1886,28 +2021,43 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Resu
             app.run("drawing.dimension.edit", json!({"dimension": encode(id), "set": {"override_text": wanted}}))
                 .map_err(|err| shown_error("drawing.dimension.edit", &err))
         }
-        SheetText::TitleCell { sheet, cell } => {
-            // As the sheet shows the cell now, and the value a typed text hides.
-            let read = app.run("drawing.inspect", json!({}))?;
-            let shown = read["sheets"]
-                .as_array()
-                .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-                .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
-                .cloned()
-                .unwrap_or_default();
-            if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
-                return Ok(read);
-            }
-            let own = typed.is_empty() || shown["value"].as_str() == Some(typed);
-            let mut texts = serde_json::Map::new();
-            texts.insert(cell, if own { serde_json::Value::Null } else { json!(typed) });
-            app.run("drawing.sheet.set", json!({"sheet": encode(sheet), "title_block_overrides": texts}))
-                .map_err(|err| shown_error("drawing.sheet.set", &err))
-        }
+        SheetText::TitleCell { sheet, cell } => change_sheet_cell_text(app, sheet, cell, "title_block_cells", typed, sync_sheets),
+        SheetText::FrameCell { sheet, cell } => change_sheet_cell_text(app, sheet, cell, "frame_cells", typed, sync_sheets),
         SheetText::Note(id) => {
             app.run("drawing.note.edit", json!({"note": encode(id), "set": {"content": typed}})).map_err(|err| shown_error("drawing.note.edit", &err))
         }
     }
+}
+
+/// Enter on a title block cell or a GOST frame field: the typed text becomes a sheet override,
+/// or clearing it — or typing the field's own value back — removes the override.
+fn change_sheet_cell_text(
+    app: &mut SolveApp,
+    sheet: u64,
+    cell: String,
+    cells: &str,
+    typed: &str,
+    sync_sheets: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let encode = solidcraft_engine::doc::ids::encode;
+    let read = app.run("drawing.inspect", json!({}))?;
+    let shown = read["sheets"]
+        .as_array()
+        .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
+        .and_then(|s| s[cells].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
+        .cloned()
+        .unwrap_or_default();
+    if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
+        return Ok(read);
+    }
+    let own = typed.is_empty() || shown["value"].as_str() == Some(typed);
+    let mut texts = serde_json::Map::new();
+    texts.insert(cell, if own { serde_json::Value::Null } else { json!(typed) });
+    let mut params = json!({"sheet": encode(sheet), "title_block_overrides": texts});
+    if let Some(sync) = sync_sheets {
+        params["sync_sheets"] = json!(sync);
+    }
+    app.run("drawing.sheet.set", params).map_err(|err| shown_error("drawing.sheet.set", &err))
 }
 
 /// A driven dimension that nothing else fixes any more, such as one placed while a Tangent
@@ -4147,6 +4297,19 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         Some(true) => {
             // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
+            if let Some(target) = e.sheet.clone()
+                && let Some(sheet) = sheet_of(&target)
+                && let Some(cell) = match &target {
+                    SheetText::TitleCell { cell, .. } | SheetText::FrameCell { cell, .. } => Some(cell.as_str()),
+                    SheetText::Dimension(_) | SheetText::Note(_) => None,
+                }
+                && sheet_cell_would_change(app, &target, &submitted)
+                && sheet_cell_can_share(app, sheet, cell)
+            {
+                let owner = (app.session.uid, app.session.drawing("drawing.inspect").map(|drawing| drawing.id).unwrap_or_default());
+                SHEET_SYNC.with(|slot| *slot.borrow_mut() = Some(PendingSheetSync { owner, target, typed: submitted }));
+                return;
+            }
             let result = if let Some(target) = e.sheet.clone() {
                 change_sheet_text(app, target, &e.expr)
             } else if let Some(draft) = &e.draft {

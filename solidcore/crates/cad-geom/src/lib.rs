@@ -76,6 +76,7 @@ pub mod dimension_snap;
 pub mod dished_line;
 pub mod disjoint;
 pub mod drawing_break;
+pub mod drawing_frame;
 pub mod edge_ends;
 pub mod edge_line;
 pub mod edge_sides;

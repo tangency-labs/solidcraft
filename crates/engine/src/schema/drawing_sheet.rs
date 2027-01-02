@@ -42,14 +42,18 @@ fn orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
     }
 }
 
-/// The title blocks a sheet takes by name.
-const BLOCKS: [&str; 3] = ["built-in", "iso-7200", "compact"];
+fn border_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) if matches!(s.as_str(), "iso" | "gost") => Ok(Some(s)),
+        _ => Err(serde::de::Error::custom(whole("`border` is \"iso\" or \"gost\""))),
+    }
+}
 
-/// A title block's definition, as `TitleBlock` reads it, the name of one SolidCraft has ([`BLOCKS`]), or
+/// A title block's definition, as `TitleBlock` reads it, a block's name (`template::named_block`), or
 /// `null` for none.
 fn title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
-    if !v.is_null() && !v.as_str().is_some_and(|name| BLOCKS.contains(&name)) {
+    if !v.is_null() && !v.as_str().is_some_and(|name| solidcraft_doc::drawing::template::named_block(name).is_some()) {
         serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
             .map_err(|e| serde::de::Error::custom(whole(format!("`title_block`: {e}"))))?;
     }
@@ -146,6 +150,12 @@ pub struct SheetSetParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub filing_margin: Option<bool>,
+    /// Whether typed title-block and frame entries in `title_block_overrides` also reach every other
+    /// GOST sheet that shows the entry: `true` for all compatible sheets, `false` for this sheet
+    /// alone. Omitted: share with the sheets of the same documented component while their cell is
+    /// empty or holds the same text before the edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_sheets: Option<bool>,
     #[serde(flatten, deserialize_with = "super::flattened")]
     pub settings: SheetSettings,
 }
@@ -193,10 +203,18 @@ pub struct SheetSettings {
     #[serde(default, deserialize_with = "orientation", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub orientation: Option<String>,
+    /// Its drawing border: `"iso"` for the ISO 5457 border or `"gost"` for GOST 2.104's (20 mm left,
+    /// 5 mm elsewhere, 0.5 mm line). Not given: kept, or for a new sheet that of the sheet it follows.
+    #[serde(default, deserialize_with = "border_kind", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub border: Option<String>,
     /// Its title block: a definition (`size_mm`, `outline_line_mm`, `cell_line_mm`, `cells`) that
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
     /// built-in block (170 x 45 mm), `"iso-7200"` for the 180 x 61 mm one with every ISO 7200 cell,
-    /// `"compact"` for its lower 49 mm alone, or `null` for none.
+    /// `"compact"` for its lower 49 mm alone, `"gost-form-1"` for GOST 2.104's Form 1 (a part's),
+    /// `"gost-form-1-assembly"` for an assembly's Form 1 (without the material), `"gost-form-2"` for
+    /// its Form 2 (a text document's first sheet), `"gost-form-2a"` for its Form 2a, or `null` for
+    /// none.
     #[serde(default, deserialize_with = "title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block: Option<Value>,

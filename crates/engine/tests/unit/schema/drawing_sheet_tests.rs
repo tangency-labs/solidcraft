@@ -8,6 +8,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     let settings = [
+        "border",
         "documents",
         "dpi",
         "excluded",
@@ -41,6 +42,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.sheet.add", json!({"name": null})),
         ("drawing.sheet.add", json!({"size": {"standard": "b7"}})),
         ("drawing.sheet.add", json!({"orientation": "upright"})),
+        ("drawing.sheet.add", json!({"border": "ansi"})),
         ("drawing.sheet.add", json!({"dpi": "high"})),
         ("drawing.sheet.set", json!({"sheet": 5})),
         ("drawing.sheet.set", json!({"sheet":"Sheet 1", "margins":{"top_mm":-1}})),
@@ -52,6 +54,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": {"cuont": true}})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": []})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": 5})),
+        ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "gost-form-3"})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "big"})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": {"size_mm": [180, 54], "colour": "red"}})),
         ("drawing.sheet.reorder", json!({"sheets": "all"})),

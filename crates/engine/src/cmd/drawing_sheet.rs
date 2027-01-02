@@ -15,12 +15,12 @@ use std::sync::Arc;
 
 use serde::Deserialize as _;
 use serde_json::Value;
-use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
+use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent, fields, gost, template};
 use solidcraft_doc::ids;
-use solidcraft_geom::cell::PaperText;
-use solidcraft_geom::drawing_sheet::{Margins, Orientation, SheetSize};
+use solidcraft_geom::cell::{PaperText, Part, Source as CellSource};
+use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Margins, Orientation, SheetSize};
 use solidcraft_geom::drawing_view::Scale;
-use solidcraft_geom::title_block::{self, TitleBlock};
+use solidcraft_geom::title_block::{CellKind, TitleBlock};
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SheetsResult>)
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
-             orientation?: landscape|portrait; title_block?: a definition, \"built-in\" or null; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; line_weights?: {layer: width or null}, its own over the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
+             orientation?: landscape|portrait; border?: \"iso\" for the ISO 5457 border or \"gost\" for GOST 2.104's; title_block?: a definition, \"built-in\", \"iso-7200\", \"compact\", \"gost-form-1\", \"gost-form-1-assembly\", \"gost-form-2\" or \"gost-form-2a\" (as drawing.sheet.set) or null; a later sheet of a GOST drawing with Form 1 or Form 2 on the GOST frame takes \"gost-form-2a\" unless told otherwise, and copies the typed entries both forms share, apart from the sheet's own number; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; line_weights?: {layer: width or null}, its own over the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
              component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
@@ -54,14 +54,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET)
         .output(output_schema_for::<SheetsResult>)
         .params(
-            "sheet: id or name; name?, size?, orientation?, margins?: {left_mm?, right_mm?, top_mm?, bottom_mm?} on an existing border; filing_margin?: true for a 20 mm left margin or false to use the saved left margin; title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision, units and department; its general tolerances empty) or null \
+            "sheet: id or name; name?, size?, orientation?, border?: \"iso\" for the ISO 5457 border or \"gost\" for GOST 2.104's; margins?: {left_mm?, right_mm?, top_mm?, bottom_mm?} on an existing border; filing_margin?: true for a 20 mm left margin or false to use the saved left margin; title_block?: a definition, \"built-in\", \"iso-7200\" (every ISO 7200 cell), \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision, units and department; its general tolerances empty), \"gost-form-1\" (GOST 2.104's Form 1, a part's, for a first sheet), \"gost-form-1-assembly\" (an assembly's Form 1, without the material), \"gost-form-2\" (Form 2, for a text document's first sheet) or \"gost-form-2a\" (its Form 2a, for a later sheet), or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, scale?: \"paper:model\" such as \"1:2\", which its views with no scale of their own draw at, or null for none \
              (each view then keeps the scale it had as its own), line_group?: the ISO 128 line group its views are drawn in \
              (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; line_weights?: {layer: width in mm, text such as \"0.014 in\", or null}, \
              merged into its own (a layer it doesn't set follows the drawing's), or null to drop them all; terminator?: how its dimension lines, leaders and \
              balloons' leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow, what every drawing had before; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
-             its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
+             its value, or null to drop it} or null to drop them all; sync_sheets?: true to copy the entries to every other GOST sheet that shows that cell, false to keep them on this sheet alone, or omitted to share them with sheets of the same documented component while their cell is empty or had the same text before, except the per-sheet \"sheet\" cell → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
              boundary leaves its drawing space or lies over its title block (none is moved), and after a new title block `lost`: the cells whose typed text \
              it drops. One undo step, none when nothing changes.",
         ),
@@ -152,12 +152,20 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         sheet.sheet.orientation =
             serde_json::from_value::<Orientation>(orientation.clone()).map_err(|_| bad(cmd, "`orientation` is landscape or portrait"))?;
     }
+    if let Some(border) = p.get("border") {
+        // A standard border replaces the whole profile; set_border below then applies any margin or filing edits.
+        sheet.border = Some(match border.as_str() {
+            Some("iso") => DrawingBorderProfile::iso(),
+            Some("gost") => gost::border(),
+            _ => return Err(bad(cmd, "`border` is \"iso\" or \"gost\"")),
+        });
+    }
+    // Margins and filing change the frame layout the title block and overrides are checked against.
+    set_border(cmd, sheet, p)?;
     let lost = match p.get("title_block") {
         None => Vec::new(),
         Some(Value::Null) => sheet.set_title_block(None),
-        Some(Value::String(name)) if name == "built-in" => sheet.set_title_block(Some(title_block::default_block())),
-        Some(Value::String(name)) if name == "iso-7200" => sheet.set_title_block(Some(title_block::iso_7200_block())),
-        Some(Value::String(name)) if name == "compact" => sheet.set_title_block(Some(title_block::compact_block())),
+        Some(Value::String(name)) if let Some(block) = template::named_block(name) => sheet.set_title_block(Some(block)),
         Some(block) => {
             let block = serde_json::from_value::<TitleBlock>(block.clone()).map_err(|e| bad(cmd, format!("`title_block`: {e}")))?;
             sheet.set_title_block(Some(block))
@@ -251,7 +259,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     check_documents(s, cmd, p)?;
     let record = s.drawing(cmd)?.clone();
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-    s.edit_drawing(cmd, |d| {
+    let lost = s.edit_drawing(cmd, |d| {
         let after = if p.get("after").is_some() { sheet_at(cmd, d, p, "after")? } else { d.sheets.len().saturating_sub(1) };
         let model = d.sheets.get(after).ok_or_else(|| bad(cmd, "the drawing has no sheet to follow"))?;
         let free = (d.sheets.len() + 1..).map(|n| format!("Sheet {n}")).find(|name| d.sheets.iter().all(|s| s.name != *name)).unwrap_or_default();
@@ -265,11 +273,53 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             saved_zones: false,
             ..(**model).clone()
         };
-        apply(cmd, &mut sheet, p)?;
-        d.sheets.insert(after + 1, Arc::new(sheet));
-        Ok(())
+        if p.get("title_block").is_none()
+            && let Some(block) = gost::following_block(model)
+        {
+            sheet.set_title_block(Some(block));
+        }
+        let mut lost = apply(cmd, &mut sheet, p)?;
+        // Typed entries shared by the sheets' forms travel to the new sheet, except sheet-only
+        // data and component-specific cells of a different documented component. An explicit
+        // override list in this call is the new sheet's own.
+        if p.get("title_block_overrides").is_none() {
+            for (cell, text) in &model.title_block_overrides {
+                if shares_override(model, &sheet, cell) {
+                    sheet.title_block_overrides.insert(cell.clone(), text.clone());
+                }
+            }
+        }
+        lost.extend(drop_unsupported_frame_fields(&mut sheet));
+        let copied = p.get("title_block_overrides").is_none();
+        let at = after + 1;
+        d.sheets.insert(at, Arc::new(sheet));
+        if copied {
+            // The following sheet's values keep precedence; missing ones come from any other
+            // compatible sheet of the same component.
+            fill_gost_overrides(d, at);
+        }
+        Ok(lost)
     })?;
-    answer(s, cmd, Some(id), Vec::new(), Vec::new())
+    answer(s, cmd, Some(id), Vec::new(), lost)
+}
+
+/// Drops only GOST frame-value overrides the sheet can no longer show: neither its final title
+/// block has that text cell nor its final border lays out a GOST frame. Other overrides stay for
+/// validation to name, and a title block's own text cell with a frame field's name is kept.
+fn drop_unsupported_frame_fields(sheet: &mut Sheet) -> Vec<String> {
+    let gost_frame = sheet.gost_frame();
+    let dropped: Vec<String> = sheet
+        .title_block_overrides
+        .keys()
+        .filter(|name| {
+            solidcraft_geom::drawing_sheet::is_gost_frame_field(name) && !fields::overridable(sheet.title_block.as_ref(), gost_frame, name)
+        })
+        .cloned()
+        .collect();
+    for name in &dropped {
+        sheet.title_block_overrides.remove(name);
+    }
+    dropped
 }
 
 /// A partial edit of the existing border: keep its grid, marks, line and unedited sides.
@@ -297,18 +347,52 @@ fn set_border(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<()> {
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.sheet.set";
     check_documents(s, cmd, p)?;
+    let sync_sheets = match p.get("sync_sheets") {
+        None => None,
+        Some(Value::Bool(all)) => Some(*all),
+        Some(_) => return Err(bad(cmd, "`sync_sheets` is true or false")),
+    };
     let before = s.drawing(cmd)?.clone();
     let (id, room, lost) = s.edit_drawing(cmd, |d| {
         let at = sheet_at(cmd, d, p, "sheet")?;
         let sheet = Arc::make_mut(d.sheets.get_mut(at).ok_or_else(|| bad(cmd, "no such sheet"))?);
+        let previous = sheet.title_block_overrides.clone();
         let room = |s: &Sheet| (s.sheet, s.title_block.clone(), s.border.map(|b| b.laid_out_margins()));
         let was = room(sheet);
         let was_scale = sheet.scale;
-        let lost = apply(cmd, sheet, p)?;
-        set_border(cmd, sheet, p)?;
+        let mut lost = apply(cmd, sheet, p)?;
+        lost.extend(drop_unsupported_frame_fields(sheet));
+        let synced: Vec<(String, Option<PaperText>, Option<PaperText>)> = if gost::is_gost_block(sheet.title_block.as_ref()) || sheet.gost_frame() {
+            match p.get("title_block_overrides") {
+                Some(Value::Null) => previous
+                    .iter()
+                    .filter(|(cell, _)| cell.as_str() != "sheet")
+                    .map(|(cell, before)| (cell.clone(), None, Some(before.clone())))
+                    .collect(),
+                Some(Value::Object(cells)) => cells
+                    .iter()
+                    .filter(|(cell, _)| cell.as_str() != "sheet")
+                    .filter_map(|(cell, text)| {
+                        let before = previous.get(cell).cloned();
+                        if text.is_null() {
+                            Some((cell.clone(), None, before))
+                        } else {
+                            sheet.title_block_overrides.get(cell).cloned().map(|now| (cell.clone(), Some(now), before))
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let changed = (sheet.id, room(sheet) != was, lost);
         if let (Some(scale), None) = (was_scale, sheet.scale) {
             d.keep_scale(changed.0, scale);
+        }
+        sync_gost_overrides(d, at, &synced, sync_sheets);
+        if p.get("title_block").is_some() && p.get("title_block_overrides").is_none() {
+            fill_gost_overrides(d, at);
         }
         // A logo goes with the block that showed it.
         d.drop_unused_images();
@@ -326,6 +410,152 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let outside = super::drawing_view::outside_results(crate::drawing_view::outside(s, d, &on, cmd)?);
     answer(s, cmd, None, outside, lost)
+}
+
+/// Whether `cell` is one of `sheet`'s own cells (scale, sheet number or count), which never
+/// travel to another sheet.
+fn sheet_only_cell(sheet: &Sheet, cell: &str) -> bool {
+    let Some(text) = sheet.title_block.as_ref().and_then(|block| {
+        block.cells.iter().find(|entry| entry.name == cell).and_then(|entry| match &entry.kind {
+            CellKind::Text(text) => Some(text),
+            _ => None,
+        })
+    }) else {
+        return false;
+    };
+    text.content.0.iter().any(|part| matches!(part, Part::Field { source: CellSource::Sheet, .. }))
+}
+
+/// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
+/// compatible GOST title-block forms or a GOST frame field both borders lay out, never a
+/// sheet-only cell such as its scale or sheet count.
+fn can_show_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
+    if cell == "sheet" {
+        return false;
+    }
+    let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
+    let same_forms = gost::is_gost_block(source.title_block.as_ref()) && gost::is_gost_block(target.title_block.as_ref());
+    let shared_frame = frame && source.gost_frame() && target.gost_frame();
+    (same_forms || shared_frame)
+        && fields::overridable(source.title_block.as_ref(), source.gost_frame(), cell)
+        && fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell)
+        && !sheet_only_cell(source, cell)
+        && !sheet_only_cell(target, cell)
+}
+
+/// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
+/// [`can_show_override`], and not between sheets that name different documented components. A
+/// sheet that documents nothing shares with the others.
+fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
+    can_show_override(source, target, cell) && !source.documents.zip(target.documents).is_some_and(|(source, target)| source != target)
+}
+
+/// Copies each entry of `edits` to the other GOST sheets that can share its meaning: compatible
+/// forms or a laid-out frame field, never sheet-only cells. `sync_sheets` chooses the reach:
+/// `Some(true)` every other sheet that can show the cell, `Some(false)` this sheet alone, and
+/// `None` sheets documenting the same component where the target cell is empty or has the same
+/// text the edited sheet had before.
+fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>, Option<PaperText>)], sync_sheets: Option<bool>) {
+    if edits.is_empty() || sync_sheets == Some(false) {
+        return;
+    }
+    let Some(source) = d.sheets.get(from).cloned() else { return };
+    let source_block = gost::is_gost_block(source.title_block.as_ref());
+    let source_frame = source.gost_frame();
+    if !source_block && !source_frame {
+        return;
+    }
+    for at in 0..d.sheets.len() {
+        if at == from {
+            continue;
+        }
+        let target_block = gost::is_gost_block(d.sheets[at].title_block.as_ref());
+        let target_frame = d.sheets[at].gost_frame();
+        if !target_block && !target_frame {
+            continue;
+        }
+        let same_forms = source_block && target_block;
+        if !same_forms && !(source_frame && target_frame) {
+            continue;
+        }
+        let sheet = Arc::make_mut(&mut d.sheets[at]);
+        for (cell, now, before) in edits {
+            let shares = match sync_sheets {
+                Some(true) => can_show_override(&source, sheet, cell),
+                _ => shares_override(&source, sheet, cell),
+            };
+            if !shares {
+                continue;
+            }
+            if sync_sheets.is_none() {
+                let target_now = sheet.title_block_overrides.get(cell);
+                if target_now.is_some() && target_now != before.as_ref() {
+                    continue;
+                }
+            }
+            match now {
+                Some(text) => {
+                    sheet.title_block_overrides.insert(cell.clone(), text.clone());
+                }
+                None => {
+                    sheet.title_block_overrides.remove(cell);
+                }
+            }
+        }
+    }
+}
+
+/// Copies typed entries the other GOST sheets have into the text cells of sheet `at` that has
+/// none yet: a GOST sheet given a form that shows more shared fields shows what the drawing's
+/// other sheets already carry.
+fn fill_gost_overrides(d: &mut Drawing, at: usize) {
+    let Some(target_sheet) = d.sheets.get(at).cloned() else { return };
+    let target_frame = target_sheet.gost_frame();
+    let target_block = gost::is_gost_block(target_sheet.title_block.as_ref());
+    if !target_block && !target_frame {
+        return;
+    }
+    let mut target: Vec<String> = if target_block {
+        target_sheet
+            .title_block
+            .as_ref()
+            .into_iter()
+            .flat_map(|block| block.cells.iter())
+            .filter(|cell| matches!(cell.kind, solidcraft_geom::title_block::CellKind::Text(_)))
+            .map(|cell| cell.name.clone())
+            .filter(|cell| cell != "sheet" && !target_sheet.title_block_overrides.contains_key(cell))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if target_frame {
+        target.extend(
+            solidcraft_geom::drawing_sheet::gost_frame_field_names()
+                .filter(|cell| !target_sheet.title_block_overrides.contains_key(*cell))
+                .map(str::to_string),
+        );
+    }
+    let mut from_others: BTreeMap<String, PaperText> = BTreeMap::new();
+    for (other_at, other) in d.sheets.iter().enumerate() {
+        if other_at == at {
+            continue;
+        }
+        for cell in &target {
+            if !from_others.contains_key(cell)
+                && shares_override(other, &target_sheet, cell)
+                && let Some(text) = other.title_block_overrides.get(cell)
+            {
+                from_others.insert(cell.clone(), text.clone());
+            }
+        }
+    }
+    if from_others.is_empty() {
+        return;
+    }
+    let sheet = Arc::make_mut(&mut d.sheets[at]);
+    for (cell, text) in from_others {
+        sheet.title_block_overrides.entry(cell).or_insert(text);
+    }
 }
 
 fn reorder(s: &mut Session, p: &Value) -> Result<Value> {

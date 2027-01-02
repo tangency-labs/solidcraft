@@ -1079,7 +1079,7 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
     let (command, params) = match &target {
         SheetText::Dimension(id) => ("drawing.dimension.edit", serde_json::json!({"dimension": encode(*id), "set": {"override_text": &text}})),
         SheetText::Note(id) => ("drawing.note.edit", serde_json::json!({"note": encode(*id), "set": {"content": &text}})),
-        SheetText::TitleCell { .. } => return false,
+        SheetText::TitleCell { .. } | SheetText::FrameCell { .. } => return false,
     };
     // Check the actual, already validated receiver before committing the prior sketch. The
     // parameters describe editor entry only; opening the field never changes its text.
@@ -1095,33 +1095,53 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
     true
 }
 
-/// A double-click on a text cell of the sheet's title block edits what the cell shows, where it
-/// is, in the box a dimension's or a note's text is typed in (true: the box opened at `at`).
-/// `point` is the pointer on paper. A cell that shows a logo or the projection symbol has no text.
+/// A double-click on a text cell of the sheet's title block or a value field of a GOST frame edits
+/// what it shows, where it is, in the box a dimension's or a note's text is typed in (true: the box
+/// opened at `at`). `point` is the pointer on paper. A cell that shows a logo or the projection
+/// symbol has no text.
 pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: egui::Pos2) -> bool {
     use solidcraft_engine::doc::ids::encode;
+    use solidcraft_engine::geom::drawing_sheet::FrameField;
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return false };
-    let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
+    let record = drawing.sheets.iter().find(|record| record.id == sheet);
+    let frame: Option<FrameField> = record.and_then(|record| {
+        let layout = drawing.sheet_border_layout(record).ok().flatten()?;
+        let field = layout.frame_fields().into_iter().find(|field| field.rect.contains(point))?;
+        // The duplicate designation is a frame field too, but editing it still names a title-block
+        // text cell: without one, offer no editor rather than sending an override validation refuses.
+        solidcraft_engine::doc::drawing::fields::overridable(record.title_block.as_ref(), layout.gost_2_104, field.name).then_some(field)
+    });
+    let (name, title, target, cells) = if let Some(field) = frame {
+        (
+            field.name.to_string(),
+            field.caption.to_string(),
+            crate::dim_view::SheetText::FrameCell { sheet, cell: field.name.to_string() },
+            "frame_cells",
+        )
+    } else {
+        let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
+        // Titled as the sheet prints the cell's label, in the drawing's language.
+        let title = cell
+            .label
+            .as_ref()
+            .map_or_else(|| cell.name.clone(), |label| solidcraft_engine::paper_words::resolve(&drawing.language, &label.text).into_owned());
+        (cell.name.clone(), title, crate::dim_view::SheetText::TitleCell { sheet, cell: cell.name.clone() }, "title_block_cells")
+    };
     let Ok(read) = app.run("drawing.inspect", serde_json::json!({})) else { return false };
     let text = read["sheets"]
         .as_array()
         .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-        .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
+        .and_then(|s| s[cells].as_array()?.iter().find(|c| c["name"].as_str() == Some(name.as_str())))
         .and_then(|c| c["text"].as_str().map(str::to_owned));
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
-    // Titled as the sheet prints the cell's label, in the drawing's language.
-    let title = cell
-        .label
-        .as_ref()
-        .map_or_else(|| cell.name.clone(), |label| solidcraft_engine::paper_words::resolve(&drawing.language, &label.text).into_owned());
     let mut overrides = serde_json::Map::new();
-    overrides.insert(cell.name.clone(), serde_json::json!(&text));
+    overrides.insert(name, serde_json::json!(&text));
     let params = serde_json::json!({"sheet": encode(sheet), "title_block_overrides": overrides});
     if app.session.open_drawing != Some(drawing.id) || !prepare_editor_with(app, "drawing.sheet.set", &params) {
         return false;
     }
     close_panel(app);
-    crate::dim_view::edit_sheet_text(crate::dim_view::SheetText::TitleCell { sheet, cell: cell.name.clone() }, &title, text, at);
+    crate::dim_view::edit_sheet_text(target, &title, text, at);
     true
 }
 
@@ -2319,6 +2339,31 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none());
         assert_eq!(crate::dim_view::sheet_editing(), Some(crate::dim_view::SheetText::TitleCell { sheet, cell: name }));
         assert_eq!(h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides, overrides);
+        crate::dim_view::cancel();
+        // A value cell in GOST's additional columns opens the same inline editor, under its caption.
+        h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","border":"gost","title_block":"gost-form-1"})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap().clone();
+        let record = &drawing.sheets[0];
+        let layout = drawing.sheet_border_layout(record).unwrap().unwrap();
+        let field = layout.frame_fields().into_iter().find(|field| field.name == "frame_first_used").unwrap();
+        let gost_overrides = record.title_block_overrides.clone();
+        assert!(edit_title_cell(&mut h.app, sheet, field.rect.center(), egui::Pos2::ZERO));
+        assert_eq!(crate::dim_view::sheet_editing(), Some(crate::dim_view::SheetText::FrameCell { sheet, cell: "frame_first_used".into() }));
+        assert_eq!(h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides, gost_overrides, "opening the box types nothing");
+        crate::dim_view::cancel();
+        // Without a title block the duplicate designation has nowhere to store an override:
+        // its frame field is not offered, while the seven independent frame values remain editable.
+        h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","title_block":null})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap().clone();
+        let record = &drawing.sheets[0];
+        let layout = drawing.sheet_border_layout(record).unwrap().unwrap();
+        let fields = layout.frame_fields();
+        let duplicate = fields.iter().find(|field| field.name == "identification_number").unwrap();
+        assert!(!edit_title_cell(&mut h.app, sheet, duplicate.rect.center(), egui::Pos2::ZERO));
+        assert!(crate::dim_view::sheet_editing().is_none());
+        let independent = fields.iter().find(|field| field.name == "frame_first_used").unwrap();
+        assert!(edit_title_cell(&mut h.app, sheet, independent.rect.center(), egui::Pos2::ZERO));
+        assert_eq!(crate::dim_view::sheet_editing(), Some(crate::dim_view::SheetText::FrameCell { sheet, cell: "frame_first_used".into() }));
         crate::dim_view::cancel();
     }
 
@@ -4584,6 +4629,84 @@ mod tests {
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
     }
 
+    /// A blank sheet starts from the preferred template's first sheet, not from hard-coded ISO
+    /// defaults: choosing a GOST template in preferences offers its paper, frame and title block.
+    #[test]
+    fn blank_sheet_defaults_follow_the_preferred_gost_template() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.part_drawing_template = "gost-a4-part".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = &drawing.sheets[0];
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A4));
+        assert_eq!(sheet.sheet.orientation, Orientation::Portrait);
+        assert_eq!(sheet.border, Some(gost::border()));
+        assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
+        assert_eq!(drawing.language, "ru", "a GOST built-in keeps its standard's Russian");
+    }
+
+    /// The Blank Sheet form stays bound to the template whose border and block it displays, even
+    /// if the preferred template changes while the form is open.
+    #[test]
+    fn blank_sheet_uses_the_template_it_displayed_when_the_preference_changes() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.part_drawing_template = "gost-a4-part".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.app.preferences.part_drawing_template = "iso-a3-part".into();
+        h.frames(2);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = &drawing.sheets[0];
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A4));
+        assert_eq!(sheet.sheet.orientation, Orientation::Portrait);
+        assert_eq!(sheet.border, Some(gost::border()));
+        assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
+    }
+
+    /// A preferred ISO template keeps the existing Blank Sheet paper default: an ordinary part
+    /// still starts at A3 landscape, while its ISO frame and built-in block are retained.
+    #[test]
+    fn blank_sheet_keeps_the_iso_paper_default_with_a_preferred_template() {
+        use solidcraft_engine::doc::drawing::template;
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.part_drawing_template = "iso-a4-part".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = &drawing.sheets[0];
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A3));
+        assert_eq!(sheet.sheet.orientation, Orientation::Landscape);
+        assert_eq!(sheet.border, Some(solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso()));
+        assert_eq!(sheet.title_block, Some(template::named_block("built-in").unwrap()));
+    }
+
     /// With the app in French, the sheet the first-sheet form makes is a French drawing (#19884):
     /// its title block's built-in labels print in French, as the app shows its words.
     #[test]
@@ -4966,6 +5089,12 @@ mod tests {
             let drawing = h.app.session.drawing("test").unwrap();
             built_in_block(drawing.sheets[sheet].title_block.as_ref().expect("it has a title block"))
         };
+        let border = |h: &Harness, sheet: usize| h.app.session.drawing("test").unwrap().sheets[sheet].border.expect("it has a border");
+        // Only GOST forms bring their standard's border. ISO forms stay border-neutral so an
+        // existing ISO frame keeps its custom margins and filing flag.
+        let wants_gost_border = |block: BuiltInBlock| {
+            matches!(block, BuiltInBlock::GostForm1 | BuiltInBlock::GostForm1Assembly | BuiltInBlock::GostForm2 | BuiltInBlock::GostForm2a)
+        };
         // The list beside its label, by the block it shows now: the sheet's row in the browser and the panel's
         // heading say Title block too.
         let pick = |h: &mut Harness, now: &str, row: &str| {
@@ -4978,33 +5107,60 @@ mod tests {
             (BuiltInBlock::Compact, tr!("ui.drawing_panel.block_180x49")),
             (BuiltInBlock::Iso7200, tr!("ui.drawing_panel.iso_7200")),
             (BuiltInBlock::Standard, tr!("ui.drawing_panel.built_in")),
+            (BuiltInBlock::GostForm1, tr!("ui.drawing_panel.gost_form_1")),
+            (BuiltInBlock::GostForm1Assembly, tr!("ui.drawing_panel.gost_form_1_assembly")),
+            (BuiltInBlock::GostForm2, tr!("ui.drawing_panel.gost_form_2")),
+            (BuiltInBlock::GostForm2a, tr!("ui.drawing_panel.gost_form_2a")),
         ];
         toggle_sheet_settings(&mut h.app);
         h.frames(3);
         assert_eq!(block(&h, 0), Some(BuiltInBlock::Standard));
         // Round twice: each is offered whichever the sheet has.
         let mut now = tr!("ui.drawing_panel.built_in");
+        let mut current_border = solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso();
         for (at, (wanted, row)) in named.iter().chain(&named).enumerate() {
             let undo = h.app.session.undo.len();
             pick(&mut h, now, row);
             now = row;
             assert_eq!((block(&h, 0), h.app.session.undo.len()), (Some(*wanted), undo + 1), "{at}: {row}");
+            if wants_gost_border(*wanted) {
+                current_border = solidcraft_engine::doc::drawing::gost::border();
+            }
+            assert_eq!(border(&h, 0), current_border, "{at}: {row} leaves the border as its standard requires");
         }
         toggle_sheet_settings(&mut h.app);
         h.frames(3);
-        for (count, (index, wanted)) in [(3, BuiltInBlock::Compact), (4, BuiltInBlock::Iso7200), (1, BuiltInBlock::Standard)].into_iter().enumerate()
+        for (count, (index, wanted)) in [
+            (3, BuiltInBlock::Compact),
+            (2, BuiltInBlock::Iso7200),
+            (1, BuiltInBlock::Standard),
+            (4, BuiltInBlock::GostForm1),
+            (5, BuiltInBlock::GostForm1Assembly),
+            (6, BuiltInBlock::GostForm2),
+            (7, BuiltInBlock::GostForm2a),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let before: Vec<u64> = h.app.session.drawing("test").unwrap().sheets.iter().map(|sheet| sheet.id).collect();
             open_add_sheet(&mut h.app);
             h.frames(3);
             // It starts at the block of the sheet it follows.
             pick(&mut h, now, &format!("drawing_add_sheet_block_{index}"));
-            now = named.iter().find(|(block, _)| *block == wanted).expect("one of the three").1;
             h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
             h.frames(4);
             assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
             let added = h.app.session.drawing("test").unwrap().sheets.iter().position(|sheet| !before.contains(&sheet.id)).unwrap();
             assert_eq!(block(&h, added), Some(wanted));
+            if wants_gost_border(wanted) {
+                current_border = solidcraft_engine::doc::drawing::gost::border();
+            }
+            assert_eq!(border(&h, added), current_border, "{wanted:?}: its standard's border or the inherited one");
+            // The next dialog shows what it would inherit: Form 2a after a first-sheet GOST form.
+            let inherited = h.app.session.drawing("test").unwrap().sheets[added].clone();
+            let shown = solidcraft_engine::doc::drawing::gost::following_block(&inherited).or(inherited.title_block.clone()).unwrap();
+            let shown = built_in_block(&shown).expect("the inherited block is one of the named built-ins");
+            now = named.iter().find(|(known, _)| *known == shown).expect("named above").1;
         }
     }
 
@@ -6848,5 +7004,27 @@ mod tests {
         assert_eq!(views(&h), 1);
         assert_eq!(h.app.session.doc.features.len(), features);
         assert_eq!(h.app.session.open_drawing, drawing);
+    }
+
+    /// The title block menus name every block a sheet can name (GOST's too), send that name, and call anything
+    /// else Custom.
+    #[test]
+    fn the_title_block_menus_name_the_gost_blocks() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        assert_eq!(panels::block_label(Some(&gost::form_1(true))), tr!("ui.drawing_panel.gost_form_1_assembly"));
+        assert_eq!(panels::block_label(Some(&gost::form_2())), tr!("ui.drawing_panel.gost_form_2"));
+        assert_eq!(panels::block_label(Some(&gost::form_2a())), tr!("ui.drawing_panel.gost_form_2a"));
+        assert_eq!(panels::block_label(None), tr!("ui.drawing_panel.none"));
+        let mut own = gost::form_1(false);
+        own.cells.pop();
+        assert_eq!(panels::block_label(Some(&own)), tr!("ui.graphics_custom"));
+        // Add Sheet: inherit sends nothing, each named block its name, and the last choice none.
+        assert_eq!(panels::add_sheet_block(0), None);
+        for (index, name) in template::BLOCK_NAMES.iter().enumerate() {
+            let sent = panels::add_sheet_block(index + 1);
+            assert_eq!(sent, Some(serde_json::json!(name)), "{name}");
+            assert_ne!(panels::block_label(template::named_block(name).as_ref()), tr!("ui.graphics_custom"), "{name}");
+        }
+        assert_eq!(panels::add_sheet_block(template::BLOCK_NAMES.len() + 1), Some(serde_json::Value::Null));
     }
 }

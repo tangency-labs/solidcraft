@@ -49,6 +49,15 @@ fn wrapped_lines_and_several_lines_run_down_from_the_top_at_the_pitch() {
 }
 
 #[test]
+fn a_centred_block_keeps_its_lines_centred_up_and_down() {
+    let square = rect(0.0, 0.0, 10.0, 10.0);
+    assert_eq!(place_lines_middle(square, 1, 2.5, 4.0, HAlign::Centre), Ok((Vec2::new(5.0, 3.75), None)));
+    // Two 2.5 mm lines 4 mm apart fill 6.5 mm: 1.75 mm clear above and below.
+    assert_eq!(place_lines_middle(square, 2, 2.5, 4.0, HAlign::Centre), Ok((Vec2::new(5.0, 5.75), None)));
+    assert_eq!(place_lines_middle(square, 4, 5.0, 8.0, HAlign::Left).unwrap().1, Some(Warning::Height));
+}
+
+#[test]
 fn lines_below_the_box_or_with_descenders_past_its_padding_warn_height() {
     // 14.5 mm high: four lines at 2.5 and a pitch of 4 end exactly on the bottom; a fifth doesn't fit.
     let tall = rect(311.0, 45.0, 379.0, 59.5);
@@ -111,7 +120,7 @@ fn a_hostile_value_box_cap_or_pitch_is_refused() {
 
 #[test]
 fn a_count_warns_above_its_maximum_in_characters_not_bytes() {
-    let title = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false };
+    let title = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false, ..Fit::default() };
     let chars = |count, max| Some(Warning::Chars { count, max });
     let repeat = |c: &str, n: usize| c.repeat(n);
     assert_eq!(title.warn_chars(&repeat("0", 25)), None);
@@ -297,7 +306,7 @@ fn alignments_projections_and_fits_have_snake_case_names() {
     for bad in ["First", "first_angle", "second", ""] {
         assert!(serde_json::from_value::<Projection>(json!(bad)).is_err(), "{bad}");
     }
-    let fit = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: true };
+    let fit = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: true, ..Fit::default() };
     let value = serde_json::to_value(fit).unwrap();
     assert_eq!(value, json!({"max_chars": 25, "wide_max_chars": 30, "wrap": true}));
     assert_eq!(serde_json::from_value::<Fit>(value).unwrap(), fit);
@@ -352,7 +361,7 @@ fn fuzzed_content_texts_and_boxes_never_panic_and_follow_the_rules() {
         accepted += usize::from(valid);
         let back: Content = serde_json::from_value(serde_json::to_value(&content).unwrap()).unwrap();
         assert_eq!(back, content);
-        let fit = Fit { max_chars: Some(30), wide_max_chars: Some(20), wrap: false };
+        let fit = Fit { max_chars: Some(30), wide_max_chars: Some(20), wrap: false, ..Fit::default() };
         for s in &strings {
             let count = s.chars().filter(|&c| c != '\n').count();
             let max = if s.chars().any(is_wide) { 20 } else { 30 };

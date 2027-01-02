@@ -94,6 +94,22 @@ fn a_new_drawings_records_are_saved_as_a_release_from_before_reads_them() {
     assert!(serde_json::from_str::<Value>(&plate().to_json().unwrap()).unwrap().get(FIELD).is_none());
 }
 
+/// A built-in message typed over a GOST frame-only value keeps its message identity across a
+/// save and reopen, even though no title-block cell has its name.
+#[test]
+fn a_frame_only_override_keeps_its_message_across_save_and_reopen() {
+    let mut d = built_in("gost-a3-part").unwrap().unwrap();
+    let text = PaperText::built_in("drawing.paper.template.part_type");
+    Arc::make_mut(&mut d.sheets[0]).title_block_overrides.insert("frame_first_used".into(), text.clone());
+    d.validate().unwrap();
+    let saved: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    assert!(saved[FIELD].as_object().is_some_and(|asides| asides.keys().any(|key| key.ends_with("/frame_first_used"))), "{}", saved[FIELD]);
+    let reopened = Drawing::from_json(&saved.to_string()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.sheets[0].title_block_overrides["frame_first_used"], text);
+    assert_eq!(reopened.sheets[0].title_block_overrides["frame_first_used"].message(), Some("drawing.paper.template.part_type"));
+}
+
 /// Random words in every place that holds one: any built-in message, one this build doesn't know, a typed
 /// text, and a typed text that reads just as a message's English does; any side; a date's hint or none. Saved,
 /// opened and saved again, each drawing is the same drawing and the same bytes, and what is typed stays typed.
