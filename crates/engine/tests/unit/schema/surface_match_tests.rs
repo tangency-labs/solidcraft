@@ -80,6 +80,8 @@ fn strict_keeps_todays_errors() {
         json!({"body": "B", "target": "T", "edges": e, "order": null}),
         json!({"body": "B", "target": "T", "edges": e, "order": 2}),
         json!({"body": "B", "target": "T", "edges": e}),
+        json!({"body": "B", "sides": []}),
+        json!({"body": "B", "sides": [{"target": "T", "edges": e}, {"target": "T", "edges": e, "order": "mirror"}]}),
     ] {
         let error = |level: ParamCheck| {
             let mut s = crate::session();

@@ -246,14 +246,39 @@ fn another_face_of_the_sheet_stays_joined() {
     assert!((area - 1050.0).abs() < 1e-6, "{area}");
 }
 
+/// A face that starts from x = 0 towards `target`, which lies level at x < 0 with the picked edges on x = 0,
+/// its control points (0, 0), (-10, 15) and (30, 10) in x and z, is turned: half of the length of that
+/// start, sqrt(10² + 15²)/2 = 9.014, goes on from the target. The point then goes down to z = 0 along the
+/// normal of the plane of the face's corners, (-1, 0, 3), by which 15 down is 5 along x. So the middle of a
+/// section, a quarter of the first and last points and half of this one, is at
+/// x = (9.014 + 5)/2 + 30/4 = 14.507 and z = 10/4, and no point is over the target.
+fn assert_turned_away_from(target: &Body, pick: &[Vec3]) {
+    let at = Vec3::new;
+    let bulged = sheet(
+        [2, 1],
+        &[at(0.0, 0.0, 0.0), at(-10.0, 0.0, 15.0), at(30.0, 0.0, 10.0), at(0.0, 30.0, 0.0), at(-10.0, 30.0, 15.0), at(30.0, 30.0, 10.0)],
+    );
+    let (high, far) = beside(Graph { up: 10.0, ..FLAT }, 1);
+    let sides = [SideTarget { target, pick, order: Continuity::G1 }, SideTarget { target: &high, pick: &far, order: Continuity::G0 }];
+    // Half way across (0, -10, 30) and (0, 15, 10): 2.5 and 10.
+    let (made, warning) = match_sides_with_warning(&bulged, &[at(2.5, 15.0, 10.0)], &sides).unwrap();
+    assert!(!warning.is_some_and(|said| said.contains("side ")), "both hold");
+    assert!(off(&made, FLAT, 0) < 1e-9);
+    let patch = Patch::of(made.record(), 0).unwrap();
+    let front = front_side(&patch);
+    let middle = at((325.0f64.sqrt() / 2.0 + 5.0) / 2.0 + 7.5, 0.0, 2.5);
+    assert!(patch.at(front, 0.5).unwrap().dist(middle) < 1e-6, "{}", patch.at(front, 0.5).unwrap());
+    assert!((0..=20).all(|i| patch.at(front, f64::from(i) / 20.0).unwrap().x > -1e-9));
+}
+
+/// The side of `patch` in the plane y = 0.
+fn front_side(patch: &Patch) -> Side {
+    Side::ALL.into_iter().find(|s| patch.at(*s, 0.5).unwrap().y.abs() < 1e-9).unwrap()
+}
+
 /// A block 20 deep under z = 0 over x in [-20, 0], its top's edge x = 0 the target. A flat face beside it
 /// goes on from the top: with the front held on z = 0 too, all of it is that plane, 900 mm². One that
-/// starts from that edge towards the block, its control points (0, 0), (-10, 15) and (30, 10) in x and z,
-/// is turned: half of the length of that start, sqrt(10² + 15²)/2 = 9.014, goes on from the block. The
-/// point then goes down to z = 0 along the normal of the plane of the face's corners, (-1, 0, 3), by
-/// which 15 down is 5 along x. So the middle of a section, a quarter of the first and last points
-/// and half of this one, is at x = (9.014 + 5)/2 + 30/4 = 14.507 and z = 10/4, and no point is over the
-/// block.
+/// starts from that edge towards the block is turned.
 #[test]
 fn a_side_goes_on_from_a_solids_face_and_not_back_over_it() {
     let at = Vec3::new;
@@ -263,22 +288,47 @@ fn a_side_goes_on_from_a_solids_face_and_not_back_over_it() {
     let (made, warning) = matched(&face(), MIDDLE, &[edge.clone(), beside(FLAT, 2), beside(FLAT, 1)], Continuity::G1).unwrap();
     assert_eq!(warning, None);
     assert!((crate::measure(&made).unwrap().area - 900.0).abs() < 1e-6);
-    let bulged = sheet(
-        [2, 1],
-        &[at(0.0, 0.0, 0.0), at(-10.0, 0.0, 15.0), at(30.0, 0.0, 10.0), at(0.0, 30.0, 0.0), at(-10.0, 30.0, 15.0), at(30.0, 30.0, 10.0)],
-    );
-    let (high, pick) = beside(Graph { up: 10.0, ..FLAT }, 1);
-    let sides =
-        [SideTarget { target: &edge.0, pick: &edge.1, order: Continuity::G1 }, SideTarget { target: &high, pick: &pick, order: Continuity::G0 }];
-    // Half way across (0, -10, 30) and (0, 15, 10): 2.5 and 10.
-    let (made, warning) = match_sides_with_warning(&bulged, &[at(2.5, 15.0, 10.0)], &sides).unwrap();
-    assert!(!warning.is_some_and(|said| said.contains("side ")), "both hold");
-    assert!(off(&made, FLAT, 0) < 1e-9);
+    assert_turned_away_from(&edge.0, &edge.1);
+}
+
+/// The level target's edge x = 0 is two edges, y from 0 to 15 and from 15 to 30, and past the second a
+/// face of the same sheet goes on, level too. That one doesn't tell on which side the target's face lies,
+/// but the first, which is free, does: a face that starts back over the target is turned, along all of it.
+#[test]
+fn one_free_edge_of_a_chain_tells_where_the_target_lies() {
+    let flat = |corners: &[[f64; 2]]| {
+        let outer = Loop2::polygon(&corners.iter().map(|[x, y]| Vec2::new(*x, *y)).collect::<Vec<_>>());
+        crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+    };
+    let level = flat(&[[-20.0, 0.0], [0.0, 0.0], [0.0, 15.0], [0.0, 30.0], [-20.0, 30.0]]);
+    let past = flat(&[[0.0, 15.0], [10.0, 15.0], [10.0, 30.0], [0.0, 30.0]]);
+    let target = crate::stitch(&[&level, &past], 1e-6).unwrap();
+    let edges = &target.record().edges;
+    // 5 + 4, one of them shared.
+    assert_eq!((target.face_count(), edges.len(), edges.iter().filter(|e| e.uses.len() == 2).count()), (2, 8, 1));
+    assert_turned_away_from(&target, &[Vec3::new(0.0, 7.5, 0.0), Vec3::new(0.0, 22.5, 0.0)]);
+}
+
+/// A target that falls at 80 degrees from x = 30, which the face leaves steeply upwards, its control points
+/// (0, 0), (1, 10), (29, 10) and (30, 0) in x and z: close to square to the way to the side opposite, but not
+/// to the face, so that is no reason to refuse it. The point (-1, 10) from the edge goes to its foot on the
+/// target's way on, d = (-cos 80, sin 80): d (cos 80 + 10 sin 80). That on the left goes down to (1, 0), onto
+/// the level target there. Half way along a section are an eighth of the ends and three of the others.
+#[test]
+fn a_steep_target_the_face_leaves_along_is_met() {
+    let at = Vec3::new;
+    let (c, s) = (80.0f64.to_radians().det_cos(), 80.0f64.to_radians().det_sin());
+    let rows =
+        |section: &[[f64; 2]]| -> Vec<Vec3> { [0.0, 30.0].into_iter().flat_map(|y| section.iter().map(move |[x, z]| at(*x, y, *z))).collect() };
+    let humped = sheet([3, 1], &rows(&[[0.0, 0.0], [1.0, 10.0], [29.0, 10.0], [30.0, 0.0]]));
+    let steep = sheet([1, 1], &rows(&[[30.0, 0.0], [30.0 + 20.0 * c, -20.0 * s]]));
+    let (made, warning) = matched(&humped, at(15.0, 15.0, 7.5), &[beside(FLAT, 0), (steep, [at(30.0, 15.0, 0.0)])], Continuity::G1).unwrap();
+    assert_eq!(warning, None);
+    let foot = c + 10.0 * s;
+    let middle = at((3.0 * (1.0 + 30.0 - c * foot) + 30.0) / 8.0, 0.0, 3.0 * s * foot / 8.0);
     let patch = Patch::of(made.record(), 0).unwrap();
-    let front = Side::ALL.into_iter().find(|s| patch.at(*s, 0.5).unwrap().y.abs() < 1e-9).unwrap();
-    let middle = at((325.0f64.sqrt() / 2.0 + 5.0) / 2.0 + 7.5, 0.0, 2.5);
-    assert!(patch.at(front, 0.5).unwrap().dist(middle) < 1e-6, "{}", patch.at(front, 0.5).unwrap());
-    assert!((0..=20).all(|i| patch.at(front, f64::from(i) / 20.0).unwrap().x > -1e-9));
+    let got = patch.at(front_side(&patch), 0.5).unwrap();
+    assert!(got.dist(middle) < 1e-9, "{got}, not {middle}");
 }
 
 /// A spline face cut smaller than its surface is refused by the cut, for now: here a 60 x 60 one cut

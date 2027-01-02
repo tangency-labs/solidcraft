@@ -53,7 +53,7 @@ struct Seam<'a> {
     one_face: bool,
     surface: ExactSurface,
     runs_along: Option<bool>,
-    /// The same where no other face goes on smoothly past the edges ([`TargetSide::ends_along`]).
+    /// The same by the edges past which no other face goes on smoothly ([`TargetSide::ends_along`]).
     ends_along: Option<bool>,
     /// The widest tolerance of the picked edges.
     tolerance: f64,
@@ -217,10 +217,14 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
     let line = chain_polyline(target, &chain)?;
     let side = nearest_side(original, &line)?;
     let mid = edge_mid(target, &chain, &line)?;
-    let leave = (original.at(side.opposite(), 0.5)? - mid)
-        .normalized()
-        .filter(|l| l.is_finite())
+    let across = ops::way(mid, original.at(side.opposite(), 0.5)?)
         .ok_or_else(|| KernelError::Invalid("the side opposite sits on the picked edges: there is nothing to match".into()))?;
+    // A target close to square to the way to the side opposite can still be the one the face goes on
+    // from: where it leaves that side steeply, its own direction there finds it.
+    let leads = |leave: &Vec3| [Middle::Edge, Middle::Chord].into_iter().any(|at| support_faces(s.target, &chain, &line, *leave, at).is_ok());
+    let inwards = if matches!(side, Side::U0 | Side::V0) { 1.0 } else { -1.0 };
+    let steep = || original.seam_shape(side, 0.5).ok().map(|(_, own, ..)| own * inwards).filter(leads);
+    let leave = if leads(&across) { across } else { steep().unwrap_or(across) };
     // As one side alone: where the faces at the edge cannot hold the seam, its chords may find one of
     // them alone, which then says so.
     let found = |at: Middle| -> Result<(Vec<(usize, f64)>, Continuity)> {
@@ -250,19 +254,15 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
     let face = face.ok_or_else(|| KernelError::Invalid("no face of the target holds the picked edges".into()))?;
     let edges: Vec<(&b::Edge, bool)> = chain.iter().filter_map(|(e, forward)| target.edges.get(*e).map(|x| (x, *forward))).collect();
     // The way the face's boundary runs is one thing for the whole chain. For reading a knot it matters
-    // only where no other face shares the edge ([`bridge::frames`]); for which side of the edge the
-    // face is on, where none goes on smoothly from it there.
-    let runs = |counts: &dyn Fn(&b::Edge) -> bool| -> Option<bool> {
-        let way = |&(e, forward): &(usize, bool)| {
-            target.edges.get(e).filter(|x| counts(x))?;
-            Some(bridge::boundary_runs_along(target, face, e)? == forward)
-        };
-        let ways = chain.iter().map(way).collect::<Option<Vec<bool>>>()?;
-        ways.first().copied().filter(|first| ways.iter().all(|x| x == first))
-    };
-    let free = |e: &b::Edge| e.uses.len() == 1;
-    let runs_along = runs(&free);
-    let ends_along = runs(&|e| free(e) || parts_from(target, face, e));
+    // only where no other face shares any of the edges ([`bridge::frames`]). For which side of the chain
+    // the face is on, the edges tell past which none goes on smoothly from it, however few they are:
+    // past the others the match may leave either way, and along these it would start back over the face.
+    let way = |&(e, forward): &(usize, bool)| Some(bridge::boundary_runs_along(target, face, e)? == forward);
+    let agreed = |ways: Vec<bool>| ways.first().copied().filter(|first| ways.iter().all(|x| x == first));
+    let free = |e: usize| target.edges.get(e).is_some_and(|x| x.uses.len() == 1);
+    let ends = |e: usize| target.edges.get(e).is_some_and(|x| parts_from(target, face, x));
+    let runs_along = if chain.iter().all(|(e, _)| free(*e)) { chain.iter().map(way).collect::<Option<Vec<bool>>>().and_then(agreed) } else { None };
+    let ends_along = agreed(chain.iter().filter(|(e, _)| free(*e) || ends(*e)).filter_map(way).collect());
     Ok(Seam {
         target,
         side,

@@ -62,8 +62,10 @@
 //! plane, so a surface that starts back over its target would be laid flat on it, a cusp at the
 //! seam. So row 1 of a side of order 1 or more that, in position, leaves towards the target's own
 //! face, or close to square to it, is first moved along the target's tangent plane, square to the
-//! edge, until at least half of every section's speed goes on from the target ([`turned`]); a match
-//! of one side turns such a surface too. Row 1 then moves along one direction only where that leaves
+//! edge, until at least half of every section's speed goes on from the target, or as much as where a
+//! side beside it sets how it leaves, if that is less ([`turned`]); a match of one side turns such a
+//! surface too. A side that leaves the right way everywhere, however steeply, is not turned. Row 1
+//! then moves along one direction only where that leaves
 //! every section at least [`KEEPS`] of its way on, since a direction that leans against a target's
 //! normal trades one for the other. The finished surface is checked with its sign at every place the
 //! seams are measured at, and refused where a side still starts back ([`SidesRefused::Back`]). One
@@ -81,7 +83,7 @@ use crate::math::det;
 use crate::math::{Vec3, EFF_ZERO};
 use crate::nurbs::basis_basic::basis_derivs;
 use crate::nurbs::crv_basic::Boundary;
-use crate::nurbs::knots::{KnotVector, Side};
+use crate::nurbs::knots::KnotVector;
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_attach::strip::clamped;
 use crate::nurbs::srf_basic::{Direction, Surface};
@@ -127,8 +129,9 @@ const TURNED: f64 = 0.5;
 /// all sides must leave, to be taken instead of each target's own normal, which leaves all of it.
 const KEEPS: f64 = 0.5;
 
-/// The speed across a side, as a share of the surface's size, under which the surface has no width
-/// there: the side beside it closes to a point.
+/// The speed across a side, over the whole range of the parameter across ([`depth`]) and as a share
+/// of the surface's size, under which the surface has no width there: the side beside it closes to a
+/// point.
 const NARROW: f64 = 1e-6;
 
 /// The rows kept at a side because the one opposite it is matched: its place and its tangent planes.
@@ -142,6 +145,12 @@ const PLANES: f64 = 8.726_646_259_971_648e-4;
 
 /// The least cosine between every target normal and the one direction of all moves: 60 degrees.
 const ONE_WAY: f64 = 0.5;
+
+/// The places each way at which [`folds`] reads the surface's normal.
+const STEPS: usize = 12;
+
+/// How often [`folds`] halves the stretch between the border and the first of those places.
+const NEARER: usize = 6;
 
 /// The degree along a side whose target's edge gives none (an arc, a chain of several curves).
 const ALONG: usize = 5;
@@ -292,7 +301,8 @@ pub struct SidesMatched {
     pub seams: Vec<SideSeam>,
     /// The corners where no surface can hold both sides' orders.
     pub conflicts: Vec<CornerConflict>,
-    /// Whether the surface's normal turns over somewhere on a grid of it.
+    /// Whether the surface's normal turns over somewhere on a grid of it, or between that and its
+    /// border.
     pub folds: bool,
 }
 
@@ -736,6 +746,16 @@ fn section(s: &Surface, side: Boundary, f: f64) -> Result<([Vec3; 4], Vec3)> {
     Ok(([across(0)?, across(1)?, across(2)?, across(3)?], along))
 }
 
+/// The length of the range of the parameter across `side`: a speed across times it is a length.
+fn depth(s: &Surface, side: Boundary) -> f64 {
+    let r = s.parameter_bounds();
+    if pins_u(side) {
+        r.ur - r.ul
+    } else {
+        r.vt - r.vb
+    }
+}
+
 // ---- the match -----------------------------------------------------------------------------------
 
 /// `srf` with the sides of `asks` put on their targets, all at once; see the module notes.
@@ -879,7 +899,7 @@ pub fn match_sides(
         }
     }
     let seams = seams.into_iter().map(|(seam, _)| seam).collect();
-    let folds = folds(&surface)?;
+    let folds = folds(&surface, size)?;
     Ok(Ok(SidesMatched {
         surface,
         seams,
@@ -1208,7 +1228,7 @@ fn leaving(
         if t.ask.order > 0 {
             for (place, f) in at.points.iter().zip(&at.shares) {
                 let ([p, across, ..], _) = section(s, t.ask.side, *f)?;
-                if !(across.length() > NARROW * size) {
+                if !(across.length() * depth(s, t.ask.side) > NARROW * size) {
                     return Ok(Err(SidesRefused::Narrow { side, at: p }));
                 }
                 let n = t.jet(*place, across)?.n;
@@ -1715,6 +1735,7 @@ fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<Measured> {
             places.extend(BETWEEN.iter().map(|x| axis.share(a + (b - a) * x)));
         }
     }
+    let (deep, long) = (depth(s, t.ask.side), axis.range().1 - axis.range().0);
     let mut out = SideSeam::default();
     let mut shares: Vec<(f64, Vec3)> = Vec::new();
     let none = || invalid("the surface has no tangent plane at a matched side");
@@ -1735,10 +1756,10 @@ fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<Measured> {
             };
             shares.push((way.share(), p));
         }
-        let n = match c1.cross(along).unitize() {
+        let n = match (c1 * deep).cross(along * long).unitize() {
             Ok(n) => n,
             // No way on at all, which the share says.
-            Err(_) if !(c1.length() > NARROW * size) => continue,
+            Err(_) if !(c1.length() * deep > NARROW * size) => continue,
             Err(_) => return Err(none()),
         };
         let angle = det::atan2(n.cross(jet.n).length(), n.dot(jet.n).abs());
@@ -1769,28 +1790,79 @@ fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<Measured> {
     Ok((out, back.map(|(_, p)| *p)))
 }
 
-/// Whether the normal turns over between two neighbours of a grid of places on `s`.
-fn folds(s: &Surface) -> Result<bool> {
-    const STEPS: usize = 12;
+/// Whether the normal of `s`, of the size `size`, turns over between two neighbours of a grid of places
+/// on it, or all at once between the grid and the border: a side moved a little past the one opposite
+/// folds only there.
+fn folds(s: &Surface, size: f64) -> Result<bool> {
     let r = s.parameter_bounds();
-    let normal = |i: usize, j: usize| -> Result<Option<Vec3>> {
-        // Inside the box: a side may close to a point.
-        let f = |k: usize| (k as f64 + 0.5) / STEPS as f64;
-        let (u, v) = (r.ul + (r.ur - r.ul) * f(i), r.vb + (r.vt - r.vb) * f(j));
-        let d = s.derivs(u, v, Side::Left, Side::Left, false, 1, 1)?;
-        Ok(at2(&d, 1, 0)?.cross(at2(&d, 0, 1)?).unitize().ok())
+    let (wide, high) = (r.ur - r.ul, r.vt - r.vb);
+    // The normal at the shares `f` and `g` of the ranges of u and v; `None` where the surface has no
+    // width one way: a side may close to a point.
+    let normal = |f: f64, g: f64| -> Result<Option<Vec3>> {
+        let (u, v) = ((r.ul + wide * f).min(r.ur), (r.vb + high * g).min(r.vt));
+        let d = s.derivs(u, v, side_at(u, r.ur), side_at(v, r.vt), false, 1, 1)?;
+        let (su, sv) = (at2(&d, 1, 0)? * wide, at2(&d, 0, 1)? * high);
+        if !(su.length().min(sv.length()) > NARROW * size) {
+            return Ok(None);
+        }
+        Ok(su.cross(sv).unitize().ok())
     };
+    let place = |k: usize| (k as f64 + 0.5) / STEPS as f64;
     for i in 0..STEPS {
         for j in 0..STEPS {
-            let Some(n) = normal(i, j)? else { continue };
+            let Some(n) = normal(place(i), place(j))? else {
+                continue;
+            };
             for (x, y) in [(i + 1, j), (i, j + 1)] {
-                if x < STEPS && y < STEPS && normal(x, y)?.is_some_and(|m| m.dot(n) < 0.0) {
+                if x < STEPS
+                    && y < STEPS
+                    && normal(place(x), place(y))?.is_some_and(|m| m.dot(n) < 0.0)
+                {
                     return Ok(true);
                 }
             }
         }
     }
+    for k in 0..STEPS {
+        for (border, inside) in [(0.0, place(0)), (1.0, place(STEPS - 1))] {
+            let along_u = |f: f64| normal(f, place(k));
+            let along_v = |f: f64| normal(place(k), f);
+            if turns_at_once(&along_u, [border, inside])?
+                || turns_at_once(&along_v, [border, inside])?
+            {
+                return Ok(true);
+            }
+        }
+    }
     Ok(false)
+}
+
+/// Whether `normal` turns over between two places and still does in one half of the stretch, halved
+/// [`NEARER`] times. A surface that only bends hard there turns its normal bit by bit, and in neither
+/// half by a right angle.
+fn turns_at_once(
+    normal: &dyn Fn(f64) -> Result<Option<Vec3>>,
+    [mut a, mut b]: [f64; 2],
+) -> Result<bool> {
+    let (Some(mut na), Some(mut nb)) = (normal(a)?, normal(b)?) else {
+        return Ok(false);
+    };
+    for _ in 0..NEARER {
+        if !(na.dot(nb) < 0.0) {
+            return Ok(false);
+        }
+        let middle = (a + b) / 2.0;
+        // No normal: the very place where it turns over.
+        let Some(n) = normal(middle)? else {
+            return Ok(true);
+        };
+        if n.dot(na) < 0.0 {
+            (b, nb) = (middle, n);
+        } else {
+            (a, na) = (middle, n);
+        }
+    }
+    Ok(na.dot(nb) < 0.0)
 }
 
 #[cfg(test)]

@@ -109,12 +109,11 @@ fn match_sides(s: &mut Session, p: &Value, body: String) -> Result<Value> {
     if let Some(key) = ["target", "edges", "order", "plane"].into_iter().find(|key| p.get(*key).is_some()) {
         return Err(bad(cmd, format!("give either `sides` or `{key}`: with `sides` each entry has its own `target`, `edges` and `order`")));
     }
-    let sides: MatchSides = p
-        .get("sides")
-        .cloned()
-        .map(serde_json::from_value)
-        .and_then(std::result::Result::ok)
-        .ok_or_else(|| bad(cmd, "`sides` must list 1 to 4 sides, each {target, edges, order}"))?;
+    let sides: MatchSides = serde_json::from_value(p.get("sides").cloned().unwrap_or_default()).map_err(|e| {
+        let (why, said) = (e.to_string(), crate::schema::check::said(&e.to_string()));
+        // Without the mark of a message of its own it is serde's, which says nothing of `sides`.
+        bad(cmd, if said == why { "`sides` must list 1 to 4 sides, each {target, edges, order}".to_string() } else { said })
+    })?;
     if let (Some([Value::Object(one)]), Value::Object(all)) = (p.get("sides").and_then(Value::as_array).map(Vec::as_slice), p) {
         let mut alone = all.clone();
         alone.remove("sides");
@@ -1895,7 +1894,19 @@ mod tests {
             assert!(said.contains(why), "{p}: {said}");
         };
         refused(&mut s, json!({"body": "P", "sides": [left, right], "target": "L"}), "give either `sides` or `target`");
-        refused(&mut s, json!({"body": "P", "sides": []}), "1 to 4 sides");
+        for sides in [json!([]), json!(5), json!([left, right, front, back, left])] {
+            refused(&mut s, json!({"body": "P", "sides": sides}), "`sides` must list 1 to 4 sides");
+        }
+        refused(
+            &mut s,
+            json!({"body": "P", "sides": [left, side("F", [15.0, 0.0, 0.0], "g5")]}),
+            "side 2 of `sides`: `order` must be g0, g1, g2 or g3",
+        );
+        refused(
+            &mut s,
+            json!({"body": "P", "sides": [left, {"target": "F", "edge": [[15, 0, 0]]}]}),
+            "side 2 of `sides` takes `target`, `edges` and `order`, not `edge`",
+        );
         refused(&mut s, json!({"body": "P", "sides": [left, side("F", [15.0, 0.0, 0.0], "mirror")]}), "mirror is not supported yet");
         refused(&mut s, json!({"body": "P", "sides": [left, side("Nope", [15.0, 0.0, 0.0], "g1")]}), "no body `Nope`");
         refused(&mut s, json!({"body": "P", "sides": [left, right], "keep_other_faces": false}), "always stay");

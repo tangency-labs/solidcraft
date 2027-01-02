@@ -41,11 +41,21 @@ pub struct TargetSide<'a> {
     /// Whether that face's boundary runs the chain's way, where the face is the only one there: a
     /// surface with a knot along the chain is then read on the face's side of it.
     pub runs_along: Option<bool>,
-    /// Which way that face's boundary runs, as [`Self::runs_along`], where past the chain nothing
-    /// goes on smoothly from the face: a side that leaves over the face is then turned.
+    /// Which way that face's boundary runs, as [`Self::runs_along`], where past the chain, or past
+    /// some of its edges, nothing goes on smoothly from the face: a side that leaves over the face is
+    /// then turned.
     pub ends_along: Option<bool>,
     /// How far the chain may lie off the surface.
     pub reach: f64,
+}
+
+/// The unit direction from `from` to `to`; `None` where the two are one point.
+#[must_use]
+pub fn way(
+    from: solidcore_record::Vec3,
+    to: solidcore_record::Vec3,
+) -> Option<solidcore_record::Vec3> {
+    (to - from).normalized().filter(|way| way.is_finite())
 }
 
 /// Face `face` of `body` as a sheet of its own on a clamped, polynomial B-spline surface over its

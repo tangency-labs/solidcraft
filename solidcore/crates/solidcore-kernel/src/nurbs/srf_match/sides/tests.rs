@@ -470,12 +470,17 @@ fn a_side_beside_a_disagreement_is_still_held() {
 
 /// The patch with the section `rows` (x, z), the same at y = 0 and y = 30, of one span.
 fn swept(rows: &[(f64, f64)]) -> Surface {
+    swept_over(1.0, rows)
+}
+
+/// That with its knots across from 0 to `range`.
+fn swept_over(range: f64, rows: &[(f64, f64)]) -> Surface {
     let row = |(x, z): &(f64, f64)| {
         let at = |y| CPoint::from_point(Vec3::new(*x, y, *z));
         vec![at(0.0), at(30.0)]
     };
     let p = rows.len() - 1;
-    let u = [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+    let u = [vec![0.0; p + 1], vec![range; p + 1]].concat();
     let rows = rows.iter().map(row).collect();
     Surface::new(rows, p, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap()
 }
@@ -670,6 +675,56 @@ fn a_side_that_runs_into_a_point_is_refused_for_that() {
         matches!(refused, SidesRefused::Narrow { side: 0, at } if (at - point).length() < 1e-9),
         "{refused:?}"
     );
+}
+
+/// How long the knots across run says nothing about the width of a patch: the one of 30 whose row at
+/// (10, 15) goes down to (10, 0), over a range of 1e9, at which its speed across is 2 sqrt(10² + 15²) / 1e9.
+#[test]
+fn a_long_range_of_knots_is_no_point() {
+    let patch = swept_over(1e9, &[(0.0, 0.0), (10.0, 15.0), (30.0, 0.0)]);
+    let n = [
+        falling(Boundary::Left, 1, 0.0),
+        falling(Boundary::Right, 0, 0.0),
+    ];
+    let made = run(&patch, &n).unwrap();
+    assert_swept(&made, &[(0.0, 0.0), (10.0, 0.0), (30.0, 0.0)], "1e9");
+    assert_held(&made, 1, "1e9");
+}
+
+/// A side that is turned may come out past the one opposite. The row (-62, 1) goes to
+/// x = a = sqrt(62² + 1)/2 = 31.004, so the section, x = 2 a t (1 - t) + 30 t², runs to
+/// a² / (2a - 30) = 30.031 at t = a / (2a - 30) = 0.969 and back to 30: a fold nearer the border
+/// than any place of the grid, the last at 23/24 = 0.958. From (-59, 1) it is a = 29.504, less than
+/// 30, and the section never turns. From (-63.5, 1) the fold is wide enough for the grid.
+#[test]
+fn a_narrow_fold_at_the_border_is_found() {
+    for (second, folds) in [(-62.0, true), (-63.5, true), (-59.0, false)] {
+        let patch = swept(&[(0.0, 0.0), (second, 1.0), (30.0, 0.0)]);
+        let n = [
+            falling(Boundary::Left, 1, 0.0),
+            falling(Boundary::Right, 0, 0.0),
+        ];
+        let made = run(&patch, &n).unwrap();
+        let a = (second * second + 1.0).sqrt() / 2.0;
+        assert_swept(&made, &[(0.0, 0.0), (a, 0.0), (30.0, 0.0)], "narrow");
+        assert_held(&made, 1, "narrow");
+        assert_eq!(made.folds, folds, "{second}");
+    }
+}
+
+/// A normal that turns by 120 degrees over the last twentieth, bit by bit, as in a tight roll, is no fold:
+/// half of that stretch turns it by less than a right angle. One that turns over at one place is.
+#[test]
+fn a_hard_bend_at_the_border_is_no_fold() {
+    let bent = |f: f64| {
+        // The normal of a section that turns from 0 to 120 degrees over the last twentieth.
+        let turned = ((f - 0.95) / 0.05).clamp(0.0, 1.0) * 120.0f64.to_radians();
+        Ok(Some(Vec3::new(-det::sin(turned), 0.0, det::cos(turned))))
+    };
+    let at_once = |f: f64| Ok(Some(Vec3::new(0.0, 0.0, if f > 0.97 { -1.0 } else { 1.0 })));
+    let stretch = [1.0, 23.0 / 24.0];
+    assert!(!turns_at_once(&bent, stretch).unwrap());
+    assert!(turns_at_once(&at_once, stretch).unwrap());
 }
 
 /// The side opposite a matched one keeps its place and its tangent planes, whatever the order: four
