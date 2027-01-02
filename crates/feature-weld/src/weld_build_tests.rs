@@ -26652,7 +26652,7 @@ fn an_edge_weld_in_pieces_runs_on_past_a_notch_w587() {
                     wrong.push(format!("{what}: {listed:?} in the list"));
                 }
                 let text = |has: &str| got.notices.iter().filter(|n| n.to_string().contains(has)).count();
-                if (text("only the piece picked is welded"), text("stops at a gap")) != (usize::from(whole), usize::from(!whole)) {
+                if (text("only the piece picked is in this weld"), text("stops at a gap")) != (usize::from(whole), usize::from(!whole)) {
                     wrong.push(format!("{what}: told {:?}", got.notices));
                 }
                 let shown = s.as_built(&got.notices, 1.0);
@@ -26837,7 +26837,7 @@ fn both_pieces_of_a_notched_mitre_are_welded_by_their_edges_w587() {
                     if listed.is_none_or(|l| (l - long).abs() > 0.05) || path_length(&got.notices).is_none_or(|l| (l - 100.0).abs() > 0.05) {
                         wrong.push(format!("{what}: {listed:?} in the list, a path of {:?}", path_length(&got.notices)));
                     }
-                    if got.notices.iter().any(|n| n.to_string().contains("Not welded")) {
+                    if got.notices.iter().any(|n| n.to_string().contains("Not in it")) {
                         wrong.push(format!("{what}: told {:?}", got.notices));
                     }
                 }
@@ -27153,7 +27153,7 @@ fn a_row_runs_on_past_a_notch_behind_alone_w640() {
         };
         let volumes = [side(true), side(false)];
         assert!(volumes.iter().zip(want).all(|(v, w)| (v - w).abs() <= 0.01 * w), "{what}: {volumes:?}, {:?}", got.notices);
-        let bare = got.notices.iter().filter(|n| n.to_string().contains("Not welded")).count();
+        let bare = got.notices.iter().filter(|n| n.to_string().contains("Not in it")).count();
         let named = got.notices.iter().any(|n| n.to_string().contains("On the other side") && n.to_string().contains("40.00 mm"));
         assert_eq!((bare, named), (usize::from(whole), whole), "{what}: {:?}", got.notices);
         if !whole {
@@ -28105,7 +28105,7 @@ fn a_foot_cut_short_beside_one_that_touches_is_the_one_clicked_w617() {
             let (volume, reach) = (volume_of(&got.bodies), reach_along(&got.bodies, 0));
             assert!((volume - 500.0 * feet * if both { 2.0 } else { 1.0 }).abs() < 0.1, "{what}: {volume}, {:?}", got.notices);
             assert!(reach.iter().zip(along).all(|(r, a)| (r - a).abs() < 1e-3), "{what}: {reach:?}");
-            assert_eq!(says(&got, "Not welded: 40.00 mm."), feet == 1.0, "{what}: {:?}", got.notices);
+            assert_eq!(says(&got, "Not in it: 40.00 mm."), feet == 1.0, "{what}: {:?}", got.notices);
         }
     }
     let far = short(4.0);
@@ -28143,7 +28143,7 @@ fn a_foot_on_a_pad_of_its_own_is_not_cut_short_w617() {
             let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
             let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what} of {high}: {e}"));
             assert!((volume_of(&got.bodies) - 500.0).abs() < 0.1, "{what} of {high}: {}, {:?}", volume_of(&got.bodies), got.notices);
-            let short = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if ["Not welded", "no bead"].iter().any(|words| why.contains(words)));
+            let short = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if ["Not in it", "no bead"].iter().any(|words| why.contains(words)));
             assert!(!got.notices.iter().any(short), "{what} of {high}: {:?}", got.notices);
         }
     }
@@ -28225,7 +28225,7 @@ fn a_foot_cut_short_has_its_shaped_bead_w617b() {
         about(what, &got, volume_of(&want.bodies), 1e-3);
         let reach = reach_along(&got.bodies, 0);
         assert!((reach[0] - 80.0).abs() < 0.1 && (reach[1] - 120.0).abs() < 0.1, "{what}: {reach:?}, {:?}", got.notices);
-        let named = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if why.contains("Not welded: 40.00 mm."));
+        let named = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if why.contains("Not in it: 40.00 mm."));
         assert!(got.notices.iter().any(named), "{what}: {:?}", got.notices);
     }
 }
@@ -30683,7 +30683,7 @@ fn a_fillet_on_a_sheet_s_face_over_a_plate_lies_in_its_bend() {
     let one = build_weld(&one, &[("angle", &angle), ("plate", &plate)]).unwrap();
     let reach = reach_along(&one.bodies, 0);
     assert!((reach[0] + 40.0).abs() < 0.02 && reach[1].abs() < 0.02, "the stretch at x -40 to 0: {reach:?}");
-    let named = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if why.contains("Not welded: 40.00 mm."));
+    let named = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if why.contains("Not in it: 40.00 mm."));
     assert!(one.notices.iter().any(named), "{:?}", one.notices);
     let wall = on_wall(5.0).index.unwrap();
     let parts = [("angle", &angle), ("plate", &plate)];
@@ -44764,7 +44764,7 @@ fn one_click_on_a_bracket_over_a_pipe_welds_the_nearest_foot_w617() {
         about(what, &got, beads * foot, 5e-2);
         let reach = reach_along(&got.bodies, 0);
         assert!(reach.iter().zip(along).all(|(r, a)| (r - a).abs() < 0.2), "{what}: {reach:?}");
-        assert_eq!(says(&got, "Not welded: 40.00 mm."), at.len() == 1, "{what}: {:?}", got.notices);
+        assert_eq!(says(&got, "Not in it: 40.00 mm."), at.len() == 1, "{what}: {:?}", got.notices);
     }
     let why = build(&short, &[110.0], false).map(|got| got.notices).map_err(|e| e.to_string());
     assert!(why.as_ref().is_err_and(|why| why.contains("gap 3.13 mm is past")), "{why:?}");
@@ -44777,7 +44777,7 @@ fn one_click_on_a_bracket_over_a_pipe_welds_the_nearest_foot_w617() {
     let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
     let got = build_weld(&s, &[("pipe", &pipe), ("pad", &pad), ("bracket", &short)]).unwrap_or_else(|e| panic!("on a pad: {e}"));
     about("on a pad", &got, foot, 5e-2);
-    assert!(!says(&got, "Not welded") && !says(&got, "no bead"), "on a pad: {:?}", got.notices);
+    assert!(!says(&got, "Not in it") && !says(&got, "no bead"), "on a pad: {:?}", got.notices);
 
     // in the panel a second click on the front is the other foot's, or takes the first's out
     let index = face_pick_at(&level, "bracket", [20.0, -4.0, 40.0]).index.unwrap();
@@ -44807,7 +44807,7 @@ fn a_corner_cut_off_a_gusset_over_a_pipe_is_no_foot_w617() {
         about("the gusset's foot", &got, beside_a_round(60.0, 4.0, 3.0, 84.57), 5e-2);
         let reach = reach_along(&got.bodies, 0);
         assert!(reach.iter().zip([15.43, 100.0]).all(|(r, a)| (r - a).abs() < 0.5), "clicked at {at:?}: {reach:?}");
-        let named = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if why.contains("Not welded"));
+        let named = |n: &WeldNotice| matches!(n, WeldNotice::Curved(why) if why.contains("Not in it"));
         assert!(!got.notices.iter().any(named), "clicked at {at:?}: {:?}", got.notices);
     }
     let index = face_pick_at(&gusset, "gusset", clicks[0]).index.unwrap();
@@ -44866,7 +44866,7 @@ fn a_bracket_s_feet_over_a_pipe_one_touching_and_in_one_row_w617b() {
         about(what, &got, beads * foot, 5e-2);
         let reach = reach_along(&got.bodies, 0);
         assert!(reach.iter().zip(along).all(|(r, a)| (r - a).abs() < 0.3), "{what}: {reach:?}");
-        let named = got.notices.iter().any(|n| matches!(n, WeldNotice::Curved(why) if why.contains("Not welded: 40.00 mm.")));
+        let named = got.notices.iter().any(|n| matches!(n, WeldNotice::Curved(why) if why.contains("Not in it: 40.00 mm.")));
         assert_eq!(named, at.len() == 1 && extent.is_none(), "{what}: {:?}", got.notices);
     }
 }
@@ -48889,4 +48889,53 @@ fn a_fillet_along_a_long_row_of_holes_stops_at_each_and_goes_on() {
     assert_eq!((got.bodies.len(), got.bodies[0].lumps().unwrap().len()), (1, 41));
     let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: 41, length, .. }) if (length - laid).abs() < 1.0);
     assert!(got.notices.iter().any(told), "{:?}", got.notices);
+}
+
+/// W248: a rib 100 x 8 on a plate, a hole or a notch through it that cuts its root in two, one piece of the root picked: what is told
+/// of the bead, and its length in the list of welds, is that of the piece it lies on. A hole that is wider further up stops the bead
+/// before the root ends. By hand the length is the bead's volume over its section, 9 mm2 of an a3 (to 0.05 mm, what counts as
+/// touching: up to there the joint's own length is told). It was told in 2 stretches and
+/// counted twice, 92.54 mm of 46.27.
+#[test]
+fn a_rib_with_a_hole_at_its_root_is_told_how_much_of_it_is_welded_w248() {
+    let plate = block([-100.0, -60.0, -10.0], [100.0, 60.0, 0.0]);
+    let rib = block([-50.0, -4.0, 0.0], [50.0, 4.0, 60.0]);
+    let less = |body: &Body, tool: &Body| solidcraft_kernel::boolean(body, tool, BoolOp::Cut).unwrap().unwrap();
+    let hole = |x: f64, z: f64, r: f64| solidcraft_kernel::cylinder([x, -10.0, z].into(), [0.0, 1.0, 0.0].into(), r, 20.0).unwrap();
+    let slot = |half: f64, top: f64| block([-half, -10.0, -1.0], [half, 10.0, top]);
+    let mut wrong = Vec::new();
+    let mut ribs: Vec<(String, Body)> = [(3.0, 4.0), (2.0, 3.0), (4.0, 5.0), (3.9, 4.0), (2.0, 6.0), (0.0, 4.0)]
+        .map(|(z, r)| (format!("hole {r} at {z}"), less(&rib, &hole(0.0, z, r))))
+        .into();
+    ribs.push(("notch".into(), less(&rib, &slot(6.0, 8.0))));
+    ribs.push(("notch wider from 2 up".into(), less(&less(&rib, &slot(6.0, 2.0)), &block([-9.0, -10.0, 2.0], [9.0, 10.0, 8.0]))));
+    ribs.push(("two holes".into(), less(&less(&rib, &hole(-12.0, 3.0, 4.0)), &hole(12.0, 3.0, 4.0))));
+    for (what, rib) in &ribs {
+        let parts = [("plate", &plate), ("rib", rib)];
+        for x in [-30.0, 30.0] {
+            for side in ["arrow", "other", "both"] {
+                let q = [x, -4.0, 0.0];
+                let edge = rib.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
+                let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("rib", edge, q)])], |s| {
+                    (s.face, s.both_sides) = ("flat".into(), side == "both");
+                    if side == "other" {
+                        s.side = side.into();
+                    }
+                });
+                let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}, {side}: {e}"));
+                let sides = if side == "both" { 2.0 } else { 1.0 };
+                let long = volume_of(&got.bodies) / 9.0 / sides;
+                let listed = super::side_lengths(&s, &parts, &got);
+                let laid: Vec<f64> = listed.deposited.into_iter().flatten().collect();
+                if laid.is_empty() || laid.iter().any(|l| (l - long).abs() > super::TOUCH) {
+                    wrong.push(format!("{what}, {side} at {x}: {laid:?} in the list, {long:.3} laid"));
+                }
+                let told: Vec<String> = got.notices.iter().map(ToString::to_string).collect();
+                if told.iter().any(|t| t.contains("stretches")) {
+                    wrong.push(format!("{what}, {side} at {x}: {told:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

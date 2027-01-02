@@ -1173,6 +1173,12 @@ pub(super) fn laid_on(joints: &[FoundJoint], bodies: &[Body]) -> f64 {
     paths.map(|path| laid_along(&path, bodies)).sum()
 }
 
+/// How much of the straight `lines` the beads `bodies` lie along (mm), by their edges on them alone.
+pub(super) fn laid_on_lines(lines: &[[[f64; 3]; 2]], bodies: &[Body]) -> f64 {
+    let paths = lines.iter().filter_map(|&[from, to]| Path::through(Piece::line(from, to)?.0));
+    paths.map(|path| read_along(&path, bodies)).sum()
+}
+
 /// The courses the weld `s`, built whole as `built`, runs along: the ones its builder tells, else
 /// read from the parts' edges it was laid on. None where a length means nothing (a relief filled).
 fn paths(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool, built: &BuiltWeld) -> Vec<Path> {

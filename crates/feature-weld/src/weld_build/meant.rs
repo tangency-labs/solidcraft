@@ -203,12 +203,12 @@ pub(super) fn past_notch(s: &WeldSettings, parts: &[(&str, &Body)], built: &Buil
         return told;
     }
     let behind: Vec<String> = bare(true).into_iter().map(|path| format!("{:.2} mm", run_length(path))).collect();
-    (!behind.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON_BEHIND} {}. Give it a weld of its own to weld it too.", behind.join(", "))))
+    (!behind.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON_BEHIND} {}. Give it a weld of its own if it has none.", behind.join(", "))))
 }
 
 /// The words told of pieces past a notch behind the joint picked, before their lengths.
 const GOES_ON_BEHIND: &str =
-    "On the other side the joint goes on in line past a notch: only the piece behind the one picked is welded. Not welded there:";
+    "On the other side the joint goes on in line past a notch: only the piece behind the one picked is in this weld. Not in it there:";
 
 /// Whether `path` lies on a course the lengths that `notices` tell of are laid along: none of them need reach it.
 fn on_row(path: [[f64; 3]; 2], notices: &[WeldNotice]) -> bool {

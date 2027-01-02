@@ -239,18 +239,18 @@ pub(super) fn not_picked(bare: &[[[f64; 3]; 2]]) -> Option<WeldNotice> {
 }
 
 /// The words of [`not_picked`] before the lengths.
-const GOES_ON: &str = "The joint goes on in line past a notch: only the piece picked is welded. Not welded:";
+const GOES_ON: &str = "The joint goes on in line past a notch: only the piece picked is in this weld. Not in it:";
 
 /// [`not_picked`] of pieces so long.
 pub(super) fn not_picked_long(bare: &[f64]) -> Option<WeldNotice> {
     let lengths: Vec<String> = bare.iter().map(|length| format!("{length:.2} mm")).collect();
-    (!bare.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON} {}. Pick it too to weld it.", lengths.join(", "))))
+    (!bare.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON} {}. Pick it too if it has no weld yet.", lengths.join(", "))))
 }
 
 /// [`not_picked`] on a mitre, whose parts' sides may run on beside the notch: only its edge names a piece.
 pub(super) fn edge_not_picked(bare: &[[[f64; 3]; 2]]) -> Option<WeldNotice> {
     let lengths: Vec<String> = bare.iter().map(|&path| format!("{:.2} mm", run_length(path))).collect();
-    (!bare.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON} {}. Click its edge on the seam too to weld it.", lengths.join(", "))))
+    (!bare.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON} {}. Click its edge on the seam too if it has no weld yet.", lengths.join(", "))))
 }
 
 /// Whether `notice` is one of [`not_picked`]'s.
