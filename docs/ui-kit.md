@@ -531,6 +531,13 @@ scenario identity, but owns its single tooltip: the action hint alone when the
 name fits, or the full name followed by the hint when it is clipped. Use it instead
 of adding a second hover tooltip to `Text::NameCell`.
 
+`copy_values(ui, values, name)` is a value cell with several numbers in it, such as a
+point or a size. `Values` builds its text from plain pieces and numbers. A click on a
+number copies it with its unit; a click beside the numbers copies the whole text. The
+right-click menu also copies a number without its unit, with a decimal point or comma.
+Each target takes keyboard focus. A press that moves copies nothing and does not drag the
+window; `copy_cell`, for one value, keeps a press in the same way.
+
 Examples:
 
 ```rust

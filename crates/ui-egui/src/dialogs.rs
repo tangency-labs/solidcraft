@@ -1271,6 +1271,10 @@ pub struct Dialog {
     /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
     /// Dialog-only state: never passed as a feature/command parameter.
     profile_invert_sketch: Option<u64>,
+    /// The sketch of the last Invert Profiles and its profiles picked before and after: inverting
+    /// again while they are still picked gives the first ones back. Its own sketch, since a pick
+    /// in another one moves `profile_invert_sketch` there.
+    profile_inverted: Option<(u64, [Vec<usize>; 2])>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
     /// Editing a surface feature saved before `stays_surface` whose result closed into a solid
@@ -1816,6 +1820,7 @@ impl Dialog {
             started_from_sketch: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
+            profile_inverted: None,
             auto: None,
             reverse: false,
             auto_targets: AutoTargets::default(),
@@ -5172,17 +5177,14 @@ fn invert_profile_sketch(d: &Dialog, s: &Session) -> Option<u64> {
         .or_else(|| s.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id))
 }
 
-/// Swap picked and unpicked drawn profiles of one sketch, including when no profile is picked.
-/// Other input items (for example picked faces) are preserved. The sketch's existing hole and
+/// Swap picked and unpicked areas of one sketch. An area inside another counts by itself (a hole's
+/// circle in a plate). With none picked, it takes what was drawn, its holes left open. A second
+/// swap gives the first selection back, whatever it was (#45188). Other input items (for example picked faces) are preserved. The sketch's existing hole and
 /// projection rules are shared with the Browser's "pick sketch" action (#18704).
 fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     let Some(sketch) = invert_profile_sketch(d, s) else { return false };
     let state = crate::open_meshing::session_world(s);
     let Some(solved) = state.sketch(sketch) else { return false };
-    let candidates = drawn_profiles(solved);
-    if candidates.is_empty() {
-        return false;
-    }
     let Some(input) = d.inputs.first_mut() else { return false };
     let selected: Vec<usize> = input
         .items
@@ -5192,8 +5194,26 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
             _ => None,
         })
         .collect();
+    let sorted = |mut picked: Vec<usize>| {
+        picked.sort_unstable();
+        picked.dedup();
+        picked
+    };
+    let selected = sorted(selected);
+    let again = d.profile_inverted.take().filter(|(of, [_, after])| *of == sketch && *after == selected);
+    let swapped = match again {
+        Some((_, [before, _])) => before.into_iter().filter(|index| *index < solved.profiles.len()).collect(),
+        None => {
+            let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
+            if candidates.is_empty() {
+                return false;
+            }
+            sorted(candidates.into_iter().filter(|index| !selected.contains(index)).collect())
+        }
+    };
     input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
-    input.items.extend(candidates.into_iter().filter(|index| !selected.contains(index)).map(|index| Sel::Profile { sketch, index }));
+    input.items.extend(swapped.iter().map(|&index| Sel::Profile { sketch, index }));
+    d.profile_inverted = Some((sketch, [selected, swapped]));
     d.profile_invert_sketch = Some(sketch);
     d.profile_selection_changed = true;
     d.active = 0;
@@ -5266,12 +5286,26 @@ fn drawn_profiles(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
         return outermost_profiles(&ss.profiles).collect();
     }
     let outermost: Vec<&solidcraft_engine::sketch::Profile> = outermost_profiles(&drawn).filter_map(|i| drawn.get(i)).collect();
+    profiles_within(ss, &outermost)
+}
+
+/// As [`drawn_profiles`], with the areas that lie inside others too (a circle in a square).
+fn drawn_areas(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+    let drawn = solidcraft_engine::sketch::find_drawn_profiles(&ss.sketch);
+    if drawn.is_empty() {
+        return (0..ss.profiles.len()).collect();
+    }
+    profiles_within(ss, &drawn.iter().collect::<Vec<_>>())
+}
+
+/// The profiles of `ss` that lie in one of `drawn`.
+fn profiles_within(ss: &solidcraft_engine::doc::SolvedSketch, drawn: &[&solidcraft_engine::sketch::Profile]) -> Vec<usize> {
     ss.profiles
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             let probe = p.region.interior_point();
-            outermost.iter().any(|d| d.contains(probe))
+            drawn.iter().any(|d| d.contains(probe))
         })
         .map(|(i, _)| i)
         .collect()
@@ -8270,12 +8304,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 .and_then(|world| crate::refused_part::needs_repair_among(&app.session.model, &world, operands.iter().map(String::as_str)));
             let detail = shown_error(&error);
             let fit = match &plain {
-                Some(FilletRefusal::FitSize { size_mm }) => Some(crate::length_input::shown(&app.session.doc, *size_mm)),
+                Some(FilletRefusal::FitSize { size_mm } | FilletRefusal::BuildsAt { size_mm }) => {
+                    Some(crate::length_input::shown(&app.session.doc, *size_mm))
+                }
                 _ => None,
             };
             let msg = match &plain {
                 Some(FilletRefusal::Plain(words)) => Some(words.clone()),
                 Some(FilletRefusal::FitSize { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_fit", size = size)),
+                Some(FilletRefusal::BuildsAt { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_builds_at", size = size)),
                 Some(FilletRefusal::InField) => None,
                 None => Some(detail.clone()),
             };
@@ -8317,11 +8354,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
-                fields.push(
-                    Field::action("use_fit_size", label, true, &mut apply_fit)
-                        .target("dialog:use_fit_size")
-                        .with_help(tr!("ui.fillet_use_fit_size_tip")),
-                );
+                let tip = match &plain {
+                    Some(FilletRefusal::BuildsAt { .. }) => tr!("ui.fillet_use_builds_at_tip"),
+                    _ => tr!("ui.fillet_use_fit_size_tip"),
+                };
+                fields.push(Field::action("use_fit_size", label, true, &mut apply_fit).target("dialog:use_fit_size").with_help(tip));
             }
             if plain.is_some() {
                 fields.push(
@@ -8693,6 +8730,9 @@ pub(crate) enum FilletRefusal {
     /// Too large for the faces beside the edges, with SMLib's largest fitting size (mm), so the
     /// dialog names it and asks the user whether to apply it (#10849).
     FitSize { size_mm: f64 },
+    /// Too large, with a size at which the kernel built the round and it stays on its faces, as
+    /// larger ones may build too: the dialog offers it, and does not call it the largest (#36093).
+    BuildsAt { size_mm: f64 },
     /// Not again: the Setback field already flags the value and names the least it takes.
     InField,
 }
@@ -8739,8 +8779,10 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_no_radius").to_string()))
     } else if too_large {
         match fit_mm {
-            Some(size_mm) => Some(FilletRefusal::FitSize { size_mm }),
-            None => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
+            Some(size_mm) if solidcraft_engine::kernel::builds_on_its_faces_at(error).is_some() => Some(FilletRefusal::BuildsAt { size_mm }),
+            // (a size worked out for one of the edges and not built is not offered: #36093)
+            Some(size_mm) if solidcraft_engine::kernel::stays_on_its_faces_at(error).is_none() => Some(FilletRefusal::FitSize { size_mm }),
+            _ => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
         }
     } else if corner && kernel {
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_corner").to_string()))
@@ -10687,10 +10729,37 @@ pub(crate) struct RememberedCommand {
     extra: serde_json::Map<String, Value>,
     /// The length unit of the design it was applied in.
     unit: String,
+    /// What each text that names parameters came to there, for a design that lacks one of them.
+    solved: std::collections::BTreeMap<String, String>,
+}
+
+/// Every value text of `kind`: its lengths, counts, angles and ratios.
+fn each_value(doc: &solidcraft_engine::doc::Document, kind: &mut Kind, mut f: impl FnMut(&mut String)) {
+    crate::length_input::fields(doc, kind).into_iter().for_each(&mut f);
+    crate::length_input::remembered_only(kind).into_iter().for_each(&mut f);
+    crate::length_input::numbers(kind).into_iter().for_each(&mut f);
+}
+
+/// Every string in `value`, as [`each_value`] visits a dialog's.
+fn each_string(value: &mut Value, f: &mut impl FnMut(&mut String)) {
+    match value {
+        Value::String(text) => f(text),
+        Value::Array(values) => values.iter_mut().for_each(|value| each_string(value, f)),
+        _ => {}
+    }
 }
 
 /// The extra values of a dialog that hold lengths.
 const REMEMBERED_LENGTHS: [&str; 4] = ["radius2", "mid", "radii", "coil_height"];
+
+/// The extra values that hold angles, which may name parameters too.
+const REMEMBERED_ANGLES: [&str; 2] = ["angle2", "start_angle"];
+
+/// Whether the extra value `key` is an expression. The others name options, and a parameter may
+/// share an option's name (`variable`).
+fn holds_expression(key: &str) -> bool {
+    REMEMBERED_LENGTHS.contains(&key) || REMEMBERED_ANGLES.contains(&key)
+}
 
 /// Every text in `value` (a radius, a list of radii, `[position, radius]` pairs) as
 /// [`crate::length_input::carried`] reads it.
@@ -10846,7 +10915,16 @@ pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Ma
     let Some(command) = dense::command(&kind) else { return };
     app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
     let unit = crate::length_input::unit(&app.session.doc).into();
-    app.remembered_commands.push(RememberedCommand { kind, extra, unit });
+    let (params, _) = app.session.doc.param_values();
+    let mut solved = std::collections::BTreeMap::new();
+    let mut solve = |text: &mut String| {
+        if let Some(value) = crate::length_input::solved(&app.session.doc, &params, text) {
+            solved.insert(text.clone(), value);
+        }
+    };
+    each_value(&app.session.doc, &mut kind.clone(), &mut solve);
+    extra.iter().filter(|(key, _)| holds_expression(key)).for_each(|(_, value)| each_string(&mut value.clone(), &mut solve));
+    app.remembered_commands.push(RememberedCommand { kind, extra, unit, solved });
 }
 
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
@@ -10858,6 +10936,16 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     }
     let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
     let mut next = last.kind.clone();
+    // A value that names a parameter this design lacks comes back as what it came to.
+    let (params, _) = app.session.doc.param_values();
+    let resolve = |text: &mut String| {
+        if let Some(value) = last.solved.get(text.as_str())
+            && solidcraft_engine::doc::expr::references(text).iter().any(|name| !params.contains_key(name))
+        {
+            text.clone_from(value);
+        }
+    };
+    each_value(&app.session.doc, &mut next, resolve);
     // A length typed without a unit keeps its size where the design reads another one. This comes
     // first: what the match below takes from the new dialog is already in this design's unit.
     for length in crate::length_input::fields(&app.session.doc, &mut next) {
@@ -11035,6 +11123,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     for key in remembered_extra_keys(&dialog.kind) {
         if let Some(value) = last.extra.get(*key) {
             let mut value = value.clone();
+            if holds_expression(key) {
+                each_string(&mut value, &mut { resolve });
+            }
             if REMEMBERED_LENGTHS.contains(key) {
                 carried_value(&app.session.doc, &last.unit, &mut value);
             }
@@ -16482,6 +16573,12 @@ fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat
     Some(s.placed_document().body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
 }
 
+/// Where world body `body` stands: what takes a point saved in its frame to the world.
+fn body_placement(s: &Session, body: &str) -> solidcraft_engine::doc::Mat {
+    let frames = stored_frames(s).unwrap_or_default();
+    frames.into_iter().find(|(name, _)| name == body).map_or(solidcraft_engine::doc::IDENTITY, |(_, m)| m)
+}
+
 /// The edge of a visible body through (or nearest) a point.
 pub(crate) fn edge_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     edge_sel_on(s, None, p0)
@@ -16771,6 +16868,14 @@ fn blend_edge_refill(
         .filter_map(|b| solidcraft_engine::doc::blend_edge_by_name(b, f, edges, i).map(|hit| (b, hit)))
         .min_by(|(_, a), (_, b)| a.point.dist(point).total_cmp(&b.point.dist(point)))?;
     world_sel(s, &st, b, hit.edge, hit.point, true)
+}
+
+/// [`blend_edge_refill`] for an edge no body has by its stored name: evaluating the blend finds it
+/// beside a round that is named after the pieces of its sides since (#45384).
+fn blend_edge_split_since_refill(s: &Session, f: &solidcraft_engine::doc::Feature, body: Option<&str>, i: usize, point: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let (b, hit) = solidcraft_engine::doc::blend_edge_split_since(&st, f, body, i, point)?;
+    world_sel(s, &st, st.bodies.get(b)?, hit.edge, hit.point, true)
 }
 
 /// The selection of face or edge `index` of model body `source` (in state `st`) at `point`, in
@@ -17578,7 +17683,7 @@ fn stand_on_face(
         if let Some(inp) = d.inputs.first_mut() {
             inp.items = vec![face];
         }
-        crate::hole_refs::restore(s, d, references, &f.edge_names, app.preferences.length_decimals);
+        crate::hole_refs::restore(s, d, &solidcraft_engine::doc::IDENTITY, references, &f.edge_names, app.preferences.length_decimals);
     }
 }
 
@@ -17927,6 +18032,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let edge_pick = |i: usize, p: Vec3| {
                 blend_edge_refill(s, &f, body.as_deref(), edges, i)
                     .or_else(|| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)))
+                    .or_else(|| blend_edge_split_since_refill(s, &f, body.as_deref(), i, p))
                     .or_else(|| edge_sel(s, p))
             };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
@@ -18512,15 +18618,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         );
                         face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
                     };
+                    // A place on a face, its direction and its reference edges are saved in the
+                    // frame of the body picked, a free position and its direction in the feature's
+                    // component's; the pick above is in the world (#45602).
+                    let placed = match &pick {
+                        Sel::Face { body, .. } if !free_start => body_placement(s, body),
+                        _ => frame,
+                    };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
                         inp.items = vec![pick];
                     }
-                    // A free position's direction is kept in the feature's component frame.
                     let mut direction = direction.clone();
-                    if frame != solidcraft_engine::doc::IDENTITY {
-                        solidcraft_engine::doc::map_dir_expr(&frame, &mut direction);
+                    if placed != solidcraft_engine::doc::IDENTITY {
+                        solidcraft_engine::doc::map_dir_expr(&placed, &mut direction);
                     }
                     d.extra.insert("direction".into(), pt_expr(&direction));
                     // A position given as expressions (#1678) is sent again while the pick
@@ -18533,7 +18645,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         let exprs: Vec<&str> = exprs.iter().map(|e| e.as_str()).collect();
                         d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(original)}));
                     }
-                    crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
+                    // Everything the references are found by is in the world now.
+                    let _world = WorldRefill::start();
+                    crate::hole_refs::restore(s, &mut d, &placed, references, &f.edge_names, app.preferences.length_decimals);
                 }
             }
             if let Some(to) = to {

@@ -8605,6 +8605,108 @@ fn affine_bspline_endpoints(
     })
 }
 
+/// A clamped polynomial [`BSplineCurve`] of any degree over `[lo, hi]` as its chord `L`, from its
+/// first control point to its last over its whole knot range, and per coordinate how far the
+/// computed curve comes off that chord at the same parameter: a straight edge stored as a fitted
+/// spline is its chord but for the fit. `None` where that is more than `most` in a coordinate, and
+/// for a curve that is rational, not clamped, or has a knot span the evaluation refuses.
+///
+/// `L` is affine, so it is the spline of `C`'s own knots whose control points are `L(g_i)`, with
+/// `g_i` the mean of the `p` knots after the `i`-th (its Greville abscissa). `C - L` is then the
+/// spline of the control points `c_i - L(g_i)`. The basis functions are not negative and add up to
+/// one, so no coordinate of it is larger than the largest of theirs, anywhere on the range.
+///
+/// Rounding of `crv_eval` at degree `p`, with `u` half of `EPSILON`: a step of `basis_eval_into`
+/// takes two knot differences (`u` each), their sum, a division, a product and a sum of terms that
+/// are not negative, at most `6 u` a degree. The products with the control points and their sum add
+/// `(p + 2) u`. In all `(7 p + 2) u`, less than the `(8 p + 8) u` taken here, times the largest
+/// coordinate of a control point.
+fn chord_of_bspline(
+    bs: &BSplineCurve,
+    [lo, hi]: [f64; 2],
+    most: f64,
+) -> Option<AffineCurveEndpoints> {
+    use crate::nurbs::math::{NOW, NOZ};
+
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return None;
+    }
+    let nurb = bs.gw_nurb()?;
+    let (p, points, knots) = (nurb.degree(), nurb.cpts(), nurb.knots());
+    if p == 0 || nurb.is_rational() || points.len() <= p || knots.len() != points.len() + p + 1 {
+        return None;
+    }
+    let (&a, &b) = (knots.first()?, knots.last()?);
+    let clamped = knots.get(..=p)?.iter().all(|&k| k == a)
+        && knots.get(points.len()..)?.iter().all(|&k| k == b);
+    if !(a.is_finite() && b.is_finite() && a < b && clamped && a <= lo && hi <= b) {
+        return None;
+    }
+    // (the evaluation refuses a knot difference at or below `EFF_ZERO_SQ`; see `affine_bspline_endpoints`)
+    let scale = Ivl::from(4.0 * f64::EPSILON) * Ivl::from(a.abs().max(b.abs()));
+    let least = (Ivl::from(crate::math::EFF_ZERO_SQ) + scale).hi;
+    let spans = knots.windows(2).all(|w| match *w {
+        [k, l] => k == l || (Ivl::from(l) - Ivl::from(k)).lo > least,
+        _ => false,
+    });
+    if !(least.is_finite() && spans) {
+        return None;
+    }
+    let point = |c: &crate::nurbs::math::CPoint| -> Option<[f64; 3]> {
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        (c.w == NOW && c.x.is_finite() && c.y.is_finite() && z.is_finite()).then_some([c.x, c.y, z])
+    };
+    let (first, last) = (point(points.first()?)?, point(points.last()?)?);
+    let long = Ivl::from(b) - Ivl::from(a);
+    let chord = |t: Ivl| -> [Ivl; 3] {
+        let (from, to) = ((Ivl::from(b) - t) / long, (t - Ivl::from(a)) / long);
+        std::array::from_fn(|i| match (first.get(i), last.get(i)) {
+            (Some(&p), Some(&q)) if p == q => Ivl::from(p),
+            (Some(&p), Some(&q)) => from * Ivl::from(p) + to * Ivl::from(q),
+            _ => Ivl::new(f64::NEG_INFINITY, f64::INFINITY),
+        })
+    };
+    let degree = f64::from(u32::try_from(p).ok()?);
+    let mut off = [0.0_f64; 3];
+    let mut size = [0.0_f64; 3];
+    for (i, c) in points.iter().enumerate() {
+        let c = point(c)?;
+        let after = knots.get(i + 1..=i + p)?;
+        let sum = after
+            .iter()
+            .fold(Ivl::from(0.0), |sum, &k| sum + Ivl::from(k));
+        let on = chord(sum / Ivl::from(degree));
+        for (((off, size), &c), on) in off.iter_mut().zip(&mut size).zip(&c).zip(on) {
+            let by = Ivl::from(c) - on;
+            // (`max` leaves a NaN out)
+            if !by.is_finite() {
+                return None;
+            }
+            *off = off.max(by.lo.abs()).max(by.hi.abs());
+            *size = size.max(c.abs());
+            if *off > most {
+                return None;
+            }
+        }
+    }
+    let round = Ivl::from(4.0 * (degree + 1.0) * f64::EPSILON);
+    let mut eval_err = [0.0_f64; 3];
+    for ((err, off), size) in eval_err.iter_mut().zip(off).zip(size) {
+        *err = (Ivl::from(off) + round * Ivl::from(size) + Ivl::from(f64::MIN_POSITIVE)).hi;
+        if !err.is_finite() {
+            return None;
+        }
+    }
+    let end = |t: f64| -> Option<V3<Ivl>> {
+        let [x, y, z] = chord(Ivl::from(t));
+        (x.is_finite() && y.is_finite() && z.is_finite()).then_some(V3 { x, y, z })
+    };
+    Some(AffineCurveEndpoints {
+        exact: [end(lo)?, end(hi)?],
+        eval_err,
+    })
+}
+
 /// Outward-rounded endpoint enclosure of an affine [`Curve`] (bounded [`Line`] or clamped
 /// 2-point degree-1 polynomial [`BSplineCurve`]) over `[lo, hi]`.
 fn affine_curve_endpoints(
@@ -9029,7 +9131,10 @@ fn closed_circle_gap(
 
 /// [`plane_affine_trim_gap_bound`] specialised for a UV [`Line`] trim (`line_trim_bound` /
 /// `raised_trim_bound`), avoiding `Line::base_with_nurb`, `plane_uv_lipschitz` and
-/// `TrimPair::of`.
+/// `TrimPair::of`. A straight edge stored as a fitted spline is bounded too, as its chord and how
+/// far it comes off that ([`chord_of_bspline`]), where it is within `target` of it: the sides of a
+/// swept face are such edges, and each went through the bisection, some 90 pieces of it, to be
+/// found within its tolerance (#24180 W225).
 pub(crate) fn plane_affine_line_trim_gap_bound(
     surface: &Surface,
     curve: &Curve,
@@ -9043,8 +9148,11 @@ pub(crate) fn plane_affine_line_trim_gap_bound(
     ) {
         return None;
     }
-    let c = affine_curve_endpoints(curve, range, false)?;
     let w = affine_line_endpoints(uv, range, true)?;
+    let c = affine_curve_endpoints(curve, range, false).or_else(|| match curve.kind() {
+        crate::curve::curve::CurveKind::BSpline(bs) => chord_of_bspline(bs, range, target),
+        _ => None,
+    })?;
     plane_affine_gap_from_endpoints(surface, c, w, target).map(|g| g.most)
 }
 
@@ -18922,6 +19030,232 @@ mod tests {
             )
         });
         assert_eq!(stopped.unwrap(), None);
+    }
+
+    /// A straight edge stored as a fitted spline, against the straight trim it was fitted to, on a tilted plane: control points
+    /// at the Greville abscissae of the line, each off it by `wobble` in turn (#24180 W225).
+    struct FittedEdge {
+        surface: Surface,
+        plane: crate::surface::plane::Plane,
+        uv: [Point2; 2],
+        knots: Vec<f64>,
+        degree: usize,
+        /// Taken over with its knots as they are: a curve of its own has nearly equal ones made equal.
+        borrowed: bool,
+    }
+
+    impl FittedEdge {
+        fn at(origin: Point3, degree: usize, knots: &[f64]) -> Self {
+            use crate::geom::extent2d::Extent2d;
+            use crate::math::{Vec2, Vec3};
+            let x = Vec3::new(3.0, 4.0, 0.0).unitize().unwrap();
+            let z = Vec3::new(-4.0, 3.0, 5.0).unitize().unwrap();
+            let y = z.cross(x).unitize().unwrap();
+            let domain = Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0);
+            let plane =
+                crate::surface::plane::Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain);
+            let uv = [Point2::new(-20.0, 1.5), Point2::new(45.0, -30.0)];
+            Self {
+                surface: Surface::from(plane.clone()),
+                plane,
+                uv,
+                knots: knots.to_vec(),
+                degree,
+                borrowed: false,
+            }
+        }
+
+        fn ends(&self) -> [f64; 2] {
+            [self.knots[0], self.knots[self.knots.len() - 1]]
+        }
+
+        /// The edge; `wobble` of its `i`-th control point, along the plane's normal and in it.
+        fn edge(&self, wobble: impl Fn(usize) -> [f64; 2]) -> Curve {
+            let ([a, b], n) = (self.ends(), self.knots.len() - self.degree - 1);
+            let position = self.plane.position();
+            let normal = position.x_axis().cross(position.y_axis());
+            let points: Vec<CPoint> = (0..n)
+                .map(|i| {
+                    let greville = self.knots[i + 1..=i + self.degree].iter().sum::<f64>()
+                        / self.degree as f64;
+                    let t = (greville - a) / (b - a);
+                    let uv = Point2::new(
+                        self.uv[0].x + (self.uv[1].x - self.uv[0].x) * t,
+                        self.uv[0].y + (self.uv[1].y - self.uv[0].y) * t,
+                    );
+                    let [up, aside] = wobble(i);
+                    let p = self.plane.evaluate_point(uv) + normal * up + position.y_axis() * aside;
+                    CPoint::new(p.x, p.y, p.z, NOW)
+                })
+                .collect();
+            let edge = NurbCurve::new(points, self.degree, self.knots.clone()).unwrap();
+            Curve::from(BSplineCurve::from_nurb(edge, 3, self.borrowed))
+        }
+
+        /// The straight trim the edge was fitted to, over `[lo, hi]`: at the edge's own parameters but `late` later. Run the
+        /// other way over that range where `back`.
+        fn trim(&self, [lo, hi]: [f64; 2], late: f64, back: bool) -> Line {
+            use crate::curve::line::BoundedLineOptions;
+            use crate::geom::extent1d::Extent1d;
+            use crate::math::Vec3;
+            let [a, b] = self.ends();
+            let way = Vec3::new(
+                self.uv[1].x - self.uv[0].x,
+                self.uv[1].y - self.uv[0].y,
+                0.0,
+            ) * (1.0 / (b - a));
+            Line::bounded(
+                Point3::new(self.uv[0].x, self.uv[0].y, 0.0) - way * (a + late),
+                way,
+                &Extent1d::from_min_max(lo, hi),
+                &BoundedLineOptions {
+                    scale: way.length(),
+                    dim: 2,
+                    nurb: None,
+                    inside_out: back,
+                },
+            )
+        }
+
+        /// The largest distance seen between `edge` and the trim's image, at 4,001 parameters of `range`.
+        fn seen(&self, edge: &Curve, trim: &Line, [lo, hi]: [f64; 2]) -> f64 {
+            let k = Kernel::default();
+            (0..=4000)
+                .map(|i| {
+                    let t = lo + (hi - lo) * f64::from(i) / 4000.0;
+                    let uv = trim.evaluate_point(t);
+                    edge.evaluate_point(&k, t)
+                        .unwrap()
+                        .distance(self.plane.evaluate_point(Point2::new(uv.x, uv.y)))
+                })
+                .fold(0.0, f64::max)
+        }
+    }
+
+    const CUBIC: [f64; 12] = [2.0, 2.0, 2.0, 2.0, 2.5, 3.25, 3.25, 4.0, 5.0, 5.0, 5.0, 5.0];
+
+    #[test]
+    fn a_straight_spline_edge_on_a_plane_is_bounded_by_its_control_points_w225() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        for (origin, degree, knots) in [
+            (Point3::new(1.5, -2.25, 3.75), 3, &CUBIC[..]),
+            (Point3::new(13_000.0, -9_000.0, 4_000.0), 3, &CUBIC[..]),
+            (
+                Point3::new(1.5, -2.25, 3.75),
+                2,
+                &[0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 1.0][..],
+            ),
+            (
+                Point3::new(1.5, -2.25, 3.75),
+                1,
+                &[0.0, 0.0, 0.4, 0.7, 1.0, 1.0][..],
+            ),
+            (
+                Point3::new(1.5, -2.25, 3.75),
+                5,
+                &[
+                    -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                ][..],
+            ),
+        ] {
+            let fitted = FittedEdge::at(origin, degree, knots);
+            let trim = fitted.trim(fitted.ends(), 0.0, false);
+            for wobble in [0.0, 1.3e-7, 4e-6] {
+                let edge = fitted.edge(|i| {
+                    if i % 2 == 0 {
+                        [wobble, 0.0]
+                    } else {
+                        [-wobble, 0.5 * wobble]
+                    }
+                });
+                let [a, b] = fitted.ends();
+                for range in [[a, b], [a + 0.21 * (b - a), a + 0.83 * (b - a)]] {
+                    let bound =
+                        plane_affine_line_trim_gap_bound(&fitted.surface, &edge, &trim, range, tol)
+                            .unwrap();
+                    let seen = fitted.seen(&edge, &trim, range);
+                    // the wobble is at most sqrt(1.25) of `wobble` long, a box round it and the chord's own ends sqrt(3) times 2
+                    assert!(
+                        bound >= seen,
+                        "degree {degree} wobble {wobble:e} {range:?}: {bound:e} under {seen:e}"
+                    );
+                    assert!(
+                        bound <= 4.0 * wobble + 1e-9,
+                        "degree {degree} wobble {wobble:e} {range:?}: {bound:e}"
+                    );
+                    // and the search says the same: within the tolerance (it lets the two slip along each other, so its own
+                    // bound can be under the distance at one parameter)
+                    let uv = Curve::from(trim.base_with_nurb().unwrap().into_owned());
+                    let search =
+                        trim_image_gap_bound(&k, &fitted.surface, &edge, &uv, range, 1e-10)
+                            .unwrap()
+                            .unwrap();
+                    assert!(search <= tol, "{search:e} {seen:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spline_edge_off_its_trim_is_left_to_the_search_w225() {
+        let tol = 1e-5;
+        let fitted = FittedEdge::at(Point3::new(1.5, -2.25, 3.75), 3, &CUBIC);
+        let [a, b] = fitted.ends();
+        let trim = fitted.trim([a, b], 0.0, false);
+        let bound = |edge: &Curve, trim: &Line, range, target| {
+            plane_affine_line_trim_gap_bound(&fitted.surface, edge, trim, range, target)
+        };
+        // one control point just past the tolerance, and an edge that bends: no bound within the tolerance, a right one above it
+        for off in [1.2e-5, 1e-3] {
+            let edge = fitted.edge(|i| if i == 3 { [off, 0.0] } else { [0.0; 2] });
+            let at_once = bound(&edge, &trim, [a, b], tol);
+            assert!(at_once.is_none_or(|b| b > tol), "{off:e}: {at_once:?}");
+            let wide = bound(&edge, &trim, [a, b], 1.0).unwrap();
+            assert!(
+                wide >= fitted.seen(&edge, &trim, [a, b]) && wide <= 2.0 * off,
+                "{off:e}: {wide:e}"
+            );
+        }
+        // straight, but shifted off the plane as a whole: its chord is right, the plane is not under it
+        let shifted = fitted.edge(|_| [2e-5, 0.0]);
+        assert!(bound(&shifted, &trim, [a, b], tol).unwrap() > tol);
+        let straight = fitted.edge(|_| [1e-7, 0.0]);
+        assert!(bound(&straight, &trim, [a, b], tol).unwrap() <= tol);
+        // a trim that runs on past the edge at both ends covers it as well as one that ends with it
+        let longer = fitted.trim([a - 0.4, b + 0.7], 0.0, false);
+        assert!(bound(&straight, &longer, [a, b], tol).unwrap() <= tol);
+        // one that runs the other way, or at other parameters, is as far off as the two are at one parameter: no yes from it
+        for (what, other, least) in [
+            ("back", fitted.trim([a, b], 0.0, true), 70.0),
+            ("late", fitted.trim([a, b], 0.25, false), 5.0),
+        ] {
+            let far = bound(&straight, &other, [a, b], tol).unwrap();
+            let seen = fitted.seen(&straight, &other, [a, b]);
+            assert!(
+                far >= seen && seen > least && far < 2.0 * seen,
+                "{what}: {far} {seen}"
+            );
+        }
+        // none outside the edge's own range, and none for a knot span the evaluation refuses
+        assert_eq!(bound(&straight, &longer, [a, b + 0.5], tol), None);
+        let mut tight = FittedEdge::at(
+            Point3::new(1.5, -2.25, 3.75),
+            2,
+            &[0.0, 0.0, 0.0, 0.5, 0.5 + f64::EPSILON, 1.0, 1.0, 1.0],
+        );
+        tight.borrowed = true;
+        let edge = tight.edge(|_| [0.0; 2]);
+        assert_eq!(
+            plane_affine_line_trim_gap_bound(
+                &tight.surface,
+                &edge,
+                &tight.trim([0.0, 1.0], 0.0, false),
+                [0.0, 1.0],
+                tol
+            ),
+            None
+        );
     }
 
     #[test]
