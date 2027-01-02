@@ -277,7 +277,7 @@ pub(crate) fn pick_moves(d: &mut Dialog, s: &Session, sel: &Sel) -> PickMove {
     if opts.multiple || d.active != 0 {
         return PickMove::No;
     }
-    let radius = s.doc.eval(diameter, ValueKind::Length).ok().filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v / 2.0);
+    let radius = crate::length_input::eval(&s.doc, diameter, ValueKind::Length).ok().filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v / 2.0);
     let group = crate::viewport::grouped_selection(s, sel);
     let Some(inp) = d.inputs.first() else { return PickMove::No };
     let Some(i) = inp.items.iter().position(|x| group.iter().any(|g| same_item(x, g))) else { return PickMove::No };
@@ -377,7 +377,7 @@ pub(crate) fn pick_several(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
     let Kind::Hole { diameter, .. } = &d.kind else { return false };
     let Sel::Face { point, .. } = sel else { return false };
     let s = &app.session;
-    let radius = s.doc.eval(diameter, ValueKind::Length).ok().filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v / 2.0);
+    let radius = crate::length_input::eval(&s.doc, diameter, ValueKind::Length).ok().filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v / 2.0);
     let group = crate::viewport::grouped_selection(s, sel);
     let mut places = several_list(s, d);
     let on =
