@@ -523,17 +523,126 @@ fn a_pocket_wall_opened_between_inside_rounds_is_clear() {
     }
 }
 
-/// #42675: where metal is left over the opening, the Shell says so. A boss with a round at its foot
-/// smaller than the wall, the plate's top beside it opened, walls outward: the round can't be moved out by
-/// 1.5 mm, more than its radius, and the wall runs on over the plate. Direction Inside keeps it clear and
-/// says nothing.
+/// The shell is `pieces` separate bodies, each one valid and in one shell, with the volume `want` together.
+/// Where the whole floor about a boss or a pocket is opened, the wall around it stands apart from the
+/// wall around the part, as beside a sharp corner.
+fn check_pieces(s: &Session, pieces: usize, want: f64) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), pieces, "separate bodies");
+    let mut got = 0.0;
+    for b in &st.bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+        assert_eq!(b.body.shell_count(), 1, "one shell each");
+        got += solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(f64::NAN);
+    }
+    assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
+}
+
+/// The body turned 31 degrees about z and then 24 about x, and the point `at` with it.
+fn turned(s: &mut Session, at: [f64; 3]) -> [f64; 3] {
+    run(s, "solid.move", json!({"bodies": ["P"], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": 31}));
+    run(s, "solid.move", json!({"bodies": ["P"], "origin": [0, 0, 0], "axis": [1, 0, 0], "angle": 24}));
+    let ((sa, ca), (sb, cb)) = (31.0_f64.to_radians().det_sin_cos(), 24.0_f64.to_radians().det_sin_cos());
+    let (x, y) = (at[0] * ca - at[1] * sa, at[0] * sa + at[1] * ca);
+    [x, y * cb - at[2] * sb, y * sb + at[2] * cb]
+}
+
+/// #43354: a boss on a plate whose foot round is no larger than the wall, the plate's top opened. The round
+/// stayed where it was and the boss's wall followed it over the opening. Grown by the wall, the round is gone:
+/// the boss's wall goes straight down to the plate, as beside a sharp corner. By hand: the plate and
+/// the boss grown, less both and the metal of the round, a ring whose section is a square of side
+/// `r` less a quarter disc.
+#[test]
+fn a_foot_round_no_larger_than_the_wall_leaves_the_plate_clear() {
+    let pi = std::f64::consts::PI;
+    let (l, w, p, b, h) = (30.0, 24.0, 6.0, 5.25, 9.0);
+    for (r, t, tilt) in [(2.25, 2.25, false), (2.25, 3.0, true), (1.0, 1.5, false), (0.5, 2.0, true)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": p, "body_name": "P"}));
+        run(&mut s, "solid.cylinder", json!({"base": [15, 12, p], "radius": b, "height": h, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[15.0 + b, 12, p]], "radius": r}));
+        let at = if tilt { turned(&mut s, [2.0, 2.0, p]) } else { [2.0, 2.0, p] };
+        run(&mut s, "solid.shell", json!({"faces": [at], "thickness": t, "direction": "outside"}));
+        assert_eq!(s.model.results.last().unwrap().warning, None, "round {r}, wall {t}");
+        let far: f64 = b + r;
+        let round = pi * (far * far - b * b) * r - pi * pi / 2.0 * r * r * (far - 4.0 * r / (3.0 * pi));
+        let grown = (l + 2.0 * t) * (w + 2.0 * t) * (p + t) + pi * (b + t) * (b + t) * (h + t);
+        check_pieces(&s, 2, grown - l * w * p - pi * b * b * h - round);
+    }
+}
+
+/// #43354: a rectangular boss with its upright edges rounded and a foot round of 1 mm all around it, the
+/// plate's top opened, walls of 1.5 mm outward. Metal stayed over the opening, and nobody was told: the
+/// way from a side of the foot to the nearest other edge led through the boss. Also with one
+/// upright edge rounded and the foot round on the two sides beside it. By hand as above, the foot round
+/// along the straight sides and in a ring around each rounded corner.
+#[test]
+fn a_foot_round_about_a_boss_with_rounded_corners_leaves_the_plate_clear() {
+    let pi = std::f64::consts::PI;
+    let (q, t, foot) = (1.0 - pi / 4.0, 1.5, 1.0);
+    let all = json!([[14, 10, 10], [26, 10, 10], [14, 20, 10], [26, 20, 10]]);
+    // (upright edges and their radius, how many, edges with a foot round and how long its straight part is)
+    for (upright, r, corners, feet, straight) in
+        [(all, 2.0, 4.0, json!([[20, 10, 6]]), 28.0), (json!([[14, 10, 10]]), 3.0, 1.0, json!([[20, 10, 6], [14, 15, 6]]), 16.0)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 6}));
+        run(&mut s, "solid.box", json!({"corner": [14, 10, 6], "length": 12, "width": 10, "height": 9, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": upright, "radius": r}));
+        run(&mut s, "solid.fillet", json!({"edges": feet, "radius": foot}));
+        run(&mut s, "solid.shell", json!({"faces": [[2, 2, 6]], "thickness": t, "direction": "outside"}));
+        assert_eq!(s.model.results.last().unwrap().warning, None, "{corners} corners of {r} mm");
+        let far: f64 = r + foot;
+        let ring = pi * (far * far - r * r) * foot - pi * pi / 2.0 * foot * foot * (far - 4.0 * foot / (3.0 * pi));
+        let part = 40.0 * 30.0 * 6.0 + (12.0 * 10.0 - corners * q * r * r) * 9.0 + straight * q * foot * foot + corners / 4.0 * ring;
+        let grown = 43.0 * 33.0 * 7.5 + (15.0 * 13.0 - corners * q * (r + t) * (r + t)) * 10.5;
+        check_pieces(&s, 2, grown - part);
+    }
+}
+
+/// #43354: four rounds in a pocket no larger than the wall, walls outward. Whichever face was opened, the
+/// Shell was refused: a round moved out by its radius or more has no surface. Its corner is sharp
+/// there, as the two walls beside it meet. By hand, as in
+/// [`a_pocket_wall_opened_between_inside_rounds_is_clear`], with nothing left of the rounds in the grown part.
+#[test]
+fn rounds_of_a_pocket_no_larger_than_the_wall_end_in_sharp_corners() {
+    let q = 1.0 - std::f64::consts::PI / 4.0;
+    let ([l, w, h], [x, y, z], [a, b]) = ([60.0, 50.0, 24.0], [15.0, 12.0, 8.0], [28.0, 22.0]);
+    for (r, t, tilt) in [(3.0, 3.0, false), (2.0, 3.0, true), (1.0, 2.5, false)] {
+        let around = (l + 2.0 * t) * (w + 2.0 * t);
+        let pocket = (a - 2.0 * t) * (b - 2.0 * t);
+        let opened = [
+            (1, [x + a / 2.0, y, 16.0], around * (h + 2.0 * t) - (a - 2.0 * t) * (b - t) * (h - z)),
+            (1, [5.0, 5.0, 0.0], around * (h + t) - pocket * (h - z)),
+            (2, [3.0, 3.0, h], around * (h + t) - pocket * (h - z - t)),
+        ];
+        for (pieces, at, grown) in opened {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [x, y, z], "length": a, "width": b, "height": h, "operation": "cut", "targets": ["P"]}));
+            let corners = json!([[x, y, 16], [x + a, y, 16], [x, y + b, 16], [x + a, y + b, 16]]);
+            run(&mut s, "solid.fillet", json!({"edges": corners, "radius": r}));
+            let at = if tilt { turned(&mut s, at) } else { at };
+            run(&mut s, "solid.shell", json!({"faces": [at], "thickness": t, "direction": "outside"}));
+            check_pieces(&s, pieces, grown - l * w * h + (a * b - 4.0 * q * r * r) * (h - z));
+        }
+    }
+}
+
+/// #42675: where metal is left over the opening, the Shell says so. A boss with a round of 1 mm at the
+/// foot of one side and one of 3 mm opposite, the plate's top beside it opened, walls of 1.5 mm outward:
+/// the small round is used up, the large one is not, and a wall runs on over the plate. Direction Inside
+/// keeps it clear and says nothing.
 #[test]
 fn metal_left_over_an_opening_is_said() {
     let said = |direction: &str| {
         let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": 30, "width": 22.5, "height": 6}));
-        run(&mut s, "solid.cylinder", json!({"base": [15, 11.25, 6], "radius": 5.25, "height": 9, "axis": [0, 0, 1], "operation": "join"}));
-        run(&mut s, "solid.fillet", json!({"edges": [[20.25, 11.25, 6]], "radius": 1}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 6}));
+        run(&mut s, "solid.box", json!({"corner": [14, 10, 6], "length": 12, "width": 10, "height": 9, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 10, 6]], "radius": 1}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 20, 6]], "radius": 3}));
         run(&mut s, "solid.shell", json!({"faces": [[2, 2, 6]], "thickness": 1.5, "direction": direction}));
         s.model.results.last().unwrap().warning.clone().unwrap_or_default()
     };

@@ -1,1 +1,1 @@
-offset: a Shell to the outside or to both sides whose opened face lies beside a pocket's inside round ends its walls flush with the opening (#43354)
+offset: a Shell to the outside or to both sides whose opened face lies beside an inside round, also one no larger than the wall, ends its walls flush with the opening (#43354)

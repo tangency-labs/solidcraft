@@ -160,6 +160,8 @@ struct Joint {
     across: Vec3,
     /// For a smooth one, a point across the opened face from there.
     into: Option<Vec3>,
+    /// Square to the edge in the opened face, to either side of it.
+    beside: Vec3,
 }
 
 /// The polyline `points` with each piece cut in four: a straight edge has only its two ends.
@@ -227,6 +229,12 @@ fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joi
             let far: Vec<Vec3> = rest().filter(|ps| !meets(ps)).flat_map(|ps| quarters(ps)).collect();
             if far.is_empty() { rest().flat_map(|ps| quarters(ps)).collect() } else { far }
         };
+        // The edge's own way at one of its points, or between the two ends of a straight one.
+        let way = |at: Vec3| {
+            let on = points.iter().position(|p| *p == at);
+            let pair = on.and_then(|i| points.get(i.checked_sub(1)?).zip(points.get(i + 1)));
+            pair.or_else(|| points.first().zip(points.last())).map_or(Vec3::ZERO, |(p, q)| *q - *p)
+        };
         let nearest = |of: &[Vec3], at: Vec3| of.iter().copied().min_by(|p, q| (*p - at).length().total_cmp(&(*q - at).length()));
         let past = others(closed);
         let within = if found.iter().any(|(.., smooth)| *smooth) { others(opened) } else { Vec::new() };
@@ -241,7 +249,7 @@ fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joi
                 }
                 far => nearest(far, at),
             };
-            out.push(Joint { closed, opened, smooth, at, out: out_there, across, into });
+            out.push(Joint { closed, opened, smooth, at, out: out_there, across, into, beside: way(at).cross(out_there) });
         }
     }
     Ok(out)
@@ -373,15 +381,27 @@ pub(crate) fn runs_over(b: &Body, made: &Body, open: &[usize], out: f64) -> crat
     let near = 10.0 * b.tolerance();
     let mut over = Vec::new();
     for j in joints(b, open, true)? {
-        let Some(way) = j.into.map(|p| p - j.at) else { continue };
-        let steps: Vec<[f64; 3]> =
-            [0.25, 0.5, 1.0].map(|s| j.at + way * (s * out / way.length())).into_iter().filter(|p| p.is_finite()).map(|p| [p.x, p.y, p.z]).collect();
-        for p in b.face_surface_points(j.opened, &steps)?.into_iter().flatten().map(Vec3::from) {
-            // (a narrow opened face ends before)
-            if b.point_lies_on_face(j.opened, p, near)?.is_some()
-                && let Some(n) = b.face_normal_at(j.opened, p)?
-            {
-                over.push(p + n * (0.4 * out));
+        // The way in leads to the face's nearest other edge. Beside a boss with several sides that can be
+        // one behind the boss, off the face: then square to the joint (#43354).
+        let ways = [j.into.map_or(Vec3::ZERO, |p| p - j.at), j.beside, -j.beside];
+        for way in ways {
+            let steps: Vec<[f64; 3]> = [0.25, 0.5, 1.0]
+                .map(|s| j.at + way * (s * out / way.length()))
+                .into_iter()
+                .filter(|p| p.is_finite())
+                .map(|p| [p.x, p.y, p.z])
+                .collect();
+            let found = over.len();
+            for p in b.face_surface_points(j.opened, &steps)?.into_iter().flatten().map(Vec3::from) {
+                // (a narrow opened face ends before)
+                if b.point_lies_on_face(j.opened, p, near)?.is_some()
+                    && let Some(n) = b.face_normal_at(j.opened, p)?
+                {
+                    over.push(p + n * (0.4 * out));
+                }
+            }
+            if over.len() > found {
+                break;
             }
         }
     }
@@ -405,6 +425,81 @@ pub(crate) fn whole_walls(b: &Body, made: &Body, open: &[usize], (out, inn): (f6
     let mut points = along(b, joints.iter(), out + inn)?;
     points.extend(samples.points.iter().filter(|s| s.area > 0.0 && !open.contains(&s.face)).map(|s| (s.face, Vec3::from(s.point))));
     Ok(bare(b, made, &points, &joints, (out, inn))?.is_none())
+}
+
+/// `b` without the rounds of inside corners that walls `out` outward use up: its faces but those in
+/// `open` that curve in on a radius no larger than `out`, all along their edges too, and go on
+/// smoothly into other faces across two edges or more. The faces beside them are extended to meet.
+/// `None` if there are none (#43354).
+///
+/// The part of the round in the corner lies within its radius of the faces beside it, so walls
+/// grown out of the body without it cover it. The caller asks the shell it makes of them for
+/// every wall of `b` ([`whole_walls`]).
+///
+/// # Errors
+/// The kernel's, asked about a face; its refusal where the faces beside a round do not meet.
+pub(crate) fn without_used_up_rounds(b: &Body, open: &[usize], out: f64) -> std::result::Result<Option<Body>, KernelError> {
+    if b.is_mesh() {
+        return Ok(None);
+    }
+    let curved: Vec<usize> = (0..b.face_count()).filter(|f| !open.contains(f) && b.planar_face(*f).is_none()).collect();
+    let most = out + b.tolerance();
+    // (a surface that bends round the space outside it curves below zero)
+    let used_up = |face: usize, at: Vec3| -> std::result::Result<Option<bool>, KernelError> {
+        Ok(b.face_principal_curvatures_at(face, at)?.map(|[_, least]| least * most <= -1.0))
+    };
+    let mut tight = HashMap::new();
+    for (&face, inside) in curved.iter().zip(b.points_inside_faces(&curved)?) {
+        let Some((at, _)) = inside else { continue };
+        if used_up(face, at)? == Some(true) {
+            tight.insert(face, 0_usize);
+        }
+    }
+    if tight.is_empty() {
+        return Ok(None);
+    }
+    for (faces, points) in b.edge_faces_and_points() {
+        // (a round that grows along its edge is used up only in part: its wider end keeps a wall)
+        for face in faces.iter().filter_map(|f| usize::try_from(*f).ok()) {
+            if tight.contains_key(&face) {
+                for &at in &points {
+                    if used_up(face, at)? == Some(false) {
+                        tight.remove(&face);
+                        break;
+                    }
+                }
+            }
+        }
+        let [f, g] = faces.as_slice() else { continue };
+        let (Ok(f), Ok(g)) = (usize::try_from(*f), usize::try_from(*g)) else { continue };
+        if !(tight.contains_key(&f) || tight.contains_key(&g)) {
+            continue;
+        }
+        let Some(&at) = points.get(points.len() / 2) else { continue };
+        if let (Some(m), Some(n)) = (b.face_normal_at(f, at)?, b.face_normal_at(g, at)?)
+            && (m - n).length() < 0.02
+        {
+            for face in [f, g] {
+                if let Some(smooth) = tight.get_mut(&face) {
+                    *smooth += 1;
+                }
+            }
+        }
+    }
+    let mut rounds: Vec<usize> = tight.into_iter().filter(|(_, smooth)| *smooth >= 2).map(|(face, _)| face).collect();
+    rounds.sort_unstable();
+    if rounds.is_empty() { Ok(None) } else { solidcraft_kernel::delete_faces(b, &rounds).map(Some) }
+}
+
+/// The faces of `b` picked at `open`, each with the others on its surface that join it, and a point on
+/// each of its other faces.
+///
+/// # Errors
+/// The kernel's, asked for a point inside a face.
+pub(crate) fn opened_and_walls(b: &Body, open: &[Vec3]) -> std::result::Result<(Vec<usize>, Vec<Vec3>), KernelError> {
+    let picked: Vec<usize> = open.iter().filter_map(|q| b.nearest_face(*q)).map(|(_, face)| face).collect();
+    let walls = (0..b.face_count()).filter(|f| !picked.contains(f)).map(|f| b.point_inside_face(f));
+    Ok((solidcraft_kernel::with_same_surface(b, &picked), walls.collect::<std::result::Result<_, _>>()?))
 }
 
 /// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).
