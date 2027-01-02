@@ -332,6 +332,8 @@ mod file_load;
 mod file_picker;
 pub(crate) mod frame_watch;
 #[cfg(test)]
+mod history_finished_tests;
+#[cfg(test)]
 mod history_off_thread_tests;
 #[cfg(test)]
 mod insert_design_ahead_tests;

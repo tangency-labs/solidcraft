@@ -1717,6 +1717,16 @@ pub(crate) struct Playback {
     next_at: f64,
 }
 
+impl Playback {
+    /// Its step is in: one edit, however far a result taken finished from its worker counts the
+    /// revision on (`deferred`).
+    pub(crate) fn landed(&mut self, app: &SolveApp) {
+        if app.session.revision > self.revision {
+            self.revision = app.session.revision - 1;
+        }
+    }
+}
+
 const PLAYBACK_STEP_SECONDS: f64 = 0.5;
 
 pub(crate) fn stop_playback(app: &mut SolveApp) {
@@ -1786,7 +1796,9 @@ pub(crate) fn request_playback(app: &mut SolveApp, action: PlaybackAction) -> Re
         // (#10798).
         let revision = app.session.revision;
         app.run_heavy("timeline.roll_to", json!({"position": 0}))?;
-        app.timeline_playback = Some(Playback { revision, position: 0, waiting: true, next_at: 0.0 });
+        let mut playback = Playback { revision, position: 0, waiting: true, next_at: 0.0 };
+        playback.landed(app);
+        app.timeline_playback = Some(playback);
         return Ok(());
     }
     let n = app.session.doc.features.len();
@@ -1834,6 +1846,7 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
         if app.run_heavy("timeline.roll_to", json!({"position": playback.position})).is_err() {
             return;
         }
+        playback.landed(app);
         // Observe completion on the next frame even for a synchronous rebuild (the web).
         // This frame's input time predates that work and cannot time the visible pause.
         playback.waiting = true;

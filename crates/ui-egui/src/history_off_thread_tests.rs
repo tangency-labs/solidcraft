@@ -1235,9 +1235,18 @@ fn a_value_changed_on_the_model_is_not_lost_to_a_save() {
 /// A parameter change computed off the window thread runs here without computing a feature
 /// again, even with the evaluation cache emptied meanwhile (a design whose states pass its
 /// budget): it evaluates once before its sketch stores the new solution and once after, and the
-/// first of those is kept for the run here too, not only the last.
+/// first of those is kept for the run here too, not only the last. Without a sketch open nothing
+/// is evaluated here at all: the finished model is taken (#46630).
+// Test change: the model taken has its worker's counters, so the window's own evaluation is watched.
+// With a sketch open the command runs here as before, and the counters say so.
 #[test]
 fn a_parameter_change_computed_off_the_thread_is_not_evaluated_again() {
+    for in_a_sketch in [false, true] {
+        a_parameter_change_is_not_evaluated_again(in_a_sketch);
+    }
+}
+
+fn a_parameter_change_is_not_evaluated_again(in_a_sketch: bool) {
     let mut h = Harness::new();
     h.app.home.open = false;
     for (id, p) in [
@@ -1251,6 +1260,9 @@ fn a_parameter_change_computed_off_the_thread_is_not_evaluated_again() {
     ] {
         h.app.run(id, p).unwrap();
     }
+    if in_a_sketch {
+        h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+    }
     h.app.apply_off_thread = Some(Duration::ZERO);
     h.app.run_heavy("parameters.change", json!({"name": "W", "expression": "50 mm"})).unwrap();
     for _ in 0..500 {
@@ -1261,8 +1273,13 @@ fn a_parameter_change_computed_off_the_thread_is_not_evaluated_again() {
     }
     h.app.session.model.cache = Default::default();
     let before = h.app.session.model.recomputed;
-    until_settled(&mut h);
-    assert_eq!(h.app.session.model.recomputed - before, 0, "nothing computed again on the window thread, in either evaluation");
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    if in_a_sketch {
+        assert_eq!(h.app.session.model.recomputed - before, 0, "nothing computed again on the window thread, in either evaluation");
+    } else {
+        assert_eq!(window.features(), (0, 0), "nothing evaluated on the window thread");
+    }
     let v = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
     assert!((v - (50.0 * 20.0 * 10.0 + 500.0)).abs() < 1.0, "{v}");
 }
@@ -1284,9 +1301,12 @@ fn playback_waits_for_each_background_rebuild_before_timing_the_next_step() {
         }
         // A large design can evict these states before the UI receives the completed step.
         // Playback must consume the worker's evaluated features, not rebuild them again.
+        // Test change: the finished model is taken with its worker's counters (#46630), so the window's
+        // own evaluation is watched.
         h.app.session.model.cache = Default::default();
-        until_settled(&mut h);
-        assert_eq!(h.app.session.model.last_recomputed, 0, "playback step {position} uses the background evaluation");
+        let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+        assert_eq!(window.features(), (0, 0), "playback step {position} uses the background evaluation");
         assert_eq!(marker(&h).unwrap_or(3), position);
         h.frames(10);
         assert_eq!(marker(&h).unwrap_or(3), position, "step {position} stays visible after computation");
