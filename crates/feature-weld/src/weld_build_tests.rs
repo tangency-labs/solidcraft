@@ -12231,6 +12231,59 @@ fn a_ring_fillet_stops_at_a_slot_under_it_w301() {
     }
 }
 
+/// W247: a bar of radius 15 with one flat or two along it stands on a plate, a3 all around, its foot picked on the round: the flat has its
+/// bead whichever way it points. Eight places were asked whether the foot is a ring, and a flat between two of them was not seen:
+/// turned by 22.5 degrees about the bar's axis one of 8 stayed bare, 848.45 mm3, and one of 4 without a word. By hand, with legs of
+/// L = 3 √2: 9 mm2 along the round, on the radius 15 + L / 3, and along each flat, and at each corner between the two, which turns by θ, a wedge of the
+/// quarter cone, θ L³ / 6. One 11.72 wide was seen by a place 0.05 mm off it, so 11.70 and 11.74 are both sides of that.
+/// One 2 wide stands back 0.03 and is no flat to the bead: the ring goes round over it, 928.20, which is the same to a hundred-thousandth.
+#[test]
+fn a_fillet_round_a_bar_goes_along_its_flat_whichever_way_it_points_w247() {
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    let (radius, leg) = (15.0_f64, 3.0 * std::f64::consts::SQRT_2);
+    let tilted = |body: &Body, tilt: bool| {
+        let way = [1.0 / 14.0_f64.sqrt(), 2.0 / 14.0_f64.sqrt(), 3.0 / 14.0_f64.sqrt()];
+        let by = if tilt { 37.0_f64.to_radians() } else { 0.0 };
+        solidcraft_kernel::transform(body, [0.0; 3].into(), [0.0; 3].into(), way.into(), by).unwrap()
+    };
+    for (wide, flats) in [(2.0_f64, 1), (4.0, 1), (8.0, 1), (11.7, 1), (11.74, 1), (8.0, 2)] {
+        let off = (radius * radius - wide * wide / 4.0).sqrt();
+        let turn = (wide / 2.0 / radius).det_asin();
+        let count = f64::from(u8::try_from(flats).unwrap());
+        let round = 9.0 * (TAU - 2.0 * turn * count) * (radius + leg / 3.0);
+        let want = round + count * (9.0 * wide + 2.0 * turn * leg.det_powi(3) / 6.0);
+        let mut bar = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), radius, 40.0).unwrap();
+        for side in [1.0, -1.0].into_iter().take(flats) {
+            let past = if side > 0.0 { block([off, -20.0, -1.0], [40.0, 20.0, 41.0]) } else { block([-40.0, -20.0, -1.0], [-off, 20.0, 41.0]) };
+            bar = solidcraft_kernel::boolean(&bar, &past, BoolOp::Cut).unwrap().unwrap();
+        }
+        for (degrees, tilt) in [(0.0_f64, false), (10.0, false), (22.5, false), (22.5, true), (37.0, true)] {
+            let turned = solidcraft_kernel::transform(&bar, [0.0; 3].into(), [0.0; 3].into(), UP.into(), degrees.to_radians()).unwrap();
+            let (bar, plate) = (tilted(&turned, tilt), tilted(&plate, tilt));
+            // (on the round, square to the flats)
+            let foot = (0..bar.edge_count()).find(|&e| {
+                bar.edge_curve(e).is_some_and(|c| {
+                    let [a, b] = c.interval();
+                    let on = |t: f64| plate.face_within(c.point(a + (b - a) * t).unwrap(), 1e-6).unwrap().is_some();
+                    matches!(c.kind(), solidcraft_kernel::EdgeCurveKind::Circle { .. }) && on(0.0) && on(0.5)
+                })
+            });
+            let foot = foot.unwrap();
+            let curve = bar.edge_curve(foot).unwrap();
+            let [a, b] = curve.interval();
+            let at = curve.point(0.5 * (a + b)).unwrap();
+            let at = [at.x, at.y, at.z];
+            let s =
+                saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("bar", foot, at)])], |s| (s.face, s.all_around) = ("flat".into(), true));
+            let got = build_weld(&s, &[("plate", &plate), ("bar", &bar)]).unwrap();
+            let what = format!("{flats} flats of {wide}, {degrees}, tilted {tilt}");
+            let v = volume_of(&got.bodies);
+            assert!(got.bodies.len() == 1 && (v - want).abs() < 1.5e-5 * want, "{what}: {} bodies, {v} for {want}", got.bodies.len());
+            assert!(!got.notices.iter().any(|n| n.text().is_some_and(|t| t.contains("stops"))), "{what}: {:?}", got.notices);
+        }
+    }
+}
+
 /// W612: the bar above over a slot 12 wide and only 4 deep, its foot edge clicked over the middle of the slot: refused
 /// there, as the floor passed for a plate 4 off. The ring but the arc between the slot's sides, as clicked across from it:
 /// 12.5 mm2 on the radius 25 + 5/3 less 2 asin(6/25) of a turn, 1932.8 mm3.

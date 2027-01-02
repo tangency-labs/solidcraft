@@ -11,7 +11,9 @@ use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, face_surfa
 
 use super::{MARK_HEIGHT, Ring, StraightCorner, TOUCH, arr, corner_with_openings, cross, dot, joint_faces, ring_foot, vadd, vscale, vsub, vunit};
 use crate::weld::WeldSettings;
-use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, FootJoint, OutsideCorner, OutsideCorners, foot_told};
+use crate::weld_fillet::{
+    FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, FootJoint, OutsideCorner, OutsideCorners, foot_told, openings,
+};
 use crate::weld_joints::DEFAULT_REACH_MM;
 use crate::weld_tolerance::{Deviation, Level};
 
@@ -72,6 +74,29 @@ pub(super) fn ring_runs_off(bodies: [&Body; 2], ring: &Ring, gap: f64) -> Option
     let wall = Track::OnWall { centre, n, y, radius, up: gap + BESIDE };
     let runs = stretches([(bodies[0], flat), (bodies[1], wall)], None, LEAST / radius)?;
     Some(bridged(runs, |open| bodies.iter().any(|body| is_slit(body, ring, open))))
+}
+
+/// Whether the round part `body` of `ring` is cut flat somewhere: its wall stands back from the circle between two edges up it, by more than
+/// [`TOUCH`], and its foot goes on there, with the part's own metal right behind the line from the one edge to the other. Behind that
+/// line a keyway, a notch and a slit are open. [`ring_runs`] does not tell a narrow flat: one 4 wide on a bar of radius 15 stands back 0.13 and
+/// turns by 7.7 degrees at its edges, as a wall does that bends away. `None` where an edge cannot be read.
+pub(super) fn cut_flat(body: &Body, ring: &Ring) -> Option<bool> {
+    let Ring { n, centre, radius, out, y, z, .. } = *ring;
+    let wall = Track::OnWall { centre, n, y, radius, up: BESIDE };
+    let pieces = track::pieces(places(body, &wall)?, None, LEAST / radius);
+    // (the wall of a plain bar is one piece, from its one seam to it)
+    if pieces.len() < 2 {
+        return Some(false);
+    }
+    let middles: Vec<Vec3> = pieces.iter().map(|&[a, b]| Vec3::from(wall.at(0.5 * (a + b)))).collect();
+    let held = body.points_within_faces(&middles, TOUCH).ok().filter(|held| held.len() == pieces.len())?;
+    // (in from the line for a bar, out from it for a hole's wall)
+    let behind = |&[a, b]: &[f64; 2]| {
+        let radial = ring_foot(centre, radius, y, z, 0.5 * (a + b)).1;
+        vadd(openings::between([wall.at(a), wall.at(b)], 0.5), vscale(radial, -out * TOUCH))
+    };
+    let mut off = pieces.iter().zip(&held).filter(|(_, held)| !**held).map(|(piece, _)| behind(piece));
+    Some(off.any(|p| matches!(body.classify_point(p.into()), Ok(PointClass::Inside))))
 }
 
 /// The arcs `runs` round a circle, each run on over the opening past it where that is a `slit`, and
