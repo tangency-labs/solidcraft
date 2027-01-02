@@ -1,0 +1,1 @@
+offset: a surface extension whose geodesics run on past a full turn is built along the surface instead of being refused or measured at the middle only (#39057)
