@@ -397,6 +397,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let dummy = |id: u64| solidcraft_doc::Feature {
         id,
         name: format!("Dummy{id}"),
+        material: None,
         suppressed: true,
         body_names: Vec::new(),
         requested_body_names: Vec::new(),
@@ -434,6 +435,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         pattern_names_in_order: false,
         pattern_names_by_place: false,
         names_by_pick: false,
+        pieces_by_face: Vec::new(),
         copy_places: Vec::new(),
         inactive_pattern_pieces: None,
         made_component: None,

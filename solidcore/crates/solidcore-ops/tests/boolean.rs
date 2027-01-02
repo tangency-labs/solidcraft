@@ -2652,6 +2652,128 @@ fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcore#3745: a ring of radii 31.75 and 12.7, 12.7 long, and a rod of the
+/// bore's radius, 152.4 long, through it, its axis `d` from the bore's. The two walls cross in
+/// two lines, a quarter turn either way from the offset's direction, and stand up to `d` apart
+/// between them. Past the contact tolerance (1e-5) that is two walls, but some steps of the
+/// boolean still take what lies within the two bodies' tolerances together, 2e-5, for one:
+/// joined, 1.01e-5 to 1.4e-5 apart, they gave an open body, and at 1.5e-5 two faces too many.
+///
+/// On the side the offset points to, the rod reaches into the ring by a crescent of
+/// `2 r² asin(d / 2r) + d/2 sqrt(4r² - d²)`, about `2 r d`; on the other side the same crescent
+/// is a gap. The volumes are the two bodies' with that crescent, 12.7 long, taken off once.
+///
+/// The counts, with both seams in the rod's crescent (`turn` 0) or in the gap (`turn` π):
+/// - Union: the ring's outside and two ends, the rod's wall and two caps, and the bore's wall
+///   along the gap, 7 faces. Its 2 outer rims and their seam, the rod's 2 rims, the 2 lines the
+///   walls cross in, and an arc of the rod and one of the bore at each end of the ring, 11 edges.
+///   Seams in the crescent: the rod's is left on either side of the ring, and parts its arc at
+///   each end, 15. Seams in the gap: the rod's is whole, the bore's parts its wall into two faces
+///   (8) and its arc at each end, 15. Vertices: one on each of the 4 whole rims, the lines' 4
+///   ends, and the 2 where a seam parts an arc, 10.
+/// - Ring less rod: the outside, two ends, the bore's wall and the rod's, 5 faces, one of them
+///   parted by its seam, 6; the outside's 3 edges, the 2 lines, 4 arcs and 1 seam, which parts 2
+///   of them, 12; 8 vertices.
+/// - What they share: the crescent's two walls and two ends, 4 faces, 6 edges and 4 vertices.
+///   Seams in it part both walls and all 4 arcs: 6, 12 and 8.
+///
+/// Up to the contact tolerance the walls are one, and the union is the coaxial one.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis() {
+    all_fixes();
+    let (outer, r, thick, long) = (31.75, 12.7, 12.7, 152.4);
+    let ring = || {
+        let bore = rod([0.0, 0.0, -1.0], r, thick + 2.0);
+        boolean(rod([0.0; 3], outer, thick), bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let ring_volume = PI * (outer * outer - r * r) * thick;
+    let rod_volume = PI * r * r * long;
+    // every face is still a plane or a cylinder
+    let round_and_flat = |body: &Body| {
+        let (record, _) = body.to_record().unwrap();
+        record
+            .faces
+            .iter()
+            .all(|f| matches!(f.surface, Surface::Plane { .. } | Surface::Cylinder { .. }))
+    };
+    let mut wrong = Vec::new();
+    for d in [1e-5, 1.01e-5, 1.5e-5, 2e-5, 3.8e-5] {
+        let crescent =
+            2.0 * r * r * det::asin(d / (2.0 * r)) + 0.5 * d * (4.0 * r * r - d * d).sqrt();
+        let shared = crescent * thick;
+        let one_wall = d <= 1e-5;
+        for (turn, union, common) in [(0.0, [7, 15, 10], [6, 12, 8]), (PI, [8, 15, 10], [4, 6, 4])]
+        {
+            // (`rod` puts its seam at 0.6131)
+            let (s, c) = det::sin_cos(0.6131 + turn);
+            for (op, want, counts) in [
+                (BooleanOp::Union, ring_volume + rod_volume - shared, union),
+                (BooleanOp::Subtract, ring_volume - shared, [6, 12, 8]),
+                (BooleanOp::Intersect, shared, common),
+            ] {
+                let what = format!("{op:?}, {d} off, turned {turn}");
+                let got = match boolean(ring(), rod([d * c, d * s, -9.525], r, long), op) {
+                    Ok(Some(got)) => got,
+                    Ok(None) if one_wall && op == BooleanOp::Intersect => continue,
+                    other => {
+                        wrong.push(format!("{what}: {other:?}"));
+                        continue;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let v = got.volume(1e-12).unwrap();
+                let (solids, made) = (got.solid_count().unwrap(), got.counts().unwrap());
+                // One wall: the crescent is left out of the union and the cut, and nothing is shared.
+                let want = if one_wall { want + shared } else { want };
+                // Written to accept: a NaN volume fails.
+                let sized = v.is_finite() && (v - want).abs() <= 1e-7;
+                let one_place = one_wall && op != BooleanOp::Intersect;
+                let shaped = one_place || (!one_wall && made == counts && round_and_flat(&got));
+                if !report.is_valid() || solids != 1 || !shaped || !sized {
+                    wrong.push(format!(
+                        "{what}: {solids} solids of {v}, closed form {want}, {made:?} for {counts:?}: {}",
+                        report.text
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The ring and rod of [`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`], offset a
+/// quarter turn from the seams: each seam lies half the offset from a line the walls cross in. Read
+/// finely enough to tell the walls apart, the boolean also tells the seams from that line, and is
+/// refused; at the operands' own tolerance the three are one line, and it joins. The union's 11
+/// edges and 8 vertices without a seam, and the rod's seam on either side of the ring: 13 edges.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins() {
+    all_fixes();
+    let (outer, r, thick, long) = (31.75, 12.7, 12.7, 152.4);
+    let (s, c) = det::sin_cos(0.6131 + 0.5 * PI);
+    for d in [2.5e-5, 3.8e-5] {
+        let bore = rod([0.0, 0.0, -1.0], r, thick + 2.0);
+        let ring = boolean(rod([0.0; 3], outer, thick), bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let joined = boolean(ring, rod([d * c, d * s, -9.525], r, long), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "{d}");
+        assert_eq!(joined.counts().unwrap(), [7, 13, 8], "{d}");
+        // (the crescent to its first term: the next is under 1e-14 of it)
+        let want = PI * (outer * outer - r * r) * thick + PI * r * r * long - 2.0 * r * d * thick;
+        let v = joined.volume(1e-12).unwrap();
+        assert!((v - want).abs() <= 1e-6, "{d}: {v}, closed form {want}");
+    }
+}
+
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and

@@ -297,14 +297,15 @@ impl EngineError {
         }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
-    /// the backend reported one (#10849).
+    /// the backend reported one (#10849). None where the refusal only names a size at which the
+    /// blend stays on its faces: larger ones may build (#36093 review).
     pub fn largest_fit(&self) -> Option<solidcraft_kernel::BlendFit> {
         let text = match self {
             EngineError::Feature(f) => f.error.as_str(),
             EngineError::Other(s) => s.as_str(),
             _ => return None,
         };
-        solidcraft_kernel::named_blend_fit(text)
+        solidcraft_kernel::largest_blend_fit(text)
     }
 }
 
@@ -720,7 +721,7 @@ pub struct CopiedModel {
     pub results: std::collections::BTreeMap<u64, CopiedFeatureResult>,
 }
 
-fn model_state_with_bodies(bodies: Vec<solidcraft_doc::ModelBody>) -> Arc<solidcraft_doc::ModelState> {
+fn model_state_with_bodies(bodies: solidcraft_doc::BodyList) -> Arc<solidcraft_doc::ModelState> {
     let mut state = solidcraft_doc::ModelState::default();
     state.bodies = bodies;
     Arc::new(state)
@@ -741,7 +742,7 @@ impl CopiedModel {
         if names.is_empty() {
             return None;
         }
-        let bodies: Vec<_> = state.bodies.iter().filter(|b| names.contains(&b.name)).cloned().collect();
+        let bodies = state.bodies.only(|b| names.contains(&b.name));
         if bodies.is_empty() {
             return None;
         }
@@ -767,8 +768,7 @@ impl CopiedModel {
         let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect();
         let full_state = session.model.state();
         let source_body_count = full_state.bodies.len();
-        let slim_bodies: Vec<_> =
-            full_state.bodies.iter().filter(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature)).cloned().collect();
+        let slim_bodies = full_state.bodies.only(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature));
         let mut external_body_names: BTreeSet<String> = BTreeSet::new();
         for selected_i in &selected_sets {
             let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect();
@@ -1037,12 +1037,12 @@ impl ForeignCopy {
             Arc::new(solidcraft_doc::ModelState::default())
         } else {
             let full = session.world_state()?;
-            let mut copied_bodies = Vec::with_capacity(bodies.len());
+            let mut copied_bodies = solidcraft_doc::BodyList::default();
             for seen in &bodies {
-                if let Some(body) = full.body(seen)
-                    && !copied_bodies.iter().any(|existing: &solidcraft_doc::ModelBody| existing.name == body.name)
+                if let Some(body) = full.bodies.as_slice().iter().find(|body| body.name == *seen)
+                    && !copied_bodies.iter().any(|existing| existing.name == body.name)
                 {
-                    copied_bodies.push(body.clone());
+                    copied_bodies.push_shared(body.clone());
                 }
             }
             model_state_with_bodies(copied_bodies)
@@ -1369,6 +1369,28 @@ pub struct PlayPreview {
     pub warm: Option<WarmStart>,
 }
 
+/// What an edit stores so that the bodies a feature makes keep their names when one of them goes
+/// ([`Session::name_marks`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NameMarks {
+    /// Features that counted their bodies, with one for each pick
+    /// ([`Session::counted_with_a_body_per_pick`]).
+    by_pick: Vec<u64>,
+    /// `Feature::pieces_by_face` of each Unstitch of a whole body that doesn't say so yet.
+    pieces: Vec<(u64, Vec<solidcraft_doc::PieceOfFace>)>,
+}
+
+impl NameMarks {
+    fn is_empty(&self) -> bool {
+        self.by_pick.is_empty() && self.pieces.is_empty()
+    }
+
+    /// The features they are of.
+    fn features(&self) -> Vec<u64> {
+        self.by_pick.iter().copied().chain(self.pieces.iter().map(|(id, _)| *id)).collect()
+    }
+}
+
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
 /// the undo history then, so `sketch.cancel` can tell the entry still describes the history.
 #[derive(Clone, Debug)]
@@ -1377,9 +1399,8 @@ pub(crate) struct SketchEntry {
     pub(crate) doc: Arc<Document>,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
-    /// Features that counted their bodies then, with one for each pick
-    /// ([`Session::counted_with_a_body_per_pick`]).
-    pub(crate) by_pick: Arc<Vec<u64>>,
+    /// What could be stored then of the names of bodies ([`Session::name_marks`]).
+    pub(crate) name_marks: Arc<NameMarks>,
     /// The features' warnings when Edit Sketch opened the sketch, by id, for Finish to say which
     /// changed. `None` for a sketch just created, which no feature uses yet.
     pub(crate) warned: Option<Arc<std::collections::HashMap<u64, Option<String>>>>,
@@ -2922,13 +2943,18 @@ const SETS_A_VALUE: &[&str] = &[
 
 /// Whether `a` is `b` but for the counter ids are given from: the raise an edit makes past the ids
 /// already given out (#28014) is not a change of what the design holds. Nor are the marks it gave
-/// the features `marked` ([`Session::to_name_by_pick`]).
-fn same_but_for_an_edits_start(a: &Document, b: &Document, marked: &[u64]) -> bool {
+/// the features `marked` ([`Session::to_mark_names`]).
+fn same_but_for_an_edits_start(a: &Document, b: &Document, marked: &NameMarks) -> bool {
     let mut a = a.clone();
     a.next_id = b.next_id;
-    for id in marked {
+    for id in &marked.by_pick {
         if let Some(f) = a.feature_mut(*id) {
             f.names_by_pick = false;
+        }
+    }
+    for (id, _) in &marked.pieces {
+        if let Some((f, was)) = a.feature_mut(*id).zip(b.feature(*id)) {
+            f.pieces_by_face.clone_from(&was.pieces_by_face);
         }
     }
     a == *b
@@ -3513,6 +3539,9 @@ impl Session {
                     model.take_import_heals(from);
                 }
                 model.evaluate_shared(&doc);
+                if cmd::piece_names::drop_unfit_pieces(&mut doc, &model) {
+                    model.evaluate_shared(&doc);
+                }
                 model
             }
         });
@@ -3919,6 +3948,7 @@ impl Session {
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
+        session.note_body_origins();
         session
     }
 
@@ -5835,6 +5865,7 @@ impl Session {
             self.sketching_view = None;
         }
         self.release_left();
+        self.note_body_origins();
         self.refreshed_doc = (!self.model.is_stale()
             && !self.model.no_cache
             && self.model.primed_count() == 0
@@ -6241,8 +6272,32 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        if !self.model.state().origins_known() && self.doc.features.iter().any(|f| f.material.is_some()) {
+            // A model from before origins were saved can't say which pieces this material is of.
+            let kept = self.model.kept().map(|k| k.rebuilt());
+            self.rebuild_from_nothing(kept);
+        }
+        self.note_body_origins();
         self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Note in the design which Frame Member or Endplate Connector each body comes from, as the model
+    /// has them ([`solidcraft_doc::Document::body_origins`]): a body's material is that step's by it.
+    pub(crate) fn note_body_origins(&mut self) {
+        if self.model.is_stale() {
+            return;
+        }
+        let origins = self.model.state().body_origins(&self.doc);
+        if origins == *self.doc.body_origins {
+            return;
+        }
+        // No result reads it, so none is evaluated again.
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        self.doc_mut().body_origins = Arc::new(origins);
+        if !self.model.is_shown_only() {
+            self.model.refingerprint_shared(&self.doc, keep);
+        }
     }
 
     /// The Extrudes, Patches and Extract Faces that count their bodies (no `Feature::names_by_pick`)
@@ -6263,14 +6318,36 @@ impl Session {
         self.doc.features.iter().enumerate().filter(own).map(|(_, f)| f.id).collect()
     }
 
-    /// The features an edit about to run marks first ([`Session::mark_names_by_pick`]): the bodies it
+    /// The faces the pieces of each Unstitch of a whole body are made from (`Feature::pieces_by_face`,
+    /// #46046), where the feature doesn't say so yet.
+    fn pieces_of_faces(&self) -> Vec<(u64, Vec<solidcraft_doc::PieceOfFace>)> {
+        let unstitched = |(_, f): &(usize, &solidcraft_doc::Feature)| {
+            matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, edges, .. } if faces.is_empty() && edges.is_empty())
+                && !self.doc.unstitch_names_unsettled.contains(&f.id)
+        };
+        let list = |(i, f): (usize, &solidcraft_doc::Feature)| {
+            let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id))?;
+            if r.error.is_some() || r.skipped || r.stale || r.is_unkept() {
+                return None;
+            }
+            Some((f.id, solidcraft_doc::pieces_by_face(&self.doc, &self.model.state_before(f.id), &r.state, f)?))
+        };
+        self.doc.features.iter().enumerate().filter(unstitched).filter_map(list).collect()
+    }
+
+    /// What can be stored now so that bodies keep their names ([`Session::mark_names`]).
+    pub(crate) fn name_marks(&self) -> NameMarks {
+        NameMarks { by_pick: self.counted_with_a_body_per_pick(), pieces: self.pieces_of_faces() }
+    }
+
+    /// What an edit about to run stores first ([`Session::mark_names`]): the bodies it
     /// drops are missing after it. While a sketch is open the features after it are not built, so
-    /// those that had a body for each pick when it was opened count too. None in a design with
+    /// those that could be marked when it was opened count too. None in a design with
     /// configurations: in another row the picks of a feature may have merged, with later features on
     /// the names it has there.
-    fn to_name_by_pick(&self, outermost: bool) -> Vec<u64> {
+    fn to_mark_names(&self, outermost: bool) -> NameMarks {
         if !self.doc.configs.rows.is_empty() {
-            return Vec::new();
+            return NameMarks::default();
         }
         // A command inside another may find the design changed and not evaluated yet.
         let evaluated = !self.model.is_stale()
@@ -6278,54 +6355,68 @@ impl Session {
             && !self.deferred_dirty
             && !self.sketch_finish_pending
             && (outermost || self.model.fingerprinted_for(&self.doc));
-        let mut features = if evaluated { self.counted_with_a_body_per_pick() } else { Vec::new() };
+        let mut marks = if evaluated { self.name_marks() } else { NameMarks::default() };
         if let Some(entry) = self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch) {
             let counts = |id: &u64| self.doc.feature(*id).is_some_and(|f| f.counts_bodies_of_picks());
-            let opened: Vec<u64> = entry.by_pick.iter().copied().filter(|id| counts(id) && !features.contains(id)).collect();
-            features.extend(opened);
+            let opened: Vec<u64> = entry.name_marks.by_pick.iter().copied().filter(|id| counts(id) && !marks.by_pick.contains(id)).collect();
+            marks.by_pick.extend(opened);
+            let unsaid = |id: u64| {
+                let is = self.doc.feature(id).zip(entry.doc.feature(id));
+                is.is_some_and(|(f, was)| f.pieces_by_face == was.pieces_by_face && f.kind == was.kind && f.body_names == was.body_names)
+            };
+            let opened = entry.name_marks.pieces.iter().filter(|(id, _)| unsaid(*id) && !marks.pieces.iter().any(|(x, _)| x == id)).cloned();
+            let opened: Vec<_> = opened.collect();
+            marks.pieces.extend(opened);
         }
-        features
+        marks
     }
 
-    /// Mark `features`, whose picks make a body each, so that their bodies keep their names when one
-    /// drops out (`Feature::names_by_pick`, #42077).
-    fn mark_names_by_pick(&mut self, features: &[u64]) {
+    /// Store `marks`, so that the bodies of those features keep their names when one drops out: of a
+    /// feature whose picks make a body each (`Feature::names_by_pick`, #42077), and of an Unstitch
+    /// (`Feature::pieces_by_face`, #46046).
+    fn mark_names(&mut self, marks: &NameMarks) {
         let doc = self.doc_mut();
-        for id in features {
+        for id in &marks.by_pick {
             if let Some(f) = doc.feature_mut(*id) {
                 f.names_by_pick = true;
+            }
+        }
+        for (id, pieces) in &marks.pieces {
+            if let Some(f) = doc.feature_mut(*id) {
+                f.pieces_by_face.clone_from(pieces);
             }
         }
     }
 
     /// Put back `doc`, the design from before a command that changed nothing but `marked`
-    /// ([`Session::mark_names_by_pick`]).
-    fn put_back_unmarked(&mut self, doc: Arc<Document>, marked: &[u64]) {
-        let keep = (!marked.is_empty() && self.model.fingerprinted_for(&self.doc)).then(|| self.model.pinned_prefix(&self.doc, marked));
+    /// ([`Session::mark_names`]).
+    fn put_back_unmarked(&mut self, doc: Arc<Document>, marked: &NameMarks) {
+        let keep = (!marked.is_empty() && self.model.fingerprinted_for(&self.doc)).then(|| self.model.pinned_prefix(&self.doc, &marked.features()));
         self.doc = doc;
         if let Some(keep) = keep {
             self.model.refingerprint_shared(&self.doc, keep);
         }
     }
 
-    /// Mark each Extrude, Patch and Extract Faces whose picks make a body each, once their names are
+    /// Mark each Extrude, Patch and Extract Faces whose picks make a body each, and each Unstitch, once their names are
     /// pinned. Part of a command that can be undone, never of opening a design. One with a body
     /// already missing, or picks that merged, is left as it is: its later features go by the names it
     /// has. So is one that was in the design `previous` with configurations and without a mark
-    /// ([`Session::to_name_by_pick`]).
-    fn name_bodies_by_pick(&mut self, previous: &Document) {
+    /// ([`Session::to_mark_names`]).
+    fn store_name_marks(&mut self, previous: &Document) {
         if self.model.is_stale() {
             return;
         }
-        let mut marked = self.counted_with_a_body_per_pick();
+        let mut marked = self.name_marks();
         if !self.doc.configs.rows.is_empty() {
-            marked.retain(|id| previous.feature(*id).is_none_or(|f| f.names_by_pick));
+            marked.by_pick.retain(|id| previous.feature(*id).is_none_or(|f| f.names_by_pick));
+            marked.pieces.retain(|(id, _)| previous.feature(*id).is_none_or(|f| !f.pieces_by_face.is_empty()));
         }
         if marked.is_empty() {
             return;
         }
-        let keep = self.model.pinned_prefix(&self.doc, &marked);
-        self.mark_names_by_pick(&marked);
+        let keep = self.model.pinned_prefix(&self.doc, &marked.features());
+        self.mark_names(&marked);
         // By pick or counted, the bodies have the same names: no result changes, so none is evaluated.
         self.model.refingerprint_shared(&self.doc, keep);
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
@@ -7982,13 +8073,13 @@ impl Session {
         // it changes nothing and keeps what can be redone. A weak handle, so an edit is not made to
         // copy the design.
         // The same goes for the marks an older design gets with its first edit, set while every body is
-        // there ([`Session::to_name_by_pick`]). Cancel Sketch puts back a design of its own.
+        // there ([`Session::to_mark_names`]). Cancel Sketch puts back a design of its own.
         let edits = live.is_none() && spec.undoable && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint");
         let raise = edits && outermost && self.doc.next_id < self.issued_ids;
         let marked = if edits && before.part.is_none() && !matches!(spec.id, "sketch.cancel" | "file.save" | "file.save_as") {
-            self.to_name_by_pick(outermost)
+            self.to_mark_names(outermost)
         } else {
-            Vec::new()
+            NameMarks::default()
         };
         let raised = if raise || !marked.is_empty() {
             // The raise is no change of the design: the copy shares the design's revision, given
@@ -7996,12 +8087,13 @@ impl Session {
             self.design_revision();
             let from = Arc::as_ptr(&self.doc);
             // The marks change no name of a body there is, so results known to be this design's stay.
-            let keep = (!marked.is_empty() && self.model.fingerprinted_for(&self.doc)).then(|| self.model.pinned_prefix(&self.doc, &marked));
+            let keep =
+                (!marked.is_empty() && self.model.fingerprinted_for(&self.doc)).then(|| self.model.pinned_prefix(&self.doc, &marked.features()));
             if raise {
                 self.doc_mut().next_id = self.issued_ids;
             }
             if !marked.is_empty() {
-                self.mark_names_by_pick(&marked);
+                self.mark_names(&marked);
             }
             if let Some(keep) = keep {
                 self.model.refingerprint_shared(&self.doc, keep);
@@ -8069,7 +8161,7 @@ impl Session {
         // A value typed as `name = expression` defines the user parameter `name` (#4071), in the
         // same undo step; a refused definition fails the command, which leaves the design as it was.
         let r = match r {
-            Ok((v, live_edit)) if params::has_definition(params) => self.define_inline(spec.id, v).map(|v| (v, live_edit)),
+            Ok((v, live_edit)) if params::has_definition(params) => self.define_inline(&before.doc, spec.id, v).map(|v| (v, live_edit)),
             r => r,
         };
         let r = match r {
@@ -8336,7 +8428,7 @@ impl Session {
                             && !display_only
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "sketch.cancel")
                         {
-                            self.name_bodies_by_pick(&previous_doc);
+                            self.store_name_marks(&previous_doc);
                         }
                         self.pin_dropped_link_names();
                         self.settle_cap_names();
@@ -8598,9 +8690,10 @@ impl Session {
 
     /// Store the definitions a command left in the design (`Document::define_inline`): its
     /// result names them, `defined` the first (as `sketch.dimension` does) and `definitions` all.
-    fn define_inline(&mut self, id: &str, mut v: Value) -> Result<Value> {
+    /// `before`: the design the command was given, whose own texts are left as they are.
+    fn define_inline(&mut self, before: &solidcraft_doc::Document, id: &str, mut v: Value) -> Result<Value> {
         let mut doc = (*self.doc).clone();
-        let defined = doc.define_inline().map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e.to_string() })?;
+        let defined = doc.define_inline(before).map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e.to_string() })?;
         frames::name_box_corner(&mut doc);
         let Some(first) = defined.first() else {
             // Only definitions of parameters that already exist, typed again as they were made:
@@ -9595,9 +9688,12 @@ impl Session {
             }
         }
         // ...and, in an older design, marks the features that name their bodies by pick from then on
-        // ([`Self::to_name_by_pick`]). The commands run here mark them again.
+        // ([`Self::to_mark_names`]). The commands run here mark them again.
         for (e, s) in expected.features.iter_mut().zip(&source.doc.features) {
             e.names_by_pick |= s.names_by_pick && e.id == s.id;
+            if e.id == s.id && e.pieces_by_face.is_empty() {
+                e.pieces_by_face.clone_from(&s.pieces_by_face);
+            }
         }
         if expected != *source.doc {
             return Err(EngineError::Other("the original editor model does not match its source design".into()));
@@ -11533,6 +11629,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         beads_rebuilt,
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -11716,12 +11813,22 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
 /// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
 /// curves, and its error names the one missing.
 pub(crate) fn follow_thin_copies(
-    features: &mut [solidcraft_doc::Feature],
+    features: &mut solidcraft_doc::Features,
     sketch: u64,
     before: &[solidcraft_sketch::SketchPattern],
     after: &solidcraft_sketch::Sketch,
 ) {
-    for f in features {
+    // The features are taken mutably only where one is such a wall: without one the design goes on
+    // sharing them with the undo step before it (#34422 review). Pinned by
+    // `following_pattern_copies_leaves_features_shared_without_a_wall_on_the_sketch`.
+    let on_sketch: Vec<usize> = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(_), .. } if on.0 == sketch))
+        .map(|(i, _)| i)
+        .collect();
+    for i in on_sketch {
+        let Some(f) = features.get_mut(i) else { continue };
         let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
         if on.0 != sketch {
             continue;

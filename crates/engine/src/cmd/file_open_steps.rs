@@ -304,6 +304,9 @@ impl OpenSteps {
             // Every result is current: this takes them all and keeps the placement proof
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
+            if super::super::piece_names::drop_unfit_pieces(&mut self.doc, &self.model) {
+                self.model.evaluate_shared(&self.doc);
+            }
         }
         // A model taken as saved that holds a body in another component than the design records
         // (#33535) is evaluated now: these steps run outside `Session::execute`, so no refresh

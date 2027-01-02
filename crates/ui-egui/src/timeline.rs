@@ -317,12 +317,14 @@ pub(crate) fn followed_face_feature(app: &SolveApp, model_body: &solidcraft_engi
 
 thread_local! {
     /// The thread working out the face names of what is picked or under the pointer
-    /// ([`name_in_background`]): one at a time. Nothing stops it early, so the world it names,
-    /// and with it a design closed meanwhile, stays in memory until it is done.
+    /// ([`name_in_background`]), or measuring faces for a feature's light: one at a time. Nothing
+    /// stops it early, so the world it names, and with it a design closed meanwhile, stays in
+    /// memory until it is done.
     static NAMING: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether face names are still being worked out ([`name_in_background`]).
+/// Whether face names or measurements are still being worked out ([`name_in_background`],
+/// [`measure_followed`]).
 pub(crate) fn naming_at_work() -> bool {
     NAMING.with(|naming| naming.borrow().as_ref().is_some_and(|thread| !thread.is_finished()))
 }
@@ -369,21 +371,41 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
     !cold.is_empty() && name_in_background(world, cold)
 }
 
+/// Has the faces measured that the light of a feature's row waits for
+/// ([`crate::viewport::FaceMeasures`]), on the same thread. `true` while the view has to draw again
+/// for them: bodies wait, the thread is at work, or it measured one since the highlight drawn now
+/// was begun (it can be done before this asks). The view asks after each highlight it draws, in
+/// whichever window.
+pub(crate) fn measure_followed(app: &SolveApp) -> bool {
+    let measures = &app.viewport.face_measures;
+    if measures.waiting() {
+        // Refused while the thread is at work, also by one just ending that no longer looks for
+        // more: the next frame asks again.
+        in_background(measures.work());
+        return true;
+    }
+    naming_at_work() || measures.measured_since()
+}
+
 /// Works out the face names of `bodies` in `world`, in that order, on a thread of its own;
 /// `false` when none was started (one is still at work, or no thread: the web build).
 fn name_in_background(world: std::sync::Arc<solidcraft_engine::doc::ModelState>, bodies: Vec<String>) -> bool {
+    in_background(move || {
+        for b in bodies.iter().filter_map(|name| world.body(name)) {
+            let _ = solidcraft_engine::doc::naming::face_names(b);
+        }
+    })
+}
+
+/// Runs `job` on the one thread that works for the lights ([`NAMING`]); `false` when none was
+/// started (one is still at work, or no thread: the web build).
+fn in_background(job: impl FnOnce() + Send + 'static) -> bool {
     if cfg!(target_arch = "wasm32") || naming_at_work() {
         return false;
     }
     NAMING.with(|naming| {
         let mut naming = naming.borrow_mut();
-        *naming = solidcraft_engine::kernel::kernel_thread("pick-names")
-            .spawn(move || {
-                for b in bodies.iter().filter_map(|name| world.body(name)) {
-                    let _ = solidcraft_engine::doc::naming::face_names(b);
-                }
-            })
-            .ok();
+        *naming = solidcraft_engine::kernel::kernel_thread("pick-names").spawn(job).ok();
         naming.is_some()
     })
 }
