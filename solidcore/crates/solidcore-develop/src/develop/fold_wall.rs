@@ -9,7 +9,8 @@
 //!
 //! **What the fold is.** The wall is unrolled once ([`rail`]): the flat `ψ(u, s)` of every place is known
 //! with its error, and the fold of a flat point is the wall's place there. It keeps lengths but for a
-//! share of `½ (s δ / J)²`, which each step proves next to nothing. No place depends on another, so no error
+//! share of `½ (s δ / J)²`, which each step proves next to nothing: where that isn't 0 no image is exact, and the
+//! bounds are to the fold by the wall's rail. No place depends on another, so no error
 //! adds up along a curve, and the curves of a chain meet where they are drawn to. A drawing longer than the
 //! wall is high runs on along the rulings, on the same straight lines.
 //!
@@ -32,7 +33,7 @@
 //!   piece but for a stretch at an end no longer than `t`, its end's uncertainty over its speed across; there
 //!   `f` leaves the one piece's own curve by at most `B t²/2` and its rate by `B t`, `B` the sum of the two
 //!   `|f″|`. The cubic changes by at most `4/27 h` of a rate, so this adds `B t² + 4/27 h B t + 2 h β |c'|`, β
-//!   the angle between the two pieces.
+//!   the angle between the two pieces. The chord of the one piece's own curve is left by `B t²` more.
 //! - One that runs along the line, or touches it: the box takes both pieces. `f` and the cubic each lie
 //!   within `h²/8 max|f″|` of the chord (the cubic by its end rates, whose weights add to at most
 //!   `h/4`), so the piece is within `h²/4 max|f″| + 2 h β |c'|`. The same bound is taken inside one
@@ -41,12 +42,12 @@
 //! The end of a round wall is a knot line like the others, where it closes without a crease.
 //!
 //! **Nearly flat.** A wall read from a file has rounded coordinates, and is then curved both ways by a hair. It is
-//! held against what that does, not against none: `½ (s δ / J)²` of the whole way from the anchor, the
-//! creases' `2 h β |c'|`, how far its rows lie from their straight lines and its seam from closing are each
-//! added to the bound, and refused where one takes more than [`PART`] of the target
-//! ([`DevelopFailure::Stretches`] with the share, [`DevelopFailure::Crease`]).
+//! held against what that does, not against none, and each is added to the bound: `½ (s δ / J)²` of the
+//! whole way from the anchor, refused above [`PART`] of the target ([`DevelopFailure::Stretches`] with the
+//! share); the creases' `2 h β |c'|`, refused above [`CREASE`] ([`DevelopFailure::Crease`]); how far its rows
+//! lie from their straight lines; and how far apart a seam is where a step meets it, `|Δc| + |s| |Δe|`.
 //!
-//! **Ends.** Across the rulings the wall ends with its first and last knot, up to a third of the
+//! **Ends.** Across the rulings the wall ends with its first and last knot, up to [`PAST_END`] of the
 //! target past them ([`DevelopFailure::OffSurface`]): what follows there is nobody's. Along the rulings it
 //! goes on, regular where each step's box proves it; where the rulings meet it isn't
 //! ([`DevelopFailure::AtApex`]). A ruling that has turned by half a turn in the flat from the anchor's
@@ -107,13 +108,18 @@ const AS_NEAR: f64 = 1e-9;
 const BESIDE: f64 = 1e-5;
 /// Nearer to the wall's centre of bend than this share of its radius, a Newton step isn't one.
 const FLAT_OUT: f64 = 1e-3;
-/// How much of the target the wall's stretch, its creases and its rows may use up each.
+/// How much of the target the wall's stretch may use up.
 const PART: f64 = 0.25;
 /// How near to its straight lines a wall of more than two rows must run, and its seam to closing, as shares of
 /// its size. What it is off is counted.
-const STRAIGHT: f64 = 1e-7;
+const STRAIGHT: f64 = 5e-8;
 /// The target a wall is held against where none is given, as a share of its size.
-const AS_FLAT: f64 = 1e-6;
+const AS_FLAT: f64 = 3e-7;
+/// The sharpest crease of a wall, as an angle: a file's rounded coordinates give as much. Each step counts
+/// what it crosses.
+const CREASE: f64 = 1e-5;
+/// How far past an end of the wall a curve may end, as a share of its target. It is counted.
+const PAST_END: f64 = 0.2;
 /// The rounding of a sum of a few products in doubles, as a share of its size.
 const FRAME_ROOM: f64 = 1e-12;
 /// A surface that stretches less than this share, and still has no straight lines to read, isn't
@@ -139,7 +145,7 @@ struct Read3 {
     spans: Vec<Span>,
     /// Whether the last span ends where the first begins.
     meets: bool,
-    /// At most how far the surface given lies from these two rows' wall, and its seam from closing.
+    /// At most how far the surface given lies from these two rows' wall.
     beside: f64,
     /// At most how far two of its points are from each other.
     long: f64,
@@ -203,6 +209,8 @@ pub(super) struct Lift {
     pub chord: f64,
     /// At most the normal curvature over the step.
     pub bend: f64,
+    /// At most the share of a length the wall stretches by on the way so far.
+    pub stretch: f64,
     pub start: Folded,
     pub end: Folded,
     pub node: Node,
@@ -444,7 +452,7 @@ impl Read3 {
         let long = 2.0 * long;
         let rows = two_rows(&net, near, [far, long]);
         let rows = rows.or_else(|| two_rows(&exchanged(&net)?, near, [far, long]));
-        let Some((net, mut beside)) = rows else {
+        let Some((net, beside)) = rows else {
             let share = curved(&net, near);
             return Err(fail(if share > NO_STRETCH {
                 DevelopFailure::Stretches { share }
@@ -464,9 +472,6 @@ impl Read3 {
         };
         let gap = apart(0).max(apart(1));
         let meets = clamped(&net.u, net.p) && gap <= STRAIGHT * long;
-        if meets {
-            beside += gap * (1.0 + FRAME_ROOM);
-        }
         Ok(Read3 {
             net,
             spans,
@@ -477,7 +482,8 @@ impl Read3 {
         })
     }
 
-    /// The wall unrolled, flat and without a crease so far that it uses up no more than a [`PART`] of `target` each.
+    /// The wall unrolled, flat so far that its stretch uses up no more than a [`PART`] of `target`, and
+    /// without a crease.
     ///
     /// # Errors
     /// `Stretches`, `Crease`; `AtApex` where no rail is proved regular.
@@ -505,7 +511,7 @@ impl Read3 {
         let smooth = |(kink, cell): (&Kink, &Cell)| {
             let rows = cell.rows(cell.end(true)).chain([0.0]);
             let at = rows.map(|s| kink.at(iv(s)).unwrap_or(f64::INFINITY));
-            at.fold(0.0, f64::max) * self.long <= PART * target
+            at.fold(0.0, f64::max) <= CREASE
         };
         let inner = cells.len().saturating_sub(1);
         let creased = kinks
@@ -703,6 +709,8 @@ pub(super) struct Ask<'a> {
     pub target: f64,
     /// At most how far along the flat the whole curve gets from the anchor.
     pub reach: f64,
+    /// At most the share of a length the wall stretches by on the way to the step.
+    pub stretch: f64,
     /// Whether the step only leads from the anchor to a curve: it is followed, with no cubic.
     pub lead: bool,
     /// The flat point at a parameter.
@@ -739,15 +747,15 @@ impl Wall {
         let side = if on == near { foot } else { read.foot(on)? };
         let ranges = cells.iter().map(Cell::ranges).collect();
         let [u, _] = uv;
-        let held = |c: &Cell| {
-            let [lo, hi] = c.ends;
-            c.span == span && c.mid + lo <= u && u <= c.mid + hi
+        // The nearest: an end from the middle may be a rounding short of the wall's own.
+        let beside = |c: &Cell| {
+            let [lo, hi] = c.ends.map(|x| c.mid + x);
+            (lo - u).max(u - hi).max(0.0)
         };
-        let at = cells.iter().position(held);
-        let (at, cell) = at
-            .and_then(|i| Some((i, cells.get(i)?)))
-            .ok_or_else(at_apex)?;
-        let x = u - cell.mid;
+        let these = cells.iter().enumerate().filter(|(_, c)| c.span == span);
+        let nearest = these.min_by(|(_, a), (_, b)| beside(a).total_cmp(&beside(b)));
+        let (at, cell) = nearest.ok_or_else(at_apex)?;
+        let x = (u - cell.mid).max(cell.end(false)).min(cell.end(true));
         let s = cell.along(foot.at, x);
         let first = cell.place(&Pose::HOME, x, s);
         let base = Pose {
@@ -875,7 +883,6 @@ impl Wall {
         let snap = SNAP * ask.target;
         let mut here = self.heading(from, f1.mid, snap).ok_or_else(apex)?;
         here.off = self.off_by(&here, f0.q, ask).ok_or_else(apex)?;
-        let start = self.fold(&here, f0.dq).ok_or_else(apex)?;
         let [t0, t1] = ask.t;
         let h = (iv(t1) - iv(t0)).hi;
         let c = ask.piece.rates().map(|c| c * FRAME);
@@ -887,7 +894,8 @@ impl Wall {
         }
         let [mut second, fourth] = sizes(&tube.own, &tube, c).ok_or_else(apex)?;
         // What the wall's stretch makes of the whole way from the anchor.
-        let stretched = tube.stretch * ask.reach;
+        let mut stretch = tube.stretch.max(ask.stretch);
+        let stretched = stretch * ask.reach;
         let mut remainder = hermite::remainder(h, fourth).min(0.25 * h * h * second) + stretched;
         if ask.lead {
             remainder = 0.0;
@@ -895,7 +903,7 @@ impl Wall {
         if !(remainder <= ask.target) {
             return Err(Halve::Over(remainder));
         }
-        let mut end = match self.seek(&here, f1.mid, snap).ok_or_else(apex)? {
+        let mut end = match self.seek(&here, f1.mid, ask.target).ok_or_else(apex)? {
             Sought::End(end) => end,
             Sought::Past { up, cell } => return Err(self.past(&here, up, cell, ask)),
         };
@@ -917,6 +925,10 @@ impl Wall {
         let steady = tube.across.lo > 0.0 || tube.across.hi < 0.0;
         let mut chord = stretched;
         let mut bend = tube.own.bend(tube.s).ok_or_else(apex)?;
+        // The bend of the piece's own curve, and what the curve leaves it by past the knot lines.
+        let (mut alone, mut spills) = (second, 0.0);
+        let mut creased = 0.0;
+        let mut over = false;
         for (up, by) in self.reaches(&here, &tube).ok_or_else(apex)? {
             let Some(kink) = self
                 .next_over(&here, up)
@@ -929,19 +941,32 @@ impl Wall {
                 let off = DevelopFailure::OffSurface { t: ask.t };
                 return Err(Halve::Unclear(off));
             };
+            // A box over both ends of a narrow piece is read by neither of the two below.
+            if over && !steady {
+                return Err(Halve::Over(2.0 * ask.target));
+            }
+            over = true;
             let both = self.tube(&here, ask, Some(up))?;
-            let kink = kink.at(both.s).ok_or_else(apex)?;
+            if !both.one_to_one() {
+                return Err(apex());
+            }
+            let angle = kink.at(both.s).ok_or_else(apex)?;
             let beside = both.beside.as_ref().ok_or_else(apex)?;
             let [there, _] = sizes(beside, &both, c).ok_or_else(apex)?;
             let [mine, _] = sizes(&both.own, &both, c).ok_or_else(apex)?;
             bend = bend.max(beside.bend(both.s).ok_or_else(apex)?);
-            let turned = 2.0 * h * kink * c1;
+            let turned = 2.0 * h * angle * c1 + kink.gap(both.s);
+            creased += turned;
+            stretch = stretch.max(both.stretch);
+            let stretched = stretch * ask.reach;
             let jump = mine + there;
             let pad = here.off + end.off + 2.0 * snap + self.known;
             let time = (pad / both.across.mig()).min(h);
             let spilt = jump * time * time + 4.0 / 27.0 * h * jump * time + turned;
-            let by_chord = 0.25 * h * h * mine.max(there) + turned + both.stretch * ask.reach;
             second = second.max(mine).max(there);
+            alone = alone.max(mine);
+            spills += jump * time * time;
+            let by_chord = 0.25 * h * h * second + creased + stretched;
             chord += turned;
             if ask.lead {
                 continue;
@@ -955,9 +980,15 @@ impl Wall {
                 remainder + turned
             };
         }
-        chord += 0.125 * h * h * second;
+        let bowed = 0.125 * h * h * second;
+        chord += if steady {
+            bowed.min(0.125 * h * h * alone + spills)
+        } else {
+            bowed
+        };
         here.bend = bend * FRAME;
         end.bend = here.bend;
+        let start = self.fold(&here, f0.dq).ok_or_else(apex)?;
         let last = self.fold(&end, f1.dq).ok_or_else(apex)?;
         if !(remainder <= ask.target) {
             return Err(Halve::Over(remainder));
@@ -966,6 +997,7 @@ impl Wall {
             remainder: remainder * (1.0 + ROUNDING),
             chord: chord * (1.0 + ROUNDING),
             bend: here.bend,
+            stretch,
             start,
             end: last,
             node: end,
@@ -999,8 +1031,10 @@ impl Wall {
         Some(node)
     }
 
-    /// The place of the flat point `to`, sought from `here` on its own piece.
-    fn seek(&self, here: &Node, to: Vec2, snap: f64) -> Option<Sought> {
+    /// The place of the flat point `to`, sought from `here` on its own piece; one past an end of the wall by
+    /// less than [`PAST_END`] of `target` is on that end.
+    fn seek(&self, here: &Node, to: Vec2, target: f64) -> Option<Sought> {
+        let snap = SNAP * target;
         let mut node = here.clone();
         let mut came: Option<bool> = None;
         for _ in 0..=self.cells.len() {
@@ -1018,7 +1052,9 @@ impl Wall {
                 }
                 Found::Past { up, by, s } => {
                     let knot = self.knot(node.cell, up);
-                    if knot && by > snap {
+                    let goes_on = self.next(node.cell, up, &node.base, node.turns).is_some();
+                    let room = if goes_on { snap } else { PAST_END * target };
+                    if knot && by > room {
                         return Some(Sought::Past {
                             up,
                             cell: node.cell,
@@ -1221,19 +1257,25 @@ impl Ranges {
         s * delta
     }
 
-    /// At most the normal curvature over it.
+    /// At most the normal curvature over it: `II(w, w)` of `w = d_e E + d_a E⊥` is `2 δ d_e u'` and
+    /// `(τ J + s δ' − α δ) u'²` with `u' = d_a / J`, over the normal's own length, which is more than 1; a unit
+    /// of the flat is longer on the wall by less than its tilt.
     fn bend(&self, s: Ivl) -> Option<f64> {
-        let [.., [tau, ..], [delta, ..]] = self.0;
+        let [[alpha, ..], _, _, [tau, ..], [delta, rate, ..]] = self.0;
         let wide = self.wide(s).lo;
-        (wide > 0.0).then(|| (tau.mag() + 2.0 * delta.mag()) / wide * (1.0 + ROUNDING))
+        let tilt = self.off(s).mag() / wide;
+        let along = s.mag() * rate.mag() + alpha.mag() * delta.mag();
+        let all = (tau.mag() + 2.0 * delta.mag() + along / wide) / wide;
+        (wide > 0.0).then(|| all * (1.0 + tilt * tilt) * (1.0 + ROUNDING))
     }
 }
 
 impl Tube {
     /// Whether the flat is one-to-one over the box (module docs).
     fn one_to_one(&self) -> bool {
-        let [[alpha, ..], ..] = self.own.0;
-        let wide = self.own.wide(self.s);
+        let all = self.beside.iter().fold(self.own, |all, one| all.hull(one));
+        let [[alpha, ..], ..] = all.0;
+        let wide = all.wide(self.s);
         let turn = 0.5 * (self.phi.hi - self.phi.lo) * (1.0 + ROUNDING);
         let (s, c) = (turn, 1.0 - 0.5 * turn * turn);
         let a = alpha.mag();

@@ -610,12 +610,12 @@ fn a_twisted_walls_stretch_is_named_or_counted() {
         panic!("{e}")
     };
     assert!((share - 0.02).abs() < 1e-9, "{share}");
-    // A share of 1.25e-9.
+    // Beside the middle by 4 the share is half the square of 4e-5; along the middle it is 0.
     let anchor = on(1e-3).unwrap();
-    let l = line([-4.0, 0.0], [4.0, 0.0]);
+    let l = line([-4.0, 4.0], [4.0, 4.0]);
     let made = folded(&anchor, &l, [0.0, 1.0], 1e-6).unwrap();
     assert!(
-        made.bound >= 1e-10 && made.bound <= 1e-6,
+        made.bound >= 8.0 * 8e-10 && made.bound <= 1e-6,
         "{:e}",
         made.bound
     );
@@ -625,4 +625,48 @@ fn a_twisted_walls_stretch_is_named_or_counted() {
         why.develop_failure(),
         Some(DevelopFailure::Stretches { .. })
     ));
+}
+
+/// A closed wall whose seam is off by a hair is 20 mm above its rows off by 20 times that: counted, or
+/// refused, and never given as less.
+#[test]
+fn a_seam_that_doesnt_close_is_counted_above_the_wall_too() {
+    let (low, mut high) = (oval([30.0, 20.0], 0.0), oval([30.0, 20.0], 1.0));
+    for c in high.iter_mut().rev().take(2) {
+        c[0] += 1e-6 * c[3];
+    }
+    let wall = ruled(&ROUND, low, high);
+    let anchor = anchored(&wall, [30.0, 0.0, 0.5], [1.0, 0.0, 0.0]);
+    let over = line([-3.0, 19.5], [3.0, 19.5]);
+    assert!(folded(&anchor, &over, [0.0, 1.0], 1e-5).is_err());
+    let made = folded(&anchor, &over, [0.0, 1.0], 1e-4).unwrap();
+    assert!(made.bound >= 1.9e-5, "{:e}", made.bound);
+    let clear = folded(&anchor, &line([1.0, 19.5], [3.0, 19.5]), [0.0, 1.0], 1e-5);
+    assert!(clear.unwrap().bound <= 1e-5);
+}
+
+/// A curve that ends a hair past the wall's end is on it; one further past isn't.
+#[test]
+fn a_curve_may_end_a_hair_past_the_wall() {
+    let wall = parabola(&[-40.0, 0.0, 20.0]);
+    let anchor = at_vertex(&wall);
+    let l = |past: f64| line([0.0, 0.0], [arc(20.0) + past, 5.0]);
+    let made = folded(&anchor, &l(0.15 * TARGET), [0.0, 1.0], TARGET).unwrap();
+    assert!(made.bound <= TARGET && made.bound >= 0.15 * TARGET);
+    close(ends(&made)[1], [20.0, 10.0, 5.0], TARGET);
+    let past = refusal(&anchor, &l(TARGET), [0.0, 1.0]);
+    assert!(matches!(past, DevelopFailure::OffSurface { .. }));
+}
+
+/// The corner of a wall is a place on it, whatever its first knot rounds to.
+#[test]
+fn a_wall_starts_at_its_first_knot() {
+    for (a, b) in [(-2.29, 92.52), (-0.7, 0.1), (-13.37, 4.2)] {
+        let row = [[-40.0, 40.0], [0.0, -40.0], [40.0, 40.0]];
+        let wall = raised(&row, vec![a, a, a, b, b, b]);
+        for x in [-40.0, 40.0] {
+            let anchor = anchored(&wall, [x, 40.0, 0.0], [x.signum(), -0.5, 0.0]);
+            close(anchor.at(), [x, 40.0, 0.0], 1e-9);
+        }
+    }
 }

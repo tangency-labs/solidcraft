@@ -740,6 +740,7 @@ fn fold_as(
         here: None,
         lead: false,
         reach: far + length,
+        stretch: 0.0,
         chord: 0.0,
     };
     if let Round::Wall(wall) = &anchor.round {
@@ -1194,6 +1195,8 @@ struct Follow<'a> {
     lead: bool,
     /// At most how far along the flat the curve gets from the anchor.
     reach: f64,
+    /// At most the share of a length a wall stretches by on the way so far.
+    stretch: f64,
     /// How far the last step's chord may lie from the fold, on a wall.
     chord: f64,
 }
@@ -1269,6 +1272,7 @@ impl Follow<'_> {
                 target: self.target,
                 lead: self.lead,
                 reach: self.reach,
+                stretch: self.stretch,
                 flat: &flat,
             };
             let lift = match wall.step(here, &ask) {
@@ -1283,6 +1287,7 @@ impl Follow<'_> {
                 }
                 self.chord = lift.chord;
             }
+            self.stretch = lift.stretch;
             self.here = Some(lift.node);
             return Ok(Ok(()));
         }

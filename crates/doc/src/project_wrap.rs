@@ -521,6 +521,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
     // tolerance apart, and each fold may take a third of this.
     let accept = (target.body.size() * 1e-6).max(4.0 * crate::eval::CHAIN_ENDS_MEET);
     let up_along = |axis: [f64; 3]| along_up(axis, place.sense.up.into()).ok_or_else(|| asks(WrapLoss::UpLost, body, ""));
+    let round_up = if let Lies::Round(on) = &round.surface { Some(up_along(on.axis)?) } else { None };
     let (placed, anchor_body) = anchor_place(st, body, place.anchor.as_deref(), names, &round.surface)?;
     let by_point = matches!((&placed, &round.surface), (Placed::At(_), Lies::Round(_)));
     let (at, up): ([f64; 3], [f64; 3]) = match &round.surface {
@@ -529,7 +530,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
             (line.on, up_along(line.along)?)
         }
         Lies::Round(on) => {
-            let up = up_along(on.axis)?;
+            let up = round_up.map_or_else(|| up_along(on.axis), Ok)?;
             (place_round(on, &placed, up, &pose(ss), place.sense.side, round.inward(), body)?, up)
         }
     };
@@ -571,7 +572,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         drawn.push((pieces.collect::<Result<Vec<_>>>()?, chain.closed));
     }
     // All in one call: a spline face is proved to unroll once.
-    let tip = if matches!(round.surface, Lies::Round(_)) { "the cone's tip" } else { "where the face narrows to a point" };
+    let tip = if matches!(round.surface, Lies::Round(_)) { CONE_TIP } else { "where the face narrows to a point" };
     let anchor = by_point.then(|| anchor_word(place.anchor.as_deref()));
     let wrapped = wrap_curves(surface, &flat, &drawn, accept).map_err(|e| refused(e, which, tip, body, anchor))?;
     for ((names, run, CurveChain { closed, .. }), Wrapped { curves, bound, u }) in chains.into_iter().zip(wrapped) {
@@ -1009,6 +1010,7 @@ fn not_round() -> DocError {
 }
 
 const CORNER: &str = "corner";
+const CONE_TIP: &str = "the cone's tip";
 
 /// What a wrap's place follows, in words.
 fn anchor_word(anchor: Option<&LinkSource>) -> &'static str {
@@ -1086,7 +1088,8 @@ fn percent(share: f64) -> String {
 fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> String {
     let Some(curve) = e.curve.map(which) else {
         return match e.why {
-            DevelopRefused::Apex => "the sketch would lie at the cone's tip or past it".into(),
+            DevelopRefused::Apex if tip == CONE_TIP => "the sketch would lie at the cone's tip or past it".into(),
+            DevelopRefused::Apex => "the face narrows to a point, or its surface can't be read there, so a sketch can't be laid on it".into(),
             DevelopRefused::NoDirection => "the sketch would lie on the face's axis".into(),
             DevelopRefused::NoKernel => "this build has no kernel to wrap curves with".into(),
             DevelopRefused::NotFinite => "the sketch can't be laid there: a number of its place is out of range".into(),
@@ -1095,7 +1098,8 @@ fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> S
                 percent(share)
             ),
             DevelopRefused::NoRulings => {
-                "the face isn't made along straight lines, so it can't be unrolled: pick a cylinder, a cone or the side of an extruded curve".into()
+                "no straight lines can be read along the face, so it can't be unrolled: pick a cylinder, a cone or the side of an extruded curve"
+                    .into()
             }
             DevelopRefused::Crease => "the face has a sharp edge inside it, so it doesn't unroll in one piece: pick another face".into(),
             DevelopRefused::PastEnd => "the sketch would lie past the end of the face".into(),
@@ -1107,6 +1111,12 @@ fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> S
         };
     };
     match e.why {
+        DevelopRefused::Stretches { share } => {
+            format!(
+                "curve `{curve}` is too long for this face, which stretches by about {} when it is laid flat: place it nearer, or draw it smaller",
+                percent(share)
+            )
+        }
         DevelopRefused::Apex => format!("curve `{curve}` reaches {tip}: move the sketch away from it"),
         DevelopRefused::BehindApex => {
             format!("curve `{curve}` runs behind {tip}, seen from the anchor: move the anchor or the sketch, or draw it smaller")
@@ -1117,7 +1127,6 @@ fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> S
         }
         DevelopRefused::NotFinite
         | DevelopRefused::Unreadable
-        | DevelopRefused::Stretches { .. }
         | DevelopRefused::Crease
         | DevelopRefused::NoRulings
         | DevelopRefused::Radius

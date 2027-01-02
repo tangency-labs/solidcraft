@@ -178,7 +178,7 @@ impl Model {
 pub(super) struct Ranges(pub [[Ivl; 4]; 5]);
 
 impl Ranges {
-    fn hull(&self, o: &Ranges) -> Ranges {
+    pub(super) fn hull(&self, o: &Ranges) -> Ranges {
         let mut out = *self;
         for (a, b) in out.0.iter_mut().zip(&o.0) {
             for (x, y) in a.iter_mut().zip(b) {
@@ -301,8 +301,9 @@ impl Cell {
             .filter(move |s| beta + s * omega > NARROW * beta)
     }
 
-    /// The most a length on the wall differs from its flat's, as a share of it (module docs), read at
-    /// [`READ`] rulings on the wall's two rows, where it is greatest. Next to where the rulings meet it isn't read.
+    /// About the most a length on the wall differs from its flat's, as a share of it (module docs): read at
+    /// [`READ`] rulings on the wall's two rows, in doubles, and not next to where the rulings meet. What a
+    /// curve is allowed is proved by each of its steps.
     pub(super) fn stretch(&self) -> f64 {
         let [lo, hi] = self.ends;
         let mut most: f64 = 0.0;
@@ -797,8 +798,11 @@ pub(super) fn unroll(
 /// How the wall's tangent planes differ over the line between two cells, where their rulings are one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Kink {
-    /// At most how far `a`, and so `n`, jumps.
+    /// At most how far `a` and the ruling jump, and so `n` by both together.
     turn: f64,
+    /// At most how far the rail and the ruling jump: nothing but rounding at a knot line, and what a round wall
+    /// is off closing at its seam.
+    gap: [f64; 2],
     /// `β, ω, δ` on either side.
     sides: [[Ivl; 3]; 2],
 }
@@ -809,15 +813,27 @@ impl Kink {
         let side = |cell: &Cell, up: bool| {
             let at = iv(cell.end(up));
             let [_, beta, omega, _, delta] = cell.shape.each_ref().map(|f| f.at(at));
-            let a = cell.place(&Pose::HOME, cell.end(up), 0.0).a;
-            (a, [beta, omega, delta])
+            let at = cell.place(&Pose::HOME, cell.end(up), 0.0);
+            ([at.a, at.e, at.p], [beta, omega, delta])
         };
         let ((a, one), (b, two)) = (side(before, true), side(after, false));
-        let d = v_add(a, v_scale(b, iv(-1.0)));
+        let ([a0, e0, p0], [a1, e1, p1]) = (a, b);
+        let apart = |a: V3<Ivl>, b: V3<Ivl>| {
+            let d = v_add(a, v_scale(b, iv(-1.0)));
+            dot(d, d).sqrt().hi
+        };
+        let tipped = apart(e0, e1);
         Kink {
-            turn: dot(d, d).sqrt().hi,
+            turn: apart(a0, a1) + tipped,
+            gap: [apart(p0, p1), tipped],
             sides: [one, two],
         }
+    }
+
+    /// At most how far the wall's points on either side are apart at `s` along the ruling.
+    pub(super) fn gap(&self, s: Ivl) -> f64 {
+        let [rail, ruling] = self.gap;
+        (rail + s.mag() * ruling) * (1.0 + 1e-15)
     }
 
     /// At most the angle between the tangent planes at `s` along the ruling: a unit rate across it goes
