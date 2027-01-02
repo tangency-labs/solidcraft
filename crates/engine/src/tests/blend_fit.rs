@@ -5359,6 +5359,134 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
 
+/// #44267: a sphere of radius `10 * sqrt(2)` cut flat by two orthogonal planes at distance 10
+/// from the centre (touching at one point on the sphere), with both circular rims rounded at `r`.
+/// Each plane cuts a cap of height `R - 10`; a round of radius `r` on a rim of radius `10` at
+/// height `h = 10` is a torus of major radius `rho = sqrt((R - r)^2 - (h - r)^2)` and tube radius
+/// `r`, removing `pi * (V_cap(R, h) -> rounded cap)` from the ball. The two flats touch at one
+/// point and share no edge, so each rim keeps its own torus round intersected with the solid
+/// (rather than rolling an extra cylinder between the two flats):
+/// - before rounding: `V0 = 4/3 * pi * R^3 - 2 * pi/3 * (R - 10)^2 * (2*R + 10) = 10471.975512 mm^3`
+/// - one rim at `r = 1`: `10470.537641 mm^3`
+/// - both rims at `r = 0.25, 1, 3`: `10471.805737`, `10469.137914`, `10442.337729 mm^3`.
+#[test]
+fn two_touching_round_rims_on_a_sphere_keep_their_exact_volume() {
+    let r_ball = 200.0_f64.sqrt();
+    let placements: [(&str, [f64; 3], [f64; 3], [f64; 3], [f64; 3]); 3] = [
+        ("yz", [-30.0, 10.0, -30.0], [-30.0, -30.0, 10.0], [0.0, 10.0, -10.0], [0.0, -10.0, 10.0]),
+        ("xz", [10.0, -30.0, -30.0], [-30.0, -30.0, 10.0], [10.0, 0.0, -10.0], [-10.0, 0.0, 10.0]),
+        ("xy", [10.0, -30.0, -30.0], [-30.0, 10.0, -30.0], [10.0, -10.0, 0.0], [-10.0, 10.0, 0.0]),
+    ];
+    let make = |c1: [f64; 3], c2: [f64; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": r_ball, "body_name": "Ball"}));
+        for corner in [c1, c2] {
+            let size =
+                [if corner[0] > 0.0 { 30.0 } else { 60.0 }, if corner[1] > 0.0 { 30.0 } else { 60.0 }, if corner[2] > 0.0 { 30.0 } else { 60.0 }];
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut", "targets": ["Ball"]}),
+            );
+        }
+        s
+    };
+
+    for (name, c1, c2, p1, p2) in placements {
+        for (radius, want) in [(0.25, 10_471.805_737), (1.0, 10_469.137_914), (3.0, 10_442.337_729)] {
+            let mut s = make(c1, c2);
+            let reply = run(&mut s, "solid.fillet", json!({"body": "Ball", "edges": [p1, p2], "radius": radius}));
+            assert!(reply["warning"].is_null(), "{name} r={radius}: {reply}");
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-3, "{name} r={radius}: got {got}, want {want}");
+            let state = s.model.state();
+            let body = &state.body("Ball").unwrap().body;
+            assert_eq!(body.shell_count(), 1, "{name} r={radius}");
+            assert!(body.validity().is_empty(), "{name} r={radius}: {:?}", body.validity());
+        }
+    }
+
+    // Sequential: one flat's rim first (`faces` with `tangent_chain: false` so the chain does not
+    // cross the tangent touch point onto the second rim), then the second flat's rim (with default
+    // `tangent_chain: true`).
+    for (name, c1, c2, f1, f2) in [
+        ("yz", placements[0].1, placements[0].2, [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]),
+        ("xy", placements[2].1, placements[2].2, [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]),
+    ] {
+        let mut s = make(c1, c2);
+        run(&mut s, "solid.fillet", json!({"body": "Ball", "faces": [f1], "radius": 1.0, "tangent_chain": false}));
+        assert!((volume(&mut s) - 10_470.537_641).abs() < 1e-3, "{name} first: {}", volume(&mut s));
+        let r2 = run(&mut s, "solid.fillet", json!({"body": "Ball", "faces": [f2], "radius": 1.0}));
+        assert!(r2["warning"].is_null(), "{name} second: {r2}");
+        assert!((volume(&mut s) - 10_469.137_914).abs() < 1e-3, "{name} second: {}", volume(&mut s));
+        let state = s.model.state();
+        let body = &state.body("Ball").unwrap().body;
+        assert_eq!(body.shell_count(), 1, "{name} sequential");
+        assert!(body.validity().is_empty(), "{name} sequential: {:?}", body.validity());
+    }
+}
+
+/// #45102 review: two close but non-touching flat cuts on a 35 mm sphere (rims 0.3 mm apart),
+/// with a through or blind hole in the first flat inside the width of a 2.8 mm round on its rim.
+/// Because the two rims do not touch, the touching-rim path steps aside when the round trims the
+/// hole's wall, letting the standard fillet build the exact same volume (144,735.017 mm³ for the
+/// through hole) as rounding first and drilling the hole after.
+#[test]
+fn close_non_touching_sphere_flats_with_hole_keep_exact_round() {
+    let build = |hole_origin_z: f64, hole_depth: f64, hole_first: bool| -> f64 {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 35.0, "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [0.0, 0.0, 25.355_093_665], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "S0"}),
+        );
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 70.0}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 70.0, "operation": "cut", "targets": ["P"]}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [17.961_759_559, 0.0, -3.940_746_561], "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.214_299_449, 0.0, 0.976_768_01]}, "name": "S1"}),
+        );
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 70.0}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 70.0, "operation": "cut", "targets": ["P"]}));
+        let drill = |s: &mut Session| {
+            run(
+                s,
+                "sketch.create",
+                json!({"plane": {"origin": [20.305_626_027, 11.093_014_057, hole_origin_z], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "K"}),
+            );
+            run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 0.303_017_007}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "solid.extrude", json!({"sketch": "K", "distance": hole_depth, "operation": "cut", "targets": ["P"]}));
+        };
+        let round = |s: &mut Session| {
+            run(s, "solid.fillet", json!({"edges": [[-19.301_717_648, 14.476_288_236, 25.355_093_665]], "radius": 2.8}));
+        };
+        if hole_first {
+            drill(&mut s);
+            round(&mut s);
+        } else {
+            round(&mut s);
+            drill(&mut s);
+        }
+        crate::tests::sound_volume(&s, "P")
+    };
+
+    // Exact through-hole case from #45102 review (144,735.017 mm³).
+    let through_got = build(-62.144_906_335, 175.0, true);
+    let through_want = build(-62.144_906_335, 175.0, false);
+    assert!((through_got - through_want).abs() < 1e-3, "through: got={through_got:.6} want={through_want:.6}");
+    assert!((through_got - 144_735.017).abs() < 2e-3, "through: got={through_got:.6}");
+
+    // Blind hole entering from the top flat down to z = 20.0.
+    let blind_got = build(20.0, 20.0, true);
+    let blind_want = build(20.0, 20.0, false);
+    assert!((blind_got - blind_want).abs() < 1e-3, "blind: got={blind_got:.6} want={blind_want:.6}");
+}
+
 /// #44030: exact CLI command sequence for an equal chamfer on one long edge of a leaning flat cut
 /// along a shaft (both Shaft 1 at 3.784 mm and Shaft 2 at 3.65 mm and 3.9 mm). Previously each
 /// overcut the shaft by 1,800–4,200 mm³ with no message; each now keeps the exact ruled-surface

@@ -1,0 +1,1 @@
+blend: touching circular rims of a sphere get each rim's own round intersected instead of rolling a cylinder between the planes

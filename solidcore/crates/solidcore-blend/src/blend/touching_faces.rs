@@ -160,6 +160,41 @@ fn four_edges(
             if [b0, b1].contains(&a0) || [b0, b1].contains(&a1) {
                 continue;
             }
+            // (#44267) Two circular rims touching on a convex sphere are NOT rolled together with
+            // a cylinder between the two planes: each rim gets its own round instead.
+            let mut common_sphere = None;
+            let mut all_on_one_sphere = true;
+            for &(e, [f, g]) in &sides {
+                let other = if [a0, a1].contains(&e) {
+                    if f == fa {
+                        g
+                    } else {
+                        f
+                    }
+                } else if f == fb {
+                    g
+                } else {
+                    f
+                };
+                if let Some(sp) = crate::blend::touching_sphere_rims::convex_sphere(k, b, other)? {
+                    let tol = b.tolerance().max(sp.radius * 1e-9) * 10.0;
+                    match common_sphere {
+                        None => common_sphere = Some(sp),
+                        Some(prev) => {
+                            if !crate::blend::touching_sphere_rims::same_sphere(prev, sp, tol) {
+                                all_on_one_sphere = false;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    all_on_one_sphere = false;
+                    break;
+                }
+            }
+            if all_on_one_sphere && common_sphere.is_some() {
+                return Ok(None);
+            }
             return Ok(Some(([fa, fb], [a0, a1, b0, b1])));
         }
     }
