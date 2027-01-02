@@ -4919,13 +4919,18 @@ fn rounds_turn_round_a_boss_edge_of_an_open_sheet() {
             boolean_union(k, plate, boss)
         });
         let (_, order) = solid.to_record().unwrap();
-        let ends: Vec<usize> = (0..order.faces.len())
-            .filter(|&f| {
-                let corners = solid.face_flat_corners(&order, f).unwrap();
-                [0.0, 15.0]
-                    .iter()
-                    .any(|z| corners.iter().all(|c| (c[2] - z).abs() < 1e-9))
+        // the plate's bottom and the boss's top, the only two faces level with z = 0 and 15 (the
+        // boxes are loose by a tolerance, and every other face is 5 high or at z = 10)
+        let ends: Vec<usize> = solid
+            .face_boxes(&order)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, [low, high])| {
+                let level = |z: f64| (low[2] - z).abs() < 0.1 && (high[2] - z).abs() < 0.1;
+                level(0.0) || level(15.0)
             })
+            .map(|(f, _)| f)
             .collect();
         assert_eq!(ends.len(), 2);
         solidcore_ops::trim::remove_faces(&solid, &order, &ends).unwrap()
