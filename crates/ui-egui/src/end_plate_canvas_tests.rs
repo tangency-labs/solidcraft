@@ -703,6 +703,33 @@ fn canvas(h: &crate::scenario::Harness, at: &str) -> (Value, Canvas, Vec<Vec<[f6
     }
 }
 
+/// The sketch's values are millimetres, shown to 0.1: Enter on the text the box opened with
+/// changes nothing, whatever the design's unit.
+#[test]
+fn accepting_an_end_plate_value_unchanged_keeps_the_plate() {
+    for unit in ["in", "mm"] {
+        let mut h = editor();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = unit.into();
+        if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.params["plate"]["x1"] = json!("40.02 mm");
+        }
+        h.frames_after_preview(3);
+        open_window(&mut h);
+        let (before, c, s) = canvas(&h, unit);
+        let view = View::of(&c.big.cam.unwrap(), c.big.rect.unwrap());
+        let w = dims(&before, false, &s, &none(), None, f64::from(view.scale)).into_iter().find(|d| d.key == "w").unwrap();
+        let at = label_rect(&w, &view).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(3);
+        assert_eq!(canvas(&h, unit).1.big.edit.map(|e| e.2).as_deref(), Some("80"), "{unit}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames_after_preview(5);
+        let (after, c, _) = canvas(&h, unit);
+        assert!(c.big.edit.is_none(), "{unit}: Enter closes the box");
+        assert_eq!(after["plate"], before["plate"], "{unit}");
+    }
+}
+
 /// The Edit Plate window's sketch, as a hand drives it: a click on the width opens its value,
 /// typing sets it, a drag moves the right edge, H and a click add a hole, and the wheel
 /// zooms the sketch (not the model) although the window covers the view.
@@ -747,6 +774,15 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     h.step(&json!({"key": "Y", "ctrl": true})).unwrap();
     h.frames_after_preview(3);
     assert_eq!(x1(&h, "redo both"), "60 mm");
+    // The Undo and Redo buttons step through the sketch's edits too, Redo although the design has
+    // none of its own.
+    assert!(h.app.session.redo.is_empty());
+    h.step(&json!({"click": {"handle": "titlebar:undo"}})).unwrap();
+    h.frames(2);
+    assert_eq!(x1(&h, "button undo"), "50 mm");
+    h.step(&json!({"click": {"handle": "titlebar:redo"}})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!(x1(&h, "button redo"), "60 mm");
     // H, then a click on the plate: a hole there.
     let spot = view.screen([-30.0, 30.0]);
     h.step(&json!({"move": [spot.x, spot.y]})).unwrap();

@@ -32,6 +32,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
+use crate::nurbs::nurbs_crv::CrvPieces;
 use crate::surface::from_parameters::from_parameters as surface_from_parameters;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -219,6 +220,27 @@ impl Piece {
         Ok(out)
     }
 
+    /// The heights of the piece over a plane ([`NetCurve::heights`]): bounds from its control
+    /// points; of a curve without any that bound it, those of [`TRACED_HEIGHTS`] points.
+    fn heights(&self, k: &Kernel, origin: Vec3, normal: Vec3, slack: f64) -> Option<[f64; 2]> {
+        if let PieceCurve::Kernel(c) = &self.curve {
+            if let Some(pieces) = c.pieces() {
+                let hull = |part: &Extent1d| pieces.hull_points(part);
+                let bounds = heights_over(&hull, self.interval, origin, normal, slack);
+                if bounds.is_some() {
+                    return bounds;
+                }
+            }
+        }
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        for i in 0..=TRACED_HEIGHTS {
+            let p = along(k, self, f64::from(i) / f64::from(TRACED_HEIGHTS))?;
+            let h = (p - origin).dot(normal);
+            out = [out[0].min(h), out[1].max(h)];
+        }
+        Some(out)
+    }
+
     /// The first derivative at the parameter `t`; at a knot, of the span above `t` where
     /// `above`, else of the span below it. (The kernel's `from_left` takes the span that
     /// starts at `t`, [`Side::Left`].)
@@ -228,6 +250,61 @@ impl Piece {
             PieceCurve::Traced(c) => c.parameter_derivs(t).map(|(_, d1)| d1),
         }
     }
+}
+
+/// Most pieces a curve is halved into for its heights. Past it a piece's hull stands for it, which
+/// is wider than the piece and never narrower.
+const MAX_HEIGHT_PIECES: usize = 1 << 16;
+/// Points of a traced curve its heights are read at: it has no control points that bound it.
+const TRACED_HEIGHTS: u32 = 256;
+
+/// Points whose convex hull holds a curve over a part of it, each with the error bound of its
+/// coordinates; the first and last are on the curve.
+type Hull<'a> = dyn Fn(&Extent1d) -> Option<Vec<(Vec3, f64)>> + 'a;
+
+/// The least and the greatest height over the plane through `origin` with unit normal `normal` of
+/// a curve over `[a, z]` ([`NetCurve::heights`]). A part whose hull reaches more than `slack` past
+/// the heights found on the curve is halved.
+fn heights_over(
+    hull: &Hull,
+    [a, z]: [f64; 2],
+    origin: Vec3,
+    normal: Vec3,
+    slack: f64,
+) -> Option<[f64; 2]> {
+    let height = |p: Vec3| (p - origin).dot(normal);
+    let mut on = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut all = on;
+    let mut error = 0.0_f64;
+    let mut parts = vec![[a.min(z), a.max(z)]];
+    let mut left = MAX_HEIGHT_PIECES;
+    while let Some([lo, hi]) = parts.pop() {
+        let points = hull(&Extent1d::from_min_max(lo, hi))?;
+        for (p, _) in points.first().into_iter().chain(points.last()) {
+            on = [on[0].min(height(*p)), on[1].max(height(*p))];
+        }
+        let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
+        for (p, e) in &points {
+            let h = height(*p);
+            if !h.is_finite() {
+                return None;
+            }
+            reach = [reach[0].min(h), reach[1].max(h)];
+            error = error.max(*e);
+        }
+        let middle = lo + (hi - lo) * 0.5;
+        let past = reach[0] < on[0] - slack || reach[1] > on[1] + slack;
+        if past && left > 0 && middle > lo && middle < hi {
+            left -= 1;
+            parts.push([middle, hi]);
+            parts.push([lo, middle]);
+        } else {
+            all = [all[0].min(reach[0]), all[1].max(reach[1])];
+        }
+    }
+    // an error of each coordinate moves the height by at most their sum
+    let error = error * (normal.x.abs() + normal.y.abs() + normal.z.abs());
+    (all[0] <= all[1]).then_some([all[0] - error, all[1] + error])
 }
 
 /// The point `f` (0 to 1) of the way along a piece.
@@ -392,6 +469,15 @@ impl NetCurve for CurveChain<'_> {
     fn joints(&self) -> Vec<f64> {
         self.starts.iter().skip(1).map(|s| s / self.total).collect()
     }
+
+    fn heights(&self, origin: Vec3, normal: Vec3, slack: f64) -> Option<[f64; 2]> {
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        for p in &self.pieces {
+            let [low, high] = p.heights(self.k, origin, normal, slack)?;
+            out = [out[0].min(low), out[1].max(high)];
+        }
+        Some(out)
+    }
 }
 
 /// A 3D polyline followed smoothly: a cubic through its points by chord length (fewer points, a
@@ -450,6 +536,12 @@ impl NetCurve for Polyline {
             .eval(t.clamp(0.0, 1.0) * self.end, Side::Left)
             .ok()?;
         finite(q).then_some(q)
+    }
+
+    fn heights(&self, origin: Vec3, normal: Vec3, slack: f64) -> Option<[f64; 2]> {
+        let pieces = CrvPieces::new(&self.curve)?;
+        let hull = |part: &Extent1d| pieces.hull_points(part);
+        heights_over(&hull, [0.0, self.end], origin, normal, slack)
     }
 }
 

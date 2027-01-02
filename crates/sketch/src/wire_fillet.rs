@@ -38,40 +38,6 @@ fn no_corner(why: constraint::NoCorner) -> &'static str {
     }
 }
 
-/// The fit points a 3D constraint names itself (its lines and arcs are named by curve, and
-/// follow their curves).
-fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
-    match kind {
-        WireConstraintKind::Coincident { a, b }
-        | WireConstraintKind::Symmetric { a, b, .. }
-        | WireConstraintKind::Distance { a, b, .. }
-        | WireConstraintKind::AxisDistance { a, b, .. } => {
-            vec![a, b]
-        }
-        WireConstraintKind::Midpoint { p, .. }
-        | WireConstraintKind::PointOnLine { p, .. }
-        | WireConstraintKind::Fix { p, .. }
-        | WireConstraintKind::OnPlane { p, .. }
-        | WireConstraintKind::PlaneDistance { p, .. }
-        | WireConstraintKind::PointOnCurve { p, .. } => vec![p],
-        WireConstraintKind::AlongAxis { .. }
-        | WireConstraintKind::Angle { .. }
-        | WireConstraintKind::Radius { .. }
-        | WireConstraintKind::Diameter { .. }
-        | WireConstraintKind::ArcLength { .. }
-        | WireConstraintKind::Parallel { .. }
-        | WireConstraintKind::Perpendicular { .. }
-        | WireConstraintKind::Collinear { .. }
-        | WireConstraintKind::Equal { .. }
-        | WireConstraintKind::Tangent { .. }
-        | WireConstraintKind::TangentCurve { .. }
-        | WireConstraintKind::TangentToPlane { .. }
-        | WireConstraintKind::ParallelToPlane { .. }
-        | WireConstraintKind::PerpendicularToPlane { .. }
-        | WireConstraintKind::PlaneAngle { .. } => Vec::new(),
-    }
-}
-
 impl Sketch {
     /// Round the corner where the drawn 3D lines `a` and `b` share an end point with an arc of
     /// radius `r` (mm) in the plane of the two lines: both lines are shortened to where the arc
@@ -169,7 +135,7 @@ impl Sketch {
         // The lines no longer meet: their joint goes.
         sk.wire_constraints.retain(|c| !matches!(&c.kind, WireConstraintKind::Coincident { a: p, b: q } if (*p == corner_a && *q == corner_b) || (*p == corner_b && *q == corner_a)));
         // What else held the corner holds a point kept there, on both lines.
-        let holds = |kind: &mut WireConstraintKind| own_points(kind).iter().any(|p| **p == corner_a || **p == corner_b);
+        let holds = |kind: &mut WireConstraintKind| kind.named_points_mut().iter().any(|p| **p == corner_a || **p == corner_b);
         let mut moved: Vec<String> = Vec::new();
         for c in &mut sk.wire_constraints {
             if holds(&mut c.kind) {
@@ -181,7 +147,7 @@ impl Sketch {
             let point = sk.add_drawn_wire_in(&[corner], space)?;
             let at = end(&point, 0);
             for c in &mut sk.wire_constraints {
-                for p in own_points(&mut c.kind) {
+                for p in c.kind.named_points_mut() {
                     if *p == corner_a || *p == corner_b {
                         *p = at.clone();
                     }

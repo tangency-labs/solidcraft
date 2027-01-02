@@ -753,6 +753,11 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) points: Vec<TsectPnt>,
     /// `m_pStartPoint`.
     pub start_point: Option<TsectId>,
+    /// Not upstream (tangency-labs/solidcraft#38726): the surfaces are proved to cross in one
+    /// closed curve, so a trace from [`Self::start_point`] closes only where it comes back the
+    /// way it left, not across a loop narrower than the widened closing tolerance
+    /// ([`is_point_across_tsect_loop`]).
+    pub(crate) crosses_once: bool,
     /// Not upstream: the boundary start point the trace running now began at. A closed curve
     /// that only touches the domain's boundary, at that point, comes back round to it, and the
     /// trace closes there as one from [`Self::start_point`] does; without it the trace went round
@@ -994,6 +999,7 @@ impl<'s> SurfaceIntersector<'s> {
             do_boundary_point_on_curve_test: true,
             points: Vec::new(),
             start_point: None,
+            crosses_once: false,
             boundary_start: None,
             end_point: None,
             curve_points: Vec::new(),
@@ -2522,6 +2528,22 @@ pub fn is_point_on_tsect_curve(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
+    Ok(foot_on_tsect_curve(k, point_to_test, prev, next, approx_tol_3d)?.is_some())
+}
+
+/// The foot of `point_to_test` on the traced curve span from `prev` to `next` and its distance
+/// from it, where [`is_point_on_tsect_curve`] holds; `None` where it does not.
+///
+/// # Errors
+///
+/// As [`is_point_on_tsect_curve`].
+pub(super) fn foot_on_tsect_curve(
+    k: &Kernel,
+    point_to_test: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+) -> Result<Option<(Point3, f64)>> {
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2564,7 +2586,7 @@ pub fn is_point_on_tsect_curve(
 
     // Not on curve if the bounding box tests fails.
     if box_3d.are_disjoint(&pnt_box, 0.0) {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Do bounding-box checks in the uv-space of both surfaces.
@@ -2603,7 +2625,7 @@ pub fn is_point_on_tsect_curve(
         // If point is not contained by the expanded UVBounding Box - return FALSE.
         let uv = Vec3::from(point_to_test.uv_pos(srf));
         if !uv_box.contains_point(uv, 0.0) {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -2630,19 +2652,74 @@ pub fn is_point_on_tsect_curve(
             let pv = herm_3d.evaluate(t, 1, true)?;
             let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
             if point_to_test.crv_deriv().dot(tangent) < 0.0 {
-                return Ok(true);
+                return Ok(Some((herm_3d.evaluate_point(t), dist)));
             }
         }
 
         // Check value on interior.  (Pass negative tol: just excludes end points.)
         if hermite_domain.contains_value(t, -EFF_ZERO) {
             let cbi_dist_limit = length / 2.0;
-            return Ok(dist <= cbi_dist_limit);
+            return Ok((dist <= cbi_dist_limit).then(|| (herm_3d.evaluate_point(t), dist)));
         }
     }
 
     // The point is not on the curve.
-    Ok(false)
+    Ok(None)
+}
+
+/// Not upstream (tangency-labs/solidcraft#38726): whether the traced span from `prev` to `next`
+/// passes `point`, a point of the same trace, on the far side of a narrow loop: its foot on the
+/// span's 3D Hermite curve is past `approx_tol_3d` from it, and the span runs the other way there.
+///
+/// Two surfaces that cross in a loop change sides across it, so the trace, which keeps the sign of
+/// the cross product of their normals, comes back to a point of it in the direction it left in.
+/// [`is_point_on_tsect_curve`] does not ask that: its tolerance is widened by the small angle the
+/// surfaces cross at (to 0.0187 where they cross at 0.00214, a cylinder of radius 0.18 and one of
+/// radius 0.39 overlapping by 1.5e-5), which can be more than the loop is wide (0.0039 there), and
+/// a trace that turned one of the loop's ends was closed straight across it.
+///
+/// Only crossing points have such a direction: `false` where one of the three is of another type.
+///
+/// # Errors
+///
+/// Those of the Hermite curve's point solve.
+pub(crate) fn is_point_across_tsect_loop(
+    k: &Kernel,
+    point: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    if [point, prev, next]
+        .iter()
+        .any(|p| p.point_type != IntersectionPointType::Crossing)
+    {
+        return Ok(false);
+    }
+    let delta_t = next.curve_parameter - prev.curve_parameter;
+    let herm_3d = HermiteCurve::new(
+        prev.crv_pos(),
+        prev.crv_deriv() * delta_t,
+        next.crv_pos(),
+        next.crv_deriv() * delta_t,
+        3,
+    );
+    let domain = herm_3d.natural_interval();
+    let curve = Curve::from(herm_3d);
+    let (success, sol) = curve.local_point_solve::<()>(
+        k,
+        &domain,
+        SolverOperation::Minimize,
+        point.crv_pos(),
+        &PointSolveOptions::default(),
+        domain.evaluate(0.5),
+    )?;
+    if !success || sol.start.solution_value <= approx_tol_3d {
+        return Ok(false);
+    }
+    let pv = herm_3d.evaluate(sol.start.parameters[0], 1, true)?;
+    let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
+    Ok(point.crv_deriv().dot(tangent) < 0.0)
 }
 
 /// Not upstream (#2500): whether `point` lies on the traced span from `prev` to `next`
@@ -3776,6 +3853,30 @@ mod tests {
                 Ok(false)
             );
         }
+    }
+
+    /// #38726: a span along x from 0 to 1 passes a point 0.01 beside its middle. Where the trace
+    /// left that point the other way, the span is the far side of a loop; where it left it the
+    /// span's way, or the point is within the tolerance, or one of the three has no direction of a
+    /// crossing, it is not.
+    #[test]
+    fn a_span_the_other_way_beside_a_point_is_across_a_loop() {
+        let at = |t: f64, y: f64, way: f64| {
+            let mut p = TsectPnt::new();
+            p.point_type = IntersectionPointType::Crossing;
+            p.curve_parameter = t;
+            p.curve_pv = [Vec3::new(t, y, 0.0), Vec3::new(way, 0.0, 0.0)];
+            p
+        };
+        let k = Kernel::default();
+        let (prev, next) = (at(0.0, 0.0, 1.0), at(1.0, 0.0, 1.0));
+        let across = |p: &TsectPnt, tol: f64| is_point_across_tsect_loop(&k, p, &prev, &next, tol);
+        assert_eq!(across(&at(0.5, 0.01, -1.0), 1e-3), Ok(true));
+        assert_eq!(across(&at(0.5, 0.01, 1.0), 1e-3), Ok(false));
+        assert_eq!(across(&at(0.5, 0.01, -1.0), 2e-2), Ok(false));
+        let mut singular = at(0.5, 0.01, -1.0);
+        singular.point_type = IntersectionPointType::Singularity;
+        assert_eq!(across(&singular, 1e-3), Ok(false));
     }
 
     #[test]

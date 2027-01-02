@@ -15,12 +15,8 @@ use cad_geom::about_line::{lean, off_line, same_line};
 use cad_geom::corner_section::mean_way;
 use cad_geom::det::DetMath;
 use solidcraft_geom::Vec3Geom;
-use solidcraft_kernel::api::Vec3;
-#[cfg(test)]
-use solidcraft_kernel::api::{Plane, Region2, Seg2};
-use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind};
-#[cfg(test)]
-use solidcraft_kernel::{LoftPoint, LoftShape, loft_regions, loft_regions_shaped};
+use solidcraft_kernel::api::{Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind, LoftPoint, LoftShape, loft_regions, loft_regions_shaped};
 
 use crate::weld_fillet::{FilletFace, FilletSize};
 
@@ -206,7 +202,11 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     };
     let curve = rest.edge_curve(e.edge).ok_or_else(|| format!("{name} has no curve"))?;
     let [a, b] = curve.interval();
-    let middle = 0.5 * (a + b);
+    // where the edge is read: its middle, or a place beside an open groove, a slot or the part's end there
+    let carried = |u: f64| curve.point(u).is_some_and(|p| under.near(p, TOUCH).is_some());
+    let half = 0.5 * (a + b);
+    let middle =
+        if carried(half) { half } else { [0.25, 0.75, 0.02, 0.98].map(|s| a + s * (b - a)).into_iter().find(|&u| carried(u)).unwrap_or(half) };
     let (Some(mid), Some(t)) = (curve.point(middle).map(arr), curve.tangent(middle).map(arr)) else {
         return Err(format!("{name} has no middle"));
     };
@@ -218,7 +218,7 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     };
     // each face a little in from the edge: on the part below, or risen off it
     let asked = |face: u32| -> Result<(bool, [f64; 3], [f64; 3]), Why> {
-        let inward = rest.edge_inward(e.edge, face as usize).map_err(|err| format!("{name}: {err}"))?;
+        let inward = way_in(rest, e.edge, &curve, face as usize, middle).map_err(|err| format!("{name}: {err}"))?;
         let q = add(mid, scale(inward, STEP_IN));
         let q = rest.point_lies_on_face(face as usize, q.into(), STEP_IN).ok().flatten().map_or(q, arr);
         Ok((under.near(q.into(), TOUCH).is_some(), inward, q))
@@ -281,6 +281,20 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     Ok(Some(Line { rest: e.part, below: e.on, support_face, wall: wall as usize, edge: e.edge, at, sign, out: (mid, scale(in_seat, -1.0)) }))
 }
 
+/// The way into face `face` of `body`, square to its edge `edge`, at the parameter `u` of that edge's
+/// `curve`: the kernel's own at the edge's middle, else turned with the edge from there.
+fn way_in(body: &Body, edge: usize, curve: &EdgeCurve, face: usize, u: f64) -> Result<[f64; 3], Why> {
+    let inward = body.edge_inward(edge, face).map_err(|e| e.to_string())?;
+    let [a, b] = curve.interval();
+    let half = 0.5 * (a + b);
+    if (u - half).abs() <= 1e-9 * (b - a) {
+        return Ok(inward);
+    }
+    let way = |u: f64| unit(cross(normal(body, face, arr(curve.point(u)?))?, arr(curve.tangent(u)?)));
+    let (here, there) = way(u).zip(way(half)).ok_or("no way into its face")?;
+    Ok(scale(here, dot(there, inward).signum()))
+}
+
 /// Whether `body`'s face `face` is `covered` all along its edge `curve`, a little in from it.
 /// `inward`: the way into the face at the edge's middle.
 fn covered_along(body: &Body, curve: &EdgeCurve, face: usize, inward: [f64; 3], covered: impl Fn(Vec3) -> bool) -> bool {
@@ -332,6 +346,20 @@ fn in_own_hollow(body: &Body, line: &Line) -> bool {
     })
 }
 
+/// Whether the wall of `line` is a round one that the bead lies inside of, all the way round its axis. A tube that leans is
+/// asked so: [`in_own_hollow`] goes up square to the root, off the wall before it is as high as the far wall's end there (W240).
+fn in_round_bore(parts: &[&Body], line: &Line) -> bool {
+    let p = line.out.0;
+    let [Some(body), Some(below)] = [line.rest, line.below].map(|i| parts.get(i).copied()) else { return false };
+    let Some((wall, n)) = BraceWall::at_face(body, line.wall).zip(normal(body, line.wall, p)) else { return false };
+    // (on a flat face the section along the foot is whole however short the tube is, one square to the axis of a tube that leans is not)
+    let foot = match solidcraft_kernel::face_surface(below, line.support_face) {
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) => normal.vec(),
+        _ => wall.axis,
+    };
+    lean(wall.radial(p.into()), n.into()) < 0.0 && whole_across(body, wall, p, foot)
+}
+
 /// Which of `lines` go round a bore (All around leaves them out): a root whose bead lies towards
 /// the middle of its footprint (the box of every root between the same two parts), as round the
 /// inside of a tube's end, rather than away from it. Asked root by root, so it holds where the
@@ -357,23 +385,38 @@ fn bores(lines: &[Line]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether the round face `face` of `body`, `p` a point of it, closes on itself, as a pipe's outside
+/// does and a bent plate's does not.
+pub(crate) fn closes_round(body: &Body, face: usize, p: [f64; 3]) -> bool {
+    BraceWall::at_face(body, face).is_some_and(|wall| goes_round(body, wall, p))
+}
+
 /// Whether the round face `wall` of `body` closes on itself as a tube's bore does: seen from its
 /// axis, somewhere along it from the root at `p`, the wall stands all the way round.
 fn goes_round(body: &Body, wall: BraceWall, p: [f64; 3]) -> bool {
+    whole_across(body, wall, p, wall.axis)
+}
+
+/// Whether the round face `wall` of `body` stands all the way round in a section square to `across`,
+/// the one through `p` moved along the wall's axis.
+fn whole_across(body: &Body, wall: BraceWall, p: [f64; 3], across: Vec3) -> bool {
     const WAYS: u32 = 12;
     let p = Vec3::from(p);
     let out = wall.radial(p);
     let Some([x, y]) = cad_geom::space_points::spoke(out, wall.axis) else { return false };
-    let at = |along: f64| arr(p - out + wall.axis * along);
-    let met = |from: [f64; 3], way: Vec3| {
-        body.face_hits_by_ray(from, arr(way)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - wall.radius).abs() <= TOUCH))
+    // the place in the section that lies along the axis from `q`
+    let section = |q: Vec3, along: f64| Some(cad_geom::axis_geom::travel_along(q, wall.axis, p + wall.axis * along, Some(across))?.0);
+    let met = |from: Vec3, to: Vec3| {
+        let (way, reach) = (to - from, (to - from).len());
+        body.face_hits_by_ray(arr(from), arr(way / reach)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - reach).abs() <= TOUCH))
     };
     // (from just off a square foot to well past a slanted one, whose far wall starts higher up)
     std::iter::once(1.0).chain((1..=16).map(|k| 0.5 * wall.radius * f64::from(k))).flat_map(|h| [h, -h]).any(|along| {
+        let Some(middle) = section(p - out, along) else { return false };
         (0..WAYS).all(|k| {
             // (off the quarters, where a round's halves meet)
             let (s, c) = (std::f64::consts::TAU * (f64::from(k) + 0.3) / f64::from(WAYS)).det_sin_cos();
-            met(at(along), x * c + y * s)
+            section(p - out + (x * c + y * s) * wall.radius, along).is_some_and(|wall| met(middle, wall))
         })
     })
 }
@@ -390,7 +433,7 @@ fn exterior_bores(parts: &[&Body], lines: &[Line]) -> Vec<bool> {
     let mut hidden: Vec<bool> = bores(lines)
         .into_iter()
         .zip(lines)
-        .map(|(towards, line)| towards && parts.get(line.rest).is_some_and(|body| in_own_hollow(body, line)))
+        .map(|(towards, line)| towards && parts.get(line.rest).is_some_and(|body| in_own_hollow(body, line) || in_round_bore(parts, line)))
         .collect();
     let walls: Vec<_> = lines
         .iter()
@@ -501,13 +544,17 @@ fn runs(mut lines: Vec<Line>) -> Vec<(Vec<Line>, bool)> {
 /// shift along it from one section to the next (a toe cut back) it pairs them across the corners
 /// and twists the bead. Sections that are not all polygons of one count (a convex or concave
 /// face) are lofted as they are.
-#[cfg(test)]
-fn loft_pinned(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body> {
+pub(crate) fn loft_pinned(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body> {
     let corners = sections.first().map_or(0, |(_, r)| r.outer.segs.len());
     let polygons = sections.iter().all(|(_, r)| r.outer.segs.len() == corners && r.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
-    if !polygons {
-        return loft_regions(sections);
-    }
+    if polygons { corner_to_corner(sections) } else { loft_regions(sections) }
+}
+
+/// The loft through `sections`, all of as many sides, each corner joined to the same corner of the next. Between
+/// two sections a side is the ruled face between its two curves. Not quite so for two sides that run on into each
+/// other with no corner at both sections: the kernel draws those anew, a few thousandths of a mm off.
+pub(crate) fn corner_to_corner(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body> {
+    let corners = sections.first().map_or(0, |(_, r)| r.outer.segs.len());
     let shape = LoftShape {
         connectors: (0..corners).map(|piece| vec![LoftPoint { piece, fraction: 0.0 }; sections.len()]).collect(),
         ..LoftShape::default()

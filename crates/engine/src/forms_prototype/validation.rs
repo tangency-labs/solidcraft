@@ -273,7 +273,7 @@ fn check_fit(mut reply: params::ValidationReply, definition: &doc::forms::Defini
             let state = state.ok_or_else(|| error("Form checking lost its Surface source document"))?;
             let fit = profile.fit(state, &definition.cage, &definition.placement, tolerance)?;
             let summary = params::SampledFit {
-                sampled_deviation_mm: fit.report.gap.max(fit.report.point_gap),
+                sampled_deviation_mm: fit.farthest,
                 basis: params::FitBasis::BoundaryAndGuideSamples,
                 patches: fit.patch.face_count(),
                 subdivision_level: None,

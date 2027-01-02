@@ -102,6 +102,70 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": param, "at": [f64::NAN, 0]})).is_err());
 }
 
+/// #44833: two nearly parallel lines cross far below their ends. The angle's label stays where it
+/// was put when the value changes, as the dimension is made and later by its parameter, though the
+/// crossing runs far away.
+#[test]
+fn an_angles_label_stays_in_place_while_its_lines_crossing_runs_away() {
+    use cad_values::Vec2;
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 60]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 60]], "connect": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l2.start"]}));
+    // Where the label is drawn, and the lines' crossing.
+    let label = |s: &Session| {
+        let sk = sketch(s);
+        let c = sk.constraints.iter().find(|c| c.kind.is_dimension()).cloned().expect("dimension");
+        let f = solidcraft_sketch::dim_frame_at(&sk, &c.kind, c.text).expect("frame");
+        let DimFrame::Angular { vertex, .. } = f else { panic!("{f:?}") };
+        (dim_layout(&f, c.text, 0.1, Vec2::ZERO).text, vertex)
+    };
+    let at = Vec2::new(8.0, -12.0);
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "type": "angle", "value": 6, "text_at": [at.x, at.y]}));
+    let (text, vertex) = label(&s);
+    assert!(text.dist(at) < 1e-6, "made at another value: {text:?}");
+    assert!(vertex.y < -150.0, "{vertex:?}");
+    let param = d["param"].as_str().expect("a driving dimension").to_string();
+    for angle in ["1 deg", "0.2 deg", "9 deg"] {
+        run(&mut s, "parameters.change", json!({"name": param, "expression": angle}));
+        let (text, vertex) = label(&s);
+        assert!(text.dist(at) < 1e-6, "{angle}: {text:?}, the lines cross at {vertex:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(label(&s).0.dist(at) < 1e-6);
+}
+
+/// An edge a line follows moved, and with it that line, before the solve: the label is taken from the
+/// lines as they are stored, so it stays beside them though the solve moves nothing (#44833).
+#[test]
+fn an_angles_label_stays_when_a_linked_line_moved_before_the_solve() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::ConstraintKind;
+    let mut stored = Sketch::new();
+    let a = stored.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let b = stored.add_line(Vec2::new(0.0, 10.0), Vec2::new(10.0, 11.0), None, None, None).unwrap();
+    for p in &mut stored.points {
+        p.fixed = true;
+    }
+    stored.add_constraint(ConstraintKind::Angle { a, b, value: 0.1, flip: false }, None).unwrap();
+    stored.constraints[0].driven = true;
+    let vertex = |sk: &Sketch| {
+        let Some(DimFrame::Angular { vertex, .. }) = dim_frame(sk, &sk.constraints[0].kind) else { panic!("no frame") };
+        vertex
+    };
+    stored.constraints[0].text = Some(Vec2::new(5.0, 5.0) - vertex(&stored));
+    let mut sk = stored.clone();
+    let CurveKind::Line { a: b0, b: b1 } = sk.curves[b].kind else { panic!() };
+    for p in [b0, b1] {
+        sk.points[p].pos.y += 10.0;
+    }
+    Session::default().doc.solve_sketch(&Default::default(), &mut sk, &stored.driving_values(), Some(&stored)).unwrap();
+    assert!(vertex(&sk).dist(vertex(&stored)) > 50.0, "the crossing ran away");
+    let at = vertex(&sk) + sk.constraints[0].text.unwrap();
+    assert!(at.dist(Vec2::new(5.0, 5.0)) < 1e-6, "{at:?}");
+}
+
 /// Two lines that meet at a corner divide the plane around it into four sectors (the lines
 /// taken as extended past their ends): the text placed in one dimensions that sector's angle,
 /// and the arc is drawn there, in either of the two sectors past the corner that measure the
@@ -4170,9 +4234,17 @@ fn linkage_flip_sketch(count: usize) -> (Session, Vec<String>) {
     (s, params)
 }
 
-fn top_triangle_turn(s: &Session) -> bool {
-    let (d, e, f) = (pt(s, "d"), pt(s, "e"), pt(s, "f"));
-    (e - d).cross(f - d) > 0.0
+/// Whether the active sketch flipped any constraint orientation relative to the baseline `before`,
+/// delegated to the sketch solver's own orientation check.
+fn sketch_flipped(s: &Session, before: &Sketch) -> bool {
+    let cur = sketch(s);
+    let mut probe = before.clone();
+    for p in &mut probe.points {
+        if let Some(i) = cur.resolve_point(&p.id) {
+            p.pos = cur.points[i].pos;
+        }
+    }
+    !solidcraft_sketch::flips_from_stored(&probe, before).is_empty()
 }
 
 /// `sketch.dimension` refuses a value that flips constraint orientations by default, accepts it
@@ -4188,11 +4260,12 @@ fn sketch_dimension_allow_flip_accepts_orientation_flip_but_refuses_conflicts() 
         prep.insert(name.clone(), json!(format!("{val} mm")));
     }
     run(&mut s, "parameters.change", json!({"changes": prep}));
-    assert!(top_triangle_turn(&s), "top triangle starts unflipped");
+    let before = sketch(&s);
+    assert!(!sketch_flipped(&s, &before), "top triangle starts unflipped");
 
     let err = s.execute("sketch.dimension", &json!({"entities": ["c", "f"], "value": LINKAGE_FLIPPING[8]})).unwrap_err().to_string();
     assert!(solidcraft_sketch::flipped_constraints_in_refusal(&err).is_some(), "expected flip refusal, got: {err}");
-    assert!(top_triangle_turn(&s), "refused dimension must keep top triangle unflipped");
+    assert!(!sketch_flipped(&s, &before), "refused dimension must keep top triangle unflipped");
 
     // Non-boolean allow_flip is rejected.
     let bad_err =
@@ -4202,7 +4275,7 @@ fn sketch_dimension_allow_flip_accepts_orientation_flip_but_refuses_conflicts() 
     // Opting in accepts the flip: the 9th dimension is added and the top triangle flips cleanly.
     let out = run(&mut s, "sketch.dimension", json!({"entities": ["c", "f"], "value": LINKAGE_FLIPPING[8], "allow_flip": true}));
     assert!((out["measured"].as_f64().unwrap() - LINKAGE_FLIPPING[8]).abs() < 1e-4, "{out}");
-    assert!(!top_triangle_turn(&s), "top triangle should flip when allow_flip: true");
+    assert!(sketch_flipped(&s, &before), "top triangle should flip when allow_flip: true");
 
     // A genuine conflict (impossible distance between a and f) is still refused even with allow_flip: true.
     let conflict = s.execute("sketch.dimension", &json!({"entities": ["a", "f"], "value": 5000, "allow_flip": true})).unwrap_err().to_string();
@@ -4224,12 +4297,13 @@ fn parameters_change_allow_flip_adopts_flipped_sketch_cleanly_and_undoes() {
     run(&mut s, "parameters.change", json!({"changes": prep}));
     let param = run(&mut s, "sketch.dimension", json!({"entities": ["c", "f"]}))["param"].as_str().unwrap().to_string();
     let flip_expr = format!("{} mm", LINKAGE_FLIPPING[8]);
-    assert!(top_triangle_turn(&s), "top triangle starts unflipped");
+    let before = sketch(&s);
+    assert!(!sketch_flipped(&s, &before), "top triangle starts unflipped");
 
     // Default refuses the flip.
     let err = s.execute("parameters.change", &json!({"name": param, "expression": flip_expr})).unwrap_err().to_string();
     assert!(solidcraft_sketch::flipped_constraints_in_refusal(&err).is_some(), "expected flip refusal, got: {err}");
-    assert!(top_triangle_turn(&s));
+    assert!(!sketch_flipped(&s, &before));
 
     // Non-boolean allow_flip is rejected.
     let bad_err = s.execute("parameters.change", &json!({"name": param, "expression": flip_expr, "allow_flip": "yes"})).unwrap_err().to_string();
@@ -4238,7 +4312,7 @@ fn parameters_change_allow_flip_adopts_flipped_sketch_cleanly_and_undoes() {
     // Opting in succeeds, adopts the flipped triangle, and leaves no warning on the sketch.
     let undo_before = run(&mut s, "document.inspect", json!({}))["undo"].as_u64().unwrap();
     run(&mut s, "parameters.change", json!({"name": param, "expression": flip_expr, "allow_flip": true}));
-    assert!(!top_triangle_turn(&s), "top triangle should flip when allow_flip: true");
+    assert!(sketch_flipped(&s, &before), "top triangle should flip when allow_flip: true");
     let sketch_id = s.active_sketch.unwrap();
     let result = s.model.results.iter().find(|r| r.id == sketch_id).unwrap();
     assert!(result.warning.is_none(), "adopted flipped sketch must have no lingering warning: {:?}", result.warning);
@@ -4248,7 +4322,7 @@ fn parameters_change_allow_flip_adopts_flipped_sketch_cleanly_and_undoes() {
     let undo_after = run(&mut s, "document.inspect", json!({}))["undo"].as_u64().unwrap();
     assert_eq!(undo_after, undo_before + 1);
     run(&mut s, "edit.undo", json!({}));
-    assert!(top_triangle_turn(&s), "undo must restore unflipped top triangle");
+    assert!(!sketch_flipped(&s, &before), "undo must restore unflipped top triangle");
 
     // Delete form ignores unrelated keys including malformed `allow_flip`.
     run(&mut s, "parameters.add", json!({"name": "spare_flip_test", "expression": "1 mm"}));
@@ -4277,7 +4351,19 @@ fn parameters_change_allow_flip_covers_expression_placed_point() {
     assert!(solidcraft_sketch::flipped_constraints_in_refusal(&err).is_some(), "expected flip refusal, got: {err}");
     assert!((pt(&s, &p).y - 10.0).abs() < 1e-6);
 
-    // With `allow_flip: true`, the flip is accepted, stored cleanly, and leaves no warning.
+    // Adding a second line whose endpoints collapse to the same point at `h = -10 mm` must still
+    // be refused even when `allow_flip: true` accepts the orientation flip.
+    let mut collapse_session = s.scratch();
+    let cs = run(&mut collapse_session, "sketch.point", json!({"point": ["100", "0 * h"], "fixed": true}))["point"].as_str().unwrap().to_string();
+    let ce = run(&mut collapse_session, "sketch.point", json!({"point": ["100", "h + 10 mm"], "fixed": true}))["point"].as_str().unwrap().to_string();
+    run(&mut collapse_session, "sketch.line", json!({"points": [[100, 0], [100, 20]], "ids": ["collapsing"]}));
+    run(&mut collapse_session, "sketch.constraint.coincident", json!({"a": "collapsing.start", "b": cs}));
+    run(&mut collapse_session, "sketch.constraint.coincident", json!({"a": "collapsing.end", "b": ce}));
+    let collapse_err =
+        collapse_session.execute("parameters.change", &json!({"name": "h", "expression": "-10 mm", "allow_flip": true})).unwrap_err().to_string();
+    assert!(collapse_err.contains("collapsing"), "expected collapse refusal naming `collapsing`, got: {collapse_err}");
+
+    // With `allow_flip: true` and no collapsing geometry, the flip is accepted and stored cleanly.
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "-10 mm", "allow_flip": true}));
     assert!((pt(&s, &p).y + 10.0).abs() < 1e-6, "p should flip to y=-10, got {:?}", pt(&s, &p));
     let sketch_id = s.active_sketch.unwrap();

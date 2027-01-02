@@ -3,7 +3,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::document::numbered_id;
-use crate::{CurveSide, DocError, Loop3d, ProfileSel, Result, SidedCurve, SketchId, SolvedSketch, WholeProfileBoundary};
+use crate::{CurveSide, DocError, FeatureKind, Loop3d, ProfileSel, Result, SidedCurve, SketchId, SolvedSketch, WholeProfileBoundary};
 
 const MAX_SELECTIONS: usize = 128;
 /// Grid cells picked together can number in the hundreds (#33081). Only references
@@ -151,12 +151,14 @@ fn whole_profile_indices_lenient(
     profiles: &[WholeProfileBoundary],
     notes: &mut Vec<String>,
     gone: &mut Option<DocError>,
+    starts: &mut Vec<usize>,
 ) -> Result<Vec<usize>> {
     validate_whole(profiles)?;
     let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
     let links = std::cell::OnceCell::new();
     let mut indices = Vec::new();
     for identity in profiles {
+        starts.push(indices.len());
         let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(identity));
         if let Some((index, _)) = matches.next() {
             if matches.next().is_some() {
@@ -427,6 +429,90 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
     let twice = |k: usize, at: usize| found.iter().enumerate().any(|(other, f)| other != k && *f == Some(at));
     let unsure = |k: usize, at: usize| indices.get(k).and_then(|&i| named(k, i)).is_some_and(|l| patch_loop_mostly_new(ss, l, at));
     found.iter().enumerate().map(|(k, f)| f.filter(|&at| !(twice(k, at) && unsure(k, at)))).collect()
+}
+
+/// A loop by the curves around it and its place among the loops with just these.
+type LoopKey = (BTreeSet<String>, usize);
+
+/// Whether patch `now` is still on the 3D loops `old` was on, as saved, wherever they are today.
+pub fn same_patch_picks(old: &FeatureKind, now: &FeatureKind) -> bool {
+    let picks = |kind: &FeatureKind| match kind {
+        FeatureKind::Patch { sketch, profiles_3d, loops_3d, spatial_loops, .. } => {
+            Some((sketch.as_ref().map(|s| s.0), profiles_3d.clone(), loops_3d.clone(), spatial_loops.clone()))
+        }
+        _ => None,
+    };
+    picks(old).is_some_and(|had| picks(now) == Some(had))
+}
+
+/// The 3D loops of a patch as it saves them, the planar ones first; `None` for one it has only an
+/// index for.
+fn saved_loops(kind: &FeatureKind) -> Vec<Option<LoopKey>> {
+    let FeatureKind::Patch { sketch: Some(of), profiles_3d, loops_3d, spatial_loops, .. } = kind else { return Vec::new() };
+    let planar = profiles_3d.iter().enumerate().map(|(k, i)| {
+        let saved = loops_3d.get(k).filter(|l| l.names(of.0, *i))?;
+        Some((saved.curves.iter().cloned().collect(), saved.nth))
+    });
+    planar.chain(spatial_loops.iter().map(|ids| Some((ids.iter().cloned().collect(), 0)))).collect()
+}
+
+/// The same loops as they are in `ss` now; `None` for one that isn't there.
+fn loops_now(ss: &SolvedSketch, kind: &FeatureKind) -> Vec<Option<LoopKey>> {
+    let FeatureKind::Patch { profiles_3d, loops_3d, spatial_loops, .. } = kind else { return Vec::new() };
+    let bounds = loop_boundaries(ss);
+    let planar = patch_loops(ss, profiles_3d, loops_3d).into_iter().map(|at| {
+        let at = at?;
+        let curves = bounds.get(at)?;
+        let nth = bounds.iter().take(at).filter(|other| *other == curves).count();
+        Some((curves.iter().map(|id| id.to_string()).collect(), nth))
+    });
+    planar.chain(spatial_loops.iter().map(|ids| Some((ids.iter().cloned().collect(), 0)))).collect()
+}
+
+/// What the faces of patch `kind` on its 3D loops are named after (`facets` of a Patch), one entry
+/// per loop. `old` is the patch before an edit and `ss` the sketch, where it has a result.
+///
+/// A loop `old` had keeps the curves it was named after, also while the sketch lacks it: the one
+/// saved with the same curves, or else the only one that `old`'s own list finds where this one is
+/// now, however many curves were split or added since. Where two of `old`'s loops find it, neither
+/// is it. Any other loop gets the curves around it now, and one that can't be read gets none.
+/// Empty where `old` is a patch on 3D loops without such names: its faces keep theirs.
+pub fn patch_facets(ss: Option<&SolvedSketch>, old: Option<&FeatureKind>, kind: &FeatureKind) -> Vec<Vec<String>> {
+    let FeatureKind::Patch { sketch: Some(sketch), .. } = kind else { return Vec::new() };
+    let saved = saved_loops(kind);
+    let mut had: Vec<(Option<LoopKey>, Option<LoopKey>, &Vec<String>)> = Vec::new();
+    if let Some(before @ FeatureKind::Patch { sketch: Some(of), profiles_3d, spatial_loops, facets, .. }) = old
+        && !(profiles_3d.is_empty() && spatial_loops.is_empty())
+    {
+        if facets.is_empty() || same_patch_picks(before, kind) {
+            return facets.clone();
+        }
+        if of.0 == sketch.0 {
+            let now = ss.map(|ss| loops_now(ss, before)).unwrap_or_default();
+            let now = now.into_iter().chain(std::iter::repeat(None));
+            had = saved_loops(before).into_iter().zip(now).zip(facets).map(|((saved, now), named)| (saved, now, named)).collect();
+        }
+    }
+    let now = ss.map(|ss| loops_now(ss, kind)).unwrap_or_default();
+    let now = now.into_iter().chain(std::iter::repeat(None));
+    let named = saved.into_iter().zip(now).map(|(saved, now)| {
+        let as_saved: Vec<&Vec<String>> = had.iter().filter(|(was, ..)| was.is_some() && *was == saved).map(|(.., named)| *named).collect();
+        if let [named] = as_saved.as_slice() {
+            return (*named).clone();
+        }
+        let Some(now) = now else { return Vec::new() };
+        let here: Vec<&Vec<String>> = had.iter().filter(|(_, at, _)| at.as_ref() == Some(&now)).map(|(.., named)| *named).collect();
+        if let [named] = here.as_slice() {
+            return (*named).clone();
+        }
+        // A name another loop had is not given on: what refers to it would go to this one.
+        let mut fresh: Vec<String> = now.0.into_iter().collect();
+        while had.iter().any(|(.., named)| **named == fresh) {
+            fresh.push("again".into());
+        }
+        fresh
+    });
+    named.collect()
 }
 
 /// Those of `curves` the sketch still has, other than as construction.
@@ -1101,18 +1187,42 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, notes: Option<&m
     // When evaluating, a curve loop whose curves are all gone is left out with a note; if every
     // loop of the selection is gone, the error for the first one stands.
     let mut gone = None;
-    let indices = selection_indices_in(ss, selection, notes, &mut gone)?;
+    let indices = selection_indices_in(ss, selection, notes, &mut gone, &mut Vec::new())?;
     if let (true, Some(error)) = (indices.is_empty(), gone) {
         return Err(error);
     }
     Ok(indices)
 }
 
+/// The sketch profiles each pick of `selection` takes when evaluated, pick by pick, a profile that
+/// several picks take under the first of them: none for a pick whose curves are all deleted. `None`
+/// for a selection that does not name its profiles one by one ([`ProfileSel::pick_count`]).
+pub(crate) fn profiles_by_pick(ss: &SolvedSketch, selection: &ProfileSel) -> Option<Result<Vec<Vec<usize>>>> {
+    let count = selection.pick_count()?;
+    let mut starts = Vec::with_capacity(count);
+    let indices = match selection_indices_in(ss, selection, Some(&mut Vec::new()), &mut None, &mut starts) {
+        Ok(indices) => indices,
+        Err(error) => return Some(Err(error)),
+    };
+    if starts.len() != count {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let ends = starts.iter().skip(1).copied().chain([indices.len()]);
+    let picks = starts.iter().zip(ends).map(|(&from, to)| {
+        let own = indices.get(from..to).unwrap_or_default();
+        own.iter().copied().filter(|index| seen.insert(*index)).collect()
+    });
+    Some(Ok(picks.collect()))
+}
+
+/// `starts` takes, for each profile picked by itself, how many indices the picks before it gave.
 fn selection_indices_in(
     ss: &SolvedSketch,
     selection: &ProfileSel,
     mut notes: Option<&mut Vec<String>>,
     gone: &mut Option<DocError>,
+    starts: &mut Vec<usize>,
 ) -> Result<Vec<usize>> {
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
@@ -1135,6 +1245,7 @@ fn selection_indices_in(
             let holes = if holes.len() == loops.len() { holes.as_slice() } else { &[] };
             let mut picked = None;
             for (k, curves) in loops.iter().enumerate() {
+                starts.push(indices.len());
                 if let Some(index) = projected_boundary(ss, curves) {
                     indices.push(index?);
                     continue;
@@ -1299,11 +1410,11 @@ fn selection_indices_in(
             associations.iter().map(|id| unique_profile(ss, &ss.sketch.offset_boundary(id)?)).collect::<Result<Vec<_>>>()?
         }
         ProfileSel::WholeBoundaries { profiles } => match notes.as_deref_mut() {
-            Some(notes) => whole_profile_indices_lenient(ss, profiles, notes, gone)?,
+            Some(notes) => whole_profile_indices_lenient(ss, profiles, notes, gone, starts)?,
             None => whole_profile_indices(ss, profiles)?,
         },
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
-        ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
+        ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes, starts)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
         ProfileSel::Mixed { picks } => {
             if picks.is_empty() || picks.len() > MAX_SELECTIONS {
@@ -1318,7 +1429,8 @@ fn selection_indices_in(
                 if pick.is_drawn_material() {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold the default pick (`drawn_material`)".into()));
                 }
-                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {
+                starts.push(indices.len());
+                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone, &mut Vec::new())? {
                     // Picks a change of the regions brought into one region name it once.
                     if !indices.contains(&index) {
                         indices.push(index);
@@ -1606,7 +1718,7 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
             Some(sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect::<Vec<_>>())
         })
         .collect::<Option<Vec<_>>>()?;
-    (sided_indices(ss, &loops, None).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
+    (sided_indices(ss, &loops, None, &mut Vec::new()).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
 }
 
 /// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
@@ -1902,7 +2014,7 @@ fn beside_stays_out(outlines: &[&Vec<String>]) -> String {
 /// The one profile that lies on the same sides of the same curves as `sided`; none, or several,
 /// is no answer.
 fn sided_twin(ss: &SolvedSketch, sided: &[SidedCurve]) -> Option<usize> {
-    match sided_indices(ss, &[sided.to_vec()], None).ok()?.as_slice() {
+    match sided_indices(ss, &[sided.to_vec()], None, &mut Vec::new()).ok()?.as_slice() {
         [index] => Some(*index),
         _ => None,
     }
@@ -2017,7 +2129,7 @@ fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
 /// profile that shares the most of the saved curves on the same sides, at least half of them, and
 /// lies on the other side of none; of those, the one with the fewest curves the loop did not have.
 /// A tie is an error. Two loops that land in one profile take it once.
-fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
+fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>, starts: &mut Vec<usize>) -> Result<Vec<usize>> {
     use std::collections::BTreeMap;
     validate_sided_size(loops)?;
     if ss.profiles.len() > 10_000 {
@@ -2026,6 +2138,7 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
     let sides: Vec<Option<BTreeMap<String, CurveSide>>> = ss.profiles.iter().map(|profile| curve_sides(&ss.sketch, profile)).collect();
     let mut indices = Vec::with_capacity(loops.len());
     for stored in loops {
+        starts.push(indices.len());
         let want: BTreeMap<&str, CurveSide> = stored.iter().map(|sided| (sided.curve.as_str(), sided.side)).collect();
         if want.is_empty() || want.len() != stored.len() {
             return Err(DocError::Invalid("a sided profile lists no curve, or a curve twice".into()));
@@ -2917,6 +3030,76 @@ mod tests {
         other_sketch.feature += 1;
         assert_eq!(patch_loops(&other_sketch, &[1], &own), [Some(1)], "given a loop of another sketch");
         assert!(capture_patch_loops(&with_3d_loops(&["abcd"]), &[0, 1]).is_empty(), "a loop the sketch lacks has no curves to save");
+    }
+
+    /// A patch on `picks` of `loops`, as a pick saves it, with what its faces are named after.
+    fn patch_on(loops: &[&str], picks: &[usize], facets: &[&str]) -> FeatureKind {
+        let ss = with_3d_loops(loops);
+        FeatureKind::Patch {
+            sketch: Some(SketchId(ss.feature)),
+            profiles: ProfileSel::Indices { indices: Vec::new() },
+            profiles_3d: picks.to_vec(),
+            loops_3d: capture_patch_loops(&ss, picks),
+            spatial_loops: Vec::new(),
+            facets: facets.iter().map(|f| letters(f)).collect(),
+            body: None,
+            edges: Vec::new(),
+            crown: 0.0,
+            continuity: crate::PatchContinuity::default(),
+            points: Vec::new(),
+            shown_pick: false,
+        }
+    }
+
+    /// The curves of a loop as [`with_3d_loops`] calls them.
+    fn letters(of: &str) -> Vec<String> {
+        of.chars().map(|c| format!("w{}", u32::from(c) - u32::from('a') + 1)).collect()
+    }
+
+    /// Picks changed while the sketch has no result (#45098): the loop that stays keeps its own name,
+    /// not the one that stood at its place, and one that can't be read gets none.
+    #[test]
+    fn the_names_of_a_patchs_faces_go_with_their_loops_without_the_sketch() {
+        let loops = ["abcd", "efgh", "aceg"];
+        let old = patch_on(&loops, &[0, 1], &["abcd", "efgh"]);
+        let named = |ss: Option<&SolvedSketch>, picks: &[usize]| patch_facets(ss, Some(&old), &patch_on(&loops, picks, &[]));
+        assert_eq!(named(None, &[1]), [letters("efgh")]);
+        assert_eq!(named(None, &[1, 0]), [letters("efgh"), letters("abcd")]);
+        assert_eq!(named(None, &[2, 1]), [letters(""), letters("efgh")]);
+        assert_eq!(named(Some(&with_3d_loops(&loops)), &[2, 1]), [letters("aceg"), letters("efgh")]);
+        // Picks saved without their curves: nothing says which loops they are.
+        let mut bare = patch_on(&loops, &[1], &[]);
+        if let FeatureKind::Patch { loops_3d, .. } = &mut bare {
+            loops_3d.clear();
+        }
+        assert_eq!(patch_facets(None, Some(&old), &bare), [letters("")]);
+    }
+
+    /// Another setting changed while a line of a loop is missing, or while there is no sketch: every
+    /// name stays. A patch of an older release has none, and gets none.
+    #[test]
+    fn a_patch_with_the_same_loops_keeps_the_names_of_its_faces() {
+        let loops = ["abcd", "efgh"];
+        let old = patch_on(&loops, &[0, 1], &["abcx", "efgh"]);
+        for ss in [None, Some(with_3d_loops(&["efgh"])), Some(with_3d_loops(&loops))] {
+            assert_eq!(patch_facets(ss.as_ref(), Some(&old), &patch_on(&loops, &[0, 1], &[])), [letters("abcx"), letters("efgh")]);
+            let older = patch_on(&loops, &[0, 1], &[]);
+            assert!(patch_facets(ss.as_ref(), Some(&older), &patch_on(&loops, &[1], &[])).is_empty());
+        }
+    }
+
+    /// Two loops with the same curves around them are named alike, and keep that whichever is picked.
+    /// A loop that another one's name would fit gets a name of its own.
+    #[test]
+    fn two_loops_with_the_same_curves_are_named_alike() {
+        let twins = with_3d_loops(&["ab", "ab"]);
+        let both = patch_facets(Some(&twins), None, &patch_on(&["ab", "ab"], &[0, 1], &[]));
+        assert_eq!(both, [letters("ab"), letters("ab")]);
+        let old = patch_on(&["ab", "ab"], &[0], &["ab"]);
+        assert_eq!(patch_facets(Some(&twins), Some(&old), &patch_on(&["ab", "ab"], &[0], &[])), [letters("ab")]);
+        let other = patch_facets(Some(&twins), Some(&old), &patch_on(&["ab", "ab"], &[1], &[]));
+        assert_ne!(other, [letters("ab")], "the second is not the first");
+        assert_ne!(other, [letters("")]);
     }
 
     /// A sketch of closed loops through shared corners, solved, then `construction` construction

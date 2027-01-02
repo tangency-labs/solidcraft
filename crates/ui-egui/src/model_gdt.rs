@@ -16,7 +16,8 @@
 //! - Once Feature is picked, the box follows the pointer on that plane and a click places it; Move
 //!   places it again. The fields are the drawing's own editor ([`gdt::fields`]), never a copy.
 //! - A click on a placed frame or datum opens the same tool on it: OK runs `annotation.frame.edit` or
-//!   `annotation.datum.edit`, and a new pick in Feature changes what it controls.
+//!   `annotation.datum.edit`, and a new pick in Feature changes what it controls. Its own box covers
+//!   what is behind it: nothing there is picked through it ([`owns_pointer`]).
 //! - Annotation Plane: pick an origin or construction plane or a planar face, or choose a standard
 //!   view's plane (or one the design has, which is made active again, never doubled); OK makes
 //!   it and makes it the active plane of Annotate mode, whose tools then put annotations on it.
@@ -32,6 +33,7 @@ use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::annotations::{AnnotationPlane, LeaderEnd, ModelControls, is_size_dimension};
+use solidcraft_engine::doc::drawing::dimension::{EdgePick, ModelFace, Reference, ReferenceShape};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -51,9 +53,6 @@ pub(crate) const FRAME: &str = "annotation.frame.add";
 
 /// The Annotation Plane tool's id: its ribbon button, and the command it runs for a new plane.
 pub(crate) const PLANE: &str = "annotation.plane.add";
-
-/// What the Annotation Plane tool takes: a plane or a planar face, as Create Sketch does.
-const ON: selection::Accept = selection::PLANES | selection::PLANAR_FACES;
 
 /// What Feature takes: the face, edge or size dimension a frame controls, or a datum is.
 const FEATURE: selection::Accept = selection::FACES | selection::EDGES | selection::DIMENSIONS;
@@ -108,6 +107,16 @@ pub struct Tool {
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
+    face_pick: Option<FacePick>,
+}
+
+/// Resolving the leader point searches the model. Keep even an ambiguous result across repaints.
+#[derive(Clone, Debug)]
+struct FacePick {
+    revision: u64,
+    selected: Sel,
+    at: Vec3,
+    shape: Option<ReferenceShape>,
 }
 
 impl Tool {
@@ -122,6 +131,7 @@ impl Tool {
             moving: false,
             clicked: None,
             component: 0,
+            face_pick: None,
         }
     }
 
@@ -207,7 +217,7 @@ fn start_plane(app: &SolveApp) -> (DialogKind, Vec<SelInput>) {
     let mut tool = Tool::new(Kind::Frame);
     tool.what = What::Plane;
     tool.component = component(app, &tool, &[]);
-    let mut on = SelInput::new("ui.model_gdt.plane_on", ON, false).tip("ui.model_gdt.plane_on_tip");
+    let mut on = SelInput::plane("ui.model_gdt.plane_on").tip("ui.model_gdt.plane_on_tip");
     on.items = app.session.selection.iter().filter(|s| matches!(s, Sel::Plane { .. } | Sel::Face { .. })).take(1).cloned().collect();
     (DialogKind::ModelGdt(Box::new(tool)), vec![on])
 }
@@ -652,6 +662,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     if !hint.is_empty() {
         host.show([Field::hint("model_gdt_step", hint)]);
     }
+    if let Some(hint) = face_hint(app, k, inputs) {
+        host.show([Field::hint("model_gdt_face_hint", hint)]);
+    }
     if !k.placing(inputs) && k.at.is_some() {
         let mut clicked = false;
         host.show([Field::action("model_gdt_move", "ui.drawing_gdt.move", true, &mut clicked)]);
@@ -687,6 +700,67 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         app.set_status(error, true);
     }
     false
+}
+
+/// Only explain the current type. The editor's available types, validation and OK stay as they are.
+fn face_hint(app: &SolveApp, k: &mut Tool, inputs: &[SelInput]) -> Option<&'static str> {
+    use rules::Characteristic::{Cylindricity, Flatness, Roundness};
+    let ty = k.fields.characteristic;
+    if k.what != What::Gdt || k.fields.kind != Kind::Frame || !matches!(ty, Flatness | Roundness | Cylindricity) {
+        return None;
+    }
+    let shape = feature_face(app, k, inputs)?;
+    if !solidcraft_engine::cmd::annotation_shape_mismatch(standard(app, k.component), ty, shape) {
+        return None;
+    }
+    match (ty, shape) {
+        (Flatness, ReferenceShape::CylinderFace(_)) => Some(tr!(app, "ui.model_gdt.flatness_on_cylinder")),
+        (Cylindricity, ReferenceShape::FlatFace(_)) => Some(tr!(app, "ui.model_gdt.cylindricity_on_plane")),
+        (Roundness, ReferenceShape::FlatFace(_)) => Some(tr!(app, "ui.model_gdt.roundness_on_plane")),
+        _ => None,
+    }
+}
+
+fn feature_face(app: &SolveApp, k: &mut Tool, inputs: &[SelInput]) -> Option<ReferenceShape> {
+    use solidcraft_engine::doc::annotations::ModelControls;
+    let s = &app.session;
+    if s.model.is_stale() {
+        k.face_pick = None;
+        return None;
+    }
+    let shape = |face: &ModelFace| s.doc.reference_shape(&s.model, Reference::Face(face)).map(|(_, shape)| shape);
+    match selection::items(inputs, 0) {
+        [selected @ Sel::Face { body, index, .. }] if body_component(app, body) == Some(k.component) => {
+            let at = leader_end(app, k, selected)?;
+            if let Some(pick) = &k.face_pick
+                && pick.revision == s.revision
+                && pick.at == at
+                && &pick.selected == selected
+            {
+                return pick.shape;
+            }
+            // OK names a face by the leader point. At a shared rim that point may name two
+            // faces, or a stale pick may now name a different one. Neither warrants advice.
+            let placed = s.placed_document();
+            let resolved = placed.face_reference(&s.model, &EdgePick::Point(at), &[]).ok().and_then(|face| {
+                let expected = placed.face_reference(&s.model, &EdgePick::Index { body: body.clone(), index: *index }, &[]).ok()?;
+                if face != expected {
+                    return None;
+                }
+                shape(&face)
+            });
+            k.face_pick = Some(FacePick { revision: s.revision, selected: selected.clone(), at, shape: resolved });
+            resolved
+        }
+        [] => {
+            // Editing keeps the saved feature until a replacement is picked.
+            let id = k.editing?;
+            let frame = plane_with(app, id)?.frames.iter().find(|f| f.id == id)?;
+            let ModelControls::Face { face, .. } = &frame.controls else { return None };
+            shape(face)
+        }
+        _ => None,
+    }
 }
 
 /// Annotation Plane's panel: with nothing picked, Plane, chosen from the component's planes and
@@ -866,12 +940,20 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
 /// A click in the view: places the open tool's box on its plane while it waits for its place, picks
 /// the plane dimension clicked into its Feature, or,
 /// with no tool open, opens the tool on the placed frame or datum clicked. True when it took the
-/// click.
-pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p: Pos2) -> bool {
+/// click. The second click of a double-click (`double`) goes with the first, which opened the tool
+/// or placed the box: Feature never picks with it, also where the hand drifted off the box (#44085).
+pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p: Pos2, double: bool) -> bool {
     match app.dialog.as_ref() {
         Some(d) => {
             let DialogKind::ModelGdt(k) = &d.kind else { return false };
             if !k.placing(&d.inputs) {
+                if double && k.what == What::Gdt {
+                    return true;
+                }
+                // The tool's own box covers a plane dimension behind it too.
+                if owns_pointer(app, proj, p) {
+                    return false;
+                }
                 let Some((plane, id, _)) = dimension_at(app, window, p) else { return false };
                 pick_dimension(app, plane, &id);
                 return true;
@@ -903,6 +985,43 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
     }
 }
 
+/// Whether the open tool's frame or datum, standing at its place, has its box under `p`: it covers
+/// the model there, so nothing behind it lights up or is picked (#44085). While the next click places
+/// it, the box follows the pointer and covers nothing.
+pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let DialogKind::ModelGdt(k) = &d.kind else { return false };
+    if k.what != What::Gdt || k.placing(&d.inputs) {
+        return false;
+    }
+    let Some([x, y]) = k.at else { return false };
+    let Some((_, plane)) = on(app, k, &d.inputs) else { return false };
+    own_box(app, k, &d.inputs, proj, plane.to_world(Vec2::new(x, y))).is_some_and(|b| b.rect.expand(model_annotations::pad(b.scale)).contains(p))
+}
+
+/// The open tool's frame or datum as the view draws it.
+struct OwnBox {
+    kind: model_annotations::Kind,
+    layout: rules::Layout,
+    rect: egui::Rect,
+    /// Screen points per paper mm.
+    scale: f32,
+}
+
+/// The open tool's frame or datum with its place at `at` in the design. None while its fields make
+/// none.
+fn own_box(app: &SolveApp, k: &Tool, inputs: &[SelInput], proj: &Proj, at: Vec3) -> Option<OwnBox> {
+    let standard = standard(app, component(app, k, inputs));
+    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
+    let (layout, kind) = match k.fields.kind {
+        Kind::Frame => (drawing_scene::gdt::frame_items(&k.fields.frame(standard).ok()?).ok()?, model_annotations::Kind::Frame),
+        Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok()?, model_annotations::Kind::Datum),
+    };
+    let scale = model_annotations::view_pixels_per_mm(app, proj);
+    let rect = model_annotations::box_rect(kind, proj.to_screen(at)?, layout.size_mm, scale);
+    Some(OwnBox { kind, layout, rect, scale })
+}
+
 /// The open tool, while it may show the saved zone of the frame it edits.
 fn zone_tool(app: &SolveApp) -> Option<&Tool> {
     let d = app.dialog.as_ref()?;
@@ -928,7 +1047,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let Some(d) = app.dialog.as_ref() else { return };
     let DialogKind::ModelGdt(k) = &d.kind else { return };
     // The dimension a click here picks into Feature lights up.
-    if let Some(p) = pointer
+    if let Some(p) = pointer.filter(|p| !owns_pointer(app, proj, *p))
         && let Some((_, _, text)) = dimension_at(app, painter.ctx().viewport_id(), p)
     {
         painter.rect_stroke(text.expand(2.0), 2.0, egui::Stroke::new(1.5, Tokens::get().accent), egui::StrokeKind::Outside);
@@ -966,16 +1085,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         crate::scenario::publish_rect("viewport:model_gdt_preview", egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0)));
         return;
     }
-    let standard = standard(app, component(app, k, &d.inputs));
-    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
-    let (layout, kind) = match k.fields.kind {
-        Kind::Frame => (k.fields.frame(standard).ok().and_then(|f| drawing_scene::gdt::frame_items(&f).ok()), model_annotations::Kind::Frame),
-        Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok(), model_annotations::Kind::Datum),
-    };
-    let Some(layout) = layout else { return };
-    let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
-    let scale = model_annotations::view_pixels_per_mm(app, proj);
-    let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
+    let Some(OwnBox { kind, layout, rect, scale }) = own_box(app, k, &d.inputs, proj, plane.to_world(local)) else { return };
     let picked = selection::items(&d.inputs, 0).first();
     let picked_end = picked.and_then(|sel| end_as_placed(app, k, sel));
     // A placed one being edited keeps its own end until Feature picks again.
@@ -1042,6 +1152,57 @@ mod tests {
 
     fn face(x: f64, y: f64, z: f64) -> Sel {
         Sel::Face { body: "Box".into(), index: 0, point: Vec3::new(x, y, z) }
+    }
+
+    #[test]
+    fn frame_face_hint_agrees_with_choices_without_changing_the_frame() {
+        use rules::Characteristic::{Cylindricity, Flatness, Roundness};
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+        h.app.run("solid.hole", json!({"position": [10, 10, 20], "diameter": 10, "name": "Bore"})).unwrap();
+        let pick = |point| {
+            let state = h.app.session.model.state();
+            let index = solidcraft_engine::doc::appearance::faces_within(state.body("Box").unwrap(), point, 1e-6)[0];
+            Sel::Face { body: "Box".into(), index, point }
+        };
+        let top = pick(Vec3::new(30.0, 15.0, 20.0));
+        let wall = pick(Vec3::new(13.0, 14.0, 10.0));
+        let (mut k, mut inputs) = tool(&h, FRAME);
+        inputs[0].items = vec![wall.clone()];
+        assert_eq!(face_hint(&h.app, &mut k, &inputs), Some(tr!("ui.model_gdt.flatness_on_cylinder")));
+        assert!(h.app.session.doc.annotations.planes.is_empty(), "the view plane is made only on OK");
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        k.on = Some(On::Plane(plane));
+        k.at = Some([50.0, 20.0]);
+        let before = (h.app.session.doc.annotations.clone(), h.app.session.undo.len());
+        for (face, ty, expected) in [
+            (&top, Flatness, None),
+            (&top, Cylindricity, Some(tr!("ui.model_gdt.cylindricity_on_plane"))),
+            (&top, Roundness, Some(tr!("ui.model_gdt.roundness_on_plane"))),
+            (&wall, Flatness, Some(tr!("ui.model_gdt.flatness_on_cylinder"))),
+            (&wall, Cylindricity, None),
+            (&wall, Roundness, None),
+        ] {
+            inputs[0].items = vec![face.clone()];
+            k.fields.characteristic = ty;
+            let original = commands(&h.app, &k, &inputs).unwrap();
+            let hint = face_hint(&h.app, &mut k, &inputs);
+            assert_eq!(hint, expected);
+            assert_eq!(commands(&h.app, &k, &inputs).unwrap(), original);
+            let p = &original[0].1;
+            let query = json!({"plane": plane, "controls": p["controls"], "characteristic": p["characteristic"]});
+            let reply = h.app.run("annotation.choices", query).unwrap();
+            let row = reply["characteristics"].as_array().unwrap().iter().find(|r| r["name"] == p["characteristic"]).unwrap();
+            assert_eq!(hint.is_some(), row["rule"] == "shape_mismatch");
+        }
+        k.fields.characteristic = Flatness;
+        k.clicked = Some((wall.clone(), [13.0, 14.0, 20.0]));
+        assert_eq!(face_hint(&h.app, &mut k, &inputs), None, "the rim belongs to two faces");
+        inputs[0].items = vec![top, wall];
+        assert_eq!(face_hint(&h.app, &mut k, &inputs), None);
+        inputs[0].items.clear();
+        assert_eq!(face_hint(&h.app, &mut k, &inputs), None);
+        assert_eq!((h.app.session.doc.annotations.clone(), h.app.session.undo.len()), before);
     }
 
     /// A new datum: Feature, then its place, then OK, which makes the view's plane with it, one
@@ -1722,6 +1883,39 @@ mod tests {
         assert!((low - 60.0).abs() < 1e-6 && (high - 160.0).abs() < 1e-6, "drawn on the edges, not 60 mm to their left: {xs:?}");
         let o = on.origin;
         assert!((o.x - 60.0).abs() < 1e-9 && o.y.abs() < 1e-9 && (o.z - 190.0).abs() < 1e-9, "the plane stands at the component's origin: {o:?}");
+    }
+
+    /// The planes of a component placed twice stand together at the placement being worked in, also
+    /// when all that changed since they stood at the other one is a frame on one of them (#36651).
+    #[test]
+    fn the_planes_of_a_component_placed_twice_stay_together_when_one_is_edited() {
+        let mut h = Harness::new();
+        let created = h.app.run("component.create", json!({"name": "Frame", "grounded": false})).unwrap();
+        let (component, first) = (created["component"].as_u64().unwrap(), created["occurrence"].as_u64().unwrap());
+        h.app.run("solid.box", json!({"length": 100, "width": 20, "height": 30, "body_name": "Bar"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component": component, "translate": [0, 70, 0]})).unwrap();
+        let second = copy["occurrence"].as_u64().unwrap();
+        let mut plane = |view: &str| -> (u64, u64) {
+            let plane = json!({"component": component, "on": {"view": view}});
+            let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+            let frame = json!({"plane": plane, "characteristic": "flatness", "tolerance_mm": 0.1, "controls": {"face": [50, 0, 15]}, "at": [0, -10]});
+            (plane, h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap())
+        };
+        let ((front, edited), (top, _)) = (plane("front"), plane("top"));
+        // Where both planes stand along Y with a placement of the component active, after an edit of
+        // the front plane's frame if there is one.
+        let mut stand = |occurrence: u64, tolerance: Option<f64>| {
+            h.app.run("component.activate", json!({"component": component, "occurrence": occurrence, "path": [occurrence]})).unwrap();
+            if let Some(tolerance) = tolerance {
+                h.app.run("annotation.frame.edit", json!({"frame": edited, "set": {"tolerance_mm": tolerance}})).unwrap();
+            }
+            [front, top].map(|plane| model_annotations::plane_of(&h.app, plane).unwrap().origin.y)
+        };
+        assert_eq!(stand(first, None), [0.0, 0.0]);
+        assert_eq!(stand(second, Some(0.2)), [70.0, 70.0], "the second one active, then one frame edited");
+        assert_eq!(stand(first, None), [0.0, 0.0], "the first one active again");
+        assert_eq!(stand(first, Some(0.3)), [0.0, 0.0]);
     }
 
     /// In an assembly, an annotation on a sub-component's face is that component's, not the root's:

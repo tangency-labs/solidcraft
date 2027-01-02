@@ -15,7 +15,16 @@ pub struct Drawing {
     /// The view being drawn (none: a picture's setup), and when it was asked for.
     view: Option<u64>,
     asked: web_time::Instant,
+    /// How far the worker has got through the stage it is in (#33179).
+    progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+    /// The highest [`percent`] shown for this view.
+    shown: std::cell::Cell<usize>,
 }
+
+/// The stages a view goes through, in their order, and where each ends in percent of the view: the
+/// exact lines' bodies, then, for bodies drawn from their mesh, the meshes, their index, their
+/// projection and what they hide.
+const STAGES: [(&str, usize); 5] = [("hidden_lines", 50), ("dxf_meshes", 65), ("dxf_index", 75), ("dxf_projection", 80), ("dxf_occlusion", 100)];
 
 /// One line in the log for each view drawn: how long its lines took to work out, how long they
 /// then waited for the window to take them, and the two together. A view that takes long says
@@ -29,6 +38,28 @@ fn log_view(view: u64, worked: std::time::Duration, total: std::time::Duration) 
         waited.as_secs_f64(),
         total.as_secs_f64()
     );
+}
+
+/// How far the view nearest its end has got, of those being drawn on workers, in percent of the whole
+/// view: none while no stage has reported (#33179).
+pub fn percent(app: &SolveApp) -> Option<usize> {
+    app.drawing_jobs.iter().filter_map(Drawing::percent).max()
+}
+
+impl Drawing {
+    /// How far this view has got. It never goes back, though some views go through a stage again.
+    fn percent(&self) -> Option<usize> {
+        if let Some((name, done, total)) = self.progress.work()
+            && let Some(at) = STAGES.iter().position(|(stage, _)| *stage == name)
+        {
+            let from = at.checked_sub(1).and_then(|before| STAGES.get(before)).map_or(0, |(_, end)| *end);
+            let to = STAGES.get(at).map_or(from, |(_, end)| *end);
+            let now = from + (to - from).saturating_mul(done) / total.max(1);
+            self.shown.set(self.shown.get().max(now));
+            return Some(self.shown.get());
+        }
+        Some(self.shown.get()).filter(|shown| *shown > 0)
+    }
 }
 
 /// The views drawn at the same time at most: one for every two cores, up to the four standard views a
@@ -90,13 +121,15 @@ pub fn tick(app: &mut SolveApp) -> bool {
 fn start(job: drawing_scene::Job) -> Option<Drawing> {
     let (tx, done) = std::sync::mpsc::channel();
     let (view, asked) = (job.view(), web_time::Instant::now());
+    let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    let watching = progress.clone();
     let work = move || {
         let began = web_time::Instant::now();
-        let done = job.run();
+        let done = solidcraft_engine::doc::progress::watch(watching, || job.run());
         let _ = tx.send((done, began.elapsed()));
     };
-    std::thread::Builder::new().name("drawing view".into()).spawn(work).ok()?;
-    Some(Drawing { done, view, asked })
+    solidcraft_kernel::kernel_thread("drawing view").spawn(work).ok()?;
+    Some(Drawing { done, view, asked, progress, shown: Default::default() })
 }
 
 #[cfg(test)]
@@ -132,7 +165,8 @@ mod tests {
         drawing_scene::extract(&mut h.app.session, sheet).unwrap();
         let job = drawing_scene::begin(&mut h.app.session).unwrap();
         let (tx, done) = std::sync::mpsc::channel();
-        h.app.drawing_jobs.push(super::Drawing { done, view: job.view(), asked: web_time::Instant::now() });
+        let (view, asked) = (job.view(), web_time::Instant::now());
+        h.app.drawing_jobs.push(super::Drawing { done, view, asked, progress: Default::default(), shown: Default::default() });
         app_up(&mut h.app);
         h.frames_at_rest(2.0, 0.05);
         assert!(!super::idle(&h.app) && h.widget("Later").is_none());
@@ -217,5 +251,33 @@ mod tests {
         assert!(shown.stale.is_empty() && shown.stale_dimensions.is_empty() && super::idle(&h.app));
         assert_eq!(serde_json::to_string(&*shown.scene).unwrap(), serde_json::to_string(&built.scene).unwrap());
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
+    }
+
+    /// The sheet's hint says how far the view on the worker has got, as the worker's watch reports
+    /// its stages, and nothing before a stage has reported. It only goes up, also where the view
+    /// goes through an earlier stage again (#33179).
+    #[test]
+    fn the_view_being_drawn_says_how_far_it_has_got() {
+        let mut h = crate::scenario::Harness::new();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        let (view, asked, shown) = (None, web_time::Instant::now(), Default::default());
+        h.app.drawing_jobs = vec![super::Drawing { done: rx, view, asked, progress: progress.clone(), shown }];
+        assert_eq!(super::percent(&h.app), None);
+        let stages = [
+            (("hidden_lines", 1, 2), 25),
+            (("dxf_meshes", 0, 3), 50),
+            (("dxf_index", 1, 2), 70),
+            (("dxf_occlusion", 64, 128), 90),
+            (("dxf_meshes", 1, 3), 90),
+            (("another", 1, 3), 90),
+            (("dxf_occlusion", 128, 128), 100),
+        ];
+        solidcraft_engine::doc::progress::watch(progress, || {
+            for ((name, done, total), want) in stages {
+                solidcraft_engine::kernel::watch::current().unwrap().progress(name, done, total);
+                assert_eq!(super::percent(&h.app), Some(want), "{name} {done}/{total}");
+            }
+        });
     }
 }

@@ -17,7 +17,7 @@ use solidcraft_engine::sketch::LinkSource;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, edge_sel_on, face_sel_on, link_body, link_sel};
 use crate::dialogs_surface::Surf;
 use crate::selection::{EDGES, FACES, SKETCH_LINES, SelInput, items};
 use crate::tool_form::Field;
@@ -75,7 +75,7 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
         return Err(solidcraft_ui_text::tr("ui.offset_curve_pick_face").to_string());
     };
     let from = match items(inputs, 1).first() {
-        Some(Sel::Edge { body, point, .. }) => json!({"edge": [point.x, point.y, point.z], "body": body}),
+        Some(Sel::Edge { body, point, .. }) => json!({"edge": [point.x, point.y, point.z], "body": link_body(&app.session, body)}),
         // A curve of the sketch being edited would offset into itself: the curve must be another's.
         Some(Sel::ExternalSketchCurve { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. })
             if Some(*sketch) == app.session.active_sketch =>
@@ -87,7 +87,7 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
         _ => return Err(solidcraft_ui_text::tr("ui.offset_curve_pick_from").to_string()),
     };
     let distance = length(app, "Distance", &o.distance)?;
-    let mut p = json!({"face": [point.x, point.y, point.z], "body": body, "from": from, "distance": distance});
+    let mut p = json!({"face": [point.x, point.y, point.z], "body": link_body(&app.session, body), "from": from, "distance": distance});
     if !o.tolerance.trim().is_empty() {
         p["tolerance"] = json!(length(app, "Tolerance", &o.tolerance)?);
     }
@@ -106,10 +106,9 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(OffsetCurveOpts, Vec<SelInput>)> {
     let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } = source else { return None };
     let s = &app.session;
-    let only = |b: &str| (!b.is_empty()).then_some(b.to_string());
-    let face = crate::dialogs::face_sel_on(s, only(body).as_deref(), *at);
+    let face = link_sel(s, body, *at, face_sel_on);
     let from = match from.as_ref() {
-        LinkSource::Edge { body: of, at } => crate::dialogs::edge_sel_on(s, only(of).as_deref(), *at),
+        LinkSource::Edge { body: of, at } => link_sel(s, of, *at, edge_sel_on),
         LinkSource::SketchCurve { sketch, curve } => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: curve.clone() }),
         _ => None,
     };

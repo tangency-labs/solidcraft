@@ -106,6 +106,7 @@ struct Existing {
     doc: Arc<solidcraft_engine::doc::Document>,
     sketch_id: Option<u64>,
     param: String,
+    driven: Option<String>,
     expr: String,
     /// The parameter rows' changes it was worked out with (see [`parameter_changes`]).
     changes: Changes,
@@ -185,11 +186,13 @@ pub(super) fn forget() {
 }
 
 /// What OK would make of the typed value `expr` with the rows' `changes`: the sketch it gives, why
-/// the value is refused, and why the rows' changes are.
+/// the value is refused, and why the rows' changes are. When `driven` names a driven constraint
+/// being converted to driving, the scratch session converts it first just like [`super::make_driving`].
 fn existing(
     app: &SolveApp,
     sketch_id: Option<u64>,
     param: &str,
+    driven: Option<&str>,
     expr: &str,
     changes: &Changes,
     allow_flip: bool,
@@ -200,12 +203,12 @@ fn existing(
             Arc::ptr_eq(&x.doc, &app.session.doc)
                 && x.sketch_id == sketch_id
                 && x.param == param
+                && x.driven.as_deref() == driven
                 && x.expr == expr
                 && &x.changes == changes
                 && x.allow_flip == allow_flip
         });
         if !current {
-            let expression = crate::length_input::expression(&app.session.doc, expr, kind(&app.session.doc, param));
             let mut scratch = app.session.scratch();
             let rows = if changes.is_empty() {
                 Ok(())
@@ -219,15 +222,37 @@ fn existing(
             let (sketch, error, row_error) = match rows {
                 Err(row_error) => (None, None, Some(row_error)),
                 Ok(()) => {
-                    let mut params = json!({"name": param, "expression": expression});
-                    if allow_flip {
-                        params["allow_flip"] = json!(true);
-                    }
-                    match scratch.execute("parameters.change", &params) {
-                        Ok(_) => {
-                            (sketch_id.and_then(|id| scratch.world_state().ok()?.sketches.iter().find(|s| s.feature == id).cloned()), None, None)
+                    let target_param = if let Some(constraint) = driven {
+                        scratch
+                            .execute("sketch.toggle_driven", &json!({"constraint": constraint, "driven": false}))
+                            .map_err(|e| shown_error("sketch.toggle_driven", &e.to_string()))
+                            .and_then(|_| {
+                                scratch
+                                    .active_sketch
+                                    .or(sketch_id)
+                                    .and_then(|sk| scratch.doc.sketch(sk).ok()?.constraints.iter().find(|c| c.id == constraint)?.param.clone())
+                                    .ok_or_else(|| "The dimension value is unavailable".to_string())
+                            })
+                    } else {
+                        Ok(param.to_string())
+                    };
+                    match target_param {
+                        Err(e) => (None, Some(e), None),
+                        Ok(target_param) => {
+                            let expression = crate::length_input::expression(&scratch.doc, expr, kind(&scratch.doc, &target_param));
+                            let mut params = json!({"name": target_param, "expression": expression});
+                            if allow_flip {
+                                params["allow_flip"] = json!(true);
+                            }
+                            match scratch.execute("parameters.change", &params) {
+                                Ok(_) => (
+                                    sketch_id.and_then(|id| scratch.world_state().ok()?.sketches.iter().find(|s| s.feature == id).cloned()),
+                                    None,
+                                    None,
+                                ),
+                                Err(e) => (None, Some(shown_error("parameters.change", &e.to_string())), None),
+                            }
                         }
-                        Err(e) => (None, Some(shown_error("parameters.change", &e.to_string())), None),
                     }
                 }
             };
@@ -235,6 +260,7 @@ fn existing(
                 doc: app.session.doc.clone(),
                 sketch_id,
                 param: param.to_string(),
+                driven: driven.map(str::to_string),
                 expr: expr.to_string(),
                 changes: changes.clone(),
                 allow_flip,
@@ -247,12 +273,23 @@ fn existing(
     })
 }
 
+/// Evaluation error from the scratch preview of an existing dimension when the inline box has
+/// opted into flipping constraints, so a secondary conflict is shown instead of "Flipped constraints".
+pub(super) fn existing_preview_error(app: &SolveApp, e: &Edit) -> Option<String> {
+    if e.draft.is_some() || e.sheet.is_some() || !e.allow_flip() {
+        return None;
+    }
+    let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
+    let (_, error, row_error) = existing(app, e.sketch.or(app.session.active_sketch), &e.param, e.driven.as_deref(), &e.expr, &changes, true);
+    error.or(row_error)
+}
+
 /// Draw what the open window's value moves in the sketch, in the preview colour, over the sketch
 /// as it is. A value OK would refuse shows nothing. Also paints the flipped preview when the
 /// inline box has opted into flipping constraints for an existing dimension (including finished
 /// sketches edited from the model view).
 pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some((sketch, param, (expr, changes), allow_flip, draft)) = EDIT.with(|edit| {
+    let Some((sketch, param, driven, (expr, changes), allow_flip, draft)) = EDIT.with(|edit| {
         let edit = edit.borrow();
         let e = edit.as_ref()?;
         let allow_flip = e.allow_flip();
@@ -262,14 +299,14 @@ pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let sketch = e.sketch.or(app.session.active_sketch)?;
         let draft = e.draft.as_ref().map(|d| (d.sketch, d.preview.clone(), d.error.is_some()));
         let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
-        Some((sketch, e.param.clone(), (e.expr.clone(), changes), allow_flip, draft))
+        Some((sketch, e.param.clone(), e.driven.clone(), (e.expr.clone(), changes), allow_flip, draft))
     }) else {
         return;
     };
     let after = match draft {
         Some((id, preview, false)) => preview.sketches.iter().find(|s| s.feature == id).cloned(),
         Some((_, _, true)) => None,
-        None => existing(app, Some(sketch), &param, &expr, &changes, allow_flip).0,
+        None => existing(app, Some(sketch), &param, driven.as_deref(), &expr, &changes, allow_flip).0,
     };
     let state = app.session.world_state().ok();
     let changes = after.and_then(|after| crate::preview::sketch_changes(state.as_ref().and_then(|state| state.sketch(sketch)), &after));
@@ -328,7 +365,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
         Some(draft) => (kind(&draft.preview_doc, &e.param), draft.error.clone(), None),
         None => {
             let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
-            let (_, error, row_error) = existing(app, e.sketch.or(app.session.active_sketch), &e.param, &e.expr, &changes, e.allow_flip());
+            let (_, error, row_error) =
+                existing(app, e.sketch.or(app.session.active_sketch), &e.param, e.driven.as_deref(), &e.expr, &changes, e.allow_flip());
             (kind(&app.session.doc, &e.param), error, row_error)
         }
     };
@@ -465,7 +503,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(|i| crate::value_step::key_tenths(i, fine)) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                // The dimension window also steps independently of the general stepping switch.
+                // The dimension window also steps while the wheel setting is off.
                 let wheel_over = if crate::value_step::focused_only(ctx) {
                     crate::value_step::note_wheel_target(ctx, r.id, r.rect);
                     r.has_focus() && r.hovered()
@@ -519,6 +557,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     Some(true)
                 } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
+                } else if crate::ui_kit::typed_left(ui.ctx()) {
+                    // A save takes what was typed, as a click outside does.
+                    if e.live.is_none() && (e.owned || !e.params.is_empty()) {
+                        Some(true)
+                    } else {
+                        r.request_focus();
+                        None
+                    }
                 } else if e.fresh > 0
                     || on_window
                     || on_flip_button

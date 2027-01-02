@@ -406,6 +406,40 @@ fn a_parameter_read_by_a_feature_placement_lists_the_feature_as_its_user() {
     assert!(users["users"].as_array().is_some_and(|u| u.iter().any(|x| x["name"] == "Pivot")), "{users}");
 }
 
+/// #39397: a sketch on a drawing sheet uses the design's parameters in its dimensions and point
+/// coordinates. Such a parameter looked unused, and deleting it left a drawing that can't be exported.
+#[test]
+fn a_parameter_read_by_a_sheet_sketch_lists_the_drawing_as_its_user_and_stays() {
+    let mut s = Session::default();
+    for (name, expression) in [("Width", "40 mm"), ("Up", "150 mm"), ("spare", "1 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    let made = run(&mut s, "drawing.create", json!({"name": "Plate"}));
+    let sheet_sketch = run(&mut s, "drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[60, "Up"], [140, "Up"]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": [line["curves"][0]], "value": "2 * Width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "user"}));
+    let g = run(&mut s, "parameters.graph", json!({}));
+    for name in ["Width", "Up"] {
+        assert_eq!(row(&list, name)["used_by"], json!(["Drawing:Plate"]), "{list}");
+        assert!(g["edges"].as_array().unwrap().iter().any(|e| e[0] == "Drawing:Plate" && e[1] == name), "{g}");
+        let users = run(&mut s, "parameters.users", json!({"name": name}))["users"].clone();
+        assert_eq!(users.as_array().map(Vec::len), Some(1), "{users}");
+        assert_eq!(users[0]["type"], "sheet_sketch");
+        assert_eq!((&users[0]["drawing"], &users[0]["sketch"]), (&sheet_sketch["drawing"], &sheet_sketch["sketch"]), "{users}");
+        let why = err(&mut s, "parameters.delete", json!({"name": name}));
+        assert!(why.contains(&format!("`{name}` is used by sketch")) && why.contains("in drawing Plate"), "{why}");
+        assert!(s.doc.param(name).is_some());
+    }
+    assert_eq!(row(&list, "spare")["used_by"], json!([]), "{list}");
+    run(&mut s, "parameters.delete", json!({"name": "spare"}));
+    // Without the sketch, nothing holds the parameter any more.
+    run(&mut s, "drawing.delete", json!({"drawing": "Plate"}));
+    run(&mut s, "parameters.delete", json!({"name": "Width"}));
+}
+
 /// #4420: sheet metal and plastic rules and the plane of a canvas hold expressions too. Renaming a
 /// parameter they use renames it there, and they count as its users (so it can't be deleted).
 #[test]
@@ -759,6 +793,50 @@ fn favorites_survive_export_and_import() {
     let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
     assert!(refused.contains("favorite"), "{refused}");
     assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
+/// An import sets values as `parameters.change` does, so the configuration rules apply to it too:
+/// a switch parameter switches its features, and a limit marked `enforce_on_edit` holds.
+#[test]
+fn an_import_follows_the_configuration_rules_as_a_change_does() {
+    // A 10 mm cube with a 4 mm hole that `Enable` = 0 switches off; `W` is held between 5 and 40 mm.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 4, "name": "Hole"}));
+    let hole = s.doc.features.last().map_or(0, |f| f.id);
+    run(&mut s, "config.configure", json!({"params": ["Enable", "W"], "features": ["Hole"]}));
+    let off = json!({"type": "parameter", "parameter": "Enable", "operator": "eq", "expression": "0"});
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "off", "name": "Hole off", "enabled": true, "condition": off,
+            "effect": {"type": "drive_suppression", "feature": hole, "value": true}}}),
+    );
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "range", "name": "Width range", "enforce_on_edit": true, "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "W", "minimum": "5 mm", "maximum": "40 mm"}}}),
+    );
+    let drilled = volume(&mut s);
+    assert!(drilled < 900.0, "the hole is cut: {drilled}");
+
+    // A value outside the limit refuses the whole table, as `parameters.change` refuses the edit.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\nW,90 mm\n"}));
+    assert!(refused.contains("Width range"), "{refused}");
+    assert!(refused.contains("W = 90 mm"), "{refused}");
+    assert_eq!((expr_of(&mut s, "Enable"), expr_of(&mut s, "W")), ("1".to_string(), "10 mm".to_string()));
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
+
+    let r = run(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\n"}));
+    assert_eq!(r["switched"], json!([{"feature": hole, "name": "Hole", "suppressed": true}]), "{r}");
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9, "the hole is off: {}", volume(&mut s));
+    // One undo takes back the imported value and the switch.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr_of(&mut s, "Enable"), "1");
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
 }
 
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
@@ -1171,6 +1249,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
         let mut t = Session::default();
         run(&mut t, "parameters.import", json!({"text": text}));
         assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
+/// A comment keeps the spaces at its ends through `parameters.export` and `parameters.import`, in
+/// the default table and in the one with the model's own values (#41986).
+#[test]
+fn a_comment_keeps_the_spaces_at_its_ends_through_an_export_and_import() {
+    let comments = ["  indented ", " start", "end ", "   ", "\u{a0}no-break\u{a0}", " a, b ", " =x ", "plain"];
+    let mut s = Session::default();
+    for (i, comment) in comments.iter().enumerate() {
+        run(&mut s, "parameters.add", json!({"name": format!("p{i}"), "expression": "1", "comment": comment}));
+    }
+    let of = |s: &Session| s.doc.param_rows().into_iter().map(|r| r.comment).collect::<Vec<_>>();
+    assert_eq!(of(&s), comments);
+    for export in [json!({"format": "csv"}), json!({"format": "csv", "include_model": true}), json!({"format": "json"})] {
+        let text = run(&mut s, "parameters.export", export.clone())["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(of(&t), comments, "{export}: {text}");
     }
 }
 
@@ -3128,7 +3225,12 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
     assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
     assert_eq!(rewritten("max(w, 1) + 2"), None);
     assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w + 1/8*3"), None);
     assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    // A fraction is one number (#43694), where it is added and not where it scales.
+    assert_eq!(rewritten("w + 1/8").as_deref(), Some("w + 1/8 mm"));
+    assert_eq!(rewritten("1/8 + w * 1/2 - 3 / 4").as_deref(), Some("1/8 mm + w * 1/2 - 3 / 4 mm"));
+    assert_eq!(rewritten("(w + 2 1/8) * 2").as_deref(), Some("(w + 2 1/8 mm) * 2"));
     assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
 
     let mut s = Session::default();
@@ -3140,6 +3242,16 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
         run(&mut s, "document.units", json!({"units": unit}));
         assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
     }
+
+    // From an inch design, where `w + 1/8` is 0.44 in: it was 8.125 mm after the change.
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 1/8", "width": 1, "height": 1}));
+    let before = volume(&mut s);
+    assert!(rel(before, 11.175 * 25.4 * 25.4) < 1e-9, "{before}");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
@@ -3579,6 +3691,243 @@ fn a_value_that_works_out_to_negative_zero_is_reported_as_zero() {
     // Nothing else changes: a value that is not zero reads as it did, and the zero still adds up.
     assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-gap + 5 mm"}))["value"], json!(5.0));
     assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-0.1 - 0.2"}))["value"], json!(-0.3));
+}
+
+/// A turned part's profile in the XY plane: a wall of radius 12.5 up from the axis, a top line of
+/// length 100, a 0.5 chamfer at its end and an end face of length 12 down to the axis. Returns the
+/// session, the sketch feature, the references of the profile's five corners and the name of the
+/// end face's parameter.
+fn chamfered_profile() -> (Session, u64, Vec<String>, String) {
+    let (r, c, l) = (12.5, 0.5, 100.0);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}));
+    // The lines, in the order drawn: wall, top, chamfer, end face, bottom.
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    assert_eq!(lines.len(), 5, "{drawn}");
+    let mut corners = vec![format!("{}.start", lines[0])];
+    corners.extend(lines.iter().take(4).map(|line| format!("{line}.end")));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": corners[0].as_str(), "b": "origin"}));
+    for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": l}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()}));
+    let face = run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": r - c}));
+    let face = face["param"].as_str().expect("the end face's dimension").to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Profile").expect("Profile").id;
+    (s, feature, corners, face)
+}
+
+/// The profile's corners as the evaluated sketch has them now.
+fn profile_points(s: &Session, feature: u64, corners: &[String]) -> Vec<[f64; 2]> {
+    let state = s.model.state();
+    let Some(solved) = state.sketch(feature) else { return Vec::new() };
+    let sk = &solved.sketch;
+    corners.iter().filter_map(|c| sk.resolve_point(c).and_then(|p| sk.point(p))).map(|p| [p.x, p.y]).collect()
+}
+
+/// A turned part's profile with a bevel of size `c` at the end of its top line, whose length `L` and
+/// height `r` are user parameters, extruded 5 mm. Changing both in one go keeps the bevel on its
+/// side, in either order of the names, and so does typing the old values back one by one. The
+/// volumes are those of the rectangle `L + c` by `r` less the bevel's triangle, 5 mm thick.
+#[test]
+fn two_values_changed_together_keep_a_bevel_on_its_side_there_and_back() {
+    let c = 1.683;
+    let expected = |l: f64, r: f64| 5.0 * ((l + c) * r - c * c / 2.0);
+    for ((l0, r0), (l1, r1)) in [((20.902, 9.677), (45.984, 14.515)), ((45.984, 14.515), (20.902, 9.677))] {
+        let mut s = Session::default();
+        for (name, value) in [("r", r0), ("L", l0), ("c", c)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let corners = [[0.0, 0.0], [0.0, r0], [l0, r0], [l0 + c, r0 - c], [l0 + c, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "infer": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        for (line, mode) in [("l1", "vertical"), ("l2", "horizontal"), ("l4", "vertical"), ("l5", "horizontal")] {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+        }
+        for (line, value) in [("l1", "r"), ("l2", "L"), ("l3", "c*sqrt(2)"), ("l4", "r-c")] {
+            run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 5, "operation": "new", "body_name": "Q"}));
+        let mm = |v: f64| format!("{v} mm");
+        let is = |s: &mut Session, l: f64, r: f64, when: &str| {
+            let (now, want) = (volume(s), expected(l, r));
+            assert!((now - want).abs() < 1e-6 * want, "L {l0} r {r0} to L {l1} r {r1}, {when}: {now}, not {want}");
+        };
+        is(&mut s, l0, r0, "as drawn");
+        let both = run(&mut s, "parameters.change", json!({"changes": {"L": mm(l1), "r": mm(r1)}}));
+        is(&mut s, l1, r1, "both changed");
+        assert!(both.get("sketch_notes").is_none(), "no corner turned: {both}");
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": mm(l0)}));
+        run(&mut s, "parameters.change", json!({"name": "r", "expression": mm(r0)}));
+        is(&mut s, l0, r0, "typed back");
+    }
+}
+
+/// An end face made longer than the wall's top turns the chamfer's corner over on purpose (the
+/// bevel becomes a bump): the solve keeps the only solution there is, and says so in `sketch_notes`,
+/// naming the sketch, the dimension and where, and asking to check it, without warning on the
+/// sketch feature or saying it is wrong. (The face's first point cannot be held there: the wall
+/// and the axis place the other end.)
+#[test]
+fn a_corner_a_value_turns_over_on_purpose_is_told_neutrally() {
+    let (mut s, feature, corners, face) = chamfered_profile();
+    let reply = run(&mut s, "parameters.change", json!({"name": face.as_str(), "expression": "13 mm"}));
+    let warning = s.model.result(feature).and_then(|r| r.warning.clone());
+    assert_eq!(warning, None, "a turned corner is no sketch warning: {reply}");
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    let notes: Vec<String> = reply["sketch_notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Profile") && n.contains("turned") && n.contains(&format!("`{face}`")) && n.contains("check that this is intended")),
+        "{reply}"
+    );
+    assert!(!notes.iter().any(|n| n.contains("allow both sides")), "{notes:?}");
+    // The chamfer's end is above the top line now, as the new value gives it.
+    let points = profile_points(&s, feature, &corners);
+    assert!(points.get(3).is_some_and(|p| (p[1] - 13.0).abs() < 1e-6), "{points:?}");
+}
+
+/// When a sketch also rebuilds a text whose expression gives it different words in the same
+/// evaluation that turns a corner of two lines over, `parameters.change` pairs the stored sketch
+/// with the rebuilt text entities so `sketch_notes` still names the sketch, dimension and corner,
+/// without warning on the sketch feature.
+#[test]
+fn a_turned_corner_is_still_told_when_a_text_rebuilds_in_the_same_change() {
+    let (r, l, c) = (12.5, 100.0, 0.5);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "face_len", "expression": format!("{} mm", r - c)}));
+    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "I", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}));
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    assert_eq!(lines.len(), 5, "{drawn}");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": "origin"}));
+    for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": l}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()}));
+    let face = run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": "face_len"}));
+    let face_param = face["param"].as_str().expect("the end face's dimension parameter").to_string();
+    run(&mut s, "sketch.text", json!({"text_expression": "Label", "at": [20, 20], "height": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Profile").expect("Profile").id;
+    let reply = run(&mut s, "parameters.change", json!({"changes": {"Label": "WWM", "face_len": "13 mm"}}));
+    assert_eq!(s.model.result(feature).and_then(|res| res.warning.as_deref()), None, "a turned corner is no sketch warning: {reply}");
+    let notes = reply["sketch_notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        notes.iter().filter_map(|n| n.as_str()).any(|n| n.contains("Profile")
+            && n.contains("turned")
+            && n.contains(&format!("`{face_param}`"))
+            && n.contains("check that this is intended")),
+        "reply {reply}"
+    );
+}
+
+/// The notched block from #29849: a 40 × 30 block with a 20 × 20 notch whose wall `l4` is driven
+/// by user parameter `D` (20 mm), extruded 10 mm with every profile.
+fn notched_block_for_notes() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    for (line, value) in [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D")] {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    let profile = s.doc.find_feature("Profile").expect("Profile").id;
+    (s, profile)
+}
+
+/// Setting `D` on the notched block (#29849) from 35 mm back to 20 mm repairs the outline:
+/// `warnings` lists only `Block` ending its self-crossing warning (`null`) with no turned-corner
+/// warning on `Profile`, while `sketch_notes` reports the 2 corners of `Profile` that turned back.
+#[test]
+fn notched_block_d_from_35_to_20_tells_turned_corners_only_in_sketch_notes() {
+    for many in [false, true] {
+        let (mut s, profile) = notched_block_for_notes();
+        let change = |s: &mut Session, expr: &str| {
+            let p = if many { json!({"changes": {"D": expr}}) } else { json!({"name": "D", "expression": expr}) };
+            run(s, "parameters.change", p)
+        };
+        let to_35 = change(&mut s, "35 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{to_35}");
+        assert!(to_35["sketch_notes"].as_array().is_some_and(|n| n.len() == 1), "{to_35}");
+
+        let back = change(&mut s, "20 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{back}");
+        let warnings = back["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings, vec![json!({"feature": "Block", "warning": null})], "{back}");
+        let notes = back["sketch_notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(notes.len(), 1, "{back}");
+        let note = notes[0].as_str().unwrap_or_default();
+        assert!(note.contains("`Profile`") && note.contains("turned 2 corner(s)") && note.contains("check that this is intended"), "{back}");
+    }
+}
+
+/// A run of edits left to its last step: the height of a box, which the notched block's wall reads,
+/// goes from 20 to 35 mm and turns the block's corners, and a `parameters.change` of another
+/// parameter evaluates it. Its reply has the note, once, whether it renames, comments or changes a
+/// value, and where a driven dimension has the run evaluated before the change is made.
+#[test]
+fn the_change_that_evaluates_a_run_tells_the_corners_the_run_turned() {
+    let last = [json!({"name": "Other", "new_name": "Else"}), json!({"name": "Other", "comment": "c"}), json!({"changes": {"Other": "6 mm"}})];
+    for driven in [false, true] {
+        for p in &last {
+            let (mut s, _) = notched_block_for_notes();
+            run(&mut s, "parameters.add", json!({"name": "Other", "expression": "5 mm"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 20, "corner": [100, 0, 0], "operation": "new_body", "body_name": "Gauge"}),
+            );
+            let gauge = s.doc.features.last().expect("the box").id;
+            let height = s.doc.feature(gauge).and_then(|f| f.param_names.last().cloned()).expect("the height's name");
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": height}));
+            if driven {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Measured"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]], "ids": ["measured"], "connect": false}));
+                run(&mut s, "sketch.dimension", json!({"entities": ["measured"], "driven": true, "name": "gauge"}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            s.set_defer_edit_refreshes(true);
+            let left = run(&mut s, "timeline.edit", json!({"feature": gauge, "set": {"height": "35"}}));
+            assert_eq!(left["recomputed"], 0, "left for the change: {left}");
+            s.set_defer_edit_refreshes(false);
+            let told = run(&mut s, "parameters.change", p.clone());
+            let notes = told["sketch_notes"].as_array().cloned().unwrap_or_default();
+            assert!(notes.len() == 1 && notes[0].as_str().is_some_and(|n| n.contains("`Profile`")), "driven {driven}, {p}: {told}");
+            let after = run(&mut s, "parameters.change", json!({"name": "D", "comment": "the wall"}));
+            assert!(after.get("sketch_notes").is_none(), "driven {driven}, {p}: told once: {after}");
+        }
+    }
+}
+
+/// Setting `D` on the notched block (#29849) from 35 mm to 40 mm turns no corner and changes no
+/// warning: neither `warnings` nor `sketch_notes` reports anything.
+#[test]
+fn notched_block_d_from_35_to_40_leaves_warnings_and_sketch_notes_empty() {
+    for many in [false, true] {
+        let (mut s, profile) = notched_block_for_notes();
+        let change = |s: &mut Session, expr: &str| {
+            let p = if many { json!({"changes": {"D": expr}}) } else { json!({"name": "D", "expression": expr}) };
+            run(s, "parameters.change", p)
+        };
+        change(&mut s, "35 mm");
+        let to_40 = change(&mut s, "40 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{to_40}");
+        assert!(to_40.get("warnings").is_none(), "{to_40}");
+        assert!(to_40.get("sketch_notes").is_none(), "{to_40}");
+    }
 }
 
 /// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
@@ -4486,4 +4835,41 @@ fn a_dimensions_first_point_stays_when_the_edit_turns_the_step_beside_it() {
     let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
     assert!((a.x - 35.0).abs() < 1e-6 && (a.y - 5.0).abs() < 1e-6, "{a:?}");
     assert!((b.x - 35.0).abs() < 1e-6 && (b.y - 13.0).abs() < 1e-6, "{b:?}");
+}
+
+/// An imported value moves a sketch as the same value typed in Parameters does: a rounded
+/// corner keeps its sides and a negative distance flips to the other side.
+#[test]
+fn an_imported_value_moves_a_sketch_as_a_change_does() {
+    let fillet: &[(&str, Value)] = &[
+        ("parameters.add", json!({"name": "R", "expression": "4 mm"})),
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 10], [50, 10], [50, 40]], "ids": ["a", "b"]})),
+        ("sketch.fillet", json!({"point": "a.end", "radius": "R"})),
+    ];
+    let distance: &[(&str, Value)] = &[
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 0], [10, 50]], "ids": ["ref"]})),
+        ("sketch.constraint.fix", json!({"entities": ["ref"]})),
+        ("sketch.point", json!({"point": [30, 20], "id": "p"})),
+        ("sketch.dimension", json!({"entities": ["p", "ref"], "value": "20"})),
+    ];
+    for (setup, name, value) in [(fillet, "R", "10"), (distance, "d1", "-15")] {
+        let solve = |command: &str, params: Value| {
+            let mut s = Session::default();
+            for (command, params) in setup {
+                run(&mut s, command, params.clone());
+            }
+            let sketch = s.active_sketch.unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, params);
+            s.doc.sketch(sketch).unwrap().points.iter().map(|p| (p.id.clone(), p.pos)).collect::<Vec<_>>()
+        };
+        let changed = solve("parameters.change", json!({"name": name, "expression": value}));
+        let imported = solve("parameters.import", json!({"text": format!("name,unit,expression\n{name},mm,{value}\n")}));
+        assert_eq!(imported.len(), changed.len(), "{name} = {value}");
+        for ((id, at), (_, want)) in imported.iter().zip(&changed) {
+            assert!(at.dist(*want) < 1e-6, "{name} = {value}: {id} at {at:?}, a change puts it at {want:?}");
+        }
+    }
 }

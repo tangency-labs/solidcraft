@@ -209,7 +209,7 @@ pub fn tilt_within(sine: f64, extent: f64, tol: &Tolerances) -> bool {
 
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::geom_utility::p1;
+use crate::geom::geom_utility::{p1, p2};
 use crate::math::det;
 
 /// Refuses a coordinate that is not finite: a datum is built from finite numbers only.
@@ -492,6 +492,89 @@ pub fn plane_through_points(a: Point3, b: Point3, c: Point3, tol: &Tolerances) -
         origin: a,
         normal: unit_or_no_direction(ab.cross(c - a), OP)?,
         x: unit_or_no_direction(ab, OP)?,
+    })
+}
+
+/// A plane fitted to points, and how far they are from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FittedPlane {
+    /// The plane.
+    pub plane: Plane,
+    /// The root mean square of the points' distances from it.
+    pub rms: f64,
+    /// The largest of those distances.
+    pub largest: f64,
+}
+
+/// The plane nearest three or more points, in the world frame, and how far they are from it.
+///
+/// Three points have one plane, which holds them: [`plane_through_points`] with its frame, and
+/// distances of 0. More have a least-squares one, its origin the points' centroid. Its side and
+/// direction come from the order of the points too, so the whole frame turns with them: x runs
+/// from the first point towards the next one well away from it, and the normal is on the side
+/// from which the next point well off that line lies to its left.
+///
+/// # Errors
+/// `invalid_input` for fewer than three points or a coordinate not finite;
+/// [`DatumFailure::CollinearPoints`] for points within `tol.linear` of a point or a line, or
+/// [`DatumFailure::CoincidentPoints`] for two of three.
+pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<FittedPlane> {
+    const OP: &str = "geom::datum::plane_nearest_points";
+    // The share of the largest distance that counts as well away: a point nearer than that would
+    // turn the frame by its noise. Not a half or a third, which points on a grid often are at.
+    const WELL_AWAY: f64 = 0.37;
+    let [first, _, _, ..] = points else {
+        return Err(SolidError::invalid_input(OP, "fewer than three points"));
+    };
+    if let [a, b, c] = points {
+        return Ok(FittedPlane {
+            plane: plane_through_points(*a, *b, *c, tol)?,
+            rms: 0.0,
+            largest: 0.0,
+        });
+    }
+    check_finite(points, OP)?;
+    let fit = p2::best_fit_plane_to_points(points, tol.linear)?;
+    if !matches!(
+        fit.set_type,
+        p1::PointSetType::Planar | p1::PointSetType::Scattered
+    ) {
+        return Err(SolidError::datum(OP, DatumFailure::CollinearPoints));
+    }
+    let n = fit.normal;
+    // The first of `of` at least `WELL_AWAY` as long as the longest, of the points laid into the
+    // plane: one straight above the first says nothing of the direction.
+    let well_away = |of: &dyn Fn(Vec3) -> Vec3| {
+        let sizes = || {
+            points.iter().map(|p| {
+                let v = *p - *first;
+                of(v - n * n.dot(v))
+            })
+        };
+        let longest = sizes().fold(0.0_f64, |m, v| m.max(v.length()));
+        sizes()
+            .find(|v| v.length() >= WELL_AWAY * longest)
+            .ok_or_else(|| SolidError::datum(OP, DatumFailure::CollinearPoints))
+    };
+    let along = well_away(&|v| v)?;
+    let side = well_away(&|v| along.cross(v))?;
+    let normal = unit_or_no_direction(if n.dot(side) < 0.0 { n * -1.0 } else { n }, OP)?;
+    let x = unit_or_no_direction(along - normal * normal.dot(along), OP)?;
+    let (mut sum, mut count, mut largest) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for p in points {
+        let d = normal.dot(*p - fit.point).abs();
+        sum += d * d;
+        count += 1.0;
+        largest = largest.max(d);
+    }
+    Ok(FittedPlane {
+        plane: Plane {
+            origin: fit.point,
+            normal,
+            x,
+        },
+        rms: (sum / count).sqrt(),
+        largest,
     })
 }
 
