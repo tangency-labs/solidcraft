@@ -13731,6 +13731,126 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #34043: `timeline.edit` takes an angle or a direction, as `surface.extend` does. The 10 mm
+    /// square's strip at 30°, 5 long, is 5 sin 30° = 2.5 high; given a direction beside its angle it
+    /// is refused and stays, and with the angle given as null it goes straight up, 5 high. The other
+    /// way round is the same. Both at once are refused on either. A design that holds both already
+    /// goes by its angle and is edited as before: 10 long it is 10 sin 30° = 5 high, at 60° then
+    /// 10 sin 60° = 8.660, and only another direction beside that angle is refused. Each strip is
+    /// 10 wide, so the sheet is 100 + 10 times its length.
+    #[test]
+    fn editing_an_angle_strip_takes_an_angle_or_a_direction_not_both() {
+        let up = json!([0, 0, 1]);
+        let is = |s: &Session, long: f64, high: f64| {
+            let (a, b) = own_area_and_box(s, "Sheet");
+            assert!((a - 100.0 - 10.0 * long).abs() < 1e-9 && (b.max.z - high).abs() < 1e-9, "{a} {b:?}, not {long} long, {high} high");
+        };
+        let refused = |s: &mut Session, set: Value| {
+            let before = (*s.doc).clone();
+            let e = s.execute("timeline.edit", &json!({"feature": "Strip", "set": set})).unwrap_err().to_string();
+            assert!(e.contains("`angle` or `direction`, not both") && e.contains("as null"), "{set}: {e}");
+            assert_eq!(*s.doc, before, "{set}");
+        };
+        let edit = |s: &mut Session, set: Value| {
+            run(s, "timeline.edit", json!({"feature": "Strip", "set": set}));
+        };
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "mode": "law", "angle": "30 deg", "distance": 5, "name": "Strip"}),
+        );
+        is(&s, 5.0, 2.5);
+        refused(&mut s, json!({"direction": up}));
+        refused(&mut s, json!({"direction": up, "angle": "45 deg"}));
+        is(&s, 5.0, 2.5);
+        edit(&mut s, json!({"angle": null, "direction": up}));
+        is(&s, 5.0, 5.0);
+        refused(&mut s, json!({"angle": "30 deg"}));
+        refused(&mut s, json!({"direction": [1, 0, 1], "angle": 30}));
+        is(&s, 5.0, 5.0);
+        edit(&mut s, json!({"direction": null, "angle": "30 deg"}));
+        is(&s, 5.0, 2.5);
+
+        match s.doc_mut().features.last_mut().map(|f| &mut f.kind) {
+            Some(FeatureKind::SurfaceExtend { direction, .. }) => *direction = Some(Dir(cad_values::Vec3::Z)),
+            k => panic!("{k:?}"),
+        }
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        edit(&mut s, json!({"distance": 10}));
+        is(&s, 10.0, 5.0);
+        edit(&mut s, json!({"angle": "60 deg", "direction": [0.0, 0.0, 1.0]}));
+        is(&s, 10.0, 10.0 * 60f64.to_radians().det_sin());
+        refused(&mut s, json!({"direction": [1, 0, 1]}));
+        edit(&mut s, json!({"angle": null}));
+        is(&s, 10.0, 10.0);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34043: a strip's direction sent back as `timeline.inspect` prints it stays as saved, as
+    /// Ruled Surface's does (#37460). The 10 mm square in a part moved and turned a quarter turn
+    /// about z, its strip along the part's own (0.6, 0, 0.8), made with the root active (the sheet
+    /// then lies apart from the feature's component) and with the part active. Redefined 10 long
+    /// with the saved numbers: 200 mm², to x = 10 + 10 · 0.6 = 16 and z = 10 · 0.8 = 8, and the
+    /// reply says they were kept. The direction as it is shown gives the same sheet, with nothing
+    /// said. The saved numbers read in the world, by `world: true` or 1e-10 off, are the part's own
+    /// (0, −0.6, 0.8): the strip leans along its edge, 10 · 10 · 0.8 = 80 mm², to y = −6.
+    ///
+    /// A sheet of the root extended from that part is not turned, whatever the part is: the two
+    /// readings are one, and nothing is said.
+    #[test]
+    fn redefining_an_angle_strip_keeps_a_direction_sent_back_as_saved() {
+        let own = cad_values::Vec3::new(0.6, 0.0, 0.8);
+        let saved = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Strip"}))["definition"]["direction"].clone();
+        let is = |s: &Session, area: f64, x: f64, y: f64| {
+            let (a, b) = own_area_and_box(s, "Sheet");
+            let near = |p: f64, q: f64| (p - q).abs() < 1e-7;
+            assert!(near(a, area) && near(b.max.x, x) && near(b.min.y, y) && near(b.max.z, 8.0), "{a} {b:?}, not {area}, x {x}, y {y}");
+        };
+        for active in ["root", "Part"] {
+            let (mut s, frame) = quarter_turned_part(square_sheet, active);
+            let shown = solidcraft_doc::apply_vector(&frame, own);
+            let strip = |direction: Value, distance: f64| json!({"body": "Sheet", "edges": [shown_at(&frame, [10.0, 5.0, 0.0])], "mode": "law", "distance": distance, "direction": direction, "name": "Strip"});
+            let shown = json!([shown.x, shown.y, shown.z]);
+            run(&mut s, "surface.extend", strip(shown.clone(), 5.0));
+            let first = saved(&mut s);
+            let redefine = |s: &mut Session, direction: &Value, world: bool| {
+                let p = json!({"feature": "Strip", "command": "surface.extend", "params": strip(direction.clone(), 10.0), "world": world});
+                run(s, "timeline.redefine", p)["warning"].as_str().unwrap_or_default().to_string()
+            };
+            let said = redefine(&mut s, &first, false);
+            assert!(said.contains("Kept as saved") && said.contains("`direction`"), "{active}: {said}");
+            assert_eq!(saved(&mut s), first, "{active}");
+            is(&s, 200.0, 16.0, 0.0);
+            assert_eq!(redefine(&mut s, &shown, false), "", "{active}");
+            is(&s, 200.0, 16.0, 0.0);
+            let now = saved(&mut s);
+            let mut off = now.clone();
+            off[0] = json!(now[0].as_f64().unwrap() + 1e-10);
+            let said = redefine(&mut s, &off, false);
+            assert!(said.contains("Read in the world") && said.contains("`direction`"), "{active}: {said}");
+            is(&s, 180.0, 10.0, -6.0);
+            redefine(&mut s, &shown, false);
+            let now = saved(&mut s);
+            assert_eq!(redefine(&mut s, &now, true), "", "{active}");
+            is(&s, 180.0, 10.0, -6.0);
+        }
+
+        let block = |s: &mut Session| {
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+        };
+        let (mut s, _) = quarter_turned_part(block, "root");
+        square_sheet(&mut s);
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let strip = |distance: f64| json!({"body": "Sheet", "edges": [[10, 5, 0]], "mode": "law", "distance": distance, "direction": [0.6, 0, 0.8], "name": "Strip"});
+        run(&mut s, "surface.extend", strip(5.0));
+        let made = run(&mut s, "timeline.redefine", json!({"feature": "Strip", "command": "surface.extend", "params": strip(10.0)}));
+        assert_eq!(made["warning"], Value::Null, "{made}");
+        is(&s, 200.0, 16.0, 0.0);
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #34043 changes no saved law extension. The 20 mm square with 10 mm law strips at 30° off its
     /// adjacent edges x = 20 and y = 20, saved by the 0.69.0 release (its corner mitred: 400 +
     /// 2 · 200 + 100 cos 30° = 886.603 mm², three faces), opens as saved, and rebuilds to the same

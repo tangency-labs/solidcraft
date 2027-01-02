@@ -2028,7 +2028,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(edit_input(s, feature.id)))?;
         if placed(s) {
-            let read = read_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
+            let read = read_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame(), None);
             keep_vectors(&mut out["params"], read);
         }
         return Ok(Some(out));
@@ -2314,12 +2314,16 @@ fn map_local_with_input(
             "solid.box" => BOX_EDIT,
             _ => cmd,
         };
-        // The vectors sent back as `timeline.inspect` prints them, in the component's coordinates,
-        // keep what is saved (#37460). Only a placed design tells the two readings apart.
-        let read = if placed(s) { read_vectors(s, cmd, &feature.kind, params, &context.active_component_frame()) } else { ReadVectors::default() };
         let copies = edited_copy_frames(s, params);
         let mapped =
             if placed(s) || copies.is_some() { map_local_with_input(&context, world, edited, params.get("params")?, input, copies) } else { None };
+        // The vectors sent back as `timeline.inspect` prints them, in the component's coordinates,
+        // keep what is saved (#37460). Only a placed design tells the two readings apart.
+        let read = if placed(s) {
+            read_vectors(s, cmd, &feature.kind, params, &context.active_component_frame(), mapped.as_ref())
+        } else {
+            ReadVectors::default()
+        };
         let mut inner = match mapped {
             Some(inner) => inner,
             None if stored_axis.is_some() || !read.is_empty() || matches!(cmd, "solid.revolve" | "surface.revolve") => params.get("params")?.clone(),
@@ -2995,9 +2999,14 @@ fn lacks_origin(v: &Value) -> bool {
 /// and say what the reply's `warning` must (`warning`).
 pub(crate) const KEPT_VECTORS: &str = "_kept_vectors";
 
+/// Surface Extend, whose direction is saved in its sheet's frame, where its edges are: another one
+/// than its component's for a sheet placed apart from it.
+const SURFACE_EXTEND: &str = "surface.extend";
+
 /// The axes, directions, origins and translations of command `cmd` that `timeline.redefine` reads
-/// in the world while the feature saves them in its component: where each is in the parameters,
-/// where in the saved definition (as `timeline.inspect` prints it), and whether it is a point.
+/// in the world while the feature saves them in its component (Surface Extend in its sheet's frame):
+/// where each is in the parameters, where in the saved definition (as `timeline.inspect` prints
+/// it), and whether it is a point.
 fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
     match cmd {
         "solid.revolve" | "surface.revolve" => &[("/axis/origin", "/axis/origin", true), ("/axis/dir", "/axis/dir", false)],
@@ -3005,7 +3014,7 @@ fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
         "solid.move" | TRANSFORM_FACE => &[("/translate", "/translate", false), ("/axis", "/rotate_axis", false), ("/origin", "/origin", true)],
         "solid.pattern.circular" => &[("/axis/origin", "/pattern/origin", true), ("/axis/dir", "/pattern/axis", false)],
         "solid.pattern.rectangular" => &[("/dir1", "/pattern/dir1", false), ("/dir2", "/pattern/dir2", false)],
-        "solid.hole" | "sheet.hardware" | "solid.split_face" | "surface.ruled" => &[("/direction", "/direction", false)],
+        "solid.hole" | "sheet.hardware" | "solid.split_face" | "surface.ruled" | SURFACE_EXTEND => &[("/direction", "/direction", false)],
         "surface.morph" => &[("/direction", "/projection/dir", false)],
         "solid.sweep" | "surface.sweep" => {
             &[("/orientation", "/orientation/direction", false), ("/orientation/direction", "/orientation/direction", false)]
@@ -3074,8 +3083,9 @@ fn vectors_warning(kept: &[&str], rounded: &[&str]) -> Option<String> {
 
 /// The vectors of `params` (`timeline.redefine`'s own, unmapped) equal to what `kind` saves, each
 /// decided on its own, with a warning where the component's placement makes the choice matter.
-/// `world: true` says every value is a world one (the Edit Feature windows).
-fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, params: &Value, frame: &Mat) -> ReadVectors {
+/// `world: true` says every value is a world one (the Edit Feature windows). `mapped` is the
+/// command's own parameters read in the world, where that changed any.
+fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, params: &Value, frame: &Mat, mapped: Option<&Value>) -> ReadVectors {
     let rows = world_vectors(cmd);
     if rows.is_empty() || params.get("world").and_then(Value::as_bool) == Some(true) {
         return ReadVectors::default();
@@ -3093,7 +3103,13 @@ fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, para
         // Where the component's placement takes the saved value: the two readings of the same
         // numbers differ only if that is somewhere else.
         let was = evaluated(s, stored);
-        let differs = was.is_some_and(|v| !nearly(v, if point { apply_point(frame, v) } else { apply_vector(frame, v) }));
+        let differs = if cmd == SURFACE_EXTEND {
+            // The mapping has read the given numbers in the sheet's frame.
+            let read = mapped.and_then(|m| m.pointer(param)).and_then(crate::params::vec3);
+            read.zip(was).is_some_and(|(read, v)| !nearly(read, v))
+        } else {
+            was.is_some_and(|v| !nearly(v, if point { apply_point(frame, v) } else { apply_vector(frame, v) }))
+        };
         if !same_coordinates(&given, stored) {
             if differs && evaluated(s, &given).zip(was).is_some_and(|(g, w)| nearly(g, w)) {
                 rounded.push(param);
