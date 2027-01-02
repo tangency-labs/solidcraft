@@ -70,17 +70,7 @@ pub fn offset_on_face_to(
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
-    if flip && matches!(from, OffsetFrom::Edge(_)) {
-        return Err(KernelError::Invalid(
-            "offset curve: from an edge of the face the curve always goes into the face; Flip is for a curve lying on the face".into(),
-        ));
-    }
-    if !(distance.is_finite() && distance > 0.0) {
-        return Err(KernelError::Invalid("offset curve: the distance must be a positive number".into()));
-    }
-    if !(tolerance.is_finite() && tolerance > 0.0) {
-        return Err(KernelError::Invalid("offset curve: the tolerance must be a positive number".into()));
-    }
+    crate::checks::offset_on_face(body.face_count(), face, from, distance, tolerance, flip)?;
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
@@ -96,9 +86,6 @@ pub fn offset_on_face_to(
             vec![s]
         }
         OffsetFrom::Curves(curves) => {
-            if curves.is_empty() {
-                return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
-            }
             let toward = toward.into();
             let mut out = Vec::new();
             let mut sides = Vec::new();

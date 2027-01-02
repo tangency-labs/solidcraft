@@ -57,7 +57,7 @@ impl SurfaceDirection {
 }
 
 /// The side of its source curve a [`LinkSource::FaceOffset`] goes to, seen along the curve's
-/// direction with the normal of the face's surface pointing up.
+/// direction with the front of the face up (its normal out of the material, or the side a sheet shows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaceOffsetSide {

@@ -212,7 +212,7 @@ fn a_match_refuses_what_it_cannot_hold() {
     assert!(match_surface(&sheet, &[], &target, &picks, Continuity::G1).is_err());
     assert!(match_surface(&sheet, &[Vec3::new(0.0, 0.0, 100.0)], &target, &picks, Continuity::G1).is_err());
     assert!(match_surface(&sheet, &[Vec3::new(f64::NAN, 0.0, 0.0)], &target, &picks, Continuity::G1).is_err());
-    assert!(match_surface(&sheet, &vec![Vec3::ZERO; MAX_PICKS + 1], &target, &picks, Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &vec![Vec3::ZERO; crate::checks::MAX_MATCH_PICKS + 1], &target, &picks, Continuity::G1).is_err());
     assert!(match_surface(&sheet, &pick, &target, &[], Continuity::G1).is_err());
     // A pick that is not on the target at all, and one in the middle of its wall: no chain there.
     assert!(match_surface(&sheet, &pick, &target, &[Vec3::new(100.0, 0.0, 15.0)], Continuity::G1).is_err());
