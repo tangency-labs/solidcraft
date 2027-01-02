@@ -1,0 +1,1 @@
+boolean: cuts and joins with a sweep whose straight stretches touch side by side build or may change (#6065)

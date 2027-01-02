@@ -682,6 +682,58 @@ pub fn ends_back_to_back(
     ))
 }
 
+/// Whether two flat walls of one swept solid lie back to back: in one plane, the solid on
+/// opposite sides, sharing area ([`kp::outlines_back_to_back`], at the model's zone tolerance, as
+/// [`ends_back_to_back`]). Each wall is a straight side of the section, as it stands where the
+/// stretch begins, with the straight stretch it is moved by; the solid lies on the same hand of
+/// both sides. A side along its own stretch sweeps no wall. `None` where the kernel leaves it
+/// undecided.
+///
+/// # Errors
+/// Those of the session.
+pub fn walls_back_to_back(
+    first: ([solidcore_record::Vec3; 2], solidcore_record::Vec3),
+    second: ([solidcore_record::Vec3; 2], solidcore_record::Vec3),
+) -> Result<Option<bool>> {
+    let tol = zone_tolerance()?;
+    let (Some((outline, plane)), Some((other, other_plane))) =
+        (flat_wall(first, false), flat_wall(second, true))
+    else {
+        return Ok(Some(false));
+    };
+    Ok(kp::outlines_back_to_back(
+        (&outline, &convert::plane(&plane)),
+        (&other, &convert::plane(&other_plane)),
+        tol,
+    ))
+}
+
+/// The wall of the line from `a` to `b` moved by `along`: its outline on its own plane, whose x
+/// runs along the stretch and whose normal is `a -> b` across `along`, or against it when
+/// `turned`. `None` for a line along the stretch, or one of no length.
+fn flat_wall(
+    ([a, b], along): ([solidcore_record::Vec3; 2], solidcore_record::Vec3),
+    turned: bool,
+) -> Option<(Vec<kp::Seg2>, solidcore_record::Plane)> {
+    use cad_geom::plane_geom::PlaneGeom;
+    use cad_geom::profile::Loop2Geom;
+    use cad_geom::vec_geom::Vec3Geom;
+    let x = along.normalized()?;
+    let n = (b - a).cross(along).normalized()?;
+    let n = if turned { -n } else { n };
+    let plane = solidcore_record::Plane {
+        origin: a,
+        x,
+        y: n.cross(x),
+    };
+    let mut corners = [a, b, b + along, a + along].map(|q| plane.to_local(q));
+    if solidcore_record::Loop2::polygon(&corners).signed_area() < 0.0 {
+        corners.reverse();
+    }
+    let outline = solidcore_record::Loop2::polygon(&corners);
+    Some((outline.segs.iter().map(convert::seg2).collect(), plane))
+}
+
 /// Whether two arcs of a curve list lie on one circle to `tol` (certified), and whether they
 /// share a frame; `None` when either is no arc.
 ///
@@ -2901,7 +2953,9 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { first: true, .. } => {
             "the loft's walls may fold with the angle and strength at the first section: lower the strength or the angle"
         }
-        SweepFailure::LoftEndAngleWithHoles { .. } => "an angle at a loft end whose sections have holes",
+        SweepFailure::LoftEndAngleWithHoles { .. } => {
+            "an angle at a loft end whose sections have holes"
+        }
         SweepFailure::LoftEndDegree { .. } => {
             "an angle or strength at a loft end needs the cubic loft across its sections"
         }
@@ -4888,7 +4942,7 @@ fn past_face_pieces(
         Ok(p) => p,
         Err(e) if e.is_cancelled() => return Err(e),
         Err(SolidError::InvalidInput { operation, .. }) if operation == past_face::OP => {
-            return Ok(Err(Error::Argument))
+            return Ok(Err(Error::Argument));
         }
         Err(e) => return Ok(Err(status(e))),
     };

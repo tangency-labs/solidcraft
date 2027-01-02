@@ -1570,29 +1570,11 @@ pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
 }
 
 /// Whether a section drawn on the frame `start` and the same section drawn on the frame `end`
-/// lie back to back in one plane and share area there ([`regions_overlap`], `eps = tol`). That
-/// is how the two ends of a sweep stand when its path comes back onto the plane it left,
-/// heading the way it set out, less than the section's width from where it started: the end
-/// cap faces one way and the start cap the other, and where the two share area the swept
-/// solid goes on through the plane, so that area bounds nothing. `section` is the section's
-/// boundary: its loops' segments one after another, the outer loop first
-/// ([`Region2::of_loops`]).
-///
-/// `Some(false)` when the frames face opposite ways or are square to each other (the dot
-/// product of their normals not positive), or when a corner of the section's box, drawn on
-/// `end`, is proved farther than `tol` from `start`'s plane ([`side`]; the box is the extent of
-/// the segments along the frame's two axes, lines and arcs exactly, conics and Béziers to
-/// within `tol`). The height over `start`'s plane is affine over `end`'s, so it is greatest at
-/// a corner of the box: with no corner proved past `tol`, the section on `end` lies in
-/// `start`'s plane to `tol` and the rounding of that test. It is then the section carried in
-/// `start`'s plane by the motion that takes `start`'s origin to `end`'s and its x axis to
-/// `end`'s, both dropped onto the plane ([`Region2::placed`]), and the two regions are compared
-/// there.
-///
-/// `None` for a `tol` that is not finite and positive, a frame that is not orthonormal or a
-/// segment whose extent is not found; and, for two sections in one plane facing the same way,
-/// when the segments do not make closed loops (each within `10 tol`, the distance
-/// [`check_regions`] closes a loop at) or [`regions_overlap`] leaves the two undecided.
+/// lie back to back in one plane and share area there ([`outlines_back_to_back`]). That is how
+/// the two ends of a sweep stand when its path comes back onto the plane it left, heading the
+/// way it set out, less than the section's width from where it started: the end cap faces one
+/// way and the start cap the other, and where the two share area the swept solid goes on
+/// through the plane, so that area bounds nothing.
 #[must_use]
 pub fn sections_back_to_back(
     section: &[Seg2],
@@ -1600,6 +1582,38 @@ pub fn sections_back_to_back(
     end: &Frame,
     tol: f64,
 ) -> Option<bool> {
+    outlines_back_to_back((section, start), (section, end), tol)
+}
+
+/// Whether the outline `first` and the outline `second`, each drawn on its own frame, lie in one
+/// plane, their frames facing the same way, and share area there ([`regions_overlap`],
+/// `eps = tol`). An outline is a region's boundary: its loops' segments one after another, the
+/// outer loop first ([`Region2::of_loops`]). Two flat faces of one solid that bound nothing
+/// between them, one drawn from outside and the other from inside, stand so: a sweep's two caps
+/// ([`sections_back_to_back`]), or two of its walls where the path comes back beside itself.
+///
+/// `Some(false)` when the frames face opposite ways or are square to each other (the dot
+/// product of their normals not positive), or when a corner of the second outline's box, drawn on
+/// its frame, is proved farther than `tol` from the first's plane ([`side`]; the box is the
+/// extent of the segments along the frame's two axes, lines and arcs exactly, conics and Béziers
+/// to within `tol`). The height over the first plane is affine over the second's, so it is
+/// greatest at a corner of the box: with no corner proved past `tol`, the second outline lies in
+/// the first's plane to `tol` and the rounding of that test. It is then the outline carried in
+/// the first's plane by the motion that takes the first's origin to the second's and its x axis
+/// to the second's, both dropped onto the plane ([`Region2::placed`]), and the two regions are
+/// compared there.
+///
+/// `None` for a `tol` that is not finite and positive, a frame that is not orthonormal or a
+/// segment whose extent is not found; and, for two outlines in one plane facing the same way,
+/// when the segments do not make closed loops (each within `10 tol`, the distance
+/// [`check_regions`] closes a loop at) or [`regions_overlap`] leaves the two undecided.
+#[must_use]
+pub fn outlines_back_to_back(
+    first: (&[Seg2], &Frame),
+    second: (&[Seg2], &Frame),
+    tol: f64,
+) -> Option<bool> {
+    let ((outline, start), (carried, end)) = (first, second);
     if !(tol.is_finite() && tol > 0.0 && frame_is_orthonormal(start) && frame_is_orthonormal(end)) {
         return None;
     }
@@ -1611,7 +1625,7 @@ pub fn sections_back_to_back(
     let (ex, ey) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
-    for seg in section {
+    for seg in carried {
         hi = Vec2::new(
             hi.x.max(seg_max_along(seg, ex, tol)?),
             hi.y.max(seg_max_along(seg, ey, tol)?),
@@ -1626,13 +1640,14 @@ pub fn sections_back_to_back(
             return Some(false);
         }
     }
-    let region = Region2::of_loops(section, 10.0 * tol)?;
+    let region = Region2::of_loops(outline, 10.0 * tol)?;
     let x = Vec2::new(xe.dot(xs), xe.dot(ys));
     let length = x.length();
     if !(length > 0.0) {
         return None;
     }
-    let on_start = region.placed(Vec2::new(x.x / length, x.y / length), to_local(start, oe));
+    let on_start = Region2::of_loops(carried, 10.0 * tol)?
+        .placed(Vec2::new(x.x / length, x.y / length), to_local(start, oe));
     regions_overlap(&region, &on_start, tol)
 }
 

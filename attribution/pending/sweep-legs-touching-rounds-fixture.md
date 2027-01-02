@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/sweep-legs-touching-rounds-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a bar swept round a bend with two touching legs and two rounds, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
