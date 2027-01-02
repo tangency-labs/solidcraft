@@ -232,10 +232,15 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
         return Ok(Column::SuppressJoint(id));
     }
     if let Some(n) = str_(p, "param") {
+        // The column of a parameter that is gone can still be deleted (#43992).
+        let column = Column::Param(n.to_string());
+        if bool_(p, "delete") == Some(true) && s.doc.configs.columns.contains(&column) {
+            return Ok(column);
+        }
         if !s.doc.all_param_exprs().iter().any(|(m, _, _)| m == n) && s.doc.text_param(n).is_none() {
             return Err(bad(cmd, format!("no parameter `{n}`")));
         }
-        return Ok(Column::Param(n.to_string()));
+        return Ok(column);
     }
     if let Some(value) = p.get("folder") {
         let id = folder_id(s, value, cmd)?;
@@ -348,7 +353,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn show(s: &mut Session, _p: &Value) -> Result<Value> {
     let table = table(s, "config.table")?;
-    to_reply("config.table", ConfigTableReply { table, param_warnings: Vec::new() })
+    to_reply("config.table", ConfigTableReply { table, note: None, param_warnings: Vec::new() })
 }
 
 fn reply_kind(p: &Value, cmd: &str) -> Result<RowReplyKind> {
@@ -460,16 +465,17 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
 
 fn column(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.column";
-    // The column of an input that is gone (#43992) goes with the rules that name it. The rows are not checked
-    // then: with another such column none of them could be activated yet.
-    if bool_(p, "delete") == Some(true)
-        && let Some(name) = str_(p, "param").filter(|name| !s.doc.has_parameter(name))
-        && s.doc.configs.columns.contains(&Column::Param(name.to_string()))
-    {
-        s.doc_mut().remove_configuration_inputs(&[name.to_string()]);
-        return show(s, p);
-    }
     let c = column_of(s, p, cmd)?;
+    // The column of an input that is gone (#43992) goes with the rules that name it, and the reply says so. The
+    // rows are not checked then: with another such column none of them could be activated yet.
+    if bool_(p, "delete") == Some(true)
+        && let Column::Param(name) = &c
+        && !s.doc.has_parameter(name)
+    {
+        let note = s.doc_mut().remove_configuration_inputs(std::slice::from_ref(name));
+        let table = table(s, cmd)?;
+        return to_reply(cmd, ConfigTableReply { table, note, param_warnings: Vec::new() });
+    }
     if bool_(p, "delete").unwrap_or(false) {
         let t = &mut s.doc_mut().configs;
         let i = t.columns.iter().position(|x| *x == c).ok_or_else(|| bad(cmd, "not a column of the table"))?;
@@ -3176,6 +3182,40 @@ mod tests {
         run(&mut s, "config.activate", json!({"row": "Long"}));
         assert!((block_volume(&s) - 400.0 * 30.0).abs() < 1e-6, "{}", block_volume(&s));
         assert!(s.execute("config.column", &json!({"param": "d2"})).is_err(), "it can't be added again");
+    }
+
+    /// #43992: deleting the column of an input that is gone says which rules went with it and which cells still
+    /// read the input, as the edit that takes the input away does.
+    #[test]
+    fn deleting_a_column_left_behind_names_what_goes_with_it() {
+        let mut s = two_sided_table();
+        run(&mut s, "config.row", json!({"name": "Twice", "values": {"param:d1": "d2 * 2", "param:d2": "9"}}));
+        let table = s.doc.configs.clone();
+        let edited = one_sided(&mut s, "timeline.redefine")["note"].clone();
+        s.doc_mut().configs = table.clone();
+        let reply = run(&mut s, "config.column", json!({"param": "d2", "delete": true}));
+        let note = reply["note"].as_str().unwrap_or_default();
+        assert!(note.contains("no longer has the column `param:d2`, the rule `Second` (Undo"), "{reply}");
+        assert!(note.ends_with("its row can't be activated: `param:d1` of `Twice`"), "{reply}");
+        assert_eq!(reply["note"], edited, "as the edit says it");
+        assert_eq!(reply["columns"], json!(["param:d1"]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.configs, table, "one undo step");
+        // The column of an input that is there has nothing to say.
+        let reply = run(&mut two_sided_table(), "config.column", json!({"param": "d1", "delete": true}));
+        assert!(reply.get("note").is_none(), "{reply}");
+    }
+
+    /// #43992: a call that names two targets is refused, also where one is a column left behind.
+    #[test]
+    fn deleting_a_column_left_behind_takes_one_target() {
+        let mut s = two_sided_table();
+        let table = s.doc.configs.clone();
+        one_sided(&mut s, "timeline.redefine");
+        s.doc_mut().configs = table.clone();
+        let error = s.execute("config.column", &json!({"param": "d2", "feature": "Block", "delete": true})).unwrap_err().to_string();
+        assert!(error.contains("exactly one"), "{error}");
+        assert_eq!(s.doc.configs, table, "nothing is deleted");
     }
 
     /// #31847: a rule edit builds only the rows it changes. A rule that drives the rows with the

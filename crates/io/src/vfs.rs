@@ -16,6 +16,31 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// What tells one content of a regular file from another without reading it ([`version`]): its
+/// size and modification time, and what else the system keeps that a rewrite changes. On Unix
+/// that includes its device, inode and change time, which nothing sets back; on Windows the
+/// creation time is recorded too, though NTFS tunnels creation times when a file is replaced
+/// under the same name within 15 s (as `safe_write::write_atomic` does), so in practice the key
+/// on Windows comes down to `(size, modified)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileVersion {
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// When the file was last written.
+    pub fn modified(&self) -> std::time::SystemTime {
+        self.modified
+    }
+}
+
 /// Kind of entry returned by [`list_dir`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DirEntryKind {
@@ -125,6 +150,31 @@ mod imp {
         touched();
         let meta = std::fs::metadata(path)?;
         Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
+    }
+    /// The [`FileVersion`] of the regular file at `path`: `None` when the scope refuses it, it is
+    /// not a regular file or the system keeps no modification time. Nothing is opened.
+    pub fn version(path: &str) -> Option<FileVersion> {
+        check(path).ok()?;
+        touched();
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileVersion { size: meta.len(), modified: meta.modified().ok()?, identity: identity(&meta) })
+    }
+    #[cfg(unix)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
+    #[cfg(windows)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::windows::fs::MetadataExt;
+        (meta.creation_time(), 0, 0, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn identity(_meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        (0, 0, 0, 0)
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -355,6 +405,10 @@ mod imp {
     /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
     pub fn stat(path: &str) -> Result<FileStat> {
         FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
+    }
+    /// Browser storage keeps no modification times.
+    pub fn version(_path: &str) -> Option<FileVersion> {
+        None
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -1480,6 +1534,12 @@ pub fn name_key(name: &str) -> String {
     name.to_lowercase().nfc().collect()
 }
 
+/// Whether `c` is a mark that Unicode orders and composes with the letter before it (its canonical
+/// combining class is not zero), so [`name_key`] spells it only together with that letter.
+pub fn is_combining_mark(c: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(c) != 0
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1971,14 +2031,18 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
-/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
-/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
-/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
-/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
-/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
-/// `None` without a scope: the user's own saves and the CLI are not judged.
+/// [`path_in_temp_dir`] when an agent's [`PathScope`] is active on this thread. `None` without a
+/// scope: the user's own saves and the CLI are not judged, and the MCP server judges those of an
+/// agent without a limit.
 pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
-    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+    if SCOPE.with(|s| s.borrow().is_some()) { path_in_temp_dir(path) } else { None }
+}
+
+/// The system's temporary folder, when `path` (an existing file, or one whose folder exists) lies
+/// inside it. A design an agent saved there is at risk: the system may empty the folder (Windows'
+/// Storage Sense and Disk Cleanup delete old files in it).
+pub fn path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
         return None;
     }
     let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;

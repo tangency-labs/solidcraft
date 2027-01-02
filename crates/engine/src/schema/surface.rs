@@ -103,6 +103,46 @@ fn bodies_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
+/// Thicken's sheets: surface bodies, faces of solids or features that make surfaces.
+fn sheets_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["faces"]}, {"required": ["body_features"]}]));
+}
+
+/// Thicken's `faces`, read by the handler's own reader ([`crate::cmd::face_picks`]), with its message.
+fn picked_faces<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::face_picks(&v).map_err(|why| D::Error::custom(whole(why)))?;
+    Ok(Some(v))
+}
+
+/// The schema of [`picked_faces`].
+fn picked_faces_schema(generator: &mut SchemaGenerator) -> Schema {
+    let point = point_schema(generator);
+    json_schema!({
+        "description": "Faces of solids: a point [x, y, z] in mm on each, or {face, body} with the name of its body where several meet.",
+        "anyOf": [
+            {"type": "null"},
+            {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": crate::cmd::MAX_FACES,
+                "items": {"anyOf": [
+                    point,
+                    {
+                        "type": "object",
+                        "properties": {"face": point, "body": {"type": ["string", "null"]}},
+                        "required": ["face"],
+                        "additionalProperties": false
+                    }
+                ]}
+            }
+        ]
+    })
+}
+
 /// Sew surface bodies into the first one along the edges they share; a solid when they close,
 /// unless `stays_surface`.
 /// Keeps the first body's name unless `body_name` is given. One undo step.
@@ -193,12 +233,19 @@ pub struct ReverseNormalParams {
 /// Give surface bodies a thickness, making solids, and combine them with other bodies. One undo
 /// step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = bodies_required)]
+#[schemars(deny_unknown_fields, transform = sheets_required)]
 pub struct ThickenParams {
-    // Required in the schema (`bodies_required`), optional in the type, as Stitch's.
+    // One of these three is required in the schema (`sheets_required`), optional in the type, as
+    // Stitch's.
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    // Kept as given: the handler reads its forms.
+    /// Faces of solids to thicken, instead of `bodies` or beside them. The faces of one solid are
+    /// copied as one hidden surface that follows them, and that is thickened.
+    #[serde(default, deserialize_with = "picked_faces", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "picked_faces_schema")]
+    pub faces: Option<Value>,
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
@@ -573,7 +620,7 @@ fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D
 
 fn extend_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on the boundary edges to push out: 1 to 10 000.",
+        "description": "Points on the boundary edges to push out (Angle, mode `law`: or on edges between two faces): 1 to 10 000.",
         "type": "array",
         "items": point_schema(generator),
         "minItems": 1,
@@ -633,11 +680,12 @@ fn extend_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["distance"]}, {"required": ["up_to"]}]));
 }
 
-/// Push boundary edges of a surface body out. One undo step.
+/// Push boundary edges of a surface body out, or (Angle, mode `law`) build a strip off edges
+/// between two faces of any body as a new surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
-    /// The surface body, by name.
+    /// The surface body, by name (Angle, mode `law`, off edges between two faces: any body).
     #[serde(deserialize_with = "body_name")]
     pub body: String,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -656,6 +704,8 @@ pub struct SurfaceExtendParams {
     /// to. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    #[serde(default)]
+    pub face: Option<ExtendFace>,
     // Kept as given: the handler reads its forms, with its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "up_to_schema")]
@@ -675,6 +725,36 @@ pub struct SurfaceExtendParams {
     pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Angle (mode `law`) only: a point on the face beside the edges that the strip leaves (#35407). The
+/// handler says when it is given in another mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendFace(pub solidcraft_kernel::api::record::Vec3);
+
+impl<'de> Deserialize<'de> for ExtendFace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::vec3(&Value::deserialize(d)?)
+            .map(ExtendFace)
+            .ok_or_else(|| D::Error::custom(whole("`face` must be [x, y, z] on a face beside the edges")))
+    }
+}
+
+impl JsonSchema for ExtendFace {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtendFace".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<Point3>();
+        schema.insert(
+            "description".into(),
+            "Angle (mode `law`) only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges; where two tie, as a single edge's two faces do, one of them is taken and the feature's warning says which, with a point on the other.".into(),
+        );
+        schema
+    }
 }
 
 /// A point or a list of points, as the handler's `keep_points` reads `key`, with its message.

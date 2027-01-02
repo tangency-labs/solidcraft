@@ -1309,6 +1309,62 @@ fn physical_material_duplicate_preserves_visual_values_and_keeps_builtin_immutab
     assert_eq!(&after["materials"].as_array().unwrap()[..14], builtins["materials"].as_array().unwrap().as_slice());
 }
 
+/// #33493: a material is given its look where it is defined: colour, opacity and surface response.
+/// A body made of it shows that look, a body with an appearance of its own keeps that, and the look
+/// can be changed and taken away again.
+#[test]
+fn a_material_gets_its_own_look_in_its_editor_and_its_bodies_show_it() {
+    let mut h = fixture();
+    let shown = |h: &Harness| {
+        let body = h.app.session.model.state().body("Body1").expect("the body").clone();
+        h.app.session.doc.model_body_look(&body).map(|l| (l.color, l.opacity, l.pbr))
+    };
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    physical_type(&mut h, "name", "Customer brass");
+    physical_type(&mut h, "density", "8.4");
+    let draft = physical_editor(&mut h).draft.clone().unwrap();
+    let (_, params) = draft.command(&h.app.session.doc).unwrap().unwrap();
+    assert!(!draft.look_enabled && params.get("color").is_none(), "no look unless one is asked for: {params}");
+    assert!(scenario::handle_at("appearance:pbr").is_none());
+    h.step(&json!({"click":{"handle":"material:look"}})).unwrap();
+    h.frames(2);
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().look_enabled);
+    h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+    h.frames(2);
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    assert_eq!(draft.look.pbr, Some(Default::default()), "the surface response of the Appearance window");
+    draft.look.color = [200, 160, 60];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"material:save"}})).unwrap();
+    assert_eq!(physical_editor(&mut h).error(), None);
+    let look = h.app.session.doc.user_material("Customer brass").unwrap().appearance.clone().expect("a look");
+    assert_eq!((look.color, look.opacity, look.pbr), ([200, 160, 60], 1.0, Some(Default::default())));
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.run("material.assign", json!({"bodies":["Body1"],"material":"Customer brass"})).unwrap();
+    assert_eq!(shown(&h), Some(([200, 160, 60], 1.0, Some(Default::default()))), "the body shows its material's look");
+
+    // Changed in the editor, with the surface response off: the opacity counts again.
+    let mut editor = crate::material_editor::Editor::default();
+    editor.begin(&h.app.session.doc, Some("Customer brass"), false);
+    let draft = editor.draft.as_mut().unwrap();
+    assert!(draft.look_enabled && draft.command(&h.app.session.doc).unwrap().is_none(), "nothing to save yet");
+    (draft.look.pbr, draft.look.opacity) = (None, 0.5);
+    editor.save(&mut h.app, &mut 0).unwrap();
+    assert_eq!(shown(&h), Some(([200, 160, 60], 0.5, None)));
+    // The body's own appearance comes first.
+    h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#102030"})).unwrap();
+    assert_eq!(shown(&h).map(|l| l.0), Some([16, 32, 48]));
+    h.app.run("edit.undo", json!({})).unwrap();
+    // Taken away: the material has no look, and its body shows none.
+    editor.begin(&h.app.session.doc, Some("Customer brass"), false);
+    editor.draft.as_mut().unwrap().look_enabled = false;
+    editor.save(&mut h.app, &mut 0).unwrap();
+    assert_eq!(h.app.session.doc.user_material("Customer brass").unwrap().appearance, None);
+    assert_eq!(shown(&h), None);
+}
+
 #[test]
 fn physical_material_draft_rejects_invalid_constants_and_stale_edits_atomically() {
     let mut h = fixture();

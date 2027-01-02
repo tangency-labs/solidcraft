@@ -49,6 +49,7 @@ pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
+pub mod old_certificates;
 pub mod origins;
 mod packed_text;
 pub mod panels;
@@ -296,14 +297,15 @@ impl EngineError {
         }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
-    /// the backend reported one (#10849).
+    /// the backend reported one (#10849). None where the refusal only names a size at which the
+    /// blend stays on its faces: larger ones may build (#36093 review).
     pub fn largest_fit(&self) -> Option<solidcraft_kernel::BlendFit> {
         let text = match self {
             EngineError::Feature(f) => f.error.as_str(),
             EngineError::Other(s) => s.as_str(),
             _ => return None,
         };
-        solidcraft_kernel::named_blend_fit(text)
+        solidcraft_kernel::largest_blend_fit(text)
     }
 }
 
@@ -719,7 +721,7 @@ pub struct CopiedModel {
     pub results: std::collections::BTreeMap<u64, CopiedFeatureResult>,
 }
 
-fn model_state_with_bodies(bodies: Vec<solidcraft_doc::ModelBody>) -> Arc<solidcraft_doc::ModelState> {
+fn model_state_with_bodies(bodies: solidcraft_doc::BodyList) -> Arc<solidcraft_doc::ModelState> {
     let mut state = solidcraft_doc::ModelState::default();
     state.bodies = bodies;
     Arc::new(state)
@@ -740,7 +742,7 @@ impl CopiedModel {
         if names.is_empty() {
             return None;
         }
-        let bodies: Vec<_> = state.bodies.iter().filter(|b| names.contains(&b.name)).cloned().collect();
+        let bodies = state.bodies.only(|b| names.contains(&b.name));
         if bodies.is_empty() {
             return None;
         }
@@ -766,8 +768,7 @@ impl CopiedModel {
         let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect();
         let full_state = session.model.state();
         let source_body_count = full_state.bodies.len();
-        let slim_bodies: Vec<_> =
-            full_state.bodies.iter().filter(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature)).cloned().collect();
+        let slim_bodies = full_state.bodies.only(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature));
         let mut external_body_names: BTreeSet<String> = BTreeSet::new();
         for selected_i in &selected_sets {
             let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect();
@@ -1036,12 +1037,12 @@ impl ForeignCopy {
             Arc::new(solidcraft_doc::ModelState::default())
         } else {
             let full = session.world_state()?;
-            let mut copied_bodies = Vec::with_capacity(bodies.len());
+            let mut copied_bodies = solidcraft_doc::BodyList::default();
             for seen in &bodies {
-                if let Some(body) = full.body(seen)
-                    && !copied_bodies.iter().any(|existing: &solidcraft_doc::ModelBody| existing.name == body.name)
+                if let Some(body) = full.bodies.as_slice().iter().find(|body| body.name == *seen)
+                    && !copied_bodies.iter().any(|existing| existing.name == body.name)
                 {
-                    copied_bodies.push(body.clone());
+                    copied_bodies.push_shared(body.clone());
                 }
             }
             model_state_with_bodies(copied_bodies)
@@ -2323,6 +2324,9 @@ pub struct Session {
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
+    /// The design and its model before its history was rolled back or a sketch opened, for the weld-on parts to follow once
+    /// all of it is there again ([`cmd::weld_on::keep::since`]).
+    weld_on_held: Option<(Arc<Document>, Arc<ModelState>)>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -2335,6 +2339,8 @@ pub struct Session {
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
     joint_issues: Arc<JointIssues>,
+    /// The model to tie the welds to if the joints move a part (W121, [`weld_beads::LateTies`]).
+    late_ties: weld_beads::LateTies,
     /// Whether a solve has filled `joint_issues` since the design was opened: opening solves nothing.
     joint_issues_known: bool,
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
@@ -2349,6 +2355,8 @@ pub struct Session {
     names_in_file: Option<(Arc<Document>, Arc<Document>)>,
     /// The joined Patterns as their names were last settled ([`Session::settle_pattern_names`]).
     noted_patterns: pattern_names::NotedPatterns,
+    /// Whether each pattern and mirror makes its copies, for the welds that go along with them (W59).
+    copies_made: cmd::weld_along::CopiesMade,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
     /// How opaque each body is drawn ([`Session::display_opacity`]): asked of every body several
     /// times a frame.
@@ -2385,7 +2393,7 @@ pub struct Session {
     made_bodies: MadeBodies,
     /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
     piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
-    /// The picks of a Split Body whose piece could not be told ([`cmd::split_picks::settle`]).
+    /// The splits whose piece's side could not be told ([`cmd::split_picks::settle`]).
     split_picks_asked: cmd::split_picks::SplitPicksAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
@@ -2400,6 +2408,9 @@ pub struct Session {
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
+    /// The trial repairs `mesh.check` ran, by the mesh's geometry (shared with scratch copies):
+    /// a mesh checked on a copy is not repaired again on the window thread.
+    mesh_checks: std::sync::Arc<std::sync::Mutex<cmd::mesh::CheckCache>>,
     /// Numbers `measurement.list` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a kept measurement whose bodies did not change or move is not measured again.
     measured_cache: std::sync::Arc<std::sync::Mutex<cmd::measurements::MeasuredCache>>,
@@ -3311,9 +3322,12 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 /// Whether the command `id` waits for the rebuild of a [`Session::provisional`] design (it is
 /// refused there with [`PROVISIONAL_REFUSAL`], and the app runs it once the rebuild is in): every
 /// command but the view's, what the document says of itself, and those that put another design
-/// in its place.
+/// in its place. A view command that changes the design waits too: the rebuilt design replaces the
+/// one shown, and the change would be lost with it (#45421).
 pub fn waits_for_rebuild(id: &str) -> bool {
-    !(id.starts_with("view.")
+    let kept_in_the_design =
+        matches!(id, "view.save" | "view.rename" | "view.delete" | "view.set_home" | "view.reset_home" | "view.frame" | "view.plane_size");
+    !((id.starts_with("view.") && !kept_in_the_design)
         || matches!(id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover"))
 }
 
@@ -3480,7 +3494,10 @@ impl Session {
         // On the design's own kernel, its imports' reads too.
         let runs_on = doc.runs_on.clone();
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let model = runs_on.run(|| match Self::saved_model_with_mode(&doc, saved, final_only).filter(|model| model.validation() == validation) {
+        let taken = Self::saved_model_with_mode(&doc, saved, final_only).filter(|model| model.validation() == validation);
+        // (a linked design read for its bodies alone draws no beads)
+        let beads = saved.filter(|_| taken.is_some() && !final_only);
+        let model = runs_on.run(|| match taken {
             Some(model) => model,
             None => {
                 // Stored body names follow the numbering of the STEP reader that inserted each
@@ -3499,7 +3516,11 @@ impl Session {
                 model
             }
         });
-        Session { linked_bodies, ..Self::with_model(doc, visibility, model) }
+        let session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
+        if let Some(saved) = beads {
+            session.take_saved_beads(saved, session.model.recomputed == 0);
+        }
+        session
     }
 
     /// A session on `doc` whose model is the one another build computed for exactly this
@@ -3534,7 +3555,11 @@ impl Session {
             .ok()
             .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects());
         match model {
-            Some(model) => Ok(Session { linked_bodies, ..Self::with_model(doc, visibility, model) }),
+            Some(model) => {
+                let session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
+                session.take_saved_beads(saved, false);
+                Ok(session)
+            }
             None => {
                 let mut doc = Arc::try_unwrap(doc).unwrap_or_else(|doc| (*doc).clone());
                 doc.set_visibility(visibility);
@@ -3551,20 +3576,25 @@ impl Session {
     /// fingerprints features otherwise). `None` when neither can be read, or showing it would
     /// need an evaluation first.
     pub fn provisional_from(doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
-        Self::provisional_with(doc, |doc| match Model::adopt(doc, stale) {
+        let session = Self::provisional_with(doc, |doc| match Model::adopt(doc, stale) {
             Ok(model) => Some(model),
             Err(e) => {
                 log::info!("the stale model's features are not taken ({e}); its final state is shown");
                 Self::final_state_of(doc, stale)
             }
-        })
+        })?;
+        // (only a picture, never edited: its beads are shown as they were saved)
+        session.take_saved_beads(stale, true);
+        Some(session)
     }
 
     /// A view-only session showing only the final state of `saved`, a model nothing vouches for
     /// (a signed file's cache, which its signature does not cover): none of its features'
     /// results is taken, so nothing of it can reach the design's model.
     pub fn provisional_showing(doc: Document, saved: &solidcraft_doc::SavedModel) -> Option<Self> {
-        Self::provisional_with(doc, |doc| Self::final_state_of(doc, saved))
+        let session = Self::provisional_with(doc, |doc| Self::final_state_of(doc, saved))?;
+        session.take_saved_beads(saved, true);
+        Some(session)
     }
 
     fn final_state_of(doc: &Document, saved: &solidcraft_doc::SavedModel) -> Option<Model> {
@@ -3592,8 +3622,8 @@ impl Session {
     }
 
     /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run.
-    /// Only looking at it runs: the view's commands, what the document says of itself, and the
-    /// commands that put another design in its place. Everything else (an edit, a save, an
+    /// Only looking at it runs: the view's commands that change nothing in the design, what the
+    /// document says of itself, and the commands that put another design in its place. Everything else (an edit, a save, an
     /// export, a pick, a measurement, a plugin) would act on bodies this build did not compute.
     pub(crate) fn provisional_refusal(&self, spec: &CommandSpec) -> Option<EngineError> {
         if !self.provisional {
@@ -3657,6 +3687,7 @@ impl Session {
         let issued_ids = doc.next_id;
         let mut session = Session {
             stop: Default::default(),
+            weld_on_held: None,
             is_copy: false,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
@@ -3770,6 +3801,7 @@ impl Session {
             play_preview: None,
             world_cache: Default::default(),
             weld_beads: Default::default(),
+            late_ties: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             stood: None,
@@ -3777,6 +3809,7 @@ impl Session {
             joint_issues: Default::default(),
             joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
+            copies_made: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: Default::default(),
@@ -3800,6 +3833,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -3885,6 +3919,7 @@ impl Session {
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
+        session.note_body_origins();
         session
     }
 
@@ -3989,7 +4024,7 @@ impl Session {
         self.replacements = replacements;
         self.ids = ids;
         self.redo_watch = redo_watch;
-        self.note_redo_changes(&previous_doc, hidden);
+        self.note_redo_changes(&previous_doc, hidden, false);
         old
     }
 
@@ -5159,7 +5194,7 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks and kept measurements. The fresh model keeps its results in `kept`, if
+    /// or the clearance, interference and mesh checks and kept measurements. The fresh model keeps its results in `kept`, if
     /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
@@ -5173,6 +5208,9 @@ impl Session {
             cache.clear();
         }
         if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.mesh_checks.lock() {
             cache.clear();
         }
         if let Ok(mut cache) = self.measured_cache.lock() {
@@ -5259,8 +5297,15 @@ impl Session {
     }
 
     /// Whether `timeline.edit` leaves the design to be evaluated later ([`Session::set_defer_edit_refreshes`]).
+    /// Never with weld-on parts: they go along with their plate from one evaluated design to the next.
     pub fn defers_edit_refresh(&self) -> bool {
-        self.defer_edit_refresh
+        self.defer_edit_refresh && self.doc.weld_parts.is_empty()
+    }
+
+    /// Whether `parameters.change` and `timeline.delete` do. Not in a design with welds: those on the
+    /// copies of a pattern come and go with each evaluated step.
+    pub(crate) fn defers_change_refresh(&self) -> bool {
+        self.defers_edit_refresh() && self.doc.welds.is_empty()
     }
 
     /// An edit changed feature `id` and left the design to be evaluated later.
@@ -5791,6 +5836,7 @@ impl Session {
             self.sketching_view = None;
         }
         self.release_left();
+        self.note_body_origins();
         self.refreshed_doc = (!self.model.is_stale()
             && !self.model.no_cache
             && self.model.primed_count() == 0
@@ -5819,24 +5865,11 @@ impl Session {
     /// occurrence in `keep` (copies placed by an explicit joint) before comparing against
     /// `self.doc`, so unchanged refreshes keep the exact same `Arc<Document>`.
     fn reconcile_component_patterns_if_changed(&mut self, keep: &std::collections::BTreeSet<u64>) -> bool {
-        let state = self.model.state();
-        let mut doc = (*self.doc).clone();
-        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() {
-            if !keep.is_empty() {
-                for occ in &mut doc.occurrences {
-                    if keep.contains(&occ.id)
-                        && let Some(prev) = self.doc.occurrences.iter().find(|o| o.id == occ.id)
-                    {
-                        occ.transform = prev.transform;
-                    }
-                }
-            }
-            if doc != *self.doc {
-                self.set_doc(doc);
-                return true;
-            }
-        }
-        false
+        let Some(doc) = reconciled_component_patterns(&self.doc, &self.model.state(), keep) else {
+            return false;
+        };
+        self.set_doc(doc);
+        true
     }
 
     /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
@@ -6210,8 +6243,32 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        if !self.model.state().origins_known() && self.doc.features.iter().any(|f| f.material.is_some()) {
+            // A model from before origins were saved can't say which pieces this material is of.
+            let kept = self.model.kept().map(|k| k.rebuilt());
+            self.rebuild_from_nothing(kept);
+        }
+        self.note_body_origins();
         self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Note in the design which Frame Member or Endplate Connector each body comes from, as the model
+    /// has them ([`solidcraft_doc::Document::body_origins`]): a body's material is that step's by it.
+    pub(crate) fn note_body_origins(&mut self) {
+        if self.model.is_stale() {
+            return;
+        }
+        let origins = self.model.state().body_origins(&self.doc);
+        if origins == *self.doc.body_origins {
+            return;
+        }
+        // No result reads it, so none is evaluated again.
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        self.doc_mut().body_origins = Arc::new(origins);
+        if !self.model.is_shown_only() {
+            self.model.refingerprint_shared(&self.doc, keep);
+        }
     }
 
     /// The Extrudes, Patches and Extract Faces that count their bodies (no `Feature::names_by_pick`)
@@ -6567,8 +6624,9 @@ impl Session {
                 split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
-            // the face order: it holds from now on (#29302). So does the piece picked by a point (#45358).
-            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || solidcraft_doc::split_pick_unrecorded(f))
+            // the face order: it holds from now on (#29302). So does the side of a split's piece (#45358, #45528).
+            let side_told = || solidcraft_doc::split_side_unrecorded(f) && r.state.name_kept_by(f.id) != f.name_kept_by.as_deref();
+            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || side_told())
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
@@ -7061,7 +7119,7 @@ impl Session {
             return false;
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
-        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let mut keep = self.model.pinned_prefix(&self.doc, &[]);
         let refreshed_before = self.refreshed_doc.clone();
         let mut changed = false;
         for (id, sources) in candidates {
@@ -7110,6 +7168,12 @@ impl Session {
                 if !self.doc.triangle_edge_bodies.contains(&copy) && self.doc.triangle_edge_bodies.contains(&source) {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
+                }
+                // A copy whose name was stored is back, not new: its rule may have been taken off.
+                if !prev_names.contains(&copy) && cmd::take_plastic_rule(self, &copy, &source) {
+                    changed = true;
+                    // The rules are in the fingerprints of the plastic features, though none stands on the copy.
+                    keep = 0;
                 }
                 if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
                     self.doc_mut().massless_bodies.insert(copy.clone());
@@ -7583,10 +7647,10 @@ impl Session {
         // A command refused or cancelled applies nothing: not what it found in rows either.
         let found = (self.row_checks.clone(), self.row_failures.clone());
         let replacements = self.replacements;
-        // Selected edges are followed through whatever this command does to the model. Not on a
+        // Selected faces and edges are followed through whatever this command does to the model. Not on a
         // copy: a plugin's own commands run on one, and the live session follows its whole run.
-        let edges_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Edge { .. }));
-        let picked_on = edges_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::edge_picks(self)));
+        let shapes_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. }));
+        let picked_on = shapes_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::shape_picks(self)));
         let mut out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
         // Refused on bodies another build saved: tried once more on those this build makes (#33240).
         let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Other(_)));
@@ -7603,7 +7667,7 @@ impl Session {
             (self.row_checks, self.row_failures) = found;
         }
         if let Some((before, picked)) = picked_on.filter(|_| out.is_ok()) {
-            cmd::follow_edge_picks(self, &before, &picked);
+            cmd::follow_picks(self, &before, &picked);
         }
         out
     }
@@ -7633,14 +7697,36 @@ impl Session {
         }
         // welded parts move as one: the parts each weld's beads touch are those of the model as it
         // is before a command moves or solves parts, also with no view to build the beads (the
-        // CLI): the moves, and in an assembly any edit, since an edit solves its joints again
-        if !self.doc.welds.is_empty()
-            && (["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p))
-                || ["solid.move", "solid.align"].contains(&spec.id)
-                || (spec.undoable && !self.doc.occurrences.is_empty()))
-        {
-            self.tie_welds_to_model();
+        // CLI)
+        if self.needs_weld_ties(spec) {
+            // (on the design, not on the frame of a drag shown ahead of it)
+            let shown = self.drag_preview.take();
+            let can_wait = self.weld_ties_can_wait(spec);
+            self.late_ties.from = if can_wait || self.late_ties.probe {
+                let world = self.world_without_weld_ties();
+                // (a command that itself reads what the beads touch: needed as soon as one is missing)
+                if self.late_ties.probe && !can_wait && world.is_some() {
+                    self.late_ties.want();
+                }
+                world
+            } else {
+                self.tie_welds_to_model();
+                None
+            };
+            self.drag_preview = shown;
         }
+        self.late_ties.running = self.late_ties.running.saturating_add(1);
+        let result = self.execute_tied(spec, params);
+        self.late_ties.running = self.late_ties.running.saturating_sub(1);
+        // (a design left to be evaluated later solves its joints then)
+        if self.late_ties.running == 0 && !self.deferred_dirty && !self.model.is_stale() {
+            self.late_ties.from = None;
+        }
+        result
+    }
+
+    /// The rest of [`Session::execute_registered_inner`], the welds tied, or to be tied if a part moves.
+    fn execute_tied(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
         cmd::refuse_step_placement(self, spec, params)?;
@@ -7912,6 +7998,9 @@ impl Session {
             && cmd::piece_names::may_split_first(&self.doc))
         .then(|| self.model.state());
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
+        if track_copy_appearances {
+            cmd::weld_along::look_at_copies(self);
+        }
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
         // the edit's own step, so a replay of the journal takes it the same way. A command that
@@ -8133,6 +8222,7 @@ impl Session {
                     let render_only = self.replacements == replacements && self.render_only_change(&before);
                     let display_only = !changed && hidden;
                     let previous_doc = before.doc.clone();
+                    let patterned_components = !self.doc.welds.is_empty() && has_component_pattern(&previous_doc);
                     // One undo step per command: the outermost one saves it, for itself or for an
                     // undoable command it ran (#12393), unless it replaced the session (opening a design starts
                     // a fresh history). A command run inside another saves none.
@@ -8148,6 +8238,7 @@ impl Session {
                     };
                     self.plugin_state.own_undo_applied = false;
                     let drawing_step = saves && before.part.is_some();
+                    let model_step = (saves || spec.undoable) && before.part.is_none();
                     if saves {
                         // An operation for usage statistics: the action that made this undo step
                         // (`usage`). A drag's frames make none until it ends; replays make none.
@@ -8167,6 +8258,10 @@ impl Session {
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
+                    if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        // (which patterns made their copies then is another matter: looked at again before the next command)
+                        self.copies_made.clear();
+                    }
                     let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
                     // A live frame opens a drag or keeps it open; any other change to the design ends it.
                     self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
@@ -8232,7 +8327,7 @@ impl Session {
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                            && let Some(prev) = before_state.filter(|prev| !Arc::ptr_eq(prev, &self.model.state()))
+                            && let Some(prev) = before_state.clone().filter(|prev| !Arc::ptr_eq(prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
                             let unmarked = self.doc.clone();
@@ -8246,6 +8341,19 @@ impl Session {
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
                         }
+                        // A drawing's dimensions, balloons and hidden parts follow a part moved into
+                        // another component and a body moved to another part (#41888), in the same
+                        // step. Undo and redo have done so already (`go_to`).
+                        if self.replacements == replacements && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            let followed = self.doc.drawings_following_moves(&previous_doc);
+                            if !followed.is_empty() {
+                                let unfollowed = self.doc.clone();
+                                for drawing in followed {
+                                    self.doc_mut().put_drawing(drawing);
+                                }
+                                self.refresh_render(&unfollowed);
+                            }
+                        }
                         self.pin_body_names();
                         // Undo takes the mark back with the command that set it, and so does Cancel Sketch.
                         // Hiding a body leaves the design alone.
@@ -8258,11 +8366,63 @@ impl Session {
                         }
                         self.pin_dropped_link_names();
                         self.settle_cap_names();
+                        // The welds between parts patterned, and between bodies patterned, mirrored
+                        // or moved as copies, follow those copies, however there came to be more or
+                        // fewer (the feature made or edited, a parameter it reads), in the same undo
+                        // step (#24180 W59).
+                        if spec.undoable
+                            && live.is_none()
+                            && !display_only
+                            && self.replacements == replacements
+                            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                            && !self.doc.welds.is_empty()
+                        {
+                            let patterned = patterned_components || has_component_pattern(&self.doc);
+                            let along = cmd::weld_along::follow_copies(self, &previous_doc, &previous_copies, patterned);
+                            if v.get("occurrences").is_some() || v.get("feature").is_some() {
+                                along.notes.iter().for_each(|note| cmd::append_reply_warning(&mut v, note));
+                            }
+                        }
                     }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.
                     if spec.id != "edit.restore_checkpoint" {
-                        self.note_redo_changes(&previous_doc, hidden);
+                        // The feet of weld-on parts that went with a pattern's copies leave the weld, in the same undo step.
+                        if pin
+                            && spec.undoable
+                            && live.is_none()
+                            && self.replacements == replacements
+                            && !matches!(spec.id, "edit.undo" | "edit.redo")
+                            && !self.doc.weld_parts.is_empty()
+                            && let Err(why) = cmd::weld_on::keep::trim(self, &previous_doc)
+                        {
+                            cmd::append_reply_warning(&mut v, &why.to_string());
+                        }
+                        // They go along where the features of the part they stand on took it.
+                        let since = if pin { cmd::weld_on::keep::since(self, &previous_doc, before_state.as_ref()) } else { None };
+                        // (Finish Sketch has no undo step of its own: it is in the one of the sketch's edit)
+                        if let Some((doc, was)) = since.filter(|(_, was)| !Arc::ptr_eq(was, &self.model.state()))
+                            && (spec.undoable || spec.id == "sketch.finish")
+                            && live.is_none()
+                            && self.replacements == replacements
+                            && !matches!(spec.id, "edit.undo" | "edit.redo")
+                            && let Err(why) = cmd::weld_on::keep::follow(self, &doc, &was)
+                        {
+                            cmd::append_reply_warning(&mut v, &why.to_string());
+                        }
+                        // A copy of such a part has no weld yet, and a stud that was moved may stand over another weld's.
+                        if pin
+                            && (spec.undoable || spec.id == "sketch.finish")
+                            && live.is_none()
+                            && self.replacements == replacements
+                            && !matches!(spec.id, "edit.undo" | "edit.redo")
+                            && !self.doc.welds.is_empty()
+                        {
+                            for note in cmd::weld_on::keep::told_since(self, &previous_doc, before_state.as_deref()) {
+                                cmd::append_reply_warning(&mut v, &note);
+                            }
+                        }
+                        self.note_redo_changes(&previous_doc, hidden, model_step);
                     }
                 } else if sectioned && spec.undoable {
                     let part = before.part;
@@ -8957,7 +9117,9 @@ impl Session {
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
+            weld_on_held: None,
             overhang_plate: Default::default(),
+            late_ties: self.late_ties.of_copy(),
             joints_settled: self.joints_settled.clone(),
             stood: self.stood.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
@@ -8967,6 +9129,7 @@ impl Session {
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
+            copies_made: self.copies_made.clone(),
             piece_axes_asked: Default::default(),
             split_picks_asked: self.split_picks_asked.clone(),
             names_pinned: None,
@@ -8989,6 +9152,7 @@ impl Session {
             clearance_cache: self.clearance_cache.clone(),
             cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
+            mesh_checks: self.mesh_checks.clone(),
             measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
@@ -9162,6 +9326,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             weld_beads: Default::default(),
+            weld_on_held: None,
             is_copy: true,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
@@ -9279,6 +9444,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            late_ties: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             stood: None,
@@ -9286,6 +9452,7 @@ impl Session {
             joint_issues: Default::default(),
             joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
+            copies_made: Default::default(),
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
             split_picks_asked: Default::default(),
@@ -9309,6 +9476,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -9439,6 +9607,16 @@ impl Session {
                 if let Some(s) = source.doc.assembly.links.iter().find(|s| (s.a, s.ia, s.b, s.ib) == (e.a, e.ia, e.b, e.ib)) {
                     e.ratio = s.ratio;
                     e.lift.clone_from(&s.lift);
+                }
+            }
+        }
+        // ...and notes the pieces of a joined Pattern it takes past the marker (#40123).
+        if expected.features.len() == source.doc.features.len() {
+            for (i, s) in source.doc.features.iter().enumerate() {
+                if expected.features.get(i).is_some_and(|e| e.id == s.id && e.inactive_pattern_pieces != s.inactive_pattern_pieces)
+                    && let Some(e) = expected.features.get_mut(i)
+                {
+                    e.inactive_pattern_pieces.clone_from(&s.inactive_pattern_pieces);
                 }
             }
         }
@@ -10141,7 +10319,11 @@ impl Session {
     /// Drawing undo/redo and lifecycle commands cannot be classified by their
     /// generic CommandSpec part, so inspect the actual drawing/model delta.
     /// Visibility belongs to the model history even when the document is unchanged.
-    fn note_redo_changes(&mut self, previous: &Document, hidden: bool) {
+    ///
+    /// A step of the model's (`model_step`) can rewrite a drawing that is still there: its references follow
+    /// what the step moved or renamed. That is no edit of the drawing, whose own history goes on over it, as it
+    /// does when the command runs in the session itself.
+    fn note_redo_changes(&mut self, previous: &Document, hidden: bool, model_step: bool) {
         let Some(watch) = &mut self.redo_watch else { return };
         let model_changed = watch.get(&None) == Some(&false)
             && (hidden
@@ -10153,7 +10335,7 @@ impl Session {
                 *touched = match part {
                     None => model_changed,
                     Some(id) => match (self.doc.drawing(*id), previous.drawing(*id)) {
-                        (Some(after), Some(before)) => !Arc::ptr_eq(after, before),
+                        (Some(after), Some(before)) => !model_step && !Arc::ptr_eq(after, before),
                         (None, None) => false,
                         _ => true,
                     },
@@ -10581,6 +10763,16 @@ impl Session {
         Ok((preview, Evaluated(after.model)))
     }
 
+    /// [`Session::preview_world_evaluated`] by the computation OK makes ([`Session::compute_commands`]), checked as OK checks it and handed over
+    /// with it: OK adopts that and computes nothing itself.
+    pub fn preview_world_ready(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated, ComputedCommands)> {
+        let ready = self.scratch().compute_commands(commands, None)?;
+        let replies = ready.steps.iter().map(|step| step.reply.clone()).collect();
+        let preview = Preview::new(self.world_state()?, ready.computed.world_state()?, self, &ready.computed, replies);
+        let model = Evaluated(ready.computed.model.clone());
+        Ok((preview, model, ready))
+    }
+
     /// World preview with each session's visibility applied, including new body placements.
     pub fn preview_visible_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
@@ -10896,6 +11088,27 @@ fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
             doc.is_component_pattern(f.id)
         }
     })
+}
+
+/// `doc` with the copies its Patterns of components made laid out again
+/// ([`solidcraft_doc::reconcile_component_patterns`]), those in `keep` (placed by a joint) left
+/// where they are. `None` when that changes nothing or cannot be worked out.
+fn reconciled_component_patterns(
+    doc: &solidcraft_doc::Document,
+    state: &solidcraft_doc::ModelState,
+    keep: &std::collections::BTreeSet<u64>,
+) -> Option<solidcraft_doc::Document> {
+    let mut next = doc.clone();
+    solidcraft_doc::reconcile_component_patterns(&mut next, state).ok()?;
+    if !keep.is_empty() {
+        let kept: std::collections::HashMap<u64, _> = doc.occurrences.iter().filter(|o| keep.contains(&o.id)).map(|o| (o.id, o.transform)).collect();
+        for occ in &mut next.occurrences {
+            if let Some(at) = kept.get(&occ.id) {
+                occ.transform = *at;
+            }
+        }
+    }
+    (next != *doc).then_some(next)
 }
 
 #[cfg(test)]
@@ -11344,7 +11557,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         threads_as_symbols,
         joins_saved_as_one: _,
         weld_touches: _,
+        beads_rebuilt,
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -11372,6 +11587,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         sheet,
         plastic,
         parts,
+        weld_parts,
         gears,
         links,
         configs,
@@ -11412,10 +11628,12 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_bodies,
         weld_symbol_look,
         weld_execution_class,
+        weld_procedures,
         bend_notes,
         design_notes,
         visibility,
         hidden_sketch_copies,
+        placed_after,
         placement_orders,
         weld_sequence,
         drawings,
@@ -11462,6 +11680,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts
+        && *weld_parts == b.weld_parts
         && *gears == b.gears
         && *links == b.links
         && *configs == b.configs
@@ -11498,14 +11717,17 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *notes == b.notes
         && *annotations == b.annotations
         && *welds == b.welds
+        && *beads_rebuilt == b.beads_rebuilt
         && *weld_standard == b.weld_standard
         && *weld_bodies == b.weld_bodies
         && *weld_symbol_look == b.weld_symbol_look
         && *weld_execution_class == b.weld_execution_class
+        && *weld_procedures == b.weld_procedures
         && *bend_notes == b.bend_notes
         && *design_notes == b.design_notes
         && *visibility == b.visibility
         && *hidden_sketch_copies == b.hidden_sketch_copies
+        && *placed_after == b.placed_after
         && *placement_orders == b.placement_orders
         && *weld_sequence == b.weld_sequence
         && *drawings == b.drawings
@@ -11521,12 +11743,22 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
 /// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
 /// curves, and its error names the one missing.
 pub(crate) fn follow_thin_copies(
-    features: &mut [solidcraft_doc::Feature],
+    features: &mut solidcraft_doc::Features,
     sketch: u64,
     before: &[solidcraft_sketch::SketchPattern],
     after: &solidcraft_sketch::Sketch,
 ) {
-    for f in features {
+    // The features are taken mutably only where one is such a wall: without one the design goes on
+    // sharing them with the undo step before it (#34422 review). Pinned by
+    // `following_pattern_copies_leaves_features_shared_without_a_wall_on_the_sketch`.
+    let on_sketch: Vec<usize> = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(_), .. } if on.0 == sketch))
+        .map(|(i, _)| i)
+        .collect();
+    for i in on_sketch {
+        let Some(f) = features.get_mut(i) else { continue };
         let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
         if on.0 != sketch {
             continue;

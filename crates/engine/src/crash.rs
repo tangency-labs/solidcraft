@@ -259,6 +259,11 @@ fn limited(s: &str, n: usize) -> String {
     format!("{}… ({} bytes)", s.get(..end).unwrap_or_default(), s.len())
 }
 
+/// The parameters of a command as a journal keeps them: not where they are long or hold a welder's certificate.
+fn kept_params(params: &Value) -> Option<String> {
+    bounded_json(params, MAX_PARAMS_BYTES).filter(|text| !crate::old_certificates::quoted_in(text))
+}
+
 /// Serialise `v`, giving up past `limit` bytes.
 fn bounded_json(v: &Value, limit: usize) -> Option<String> {
     struct W(Vec<u8>, usize);
@@ -1024,10 +1029,10 @@ pub(crate) fn command_done(
         // A container, as the design's own file is: it carries binary data a JSON design can't.
         // Kept even when it would not open again: that may be the fault.
         let design = solidcraft_io::write_design_container_as_is(&openable).ok();
-        let replay = json!({ "commands": [{ "command": id, "params": params }], "ids": ids });
+        let replay = json!({ "commands": [crate::old_certificates::command(id, params)], "ids": ids });
         let recent = if journaled { read_live_journal(state).recent } else { Vec::new() };
         let extra = Extra {
-            command: Some(json!({ "command": id, "params": params })),
+            command: Some(crate::old_certificates::command(id, params)),
             design,
             replay: Some(replay),
             recent,
@@ -1145,7 +1150,7 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     if matches!(id, "edit.undo" | "edit.redo") {
         trace.forget_replay();
     }
-    let command = if bounded_json(params, MAX_PARAMS_BYTES).is_some() {
+    let command = if kept_params(params).is_some() {
         json!({"command": id, "params": params})
     } else {
         trace.forget_replay();
@@ -1358,7 +1363,7 @@ impl Journal {
         }
         self.running_at = Some(self.bytes);
         let id = Value::String(id.to_string()).to_string();
-        let line = match bounded_json(params, MAX_PARAMS_BYTES) {
+        let line = match kept_params(params) {
             Some(p) => format!("{{\"run\":{id},\"params\":{p}}}"),
             None => format!("{{\"run\":{id},\"params_omitted\":true}}"),
         };

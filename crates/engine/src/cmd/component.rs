@@ -65,6 +65,8 @@ const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContr
 pub(crate) mod align;
 #[path = "component_body_history.rs"]
 mod body_history;
+#[path = "component_capture_in_place.rs"]
+mod capture_in_place;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -1026,7 +1028,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // made on the component's origin, and what was built on that plane, are left failing.
     let worked = super::working_features(s);
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
+    // A weld-on part inside it that stays, placed elsewhere too, loses the feet that go.
+    let welded = super::weld_on::keep::welded(s);
     let mut deleted = delete_components(s, &ids, cmd)?;
+    super::weld_on::keep::refit(s, welded)?;
     s.refresh();
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
@@ -1067,6 +1072,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
+    let welds: Vec<u64> = s.doc.weld_parts.values().filter_map(|part| part.weld).collect();
     let mut removed = solidcraft_doc::RemovedTree::default();
     for &id in ids {
         // A parent removed before it took it along.
@@ -1086,6 +1092,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         removed.features.extend(tree.features);
         removed.deleted.extend(tree.deleted);
     }
+    let welds: Vec<u64> = welds.into_iter().filter(|id| !s.doc.welds.iter().any(|w| w.id == *id)).collect();
+    super::weld::forget_hidden(s, &welds);
     let d = s.doc_mut();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
     d.forget_input_marks(&gone_inputs);
@@ -1510,7 +1518,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = apart.first() {
         let (occurrence, component) = (super::features::PlacedApart::now(&apart, id), a.said.component);
         let independent = apart.into_iter().map(|a| a.said).collect();
-        return reply(CopyResult { occurrence, component, independent, param_warnings: Vec::new() });
+        // The welds inside it come along to the copy of its own too.
+        let to = [s.doc.first_path(parent), vec![occurrence]].concat();
+        let bodies = super::weld_along::copied_bodies(s, &[(from, to)], None);
+        let along = super::weld_along::carry(s, &bodies);
+        return reply(CopyResult { occurrence, component, welds: along.welds, weld_notes: along.notes, independent, param_warnings: Vec::new() });
     }
     let to = [s.doc.first_path(parent), vec![id]].concat();
     // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
@@ -1523,7 +1535,17 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.placed_body_names();
         s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
-    reply(CopyResult { occurrence: id, component: comp, independent: Vec::new(), param_warnings: Vec::new() })
+    // The welds inside it come along (#24180 W59).
+    let bodies = super::weld_along::copied_bodies(s, &[(from, to)], None);
+    let along = super::weld_along::carry(s, &bodies);
+    reply(CopyResult {
+        occurrence: id,
+        component: comp,
+        welds: along.welds,
+        weld_notes: along.notes,
+        independent: Vec::new(),
+        param_warnings: Vec::new(),
+    })
 }
 
 fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1562,24 +1584,51 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
+    // As the copy is placed: beside its original, or by the first placement of `parent`.
+    let from = match &occ {
+        Some(o) if p.get("path").is_some() => occurrence_path(s, p, o.id, cmd)?,
+        Some(o) => [s.doc.first_path(o.parent), vec![o.id]].concat(),
+        None => Vec::new(),
+    };
+    let beside = match from.split_last() {
+        Some((_, above)) if occ.as_ref().is_some_and(|o| o.parent == parent) => above.to_vec(),
+        _ => s.doc.first_path(parent),
+    };
     // A part was built where it stood before any later step or uncaptured move. Where its copy
     // can't be built at its own place (its sketch projects another component), the copy starts
     // where the part did, and a step brings it to its place (#42663).
     let start = occ.as_ref().filter(|o| o.parent == parent).map(|o| o.base_transform.unwrap_or(o.transform)).filter(|start| *start != transform);
-    let refused = match super::component_clone::paste(s, comp, occ.clone(), transform, parent, p) {
-        Err(e) if start.is_some() => e,
-        done => return done,
+    let mut made = match (super::component_clone::paste(s, comp, occ.clone(), transform, parent, p), start) {
+        (Err(refused), Some(start)) => {
+            let Ok(mut made) = super::component_clone::paste(s, comp, occ, start, parent, p) else { return Err(refused) };
+            let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
+            let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
+            let step = add_move_step(s, parent, vec![(step, transform)])?;
+            if let Some(features) = made.get_mut("features").and_then(Value::as_array_mut) {
+                features.push(json!(step));
+            }
+            // The next copy of the same move checks the design against the model.
+            s.refresh();
+            made
+        }
+        (done, _) => done?,
     };
-    let Some(start) = start else { return Err(refused) };
-    let Ok(mut made) = super::component_clone::paste(s, comp, occ, start, parent, p) else { return Err(refused) };
-    let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
-    let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
-    let step = add_move_step(s, parent, vec![(step, transform)])?;
-    if let Some(features) = made.get_mut("features").and_then(Value::as_array_mut) {
-        features.push(json!(step));
+    // The welds inside it come along (#24180 W59); not into the trial of an edited feature.
+    if !from.is_empty()
+        && s.redefining.is_none()
+        && let Some(id) = made.get("occurrence").and_then(Value::as_u64)
+    {
+        let copies = [(from, [beside, vec![id]].concat())];
+        let bodies = super::weld_along::copied_bodies(s, &copies, None);
+        let along = super::weld_along::carry(s, &bodies);
+        if let Some(reply) = made.as_object_mut() {
+            for (key, told) in [("welds", along.welds), ("weld_notes", along.notes)] {
+                if !told.is_empty() {
+                    reply.insert(key.into(), told.into());
+                }
+            }
+        }
     }
-    // The next copy of the same move checks the design against the model.
-    s.refresh();
     Ok(made)
 }
 
@@ -2001,9 +2050,13 @@ fn place_occurrence(
                 }
             }
             repin_after_move(s, id);
+            if !result.reverted {
+                s.doc_mut().note_placed(id);
+            }
             return reply(result);
         }
         repin_after_move(s, id);
+        s.doc_mut().note_placed(id);
     } else {
         let (doc_transform, grounded) =
             s.doc.occurrences.iter().find(|o| o.id == id).map_or((solidcraft_doc::IDENTITY, false), |o| (o.transform, o.grounded));
@@ -2233,6 +2286,10 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "feature name is too long"));
     }
     let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let entry = bool_(p, "timeline").unwrap_or(true);
+    if !entry && (explicit || feature_name.is_some()) {
+        return Err(bad(cmd, "`moves`, `joints` and `name` are for a timeline entry, and `timeline: false` makes none"));
+    }
 
     if explicit {
         let raw_moves = params.moves.unwrap_or_default();
@@ -2367,6 +2424,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: occ_ids.len(),
             joints: resolved_joints.len(),
             feature: Some(feature_id),
+            pending: 0,
             reverted,
             warning,
             param_warnings: Vec::new(),
@@ -2376,6 +2434,9 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
     let uncaptured = s.uncaptured_moves().into_owned();
+    if !entry {
+        return capture_in_place::capture(s, &uncaptured);
+    }
     // As the timeline reads the steps: a move it would still read differently is kept as numbers, so
     // the part stays where it stands but no longer follows a parameter (#42919).
     let vals = s.doc.evaluation_values();
@@ -2488,6 +2549,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: 0,
             joints: 0,
             feature: None,
+            pending: 0,
             reverted: Vec::new(),
             warning: None,
             param_warnings: Vec::new(),
@@ -2534,7 +2596,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.revision += 1;
     let (reverted, warning) = put_back_by_joints(s, &uncaptured.keys().copied().collect());
-    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), reverted, warning, param_warnings: Vec::new() })
+    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), pending: 0, reverted, warning, param_warnings: Vec::new() })
 }
 
 /// A move reads a bare number in a formula as a millimetre, the timeline in the design's unit
