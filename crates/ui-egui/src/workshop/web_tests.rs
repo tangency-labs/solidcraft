@@ -278,7 +278,8 @@ fn the_question_shows_the_whole_name_of_a_site() {
     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 560.0));
     for i in 0..4 {
         let input = egui::RawInput { screen_rect: Some(bounds), time: Some(f64::from(i) * 0.1), ..Default::default() };
-        let output = ctx.run_ui(input, |ui| crate::ui_kit::scope(ui, |ui| web::show(&mut h.app, ui.ctx())));
+        let mut output = ctx.run_ui(input, |ui| crate::ui_kit::scope(ui, |ui| web::show(&mut h.app, ui.ctx())));
+        output.textures_delta.clear();
         if i < 3 {
             continue;
         }
