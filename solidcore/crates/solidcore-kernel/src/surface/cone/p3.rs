@@ -793,6 +793,7 @@ fn ellipse_trim_intervals(
         cone,
         domain,
         tol,
+        0.0,
         lies,
     )
 }
@@ -1136,17 +1137,19 @@ impl Cone {
                 sqrt(radius * radius - (vec.length_squared() - t * t))
             };
             // The upstream call deliberately uses the natural domain here.
-            let intervals = ellipse_trim_intervals(
+            let intervals = super::p2::ellipse_trim_intervals_on(
                 k,
                 center,
                 x,
                 y,
                 major,
                 minor,
-                Extent1d::from_min_max(0.0, 360.0),
+                0.0,
+                360.0,
                 self,
                 &self.rev().base().natural_uv_domain(),
                 tol,
+                contact,
                 Lies::OnWall,
             )?;
             for interval in intervals {
