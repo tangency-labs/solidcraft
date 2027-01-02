@@ -75,6 +75,10 @@ const MAX_PICKS: usize = 64;
 /// Samples per edge of a chain, for lengths and distances.
 const PER_EDGE: usize = 32;
 
+/// What a match goes on from: the direction it leaves in, the target's faces that hold it
+/// ([`support_faces`]), and the order those hold together ([`supply_order`]).
+type Found = (Vec3, Vec<(usize, f64)>, Continuity);
+
 /// Where the faces of the target are looked for ([`support_faces`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Middle {
@@ -85,9 +89,10 @@ enum Middle {
     Chord,
 }
 
-/// The warning of a match that goes on from the one face its chords lie in, where the faces that meet
-/// at the picked edges cannot hold the seam together.
-const FROM_ONE_FACE: &str = "two faces of the target meet at the picked edges, and the match leaves between their directions: it goes on from one of them only, so check that it is the one you want";
+/// The warning of a match that goes on from one face where the faces that meet at the picked edges
+/// cannot hold the seam together: the one its chords lie in, or the one a closed rim's second
+/// direction finds.
+const FROM_ONE_FACE: &str = "two faces of the target meet at the picked edges and cannot both hold this match: it goes on from one of them only, so check that it is the one you want";
 
 /// A seam is credited with G1 when its normals agree this closely (degrees), with G2 when the
 /// two curvature vectors agree within this fraction of the larger of them, and with G3 when the
@@ -178,13 +183,13 @@ pub fn match_surface_with_warning(
     // point.
     let leaving = |towards: Vec3| (towards - mid_near).normalized().filter(|l| l.is_finite());
     let nothing = || KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into());
-    let continued = |towards: Vec3, at: Middle| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
+    let continued = |towards: Vec3, at: Middle| -> Result<Found> {
         let leave = leaving(towards).ok_or_else(nothing)?;
         let candidates = support_faces(target, &chain, &line, leave, at)?;
         let supply = supply_order(target, &candidates, &chain, leave)?;
         Ok((leave, candidates, supply))
     };
-    let holds = |found: &(Vec3, Vec<(usize, f64)>, Continuity)| order.conditions() <= found.2.conditions();
+    let holds = |found: &Found| order.conditions() <= found.2.conditions();
     // The match leaves towards the middle of the side it keeps. A closed rim's middle is only the
     // point opposite its start, so from one it leaves towards that side's nearest point; where no
     // one face of the target holds that direction, the kept side's middle decides, as it did for
@@ -193,9 +198,10 @@ pub fn match_surface_with_warning(
         Some(plane) => Some(mirror_side(&crate::boundary_network::mirror_edge(target_record, &chain, line.clone())?, &original, far, plane)?),
         None => None,
     };
-    let found_at = |at: Middle| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
+    // With it, whether it is one face where the first direction found several that cannot hold the seam.
+    let found_at = |at: Middle| -> Result<(Found, bool)> {
         if !bridge::chain_closes(target, &chain) {
-            return continued(mid_far, at);
+            return Ok((continued(mid_far, at)?, false));
         }
         let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
             Err(e) if stops(&e) => return Err(e),
@@ -203,30 +209,29 @@ pub fn match_surface_with_warning(
         };
         match continued(nearest_kept, at) {
             Err(e) if stops(&e) => Err(e),
-            Ok(found) if holds(&found) => Ok(found),
+            Ok(found) if holds(&found) => Ok((found, false)),
             first => match continued(mid_far, at) {
                 Err(e) if stops(&e) => Err(e),
-                Ok(found) if holds(&found) => Ok(found),
-                _ => first,
+                Ok(found) if holds(&found) => {
+                    let one_of_them = first.is_ok() && counted(&found.1).count() == 1;
+                    Ok((found, one_of_them))
+                }
+                _ => first.map(|found| (found, false)),
             },
         }
     };
-    let mut from_one_face = None;
-    let found = if square.is_some() {
+    let (found, one_of_them) = if square.is_some() {
         // The plane is all a mirrored seam goes on from: no face of the target need hold it.
-        (leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order)
+        ((leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order), false)
     } else if edge_middle {
         // Where the faces at the edge cannot hold the seam, the chords may have found one of them
         // alone, as 0.80.0 did: that still builds, and says so.
         match found_at(Middle::Edge) {
             Err(e) if stops(&e) => return Err(e),
-            Ok(found) if holds(&found) => found,
+            Ok(found) if holds(&found.0) => found,
             at_edge => match found_at(Middle::Chord) {
                 Err(e) if stops(&e) => return Err(e),
-                Ok(found) if holds(&found) => {
-                    from_one_face = at_edge.is_ok().then(|| FROM_ONE_FACE.to_string());
-                    found
-                }
+                Ok((found, _)) if holds(&found) => (found, at_edge.is_ok()),
                 _ => at_edge?,
             },
         }
@@ -235,7 +240,8 @@ pub fn match_surface_with_warning(
         // was built goes on from the face it had.
         match found_at(Middle::Chord) {
             Err(e) if stops(&e) => return Err(e),
-            Ok(found) => found,
+            // It builds as it did, without a new warning.
+            Ok((found, _)) => (found, false),
             Err(_) => found_at(Middle::Edge)?,
         }
     };
@@ -289,7 +295,7 @@ pub fn match_surface_with_warning(
             }
         }
     };
-    let warning = match (from_one_face, warning) {
+    let warning = match (one_of_them.then(|| FROM_ONE_FACE.to_string()), warning) {
         (Some(one), Some(lost)) => Some(format!("{one}; {lost}")),
         (one, lost) => one.or(lost),
     };
@@ -1429,14 +1435,22 @@ fn support_faces(target: &Body, chain: &Chain, poly: &[Vec3], leave: Vec3, at: M
     Ok(out)
 }
 
+/// Of the faces found at a chain ([`support_faces`], best first), those whose tangent planes hold the
+/// direction about as well as the best one's does: the match goes on from the first, and the others
+/// must agree with it ([`supply_order`]).
+fn counted(candidates: &[(usize, f64)]) -> impl Iterator<Item = usize> + '_ {
+    let best = candidates.first().map_or(0.0, |(_, score)| *score);
+    candidates.iter().filter(move |(_, score)| *score >= 0.5 * best).map(|(face, _)| *face)
+}
+
 /// The highest order the target itself holds along the chain: every face that meets those edges
 /// and whose tangent plane holds the leave direction reads the chain's shape from its own
 /// surface, and where two of them part company the target's own geometry jumps at the seam.
 fn supply_order(target: &Body, candidates: &[(usize, f64)], chain: &Chain, leave: Vec3) -> Result<Continuity> {
-    let Some(&(first, best)) = candidates.first() else {
+    let Some(&(first, _)) = candidates.first() else {
         return Err(KernelError::Invalid("no face of the target holds the picked edges".into()));
     };
-    let keep: Vec<usize> = candidates.iter().filter(|(_, s)| *s >= 0.5 * best).map(|(f, _)| *f).collect();
+    let keep: Vec<usize> = counted(candidates).collect();
     let mut order = Continuity::G3;
     if keep.len() < 2 {
         return Ok(order);

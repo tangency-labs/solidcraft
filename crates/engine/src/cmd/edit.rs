@@ -3970,6 +3970,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.to_guessed_end") {
         keep_to_guessed_end(&f, &mut nf);
     }
+    if matches!(nf.kind, FeatureKind::SurfaceMatch { .. }) && !sets_path(set, "edge_middle") {
+        if sets_path(set, "edges") {
+            s.flush_deferred_edits_checked()?;
+        }
+        keep_match_face_on_the_same_edges(s, &f, &mut nf);
+    }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
@@ -6648,18 +6654,40 @@ fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
 }
 
 /// A Match Surface saved before it took the side of a turned target (`turned_side`, #42459) goes
-/// on facing as it did, whatever a redefine changes: the steps after it were made on that side. So
-/// does one saved before it looked for the target's face at the edges' own middle (`edge_middle`,
-/// #46635): it goes on from the face it had.
+/// on facing as it did, whatever a redefine changes: the steps after it were made on that side.
 fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
-    if let (
-        FeatureKind::SurfaceMatch { turned_side: side_was, edge_middle: middle_was, .. },
-        FeatureKind::SurfaceMatch { turned_side, edge_middle, .. },
-    ) = (before, after)
-    {
-        *turned_side = *side_was;
-        *edge_middle = *middle_was;
+    if let (FeatureKind::SurfaceMatch { turned_side: was, .. }, FeatureKind::SurfaceMatch { turned_side, .. }) = (before, after) {
+        *turned_side = *was;
     }
+}
+
+/// A Match Surface saved before it looked for the target's face at the edges' own middle
+/// (`edge_middle`, #46635) goes on from the face it had through an edit or a redefine that leaves it
+/// on the same edges of the same target. On other edges, or no longer in a mirror plane, it has no
+/// face to keep: it finds one as a new match does.
+fn keep_match_face_on_the_same_edges(s: &Session, before: &Feature, after: &mut Feature) {
+    let (
+        FeatureKind::SurfaceMatch { target: on, edges: picked, mirror: plane, edge_middle: was, .. },
+        FeatureKind::SurfaceMatch { target, edges, mirror, edge_middle, .. },
+    ) = (&before.kind, &mut after.kind)
+    else {
+        return;
+    };
+    *edge_middle = *was || on != target || plane.is_some() != mirror.is_some() || !same_match_edges(s, before.id, on, picked, edges);
+}
+
+/// Whether `a` and `b` pick the same edges of `body` in the model before the feature `id`: the same
+/// points, as its window sends them back, or others on those edges.
+fn same_match_edges(s: &Session, id: u64, body: &str, a: &[solidcraft_doc::Position], b: &[solidcraft_doc::Position]) -> bool {
+    if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(b.0) < 1e-6) {
+        return true;
+    }
+    let state = s.model.state_before(id);
+    let Some(body) = state.body(body) else { return false };
+    let taken = |picks: &[solidcraft_doc::Position]| -> Option<std::collections::BTreeSet<usize>> {
+        Some(solidcraft_kernel::blend_edges(&body.body, &solidcraft_doc::plain(picks)).ok()?.into_iter().collect())
+    };
+    taken(a).is_some_and(|edges| taken(b) == Some(edges))
 }
 
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
@@ -8422,6 +8450,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_match_side(&old.kind, &mut new.kind);
+    keep_match_face_on_the_same_edges(s, &old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
