@@ -4,10 +4,10 @@ use cad_geom::det::DetMath;
 #[test]
 fn projected_ground_shadow_preserves_gaps_and_display_opacity() {
     let mut session = solidcraft_engine_app::session();
-    // A connected rectangular frame still has one ellipse after main's per-group shadow
-    // change. Its opening distinguishes that ellipse from the projected silhouette.
-    for (x, y, length, width) in [(-20, -20, 4, 40), (16, -20, 4, 40), (-16, -20, 32, 4), (-16, 16, 32, 4)] {
-        session.execute("solid.box", &json!({"length":length,"width":width,"height":8,"corner":[x,y,0],"operation":"new"})).unwrap();
+    // A rectangular frame has one ellipse, as every body does. Its opening distinguishes that
+    // ellipse from the projected silhouette.
+    for (at, size, operation) in [(-20, 40, "new"), (-16, 32, "cut")] {
+        session.execute("solid.box", &json!({"length":size,"width":size,"height":8,"corner":[at,at,0],"operation":operation})).unwrap();
     }
     let mut app = SolveApp::new(session, crate::Services::default());
     app.ui.show_grid = false;
