@@ -1721,27 +1721,30 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<(f64
 
 /// Points along each open chain for pairing its stations, in the order the chain runs.
 const PAIRING_SAMPLES: usize = 2049;
-/// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
-/// and arrives at are the faces the chains bound (along each edge, the one carried on past it
-/// towards the other chain, [`FaceChoice::PastEdge`]), and each side repeats that surface up to
-/// its requested continuity. Each side leaves its face square to the chain, on the side towards
-/// the other chain, so the blend carries the face on past its edge and its ends meet faces that
-/// run square to the chains without a corner. Two open chains pair their stations square across a
-/// spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
-/// unless `align` leans them; each side of such a station leaves its face within the plane square
-/// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one
-/// plane, and through a bend the cross-sections turn as a fan. A fan can fold the blend, or its
-/// control net, so the blend kept is the first of these fits that builds, does not fold and
-/// passes SMLib's check (`first_passing`): the square-paired one, the one at even stations, and
-/// the one at `samples` even stations from the faces holding the most of each leave direction
-/// ([`FaceChoice::Holding`]). Two closed chains blend station to station from their seams — `seam`
-/// (a point on each chain) when given, otherwise the pairing that keeps the blend from twisting; a
-/// closed chain does not blend to an open one. `align` sets the direction each side leaves in
-/// instead (points in world space, projected into the face); `crown` how full each side is;
-/// `stitch` sews the blend to its two bodies where their boundaries meet, or the plainest of those
-/// fits ([`plain_blend`]) where only that one closes or passes ([`sew_blend`]). The reply's `gap`,
-/// if any, is the largest distance found from the blend boundaries to the input chains
-/// ([`boundary_gap`]). A blend whose boundary strays more than [`BLEND_FIT`] from its chains at
+/// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves and
+/// arrives at are the faces the chains bound (along each edge, the one carried on past it towards
+/// the other chain, [`FaceChoice::PastEdge`]), and each side repeats that surface up to its
+/// requested continuity. Each side leaves its face square to the chain, on the side towards the
+/// other chain, so the blend carries the face on past its edge and its ends meet faces that run
+/// square to the chains without a corner. Two open chains pair their stations square across a spine
+/// that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end, unless
+/// `align` leans them; each side of such a station leaves its face within the plane square to that
+/// spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one plane, and
+/// through a bend the cross-sections turn as a fan. Towards the chains' ends each side swings back
+/// to square to its own chain, so two blends end to end meet along one edge (#46705). A fan can
+/// fold the blend, or its control net, so the blend kept is the first of these fits that builds,
+/// does not fold and passes SMLib's check (`first_passing`): the square-paired one, the same with
+/// its ends square to the spine, the one at even stations, and the one at `samples` even stations
+/// from the faces holding the most of each leave direction ([`FaceChoice::Holding`]). Two closed
+/// chains blend station to station from their seams — `seam` (a point on each chain) when given,
+/// otherwise the pairing that keeps the blend from twisting; a closed chain does not blend to an
+/// open one. `align` sets the direction each side leaves in instead (points in world space,
+/// projected into the face); `crown` how full each side is; `stitch` sews the blend to its two
+/// bodies where their boundaries meet, or the plainest of those fits ([`plain_blend`]) where only
+/// that one closes or passes ([`sew_blend`]). The reply's `gap`, if any, is the largest distance
+/// found from the blend boundaries to the input chains ([`boundary_gap`]); one within [`BLEND_FIT`]
+/// is stated on the edges of a blend not sewn here ([`stating_its_gap`]), so a Stitch without a
+/// tolerance joins them. A blend whose boundary strays more than [`BLEND_FIT`] from its chains at
 /// `samples` even stations is rebuilt on more along the same pairing, up to
 /// [`MAX_REFINED_STATIONS`]: between chains paired square they bunch where the chains or their
 /// faces turn and thin out gradually either side (`station_fractions`), with one on every joint
@@ -1761,7 +1764,7 @@ pub fn blend_between(
 ) -> Result<(Body, f64)> {
     let fitted = fitted_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples, false)?;
     if !stitch {
-        return Ok(fitted);
+        return stating_its_gap(fitted, &[a, b]);
     }
     let plain = || plain_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples);
     sew_blend((a, picks_a), (b, picks_b), fitted, plain, crate::surfaces::stitch)
@@ -1829,36 +1832,41 @@ fn fitted_blend(
         };
         rim_pairing::square_pairing(&points(&line_a, backwards_a)?, &points(&line_b, backwards_b)?)
     };
-    // The paired stations at `params` (fractions of the pairing), each with its spine.
-    let paired = |params: &[f64]| -> Result<Option<(Vec<Station>, Vec<Station>, Vec<Vec3>)>> {
+    // The paired stations at `params` (fractions of the pairing), each with what its two sides'
+    // section planes run square to.
+    let paired = |params: &[f64], ends: Ends| -> Result<Option<(Vec<Station>, Vec<Station>, Vec<[Vec3; 2]>)>> {
         let Some(pairing) = &pairing else { return Ok(None) };
         let Some((pairs, spine)) = pairing.pairs(params) else { return Ok(None) };
+        let planes = match ends {
+            Ends::SquareToTheirChains => pairing.square_at_ends(&pairs, &spine),
+            Ends::SquareToTheSpine => Some(spine.iter().map(|s| [*s, *s]).collect()),
+        };
+        let Some(planes) = planes else { return Ok(None) };
         let a = line_a.stations_at(&pairs.iter().map(|[f, _]| *f).collect::<Vec<_>>(), backwards_a)?;
         let b = line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), backwards_b)?;
-        Ok(Some((a, b, spine)))
+        Ok(Some((a, b, planes)))
     };
     // Stations not paired square are even.
-    let build = |params: &[f64], breaks: &[usize], square: bool, (sides_a, sides_b): (&[Side], &[Side])| -> Result<(Body, f64)> {
-        let (stations_a, stations_b, spine, params, breaks) = match if square { paired(params)? } else { None } {
-            Some((a, b, spine)) => (a, b, spine, params.to_vec(), breaks),
+    let build = |params: &[f64], breaks: &[usize], square: Option<Ends>, (sides_a, sides_b): (&[Side], &[Side])| -> Result<(Body, f64)> {
+        let (stations_a, stations_b, planes, params, breaks) = match square.map(|ends| paired(params, ends)).transpose()?.flatten() {
+            Some((a, b, planes)) => (a, b, planes, params.to_vec(), breaks),
             None => {
                 let stations_a = line_a.stations(params.len(), start_a, backwards_a)?;
                 let stations_b = line_b.stations(params.len(), start_b, backwards_b)?;
                 (stations_a, stations_b, Vec::new(), even(params.len()), &[][..])
             }
         };
-        let sections = |sign: f64| -> Vec<(Vec3, Vec3)> {
-            spine.iter().zip(stations_a.iter().zip(&stations_b)).map(|(s, (p, q))| (*s, (q.p - p.p) * sign)).collect()
-        };
-        let frames_a = frames_on(record_a, sides_a, &stations_a, &line_a, leave(leave_a), &sections(1.0))?;
-        let frames_b = frames_on(record_b, sides_b, &stations_b, &line_b, leave(leave_b), &sections(-1.0))?;
+        let (sections_a, sections_b): (Vec<(Vec3, Vec3)>, Vec<(Vec3, Vec3)>) =
+            planes.iter().zip(stations_a.iter().zip(&stations_b)).map(|([a, b], (p, q))| ((*a, q.p - p.p), (*b, p.p - q.p))).unzip();
+        let frames_a = frames_on(record_a, sides_a, &stations_a, &line_a, leave(leave_a), &sections_a)?;
+        let frames_b = frames_on(record_b, sides_b, &stations_b, &line_b, leave(leave_b), &sections_b)?;
         let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed, &params, breaks)?;
         let gap = boundary_gap(&made, &line_a, false, &params)?.max(boundary_gap(&made, &line_b, true, &params)?);
         Ok((made, gap))
     };
     // Detail finer than the stations' spacing (a short step in a long chain) is cut across
     // between them: rebuilt on more stations while that brings the boundary nearer.
-    let fit = |square: bool| -> Result<(Body, f64)> {
+    let fit = |square: Option<Ends>| -> Result<(Body, f64)> {
         let first = build(&even(samples), &[], square, (&sides_a, &sides_b))?;
         if first.1 <= BLEND_FIT {
             return Ok(first);
@@ -1866,7 +1874,7 @@ fn fitted_blend(
         // Between chains paired square: how far both chains and their faces turn in equal steps
         // of the pairing, read at partner stations, and where a chain passes from one edge to the
         // next, where its bend may change at once.
-        let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
+        let placing = match (&pairing, square.and_then(|ends| paired(&even(TURN_INTERVALS + 1), ends).ok().flatten())) {
             (Some(pairing), Some((at_a, at_b, _))) => {
                 let turn_a = turning(record_a, &sides_a, &line_a, &at_a, leave(leave_a));
                 let turn_b = turning(record_b, &sides_b, &line_b, &at_b, leave(leave_b));
@@ -1891,7 +1899,7 @@ fn fitted_blend(
     let holding = || -> Result<(Body, f64)> {
         let sides_a = support_faces(record_a, &chain_a, leave_a, a.size(), FaceChoice::Holding)?;
         let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::Holding)?;
-        build(&even(samples), &[], false, (&sides_a, &sides_b))
+        build(&even(samples), &[], None, (&sides_a, &sides_b))
     };
     // SMLib's check passes a sheet that folds back on itself; Thicken refuses it. It fails the sheet
     // of any closed blend, by its seam.
@@ -1906,8 +1914,9 @@ fn fitted_blend(
             Fit::Poor
         })
     };
-    let (square, spread) = (|| fit(true), || fit(false));
-    let fits: Vec<&dyn Fn() -> Result<(Body, f64)>> = if pairing.is_some() { vec![&square, &spread, &holding] } else { vec![&spread, &holding] };
+    let (square, leaning, spread) = (|| fit(Some(Ends::SquareToTheirChains)), || fit(Some(Ends::SquareToTheSpine)), || fit(None));
+    let fits: Vec<&dyn Fn() -> Result<(Body, f64)>> =
+        if pairing.is_some() { vec![&square, &leaning, &spread, &holding] } else { vec![&spread, &holding] };
     let (made, gap) = if plain { holding()? } else { first_passing(&fits, judge)? };
     // The blend's face is new to the operation over `[a, b]`.
     Ok((crate::surfaces::all_new(made, &[a, b])?, gap))
@@ -1943,6 +1952,29 @@ fn refine<T>(first: (T, f64), samples: usize, placed: bool, build: impl Fn(usize
         (made, gap) = (finer, finer_gap);
     }
     Ok((made, gap))
+}
+
+/// A fitted blend `made` between `bodies`, its edges stated as far off as they lie from its chains
+/// (`gap`), where that is within [`BLEND_FIT`]: a Stitch asked for no tolerance pairs edges within a
+/// millionth of the bodies' size or what the edges state. Kept as it was where only so it passes
+/// the check at the feature's end.
+fn stating_its_gap((made, gap): (Body, f64), bodies: &[&Body]) -> Result<(Body, f64)> {
+    if gap > BLEND_FIT {
+        return Ok((made, gap));
+    }
+    let mut record = made.record().clone();
+    crate::fill::hold_gap(&mut record, gap);
+    let stated = crate::surfaces::all_new(crate::surfaces::surface_body(&record)?, bodies)?;
+    let fails = |body: &Body| -> Result<bool> { Ok(matches!(crate::validation::failing_check(body)?, crate::Checked::Failed(_))) };
+    Ok((if fails(&stated)? && !fails(&made)? { made } else { stated }, gap))
+}
+
+/// How the sections of a blend paired square stand near the ends of its chains.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    /// Each side turns to square to its own chain (`rim_pairing::Pairing::square_at_ends`).
+    SquareToTheirChains,
+    SquareToTheSpine,
 }
 
 /// How good a fit of a blend is.

@@ -1629,7 +1629,7 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
 /// edge's gap to its faces to, and a vertex holds gaps up to half its zone tolerance (SMLib's
 /// `SM_XSECT_TO_ZONETOL3D`, `SmBrep::ValidateAndUpdateTolerances`): an edge takes `2·gap`, a
 /// vertex `4·gap`.
-fn hold_gap(brep: &mut b::Brep, gap: f64) {
+pub(crate) fn hold_gap(brep: &mut b::Brep, gap: f64) {
     for e in &mut brep.edges {
         e.tolerance = e.tolerance.max(2.0 * gap);
     }
