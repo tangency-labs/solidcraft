@@ -295,6 +295,7 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.max()),
         ],
         bounds_plane: bounds_plane(b, e)?,
+        section_radius: section_radius(b, e)?,
         section: section(k, b, e)?,
     })
 }
@@ -350,6 +351,71 @@ fn on_cone(b: &Brep, e: EdgeId) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Not in the fork (tangency-labs/solidcraft#38974): where the faces of the edge's uses
+/// lie on exactly one plane (unit normal `n`) and one cylinder (radius `R`, unit axis
+/// `a`, semi-angle exactly 0) and the plane crosses the axis (`n . a` not 0), the
+/// smallest radius of curvature of the plane's section of the cylinder: `R |n . a|`.
+///
+/// The section is an ellipse with semi-axes `R` and `R / |n . a|` (a plane at the angle
+/// `θ` to the axis, `|n . a| = |cos θ|`, stretches the circle by `1 / |n . a|` across
+/// the axis), and an ellipse with semi-axes `b <= a_e` has its smallest radius of
+/// curvature `b^2 / a_e` at the ends of its major axis (Goldman, "Curvature formulas for
+/// implicit curves and surfaces", *Computer Aided Geometric Design* 22, 2005, the plane
+/// curve's curvature from its implicit equation), so every arc of the section turns no
+/// tighter than `R^2 / (R / |n . a|) = R |n . a|`. A plane nearly parallel to the axis
+/// gives a long, thin ellipse whose ends turn very tightly: their radius is that small,
+/// and so is the edge's curve there.
+///
+/// `None` for any other set of faces, a cone, a frame whose axes are not finite or of
+/// zero length, and a plane parallel to the axis (`n . a` of 0: two lines, no ends).
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn section_radius(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+    let mut normal = None;
+    let mut cylinder = None;
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(plane)) => {
+                let n = plane.is_planar().1;
+                let same = normal.is_some_and(|m: crate::math::Vec3| m.cross(n).length() == 0.0);
+                if normal.is_some() && !same {
+                    return Ok(None);
+                }
+                normal = Some(n);
+            }
+            Some(SurfaceKind::Cone(cone)) if cone.semi_angle_deg() == 0.0 => {
+                let axis = cone.rev().position.z_axis();
+                let radius = cone.base_radius().abs();
+                if cylinder.is_some_and(|(a, r): (crate::math::Vec3, f64)| {
+                    a.cross(axis).length() != 0.0 || r != radius
+                }) {
+                    return Ok(None);
+                }
+                cylinder = Some((axis, radius));
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+    }
+    let (Some(n), Some((a, radius))) = (normal, cylinder) else {
+        return Ok(None);
+    };
+    let (ln, la) = (n.length(), a.length());
+    // (written to accept: a NaN fails)
+    let usable = ln > 0.0 && la > 0.0 && ln.is_finite() && la.is_finite() && radius.is_finite();
+    if !usable {
+        return Ok(None);
+    }
+    let cos = (n.dot(a) / (ln * la)).abs();
+    let rho = radius * cos;
+    Ok((rho > 0.0 && rho.is_finite()).then_some(rho))
 }
 
 /// Whether the edge bounds a planar outline, excluding an edge supported entirely
@@ -475,6 +541,8 @@ fn edge_curve_check(
         .curve
         .as_ref()
         .is_some_and(curve_may_read_edge_ends)
+        // (a cylinder is a cone too, so this also reads a plane-cylinder section's radius,
+        // tangency-labs/solidcraft#38974)
         || on_cone(b, e)?;
     let ends = if needs_ends {
         if shared_ends.is_none() {
@@ -1982,6 +2050,37 @@ mod tests {
         assert!(!pre.trims.contains_key(&foreign));
         for eu in own {
             assert!(pre.trims.contains_key(&eu), "{eu:?}");
+        }
+    }
+
+    /// A box less a cylinder that leans 4.2e-5 off its bottom face and reaches past it by 0.00005
+    /// (tangency-labs/solidcraft#38974): the section ends in a hairpin of radius 3.2e-4, below the
+    /// tolerance, which only the plane and the cylinder together allow. The checks worked out
+    /// beside each other read that radius as the walk does: every edge gets the same result and
+    /// the same reports, and those of the hairpin are clean.
+    #[test]
+    fn a_grazing_sections_radius_is_read_beside_the_walk_too() {
+        let mut k = Kernel::default();
+        let (r, lean) = (7.55, 4.1787e-5);
+        let block = create_box(&mut k, Point3::new(-2.4, -10.0, 0.0), 4.8, 20.0, 20.0).unwrap();
+        let axis = crate::math::Vec3::new(1.0, 0.0, lean) * (1.0 / (1.0 + lean * lean).sqrt());
+        let across = crate::math::Vec3::new(0.0, 1.0, 0.0);
+        let base = Point3::new(-16.0, 0.0, r - 5e-5 - 16.0 * lean);
+        let frame =
+            crate::geom::axis2_placement::Axis2Placement::new(base, across, axis.cross(across));
+        let drill = crate::primitive::api_primitives::create_cylinder_on(&mut k, &frame, r, 32.0);
+        let cut = boolean_difference(&mut k, block, drill.unwrap()).unwrap();
+        let hairpins: Vec<EdgeId> = (cut.edge_list().iter().copied())
+            .filter(|&e| section_radius(&cut, e).unwrap().is_some_and(|x| x < 1e-3))
+            .collect();
+        assert!(!hairpins.is_empty(), "the cylinder does not graze the face");
+        for &e in cut.edge_list() {
+            let want = edge_checked(&mut k, &cut, e, None);
+            let made = precompute_edge(&k, &cut, e, 2, true);
+            assert_eq!(edge_checked(&mut k, &cut, e, Some(made)), want, "{e:?}");
+            if hairpins.contains(&e) {
+                assert_eq!(want, ("Ok(true)".to_string(), Vec::new()), "{e:?}");
+            }
         }
     }
 

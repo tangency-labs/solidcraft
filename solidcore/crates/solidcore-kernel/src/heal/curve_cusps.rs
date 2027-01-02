@@ -20,7 +20,7 @@
 //!
 //! ## 2D UV trim curves (`SmBSplineCurve::Test #13`)
 //! When a 2D UV trim fails `Test #13` (for example due to a spurious drop spike, micro-oscillation,
-//! or rational parameterization that `radius_clears_on_surface` cannot clear):
+//! or a turn that `radius_clears_on_surface` cannot clear):
 //! 0. Where the trim starts or ends in a span shorter than the edge's tolerance, take the knots of
 //!    such spans out: the span beside them is carried on to the end point, which stays.
 //! 1. Keep the exact UV endpoints `uv(t0)` and `uv(t1)` so loop closure and seam branches stay
