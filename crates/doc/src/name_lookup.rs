@@ -1560,8 +1560,30 @@ pub(crate) fn edges_renamed(b: &ModelBody, names: &std::collections::BTreeSet<St
 /// edge between the name's faces must belong to that chain: the pieces together are that edge, as
 /// a pick made today stores one name per piece of it. A branched chain or another edge between
 /// the same faces outside that curve (a second intersection, split or whole) asks to be
-/// picked again.
+/// picked again. So does a closed curve that `near` doesn't lie on: see [`recover_moved_rim`].
 pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec<EdgeHit>> {
+    split_edge(b, name, near, false)
+}
+
+/// The pieces of a saved whole rim that an edit split and moved off the saved point, where
+/// [`recover_split_edge`] refuses it: a taper changed from 0 turns one round wall into two cones
+/// and moves their rim (#44567). For a caller to ask last, when nothing else answers to the name.
+/// `None` when the point lies on an edge of the body, as it may be a pick of that edge (#21997), or
+/// when one can't be measured; and for the name of a piece (`F2:side:c1#4|F2:top`), which every
+/// piece left of that face answers to: one piece must not become the whole rim.
+pub(crate) fn recover_moved_rim(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec<EdgeHit>> {
+    if b.body.is_mesh() || !near.is_finite() || crate::piece_names::strip_edge_piece(name) != name {
+        return None;
+    }
+    let hits = split_edge(b, name, near, true)?;
+    let reach = pick_reach(b);
+    let clear =
+        (0..b.body.topology().edge_count()).all(|i| solidcraft_kernel::edge_distance(&b.body, i, near).is_ok_and(|d| d.is_none_or(|d| d > reach)));
+    clear.then_some(hits)
+}
+
+/// [`recover_split_edge`], and with `moved_rim` a closed curve that `near` doesn't lie on too.
+fn split_edge(b: &ModelBody, name: &str, near: Vec3, moved_rim: bool) -> Option<Vec<EdgeHit>> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
@@ -1622,7 +1644,7 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
             pieces.iter().map(|&i| Some(earlier_side(&faces, name, topology.edge_face_pair(i)?.map(|f| f as usize))?.0)).collect();
         walls.is_some_and(|walls| walls.len() == pieces.len())
     };
-    if tips == 0 && !on.iter().any(|on| *on) && !laid_out_anew() {
+    if tips == 0 && !moved_rim && !on.iter().any(|on| *on) && !laid_out_anew() {
         return None;
     }
     let named_by_pick = on.iter().filter(|on| **on).count() == 1;
@@ -7279,6 +7301,47 @@ mod tests {
         }
         body.names = NameCell::known(Arc::new(names));
         assert!(recover_split_edge(&body, name, Vec3::new(10., 3., 4.)).is_none());
+    }
+
+    /// A closed rim in several pieces is found after an edit moved it off the saved point (#44567),
+    /// but not when the point lies on another edge of the body, or for the name of one piece.
+    #[test]
+    fn a_whole_closed_rim_recovers_every_piece_after_it_moved_off_the_pick() {
+        // Synthetic face names: the top meets four pieces of one side, a closed rim of four edges.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Rim".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = vec![String::new(); faces.len()];
+        for face in &faces {
+            let n = face.plane_normal.unwrap();
+            names[face.index] = if n.z > 0.9 {
+                "F1:top".into()
+            } else if n.z < -0.9 {
+                "F1:bottom".into()
+            } else {
+                format!("F2:side:c1#{}", if n.x.abs() > 0.9 { 1 } else { 3 } + usize::from(n.x + n.y > 0.))
+            };
+        }
+        body.names = NameCell::known(Arc::new(names));
+        let name = "F2:side:c1|F1:top";
+        let on_rim = recover_split_edge(&body, name, Vec3::new(5., 0., 4.)).expect("the whole closed rim");
+        assert_eq!((on_rim.len(), on_rim.iter().filter(|hit| hit.on_point).count()), (4, 1));
+        // Just past a pick's reach beside the rim, and far from the body.
+        for pick in [Vec3::new(5., -2. * pick_reach(&body), 4.), Vec3::new(62., 0., 10.)] {
+            assert!(recover_split_edge(&body, name, pick).is_none(), "{pick:?}");
+            let hits = recover_moved_rim(&body, name, pick).expect("the whole closed rim");
+            assert_eq!(hits.len(), 4, "{pick:?}");
+            for hit in hits {
+                assert!(!hit.on_point);
+                assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).unwrap().unwrap() < 1e-6);
+            }
+            // A piece that is gone: the four left all answer to its name.
+            assert!(recover_moved_rim(&body, "F2:side:c1#5|F1:top", pick).is_none(), "{pick:?}");
+        }
+        // On the bottom rim and on an upright edge: a pick of another edge.
+        for pick in [Vec3::new(5., 0., 0.), Vec3::new(10., 6., 2.)] {
+            assert!(recover_moved_rim(&body, name, pick).is_none(), "{pick:?}");
+        }
     }
 
     #[test]
