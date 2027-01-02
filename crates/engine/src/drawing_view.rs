@@ -903,8 +903,24 @@ impl<'a> ViewSessions<'a> {
     }
 }
 
+/// A copy of `placed` as a view drawing `choice` draws it ([`made_for`]), or why it can't be.
+///
+/// With thread symbols it is made without the grooves from the start. Where that is refused, as when the row or
+/// a motion study's step needs a joint or a sketch that stands on a groove, its parts are placed with the
+/// grooves cut and then rebuilt without them (#46919). So is a copy of a design with joints whose modelled
+/// threads are all in other rows: a joint on such a groove is in error in the design already, so nothing would
+/// be refused, and its part would stay behind with nothing said.
+pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCopy, Unmeasured> {
+    let on_grooves = choice.thread_symbols && !placed.doc.assembly.joints.is_empty() && !placed.doc.has_modelled_threads();
+    match made_for(placed, choice, on_grooves) {
+        Err(Unmeasured::NotConfigured | Unmeasured::NotPosed) if choice.thread_symbols && !on_grooves => made_for(placed, choice, true),
+        made => made,
+    }
+}
+
 /// A copy of `placed` as a view drawing `choice` draws it: with thread symbols, its modelled threads
-/// only listed, not cut ([`solidcraft_doc::Document::threads_as_symbols`]); its configuration row put on it as
+/// only listed, not cut ([`solidcraft_doc::Document::threads_as_symbols`]), `on_grooves` only once its
+/// parts are placed with them cut; its configuration row put on it as
 /// `config.activate` puts one ([`crate::cmd::put_row`]: the row's values and rules, the design
 /// evaluated), then its position's joints driven to their values as `joint.drive` drives them (the
 /// limits, closed loops, motion links and contact sets alike), or to a study step's as `motion.play`
@@ -914,7 +930,7 @@ impl<'a> ViewSessions<'a> {
 /// can't be: the row is no longer in the design (found before anything is evaluated) or can't be put
 /// on it, the exploded view is no longer in the design or moves a part out of range (a hostile file),
 /// or the joints can't be driven.
-pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCopy, Unmeasured> {
+fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result::Result<ViewCopy, Unmeasured> {
     use crate::cmd::motion::{drive_with_contact, explode_moves, exploded_at, keyed, values_at};
     // From where the design places its parts: an occurrence move not captured yet is left out.
     let mut copy = placed.scratch();
@@ -924,7 +940,8 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
         copy.on_own_beads(&mut None);
     }
     // The configuration first: the position and the explode start from the geometry it builds.
-    if choice.thread_symbols {
+    let bare = choice.thread_symbols && !on_grooves;
+    if bare {
         copy.doc_mut().threads_as_symbols = true;
     }
     if let Some(row) = choice.configuration {
@@ -932,7 +949,7 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
         // Whatever keeps it off is said as `NotConfigured`: the message, and the command it names, are dropped.
         crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
             .map_err(|_| Unmeasured::NotConfigured)?;
-    } else if choice.thread_symbols {
+    } else if bare {
         copy.refresh();
     }
     // A study sets the values it keys, and the joints' other values follow the solve; joint values
@@ -954,6 +971,13 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
             (want, given)
         }
     };
+    // Rebuilt here, before a position or the explode: those only move parts, and rebuild none.
+    let without_grooves = (choice.thread_symbols && on_grooves).then(|| {
+        let (mut doc, mut model) = ((*copy.doc).clone(), copy.model.clone());
+        doc.threads_as_symbols = true;
+        model.evaluate(&doc);
+        model
+    });
     let joints = &copy.doc.assembly.joints;
     let want: Vec<(u64, Vec<f64>)> = want.into_iter().filter(|(joint, _)| joints.iter().any(|j| j.id == *joint)).collect();
     if !want.is_empty() {
@@ -975,6 +999,11 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
                 o.transform = *m;
             }
         }
+    }
+    // The joints aren't solved again: one on a groove would lose its part.
+    if let Some(model) = without_grooves {
+        copy.doc_mut().threads_as_symbols = true;
+        copy.model = model;
     }
     // Read off the copy as it is handed out: a study's step may have set right what the row or the
     // symbols broke.
