@@ -60,6 +60,7 @@ pub mod law_corners;
 pub mod open_holes;
 pub mod open_limit;
 pub mod paired_riser;
+pub mod past_blended_corner;
 pub mod past_opening;
 pub mod pinched_wall;
 pub mod recess_rim;
