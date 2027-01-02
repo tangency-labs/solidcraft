@@ -6144,7 +6144,7 @@ mod tests {
         let id = doc.add_feature(blend(a, b), None).unwrap();
         let f = doc.feature(id).unwrap().clone();
         let (mut warning, empty) = (None, ModelState::default());
-        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty, read_slots: &[] };
         SEAM_BLENDS.with(|b| b.set((0, fails)));
         let made = eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut warning, &mut None, &mut None, false, None, None, None, &history, None);
         let blends = SEAM_BLENDS.with(|b| b.replace((0, None))).0;
@@ -6318,7 +6318,7 @@ mod tests {
             .unwrap();
         let f = doc.feature(id).unwrap().clone();
         let empty = ModelState::default();
-        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty, read_slots: &[] };
         eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None)
     }
 

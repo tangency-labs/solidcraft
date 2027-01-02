@@ -187,8 +187,8 @@ pub struct Built {
     /// The bodies a Combine that cuts, or a Pattern or Mirror of cuts, leaves a closed cavity in
     /// ([`PreviewState::sealed`]).
     pub sealed: Vec<String>,
-    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
-    /// the Hole window shows it.
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]),
+    /// and what a hole asked to leave a least wall warns of: the Hole window shows it.
     pub hole_past_body: Option<String>,
     /// How a previewed boundary surface meets the faces beside its sides with tangent or curvature
     /// continuity ([`solidcraft_engine::doc::Model::boundary_sides`]): its window shows each.
@@ -520,7 +520,7 @@ pub struct PreviewState {
     /// They stay while the preview of newer inputs is worked out, as that check's do, and go with their
     /// window and design as its do too.
     pub sealed: Vec<String>,
-    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    /// What the previewed hole says of its depth and its wall (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
     /// How the previewed boundary surface meets its neighbours (see [`Built::boundary_sides`]).
     pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
@@ -2248,7 +2248,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         sealed(&p)
     };
     // Read from the result, as a timeline edit's reply carries no warning.
-    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    let asks_for_wall = |id| p.doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { min_wall: Some(_), .. }));
+    let said = |id: u64| p.model.result(id).map(|r| [r.hole_past_body_note(), r.warning.as_deref().filter(|_| asks_for_wall(id))]);
+    let past: Vec<&str> = features().filter_map(said).flatten().flatten().collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.boundary_sides = boundary_sides(&p);
     b.tapered = features()
@@ -3181,14 +3183,21 @@ fn build_scene(
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
+        // The new faces' tint, which a section's cut does not take: it is the body's colour
+        // wherever the view ray leaves the body.
+        let new_col = if cut {
+            Some(cut_face)
+        } else if tint_new {
+            Some(added_color)
+        } else {
+            None
+        };
+        let new_col = new_col.filter(|_| new_face.contains(&true)).map(|col| sc.color_cut_as(col, kept));
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && cut {
-                cut_face
-            } else if new && tint_new {
-                added_color
-            } else {
-                kept
+            let col = match new_col {
+                Some(tinted) if new => tinted,
+                Some(_) | None => kept,
             };
             for k in t {
                 let i = *k as usize;

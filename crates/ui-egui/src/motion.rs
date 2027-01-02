@@ -88,7 +88,14 @@ pub fn handle(ui: &Ui, rect: egui::Rect, id: Id, sense: egui::Sense) -> Response
     if rect.is_positive() {
         with_reaches(ui.ctx(), |r| r.note(Known { id, usual: Reach::Area(rect), grows: false }, false));
     }
-    primary_only(ui.interact(rect, id, sense))
+    primary_only(over_views(ui, rect, id, sense))
+}
+
+/// [`ui.interact`](Ui::interact) for what a view shows on its model under an id that is the same in
+/// every view. Side by side, the views are drawn into one layer, the focused one last: there `id`
+/// moves up over that view's picture, not left where another view put it, under the picture.
+pub fn over_views(ui: &Ui, rect: egui::Rect, id: Id, sense: egui::Sense) -> Response {
+    ui.interact_opt(rect, id, sense, egui::InteractOptions { move_to_top: true })
 }
 
 /// Where a press takes a handle of the usual size.

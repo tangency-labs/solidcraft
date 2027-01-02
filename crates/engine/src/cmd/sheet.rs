@@ -910,6 +910,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 k_factor: k_factor.clone(),
                 bend_allowance: bend_allowance.clone(),
                 open_picks: Vec::new(),
+                setback_from: Vec::new(),
             };
             let mut before = surface_panel_counts(s);
             // Drawing the profile, the sketch and the flange are one step to undo.
@@ -977,6 +978,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         k_factor: k_factor.clone(),
                         bend_allowance: bend_allowance.clone(),
                         open_picks: Vec::new(),
+                        setback_from: Vec::new(),
                     },
                 )?;
             }
@@ -1162,6 +1164,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "cs_diameter",
     "cs_angle",
     "head_clearance",
+    "min_wall",
     "far",
     "tip_angle",
     "bridge",

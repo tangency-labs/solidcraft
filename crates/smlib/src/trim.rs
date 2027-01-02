@@ -173,7 +173,7 @@ impl Brep {
             Err(e) => Err(e),
         };
         trace::made("extend_flat_sheet", &[self], &r, || {
-            // The edges moved, not a second pick: at a corner that could take the other edge.
+            // The edges moved, as the extension itself picked them.
             let picked = match &edges {
                 Ok(edges) => trace::resolved_edges(points, tolerance, edges),
                 Err(_) => trace::picks(self, trace::PickKind::NearestEdge, points, tolerance),
@@ -216,6 +216,24 @@ impl Brep {
             }
         });
         r.map(|b| (b, note))
+    }
+
+    /// The one-face sheet `self` pulled back `distance` from each edge nearest one of `points`
+    /// (within `tolerance`), one after another in the order of the points: each edge moved into
+    /// the face across its surface by `distance` (the measure [`Brep::extend_sheet`] grows by,
+    /// turned inward), the face trimmed along it, its neighbouring edges cut where they meet it,
+    /// the face and its edges carrying the tags of those they are. A point near no edge is
+    /// [`crate::Error::NoMatch`]; a distance that reaches the face's far side, or at which the
+    /// moved edge folds or crosses itself, is [`crate::Error::ExtendTooFar`] with the longest that builds; a sheet
+    /// of several faces, an edge that ends at an inner corner of the face, and one piece of a curve
+    /// kept in several edges (an ellipse's quarter), are [`crate::Error::Unported`].
+    pub fn shrink_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {
+        let r = core::trim::shrink_sheet(self.core(), points, tolerance, distance).map(Brep::made_core);
+        trace::made("shrink_sheet", &[self], &r, || {
+            let edges = trace::picks(self, trace::PickKind::NearestEdge, points, tolerance);
+            json!({"edges": edges, "distance": distance})
+        });
+        r
     }
 
     /// The edge, by its index in SMLib's order, that [`Brep::extend_sheet`] picks at `point`: the one

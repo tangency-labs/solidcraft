@@ -2057,6 +2057,45 @@ fn a_file_with_no_face_gives_its_sketches_alone() {
     assert!(native_cad_shapeless_sketches(BLOCK_3DM, "block.3dm").is_none());
 }
 
+/// #45394: the sketches a FreeCAD file hides are named, for the import to start them hidden. A file
+/// saved with a window says it with its views, whatever the objects' own `Visibility` says: a
+/// sketch is hidden itself, or by a body or part that holds it, not by a plain folder. A file saved
+/// without one says it with that `Visibility` alone, which counts only for a sketch that another
+/// object was built from, as it does for solids: `Reference` is used by nothing, and stays shown.
+#[test]
+fn a_freecad_file_says_which_sketches_it_hides() {
+    let all = ["BaseSketch", "HoleSketch", "Reference"];
+    let set = |shown: bool| all.map(|name| (name, shown));
+    let hidden = |bytes: &[u8]| -> Vec<String> {
+        let design = native_cad_sketches(bytes, "shelled.FCStd").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(design.doc.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), all, "every sketch still comes in");
+        let named = design.hidden_sketches.iter().map(|id| design.doc.feature(*id).unwrap().name.clone());
+        named.collect()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(hidden(SHELLED_FCSTD), none);
+    // Saved with a window.
+    assert_eq!(hidden(&crate::with_visibility(SHELLED_FCSTD, &set(false), &set(false))), all);
+    assert_eq!(hidden(&crate::with_visibility(SHELLED_FCSTD, &set(false), &set(true))), none, "the window has the last word");
+    let one = [("BaseSketch", true), ("HoleSketch", true), ("Reference", false)];
+    assert_eq!(hidden(&crate::with_visibility(SHELLED_FCSTD, &one, &one)), ["Reference"]);
+    let body = [("Body", false), ("BaseSketch", true), ("HoleSketch", true), ("Reference", true)];
+    assert_eq!(hidden(&crate::with_visibility(SHELLED_FCSTD, &[], &body)), all, "a hidden body hides what it holds");
+    for (kind, expected) in [("App::Part", all.as_slice()), ("App::DocumentObjectGroup", none.as_slice())] {
+        let held = crate::with_objects(SHELLED_FCSTD, &[(kind, "Holder")], "Group", "Body");
+        let views = [("Holder", false), ("Body", true), ("BaseSketch", true), ("HoleSketch", true), ("Reference", true)];
+        assert_eq!(hidden(&crate::with_visibility(&held, &[], &views)), expected, "a body in a hidden {kind}");
+    }
+    // Saved without one.
+    assert_eq!(hidden(&crate::with_visibility(SHELLED_FCSTD, &set(false), &[])), ["BaseSketch", "HoleSketch"]);
+    let referred = crate::with_objects(SHELLED_FCSTD, &[("Part::FeaturePython", "Note")], "Base", "Reference");
+    assert_eq!(hidden(&crate::with_visibility(&referred, &set(false), &[])), ["BaseSketch", "HoleSketch"], "naming a sketch is not using it");
+    // A rebuilt history says it too.
+    let design = native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap();
+    let named: Vec<&str> = design.hidden_sketches.iter().map(|id| design.doc.feature(*id).unwrap().name.as_str()).collect();
+    assert_eq!(named, ["Profile", "HoleSketch"]);
+}
+
 /// A FreeCAD file's design is read once: what was read for the rebuild gives the sketches too,
 /// the same as a reading of their own gives, whether the rebuild came out or not. A second rebuild
 /// from one reading is refused: the first let go of the shapes it needs.
