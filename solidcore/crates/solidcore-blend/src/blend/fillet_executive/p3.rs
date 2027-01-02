@@ -291,6 +291,9 @@ pub struct ExecutionOptions {
     pub topology_insertion: bool,
     /// `m_bDoGlobalMerge`.
     pub global_merge: bool,
+    /// Not upstream: [`Self::global_merge`] is on for the planned ends only (`support_plan`),
+    /// not by the caller nor for an End at a vertex of four or more edges, which has no rib.
+    pub merge_of_planned_ends: bool,
     /// `m_bDoTrimming`.
     pub trimming: bool,
     /// `m_bDoClassification`.
@@ -311,6 +314,7 @@ impl Default for ExecutionOptions {
             piecewise_merge: false,
             topology_insertion: true,
             global_merge: false,
+            merge_of_planned_ends: false,
             trimming: true,
             classification: true,
             keep_in_fills: false,
@@ -3956,7 +3960,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     NoRoomReason::OverflowWithRollover,
                     "Fillet Error: a rail leaves the face it rolls on while a rail rolls over a tangent edge (not supported together)",
                 ))
-            } else if self.options.global_merge && !access.creation_merged_ends_run_on(k, self)? {
+            } else if self.options.global_merge
+                && !self.options.merge_of_planned_ends
+                && !access.creation_merged_ends_run_on(k, self)?
+            {
                 Some((
                     NoRoomReason::OverflowWithGlobalMerge,
                     OVERFLOW_WITH_MERGED_END,
@@ -4021,9 +4028,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if let Some((reason, why)) = why {
                 return self.refuse_cliff_overflow(k, access, &overflowing, reason, why);
             }
-            // Not the fork's (tangency-labs/solidcore#3497): the trim at creases cuts the Ends
-            // the global merge would have cut
-            if self.options.global_merge {
+            if self.options.merge_of_planned_ends {
+                // the end's pieces are cut in the merge: where the trim at the creases or that
+                // cut fails, the refusal still names a radius that builds
+                self.note_overflow_fits(k, access, &overflowing)?;
+            } else if self.options.global_merge {
+                // Not the fork's (tangency-labs/solidcore#3497): the trim at creases cuts the Ends
+                // the global merge would have cut
                 self.options.global_merge = false;
                 self.merged_ends_overflow = overflowing;
             }
@@ -4045,11 +4056,47 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         reason: NoRoomReason,
         why: &str,
     ) -> Result<()> {
-        // the fork's 49f393d (WR-696): the largest radius at which the overflowing
-        // blends' rails stay on their faces (where a boundary of a face first meets a
-        // rail): open, so less the fit margin (NoteOpenFit)
-        // (not the fork's) the site is the bound whose size is noted: of bounds of
-        // blends with different fit margins, the least noted, not the least bound
+        let site = self.note_overflow_fits(k, access, overflowing)?;
+        let refused = self.record_no_room(reason, why);
+        // not the fork's (#24997): the refusal names where the least bound is, the
+        // face the rail runs off and the point of its boundary the rail reaches,
+        // not only the edge (whose middle, on a closed edge, can be the far side of
+        // the part)
+        if let Some((
+            edge,
+            FaceFit {
+                face: Some(face),
+                at: Some(at),
+                ..
+            },
+            _,
+        )) = site
+        {
+            self.error.edge = Some(edge);
+            self.error.vertex = None;
+            self.error.end_face = None;
+            self.error.side_face = Some(face);
+            self.error.location = Some(at);
+            self.error.no_room_without_site = false;
+        }
+        refused
+    }
+
+    /// The fork's 49f393d (WR-696): notes the largest radius at which the rails of the blends of
+    /// `overflowing` stay on their faces (where a boundary of a face first meets a rail): open,
+    /// so less the fit margin (`NoteOpenFit`). Gives (not the fork's) the bound whose size is
+    /// noted, with its edge: of bounds of blends with different fit margins, the least noted,
+    /// not the least bound.
+    ///
+    /// # Errors
+    /// Those of the sizing.
+    #[allow(clippy::type_complexity)] // the edge, its bound and the size noted
+    fn note_overflow_fits(
+        &mut self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        overflowing: &[O],
+    ) -> Result<Option<(O, FaceFit<O>, f64)>> {
         let mut site: Option<(O, FaceFit<O>, f64)> = None;
         for &edge in overflowing {
             let mut index = 0;
@@ -4084,29 +4131,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
             }
         }
-        let refused = self.record_no_room(reason, why);
-        // not the fork's (#24997): the refusal names where the least bound is, the
-        // face the rail runs off and the point of its boundary the rail reaches,
-        // not only the edge (whose middle, on a closed edge, can be the far side of
-        // the part)
-        if let Some((
-            edge,
-            FaceFit {
-                face: Some(face),
-                at: Some(at),
-                ..
-            },
-            _,
-        )) = site
-        {
-            self.error.edge = Some(edge);
-            self.error.vertex = None;
-            self.error.end_face = None;
-            self.error.side_face = Some(face);
-            self.error.location = Some(at);
-            self.error.no_room_without_site = false;
-        }
-        refused
+        Ok(site)
     }
 
     /// Not the fork's (tangency-labs/solidcore#3497): a cliff overflow taken with an End on

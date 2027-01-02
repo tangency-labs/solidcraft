@@ -797,6 +797,7 @@ fn state() -> FilletExecutive<Handle> {
             piecewise_merge: false,
             topology_insertion: false,
             global_merge: false,
+            merge_of_planned_ends: false,
             trimming: false,
             classification: false,
             keep_in_fills: false,

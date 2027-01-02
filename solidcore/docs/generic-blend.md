@@ -1869,6 +1869,9 @@ given.
   ball goes with it, and every asked round further along the same chain. Where they do not build
   together, the overflowing round goes first as before. A corner of unequal radii, or of convex and
   concave edges, has no ball and keeps the usual order.
+- **An overflow at one end, several faces at the other.** A blend that is trimmed at a crease where it
+  runs past a face may end on more than one face at its other end. Where the overflowing blend, built
+  first, leaves the rest of its tangent chain refused, the whole chain is built in one pass.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.

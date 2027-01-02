@@ -603,50 +603,33 @@ fn cut_step(bar: Body) -> Body {
 
 /// tangency-labs/solidcraft#37198: the end edges of the leaning side and of the arc over it, rounded
 /// together. The leaning side's round overflows its face and goes first; carried on straight past the
-/// arc's edge into the step, it takes that edge whole. At 1 one pass over both builds, so both are
+/// arc's edge into the step, it takes that edge whole. At 1 one pass over both builds. At 2.3 to 2.6
+/// the arc's own round does not fit once the other stands, and the two are built as one chain. Both are
 /// rounded and neither is `dropped`: the same volume as the bar without its step, its whole end
-/// outline rounded on that side, and the step cut after. At 2.3 and 2.4 the arc's own round does not
-/// fit, so the leaning side's round stands as it is built alone, and the arc's pick is `dropped`.
+/// outline rounded on that side, and the step cut after.
 #[test]
 fn a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let leaning = [15.0, 9.15, 19.5];
     let on_arc = [15.0, 19.825, 30.928];
-    for r in [2.3, 2.4] {
-        let volumes: Vec<f64> = [&[on_arc, leaning][..], &[leaning][..]]
-            .into_iter()
-            .map(|picks| {
-                let b = bar_with_a_narrow_round(true);
-                let edges = edges_at(&b.to_smb(false).unwrap(), picks);
-                let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
-                let taken: Vec<bool> = picks.iter().map(|&p| p == on_arc).collect();
-                assert_eq!(made.dropped, taken, "r {r}");
-                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-                b.volume(1e-8).unwrap()
-            })
-            .collect();
-        let (v, alone) = (volumes[0], volumes[1]);
-        assert!(
-            (v - alone).abs() <= 1e-10 * alone,
-            "r {r}: {v}, alone {alone}"
+    for r in [1.0, 2.3, 2.4, 2.6] {
+        let b = bar_with_a_narrow_round(true);
+        let edges = edges_at(&b.to_smb(false).unwrap(), &[on_arc, leaning]);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, vec![false, false], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let whole = bar_with_a_narrow_round(false);
+        let outline = edges_at(
+            &whole.to_smb(false).unwrap(),
+            &[on_arc, leaning, [15.0, 20.35, 45.0]],
         );
+        blend(&whole, Blend::Round, &outline, &[r], &[], Corners::Filled).unwrap();
+        let (v, want) = (
+            b.volume(1e-8).unwrap(),
+            cut_step(whole).volume(1e-8).unwrap(),
+        );
+        assert!((v - want).abs() <= 1e-8 * want, "r {r}: {v}, want {want}");
     }
-    let b = bar_with_a_narrow_round(true);
-    let edges = edges_at(&b.to_smb(false).unwrap(), &[on_arc, leaning]);
-    let made = blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, vec![false, false]);
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    let whole = bar_with_a_narrow_round(false);
-    let outline = edges_at(
-        &whole.to_smb(false).unwrap(),
-        &[on_arc, leaning, [15.0, 20.35, 45.0]],
-    );
-    blend(&whole, Blend::Round, &outline, &[1.0], &[], Corners::Filled).unwrap();
-    let (v, want) = (
-        b.volume(1e-8).unwrap(),
-        cut_step(whole).volume(1e-8).unwrap(),
-    );
-    assert!((v - want).abs() <= 1e-8 * want, "{v}, want {want}");
 }
 
 /// A plate 20 high whose front wall y = 0 turns `turn` degrees through a rounded corner of radius
