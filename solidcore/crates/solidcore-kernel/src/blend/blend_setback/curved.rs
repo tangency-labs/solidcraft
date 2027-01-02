@@ -80,8 +80,8 @@ use super::spring::spring_curve;
 use super::{
     affine_solutions, along_line, axpy, bern_elevate, bern_mul, binomial, corner_step, defect, el,
     el_mut, el_ref, fill_not_from_split, least_squares, monomials, over_patch, past_table,
-    round_jets, row_middle, second, smax, smax_usize, smin, Bern, Face, FaceKind, Fill, FillStats,
-    Hom, Net, Refusal, Round, RoundJets, Tensor, GW, GX, HOM_ZERO,
+    round_jets, row_middle, smax, smax_usize, smin, Bern, Face, FaceKind, Fill, FillStats,
+    GaussBases, Hom, Net, Refusal, Round, RoundJets, Tensor, HOM_ZERO,
 };
 use crate::blend::fillet_exact::class::{
     classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -1813,19 +1813,9 @@ pub(super) fn graph_g1_curved(
         let free = zn.len();
 
         // the energy (as the planar fill's)
-        let energy_rows = |net: &Net| -> Result<Vec<f64>> {
-            let mut rows = Vec::new();
-            for (&g1x, &g1w) in GX.iter().zip(&GW) {
-                for (&g2x, &g2w) in GX.iter().zip(&GW) {
-                    let r = second(net, g1x, g2x)?;
-                    let w = sqrt(g1w * g2w);
-                    for c in 0..3 {
-                        rows.push(w * r[0].component(c));
-                        rows.push(w * sqrt(2.0) * r[1].component(c));
-                        rows.push(w * r[2].component(c));
-                    }
-                }
-            }
+        let mut bases = GaussBases::default();
+        let mut energy_rows = |net: &Net| -> Result<Vec<f64>> {
+            let mut rows = bases.energy_rows(net)?;
             rows.extend(net_fairness_rows(net)?);
             Ok(rows)
         };

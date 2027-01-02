@@ -35,8 +35,8 @@ use super::convexity::{patch_curvatures, sector_conditions, sector_rows, SectorC
 use super::qp::{dual_qp_rows_with_stats, dual_qp_source, QpOutcome, QpStats};
 use super::{
     affine_solutions, along_line, axpy, bern_elevate, bern_mul, binomial, corner_step, el, el_mut,
-    el_ref, monomials, over_patch, past_table, second_on, smax, tensor_elevate, Face, Fill,
-    FillOrders, FillStats, GaussBases, Hom, Net, Probe, Refusal, Round, Tensor, GW, HOM_ZERO,
+    el_ref, monomials, over_patch, past_table, smax, tensor_elevate, Face, Fill, FillOrders,
+    FillStats, GaussBases, Hom, Net, Probe, Refusal, Round, Tensor, HOM_ZERO,
 };
 use crate::error::blend::CornerStep;
 use crate::error::{Result, SolidError};
@@ -744,31 +744,12 @@ pub(super) fn graph_gk(
 
         // the energy, affine in y: its rows at y = 0 (e0) and their change per unknown (ae,
         // le x unknowns)
-        // (the bases at the quadrature's points taken once per degree: the same values)
         let mut bases = GaussBases::default();
-        let mut energy_rows = |net: &Net| -> Result<Vec<f64>> {
-            bases.ensure(net.p)?;
-            bases.ensure(net.q)?;
-            let (bu, bv) = (bases.at(net.p)?, bases.at(net.q)?);
-            let mut rows = Vec::new();
-            for (b1, &g1w) in bu.iter().zip(&GW) {
-                for (b2, &g2w) in bv.iter().zip(&GW) {
-                    let r = second_on(net, b1, b2)?;
-                    let w = sqrt(g1w * g2w);
-                    for c in 0..3 {
-                        rows.push(w * r[0].component(c));
-                        rows.push(w * sqrt(2.0) * r[1].component(c));
-                        rows.push(w * r[2].component(c));
-                    }
-                }
-            }
-            Ok(rows)
-        };
         let mut e0: Vec<f64> = Vec::new();
         let mut e_start: Vec<usize> = Vec::new();
         let mut patch_e0: Vec<Vec<f64>> = Vec::with_capacity(2 * n);
         for patch in &patches {
-            let rows = energy_rows(&patch.base)?;
+            let rows = bases.energy_rows(&patch.base)?;
             e_start.push(e0.len());
             e0.extend_from_slice(&rows);
             patch_e0.push(rows);
@@ -780,7 +761,7 @@ pub(super) fn graph_gk(
             for (p, patch) in patches.iter().enumerate() {
                 for &u in &patch.index {
                     *el_mut(&mut unit, u)? = 1.0;
-                    let rows = energy_rows(&affine_net(patch, &unit, e)?)?;
+                    let rows = bases.energy_rows(&affine_net(patch, &unit, e)?)?;
                     *el_mut(&mut unit, u)? = 0.0;
                     let start = el(&e_start, p)?;
                     let base = el_ref(&patch_e0, p)?;
