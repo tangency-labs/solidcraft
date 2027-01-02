@@ -236,6 +236,18 @@ fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pic
     Ok(PngReport { grid: on.report, pixels, dithered })
 }
 
+/// The width and height in pixels a sheet `size_mm` large has as a PNG at `dpi`: what
+/// [`PngReport::pixels`] says once it is written.
+///
+/// # Errors
+/// A `dpi` outside [`DPI`], or one at which a side is too long.
+pub fn png_pixels(size_mm: Vec2, dpi: f64) -> Result<[u32; 2]> {
+    if !DPI.contains(&dpi) {
+        return Err(IoError::Invalid(format!("a sheet PNG has {} to {} dpi", DPI.start(), DPI.end())));
+    }
+    sheet_grid(size_mm, dpi).map(|grid| [grid.width, grid.height])
+}
+
 /// The whole sheet's pixel grid at `dpi`, its limit named when a side is too long.
 fn sheet_grid(size_mm: Vec2, dpi: f64) -> Result<PixelGrid> {
     PixelGrid::sheet(size_mm, dpi).map_err(|e| {

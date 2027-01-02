@@ -191,6 +191,14 @@ pub enum ExportPaper {
     PrussianBlue,
 }
 
+impl ExportPaper {
+    /// Whether a PNG on this paper can store its pixels as `colour`: a blue paper is in colour, so
+    /// it takes `rgb` alone.
+    pub fn takes(self, colour: ExportColour) -> bool {
+        self == ExportPaper::White || colour == ExportColour::Rgb
+    }
+}
+
 impl From<ExportPaper> for Option<solidcraft_io::paper::PaperColour> {
     fn from(paper: ExportPaper) -> Self {
         match paper {
