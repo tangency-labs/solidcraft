@@ -11,6 +11,7 @@
 //! | [`zone_tol3d`]                         | `SmZoneTol3d(double)`                          |
 //! | [`xsect_tol3d`]                        | `SmXSectTol3d(double)`                         |
 //! | [`approx_tol3d`]                       | `SmApproxTol3d(double)`                        |
+//! | [`approximation_tolerance`]            | none (`cad_values::brep`'s, the tolerance a record's fitted net is made to) |
 //! | [`tol_mul`]                            | `operator*=(SmTol3d&, double)`                 |
 //! | (plain `f64`)                          | `operator double&`, `operator const double&` of every tolerance class |
 //! | [`SmallTopoType`]                      | `SmSmallTopoType`                              |
@@ -237,6 +238,13 @@ pub fn zone_tol3d(k: &Kernel, d: f64) -> f64 {
     })
 }
 
+/// Not upstream (#37969): ten times the tolerance `d`, how far from a boundary a point has to be
+/// to lie well off it.
+#[must_use]
+pub fn well_off_tol3d(d: f64) -> f64 {
+    10.0 * d
+}
+
 /// `SmXSectTol3d(double)`: [`USE_DEFAULT`] becomes twice the system zone tolerance,
 /// then `fabs`.
 #[must_use]
@@ -258,6 +266,10 @@ pub fn approx_tol3d(k: &Kernel, d: f64) -> f64 {
         d
     })
 }
+
+/// Not upstream: the tolerance a face's fitted net is made to, from the tolerances a record
+/// states for the face and its body (the record's own rule, for the layers above the kernel).
+pub use cad_values::brep::approximation_tolerance;
 
 /// `operator*=(SmTol3d&, double)`: `tol * d` (no `fabs`, as upstream).
 #[must_use]
@@ -415,6 +427,36 @@ pub fn vertex_tol_covering_gap(gap: f64, at: Vec3) -> f64 {
     }
     let ulp = crate::geom::certified::next_up(size) - size;
     2.0 * (gap + GAP_REMEASURE_ULPS * ulp)
+}
+
+/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
+/// on it, for [`seam_near_miss_floor`]: the surface intersector solves a
+/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
+/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
+/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
+/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
+/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
+const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
+
+/// The gap across a seam from which a point of the given `size` (its largest coordinate) is
+/// a near miss of the seam, for the face's seam test
+/// (`CurveClassification::has_near_misses`, `SmFace::Test #36`) and for what is made to pass
+/// it (`topology::edge::is_topological_unless_on_seam`, #40674), from this one place so the
+/// two agree: upstream's `1000 * SM_EFF_ZERO`, and past that [`SOLVED_SEAM_ROUNDINGS`]
+/// roundings of a solve onto the seam at that size (`max(1, size)`: nothing changes below
+/// unit size), never past the zone tolerance `zone_tol_3d` gives, which is asked only then.
+///
+/// # Errors
+///
+/// Those of `zone_tol_3d`.
+pub fn seam_near_miss_floor(size: f64, zone_tol_3d: impl FnOnce() -> Result<f64>) -> Result<f64> {
+    let floor = EFF_ZERO * 1000.0;
+    let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
+    if solved > floor {
+        Ok(max2(floor, min2(solved, zone_tol_3d()?)))
+    } else {
+        Ok(floor)
+    }
 }
 
 /// The system zone tolerance (`SmTol::GetZoneTol3d(SmSmallTopoType)`): multiplied by

@@ -475,7 +475,7 @@ fn face_loops_aabb(record: &Brep, face: &Face) -> Option<Aabb3> {
                         return None;
                     }
                     let eb =
-                        edge.nurbs.as_ref().and_then(|n| curve_aabb(n, edge.interval, 0)).or_else(|| curve_aabb(&edge.curve, edge.interval, 0))?;
+                        edge.nurbs.as_deref().and_then(|n| curve_aabb(n, edge.interval, 0)).or_else(|| curve_aabb(&edge.curve, edge.interval, 0))?;
                     bb = bb.union(&eb.inflated(edge.tolerance));
                     add_vertex(&mut bb, edge.vertices[0])?;
                     add_vertex(&mut bb, edge.vertices[1])?;
@@ -567,7 +567,7 @@ fn face_clear_of_run_on(record: &Brep, face: &Face, col: &RunOnColumn) -> bool {
     // 2. Certified NURBS control-point convex-hull AABB (covers blends, fillets, sweeps,
     // splines, and analytic faces that carry a NURBS form).
     if let Some(extra) = face_nurbs_extra_bound(&face.surface)
-        && let Some(bb) = face.nurbs.as_ref().and_then(nurbs_surface_aabb).or_else(|| nurbs_surface_aabb(&face.surface))
+        && let Some(bb) = face.nurbs.as_deref().and_then(nurbs_surface_aabb).or_else(|| nurbs_surface_aabb(&face.surface))
         && aabb_clear_of_run_on(bb, extra, record.tolerance, col)
     {
         return true;

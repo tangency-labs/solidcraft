@@ -4,6 +4,7 @@
 //! Where a round is asked on two or more edges of one face (a narrow strip between two picked
 //! edges, a small corner cut whose top and both uprights are picked) and is wider than that face,
 //! the face lies wholly in what the round takes off: the ball rolls off it onto the faces beyond.
+//! So does a narrow face beside one edge of a chain, where the ball rolls past it on to the next.
 //! The executives refuse that (the bands overlap, a corner is not built). Built as a rolling ball
 //! would leave it, the result is the round of the part as if the face were not there. A chamfer's
 //! is not: it cuts back from each picked edge, so the chamfer of the healed part is another shape
@@ -34,7 +35,7 @@ use solidcore::blend::past_opening::edges_through;
 use solidcore::blend::run_out::RunOut;
 use solidcore::topology::edge;
 
-use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn, Prism, SplitEnds};
+use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn, Prism};
 use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -57,7 +58,6 @@ pub(super) fn blend_consuming_faces(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
-    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -89,6 +89,7 @@ pub(super) fn blend_consuming_faces(
     let Some(Consume {
         swallowed,
         beyond,
+        meet,
         answer,
         kept,
         sharp,
@@ -102,11 +103,17 @@ pub(super) fn blend_consuming_faces(
     let index = |f: &solidcore::FaceId| record_order.faces.iter().position(|g| g == f);
     let swallowed: Option<Vec<usize>> = swallowed.iter().map(index).collect();
     let beyond: Option<BTreeSet<usize>> = beyond.iter().map(index).collect();
+    let meet: Option<Vec<[usize; 2]>> = meet
+        .iter()
+        .map(|[f, g]| Some([index(f)?, index(g)?]))
+        .collect();
     let answer: Option<Vec<(usize, _)>> = answer
         .into_iter()
         .map(|(f, own)| index(&f).map(|i| (i, own)))
         .collect();
-    let (Some(swallowed), Some(beyond), Some(answer)) = (swallowed, beyond, answer) else {
+    let (Some(swallowed), Some(beyond), Some(meet), Some(answer)) =
+        (swallowed, beyond, meet, answer)
+    else {
         return Ok(None);
     };
     let (healed, history) =
@@ -164,7 +171,13 @@ pub(super) fn blend_consuming_faces(
             }
             let faces = edge::faces(b, e, None)?;
             let from: Vec<Vec<usize>> = faces.iter().map(|&f| from_beyond(f)).collect();
-            if from.len() == 2 && from.iter().all(|x| !x.is_empty()) {
+            let [f, g] = from.as_slice() else {
+                continue;
+            };
+            let asked = |[x, y]: &[usize; 2]| {
+                (f.contains(x) && g.contains(y)) || (f.contains(y) && g.contains(x))
+            };
+            if !f.is_empty() && !g.is_empty() && (meet.is_empty() || meet.iter().any(asked)) {
                 answered.extend(from.into_iter().flatten());
                 at.insert(i);
             }
@@ -216,7 +229,6 @@ pub(super) fn blend_consuming_faces(
         Corners::Filled,
         options,
         InTurn::Yes,
-        split,
     ) {
         Ok(Blended { made, .. }) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

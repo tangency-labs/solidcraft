@@ -86,6 +86,8 @@ struct Host {
     hidden_in_drag: Option<NodeId>,
     /// G's own drop rule: the one zone it takes.
     g_takes: Option<Zone>,
+    /// G is the last row of the list: it takes a drop after it.
+    g_last: bool,
     /// B is laid out by the host itself, out of view: passed, not drawn.
     pass_b: bool,
     /// G holds an item D.
@@ -108,6 +110,7 @@ impl Default for Host {
             rename: Rename::Inline,
             hidden_in_drag: None,
             g_takes: None,
+            g_last: false,
             pass_b: false,
             in_g: false,
             g_child: false,
@@ -141,7 +144,7 @@ impl Host {
                 key: "bodies",
                 row: Row { fold: Some(open), eye: Some(!self.hidden.contains(&1)), icon: "folder", label: "Bodies", ..Default::default() },
                 click_folds: true,
-                drops: Drops { before: false, into: true },
+                drops: Drops { before: false, into: true, after: false },
                 ..Default::default()
             },
         );
@@ -172,7 +175,7 @@ impl Host {
                         select: Selectable::Yes(0),
                         rename: self.rename,
                         drag: Some(0),
-                        drops: Drops { before: true, into: false },
+                        drops: Drops { before: true, into: false, after: false },
                         ..Default::default()
                     },
                 );
@@ -195,7 +198,7 @@ impl Host {
                 },
                 select: Selectable::Yes(1),
                 drag: Some(1),
-                drops: Drops { before: true, into: true },
+                drops: Drops { before: true, into: true, after: self.g_last },
                 menu: NodeMenu::Items(&group_menu),
                 ..Default::default()
             },
@@ -215,6 +218,9 @@ impl Host {
         if self.g_child && self.folds.is_open("g", true) {
             let row = Row { depth: 1, icon: "body", label: "In G", ..Default::default() };
             self.emit(rows, Node { id: 9, key: "in_g", row, select: Selectable::Yes(0), ..Default::default() });
+        }
+        if self.g_last {
+            return;
         }
         self.emit(
             rows,
@@ -277,6 +283,8 @@ struct Rig {
     scope_rule: Cell<bool>,
     drawn: RefCell<Vec<Drawn>>,
     content_height: Cell<f32>,
+    /// The lines across the list in the last frame, each with the area it is cut to.
+    lines: RefCell<Vec<(Rect, Rect)>>,
 }
 
 impl Rig {
@@ -298,6 +306,7 @@ impl Rig {
             scope_rule: Cell::new(false),
             drawn: RefCell::new(Vec::new()),
             content_height: Cell::new(0.0),
+            lines: RefCell::new(Vec::new()),
         };
         rig.frame(Vec::new());
         rig
@@ -315,7 +324,7 @@ impl Rig {
             ..Default::default()
         };
         let mut out = Output::default();
-        let _ = crate::test_support::raw_frame(&self.ctx, input, |ui| {
+        let output = crate::test_support::raw_frame(&self.ctx, input, |ui| {
             ui.set_width(280.0);
             let host = self.host.borrow();
             let mut state = self.state.borrow_mut();
@@ -336,6 +345,8 @@ impl Rig {
             out = ui.allocate_ui(vec2(280.0, self.height.get()), |ui| browser.show(ui, |rows| host.rows(rows))).inner;
             self.enter_left.set(ui.input(|i| i.key_pressed(egui::Key::Enter)));
         });
+        let across = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { points: [a, b], .. } if a.y == b.y && b.x - a.x > 200.0);
+        *self.lines.borrow_mut() = output.shapes.iter().filter(|s| across(&s.shape)).map(|s| (s.shape.visual_bounding_rect(), s.clip_rect)).collect();
         let mut events = out.events;
         if self.per_row.get() {
             events.extend(self.host.borrow().outs.borrow().iter().flat_map(|(_, row)| row.events.clone()));
@@ -1005,6 +1016,45 @@ fn with_events_per_row_each_row_hands_back_its_own_and_the_frame_none() {
     assert!(matches!(dropped.as_slice(), [Event::Move { target: GROUP, zone: Zone::Into, .. }]), "{dropped:?}");
 }
 
+/// The last row of a level takes a drop after it in its bottom part, unless the host refuses it
+/// there; any other row takes it inside, as its middle does.
+#[test]
+fn the_last_row_takes_a_drop_after_it_in_its_bottom_part() {
+    let rig = Rig::new();
+    let c = rig.at("row:C");
+    let g = rig.rect(GROUP);
+    let bottom = pos2(g.center().x, g.bottom() - 3.0);
+    let moved = |zone: Zone| vec![Event::Move { ids: vec![4], target: GROUP, zone, source: Source { scope: 7, presentation: 0 }, data: None }];
+    assert_eq!(rig.drag(c, bottom), moved(Zone::Into));
+    rig.host.borrow_mut().g_last = true;
+    assert_eq!(rig.drag(c, bottom), moved(Zone::After));
+    assert_eq!(rig.drag(c, g.center()), moved(Zone::Into));
+    assert_eq!(rig.drag(c, pos2(g.center().x, g.top() + 3.0)), moved(Zone::Before));
+    rig.host.borrow_mut().g_takes = Some(Zone::Into);
+    assert_eq!(rig.drag(c, bottom), moved(Zone::Into), "refused after it, it lands inside");
+}
+
+/// The list ends at its last row, so the line under that row is drawn inside it, where it is seen whole.
+#[test]
+fn the_line_after_the_last_row_of_the_list_is_not_cut_off() {
+    let rig = Rig::new();
+    // Open, the line would go under the rows in it, which its host draws (`drop_line`).
+    rig.click(rig.at("fold:G"));
+    let (c, g) = (rig.at("row:C"), rig.rect(GROUP));
+    rig.host.borrow_mut().g_last = true;
+    rig.height.set(g.bottom() - rig.rect(1).top());
+    rig.wait(1.0);
+    rig.frame(vec![Input::PointerMoved(c)]);
+    rig.press(c, PointerButton::Primary, true, Modifiers::NONE);
+    for at in [c + vec2(0.0, 8.0), pos2(g.center().x, g.bottom() - 3.0), pos2(g.center().x, g.bottom() - 3.0)] {
+        rig.frame(vec![Input::PointerMoved(at)]);
+    }
+    let lines = rig.lines.borrow().clone();
+    let under = lines.iter().find(|(line, _)| (line.center().y - g.bottom()).abs() < 3.0);
+    let whole = |line: Rect, cut: Rect| line.top() >= cut.top() && line.bottom() <= cut.bottom() + 0.01;
+    assert!(under.is_some_and(|(line, cut)| whole(*line, *cut)), "{g:?} {lines:?}");
+}
+
 #[test]
 fn a_drag_carries_its_source_and_the_hosts_set_and_data_and_the_host_rule_decides() {
     let rig = Rig::new();
@@ -1122,6 +1172,54 @@ fn the_gestures_of_a_presentation_not_drawn_end_from_the_context() {
     assert_eq!(ended, vec![Event::EyeGesture(Gesture::End)]);
     assert!(rig.ctx.dragged_id().is_none());
     assert!(end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), Source { scope: 7, presentation: 0 }).is_empty(), "once");
+}
+
+/// A key counts with the modifiers it was pressed with, though they are let go of (or taken up)
+/// before the frame ends: a quick Shift+Down extends the selection and a quick Ctrl+Enter opens the
+/// row, once.
+#[test]
+fn a_key_keeps_the_modifiers_it_was_pressed_with() {
+    let press = |key, modifiers| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.click(rig.at("row:A"));
+    let quick = rig.frame_with(vec![press(egui::Key::ArrowDown, Modifiers::SHIFT)], Modifiers::NONE);
+    assert_eq!(quick, vec![Event::Select { id: 3, how: How::Range(vec![2, 3]) }], "Shift was held for the key");
+    let late = rig.frame_with(vec![press(egui::Key::ArrowDown, Modifiers::NONE)], Modifiers::SHIFT);
+    assert_eq!(late, vec![Event::Select { id: 4, how: How::Only }], "Shift came after the key");
+    let late = rig.frame_with(vec![press(egui::Key::ArrowUp, Modifiers::NONE)], Modifiers::COMMAND);
+    assert_eq!(late, vec![Event::Select { id: 3, how: How::Only }], "Ctrl came after the key");
+    let quick = rig.frame_with(vec![press(egui::Key::Enter, Modifiers::COMMAND)], Modifiers::NONE);
+    assert_eq!(quick, vec![Event::Open(3)], "Ctrl+Enter opens the row");
+    assert!(!rig.enter_left.get(), "and nothing after the panel sees that Enter");
+}
+
+/// Enter is the panel's only on an item while it has the keyboard, and a press while the panel is
+/// hidden takes the keyboard away; a hidden frame without one leaves it.
+#[test]
+fn enter_is_the_panels_on_an_item_and_a_press_while_hidden_takes_the_keyboard() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.frame(Vec::new());
+    let source = Source { scope: 7, presentation: 0 };
+    assert!(!rig.state.borrow().enter_opens_row(&rig.ctx), "no row was clicked yet");
+    rig.click(rig.at("row:A"));
+    assert!(rig.state.borrow().focused() && rig.state.borrow().enter_opens_row(&rig.ctx), "on an item");
+    rig.click(rig.at("row:Bodies"));
+    assert!(rig.state.borrow().focused() && !rig.state.borrow().enter_opens_row(&rig.ctx), "a folder is not opened by Enter");
+    rig.frame(Vec::new());
+    end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), source);
+    assert!(rig.state.borrow().focused(), "hidden for a frame, with nothing pressed");
+    let _ = rig.ctx.run_ui(
+        egui::RawInput {
+            events: vec![Input::PointerButton { pos: pos2(900.0, 900.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            ..Default::default()
+        },
+        |ui| {
+            end_gestures(ui.ctx(), &mut rig.state.borrow_mut(), source);
+        },
+    );
+    assert!(!rig.state.borrow().focused(), "the press was somewhere else");
 }
 
 /// A trailing badge follows its row's name and stays clear of the count, also when the name is

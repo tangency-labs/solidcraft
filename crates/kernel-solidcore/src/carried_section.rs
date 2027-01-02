@@ -33,7 +33,14 @@ struct Side {
 }
 
 impl Side {
-    /// A line, or an arc as rational quadratics of a quarter turn at most; `None` for another curve.
+    /// One Bézier piece through `controls` (with their weights, where `round`).
+    fn bezier(controls: Vec<(Vec2, f64)>, round: bool) -> Side {
+        let n = controls.len();
+        Side { controls, knots: [vec![0.0; n], vec![1.0; n]].concat(), end: 1.0, round }
+    }
+
+    /// A segment as it is: an arc as rational quadratics of a quarter turn at most, a line, a conic or
+    /// a Bézier piece on its own points.
     fn of(seg: &Seg2) -> Option<Side> {
         match *seg {
             Seg2::Line { a, b } => Some(Side { controls: vec![(a, 1.0), (b, 1.0)], knots: vec![0.0, 0.0, 1.0, 1.0], end: 1.0, round: false }),
@@ -53,7 +60,9 @@ impl Side {
                 knots.push(n);
                 Some(Side { controls, knots, end: n, round: true })
             }
-            _ => None,
+            Seg2::Conic { a, apex, b, w } => Some(Side::bezier(vec![(a, 1.0), (apex, w), (b, 1.0)], true)),
+            Seg2::Cubic { p0, p1, p2, p3 } => Some(Side::bezier([p0, p1, p2, p3].map(|p| (p, 1.0)).to_vec(), false)),
+            Seg2::Bezier { n, p } => Some(Side::bezier(p.get(..=usize::from(n))?.iter().map(|q| (*q, 1.0)).collect(), false)),
         }
     }
 
@@ -103,8 +112,7 @@ fn straight([from, to]: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
 /// closes smoothly there are no ends: each side is two faces, and where the path leaves its plane
 /// the turn the section would come back with is taken back evenly along it.
 ///
-/// `None` where the section or the path is not one this sweeps: a region with holes or with curves
-/// other than lines and arcs; a closed path with a shaped end, one shorter than its ends, with a corner, another curve, an arc tighter than the region
+/// `None` where the section or the path is not one this sweeps: a region with holes; a closed path with a shaped end, one shorter than its ends, with a corner, another curve, an arc tighter than the region
 /// reaches toward its axis, or a bend the tolerance cannot be held round.
 ///
 /// # Errors
@@ -116,8 +124,9 @@ pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance
     if !region.holes.is_empty() || sides.len() < 2 {
         return Ok(None);
     }
-    // each side's start and middle: an arc reaches further than its ends
-    let points: Vec<Vec2> = outer.segs.iter().flat_map(|s| [s.start(), s.point_at(0.5)]).collect();
+    // each side's start and middle: an arc reaches further than its ends, and a cubic may on either side of its middle
+    let read = |s: &Seg2| if matches!(s, Seg2::Cubic { .. } | Seg2::Bezier { .. }) { 16 } else { 2 };
+    let points: Vec<Vec2> = outer.segs.iter().flat_map(|s| (0..read(s)).map(move |k| s.point_at(f64::from(k) / f64::from(read(s))))).collect();
     let Some(along) = stations(path, plane.x, plane.y, &points, tolerance, ends) else { return Ok(None) };
     let record = record(&sides, &along.stretches, along.closed)?;
     Body::from_record(record).map(Some)
@@ -168,7 +177,7 @@ fn record(sides: &[Side], stretches: &[Vec<Station>], closed: bool) -> Result<Br
                 (to * n + i, false, across(high)),
                 (rail_at(i), false, up(0.0)),
             ];
-            let uses = uses.into_iter().map(|(e, forward, pcurve)| Ok(OrientedEdge { edge: index(e)?, forward, pcurve }));
+            let uses = uses.into_iter().map(|(e, forward, pcurve)| Ok(OrientedEdge { edge: index(e)?, forward, pcurve: pcurve.into() }));
             faces.push(Face {
                 surface: side.wall(along),
                 nurbs: None,
@@ -191,7 +200,7 @@ fn record(sides: &[Side], stretches: &[Vec<Station>], closed: bool) -> Result<Br
             let uses = sides
                 .iter()
                 .enumerate()
-                .map(|(i, side)| Ok(OrientedEdge { edge: index(r * n + i)?, forward: true, pcurve: side.flat(station.size) }));
+                .map(|(i, side)| Ok(OrientedEdge { edge: index(r * n + i)?, forward: true, pcurve: side.flat(station.size).into() }));
             faces.push(Face {
                 surface: Surface::Plane { origin: station.origin.into(), u_axis: station.x.into(), v_axis: station.y.into() },
                 nurbs: None,
@@ -280,6 +289,16 @@ mod tests {
         let want = 18.0 * (50.0 - 12.0 + 6.0 / 3.0 + 6.0 * 2.0 / 3.0);
         assert!((got - want).abs() < 0.01 * want, "shaped ends: {got} for {want}");
         assert!(sweep_smooth(&at_circle, &section(false), &circle, 5e-3, ends).unwrap().is_none(), "a ring has no ends");
+        // a quarter of an ellipse 6 by 4 (a conic side), rounded at both ends over 6 mm, each stopped
+        // just short of nothing: 6 pi of area, two thirds of each end's length kept
+        let [o, a, b] = [Vec2::new(0.0, 0.0), Vec2::new(6.0, 0.0), Vec2::new(0.0, 4.0)];
+        let face = Seg2::Conic { a, apex: Vec2::new(6.0, 4.0), b, w: std::f64::consts::FRAC_1_SQRT_2 };
+        let oval = Region2 { outer: Loop2 { segs: vec![Seg2::Line { a: o, b: a }, face, Seg2::Line { a: b, b: o }] }, holes: Vec::new() };
+        let (off, end) = PathEnd::Round(6.0).stopped();
+        let within = [PathSeg::Line { a: v(off, 0.0, 0.0), b: v(50.0 - off, 0.0, 0.0) }];
+        let shaped = sweep_smooth(&start, &oval, &within, 1e-3, [end; 2]).unwrap().expect("a conic side");
+        let (got, want) = (checked(&shaped, 5, "a conic side"), 6.0 * PI * (50.0 - 2.0 * 6.0 / 3.0));
+        assert!((got - want).abs() < 1e-3 * want, "a conic side: {got} for {want}");
         // a corner, an arc tighter than the section, and a hole are for the exact sweep
         let aside = PathSeg::Line { a: v(50.0, 0.0, 0.0), b: v(50.0, 50.0, 0.0) };
         assert!(sweep_smooth(&start, &section(false), &[path[0], aside], 5e-3, SQUARE).unwrap().is_none());

@@ -1,7 +1,11 @@
 //! Where a dimension drawn over the model puts its marks: the line in the model, and its handle
 //! and grips on the screen. Points in the model are `[x, y, z]`; points on the screen `[x, y]`.
 
-use crate::vector::{EFF_ZERO_SQ, dot, non_negative_sqrt, scaled, sub, unit};
+use cad_values::Vec2;
+
+use crate::polyline::point_segment_distance;
+use crate::vec_geom::Vec2Geom;
+use crate::vector::{EFF_ZERO_SQ, cross, dot, non_negative_sqrt, scaled, sub, unit};
 
 /// The unit direction from `inner` out to `outer`, across the plane whose normal is `normal`
 /// (unit): the way a dimension line stands off a profile. `None` when the two are one point
@@ -10,6 +14,32 @@ use crate::vector::{EFF_ZERO_SQ, dot, non_negative_sqrt, scaled, sub, unit};
 pub fn outward(inner: [f64; 3], outer: [f64; 3], normal: [f64; 3]) -> Option<[f64; 3]> {
     let out = sub(outer, inner);
     unit(sub(out, scaled(normal, dot(out, normal))))
+}
+
+/// The unit direction, square to `axis` (unit), to the outline of a round solid about that axis
+/// as it is seen along `sight` (unit): where the arrow of its diameter stands. Of the outline's
+/// two sides it is the one toward `toward`. Seen along the axis the whole rim is the outline, and
+/// the direction is `toward` itself, across the axis. `None` when that lies along the axis too, or
+/// a value is not finite.
+#[must_use]
+pub fn outline_side(axis: [f64; 3], sight: [f64; 3], toward: [f64; 3]) -> Option<[f64; 3]> {
+    let given = axis.iter().chain(&sight).chain(&toward);
+    if !given.copied().all(f64::is_finite) {
+        return None;
+    }
+    let across = cross(axis, sight);
+    // Within a thousandth of a radian of the axis the side would spin with every small turn.
+    let side = if dot(across, across) > 1e-6 {
+        let side = unit(across)?;
+        if dot(side, toward) < 0.0 {
+            scaled(side, -1.0)
+        } else {
+            side
+        }
+    } else {
+        outward([0.0; 3], toward, axis)?
+    };
+    side.iter().all(|c| c.is_finite()).then_some(side)
 }
 
 /// The distance between two screen points.
@@ -65,9 +95,49 @@ pub fn nearest_within(
         .map(|(i, _)| i)
 }
 
+/// Whether `crossing`, where two lines of an angle meet, lies on one of them. `ends` holds the
+/// ends of the first line, then those of the second.
+#[must_use]
+pub fn crosses_on_a_line(crossing: Vec2, ends: [Vec2; 4]) -> bool {
+    let [a0, a1, b0, b1] = ends;
+    [(a0, a1), (b0, b1)]
+        .into_iter()
+        .any(|(p, q)| point_segment_distance(crossing, p, q) <= 1e-6 * p.dist(q))
+}
+
+/// Where a label at `at` beside two lines stands once their ends went from `was` to `now`: it
+/// moves as the end that moved least, so it stays while one line turns and goes along when both
+/// move.
+#[must_use]
+pub fn label_beside(at: Vec2, was: [Vec2; 4], now: [Vec2; 4]) -> Vec2 {
+    let moves = was.into_iter().zip(now).map(|(was, now)| now - was);
+    let least = moves.min_by(|p, q| p.len2().total_cmp(&q.len2()));
+    at + least.unwrap_or(Vec2::ZERO)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_beside_two_lines_moves_as_the_end_that_moved_least() {
+        let v = Vec2::new;
+        let was = [v(0.0, 0.0), v(0.0, 60.0), v(20.0, 0.0), v(30.0, 60.0)];
+        let at = v(8.0, -12.0);
+        let turned = [was[0], was[1], was[2], v(21.0, 61.0)];
+        assert_eq!(label_beside(at, was, turned), at, "one line turned");
+        let along = was.map(|p| p + v(100.0, 7.0));
+        assert_eq!(label_beside(at, was, along), v(108.0, -5.0));
+    }
+
+    #[test]
+    fn a_crossing_is_on_a_line_only_within_its_ends() {
+        let v = Vec2::new;
+        let ends = [v(0.0, 0.0), v(0.0, 60.0), v(20.0, 0.0), v(30.0, 60.0)];
+        assert!(!crosses_on_a_line(v(0.0, -120.0), ends));
+        assert!(crosses_on_a_line(v(0.0, 0.0), ends), "an end is on it");
+        assert!(crosses_on_a_line(v(25.0, 30.0), ends));
+    }
 
     #[test]
     fn outward_drops_the_normal() {
@@ -78,6 +148,42 @@ mod tests {
             None,
             "straight up: no way across"
         );
+    }
+
+    #[test]
+    fn the_outline_side_is_square_to_the_axis_and_the_sight() {
+        let (z, right) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        // Upright, seen from the front: the right side of the outline, whichever way it is seen.
+        assert_eq!(outline_side(z, [0.0, 1.0, 0.0], right), Some(right));
+        assert_eq!(outline_side(z, [0.0, -1.0, 0.0], right), Some(right));
+        // Seen along the axis, or nearly: the asked direction, across the axis.
+        assert_eq!(outline_side(z, [0.0, 0.0, -1.0], right), Some(right));
+        assert_eq!(
+            outline_side(z, [0.0, 1e-4, -1.0], [3.0, 0.0, 4.0]),
+            Some(right)
+        );
+        // Tilted: square to both.
+        let (axis, sight) = ([0.6, 0.0, 0.8], [0.0, 0.6, -0.8]);
+        let side = outline_side(axis, sight, right).expect("a side");
+        assert!(dot(side, axis).abs() < 1e-12 && dot(side, sight).abs() < 1e-12);
+        assert!((dot(side, side) - 1.0).abs() < 1e-12 && side[0] > 0.0);
+    }
+
+    #[test]
+    fn no_outline_side_without_a_direction() {
+        let z = [0.0, 0.0, 1.0];
+        assert_eq!(
+            outline_side(z, z, z),
+            None,
+            "asked along the axis it is seen along"
+        );
+        // A value that is not finite gives no side, though the way asked for would.
+        let right = [1.0, 0.0, 0.0];
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(outline_side(z, [bad, 0.0, 1.0], right), None);
+            assert_eq!(outline_side(z, z, [1.0, bad, 0.0]), None);
+            assert_eq!(outline_side([bad, 0.0, 1.0], z, right), None);
+        }
     }
 
     #[test]

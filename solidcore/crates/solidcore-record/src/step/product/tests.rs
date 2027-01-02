@@ -11,9 +11,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    BodyKind, Colour, Definition, Frame, Instance, Item, ItemKind, Link, MAX_ASSEMBLY_DEPTH,
-    MAX_VISITS, Operator, Product, ProductStructure, Representation, RepresentationMap, Side,
-    StyledItem, SurfaceStyle, Transformation, read,
+    BodyKind, Colour, Copies, Definition, Frame, Instance, Item, ItemKind, Link,
+    MAX_ASSEMBLY_DEPTH, MAX_VISITS, Operator, Product, ProductStructure, Representation,
+    RepresentationMap, Side, StyledItem, SurfaceStyle, Transformation, read, read_within,
 };
 use crate::step::geom::Placement;
 use crate::step::p21::{self, Exchange};
@@ -674,6 +674,23 @@ fn chain(n: u64) -> String {
 }
 
 #[test]
+fn a_stopped_expansion_does_not_visit_the_remaining_descendants() {
+    let tree = structure(&chain(6));
+    let mut depths = Vec::new();
+    let result = tree.instances_with(|depth| {
+        depths.push(depth);
+        if depth == 2 {
+            Err("stopped".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(result, Err("stopped".into()));
+    assert_eq!(depths, [0, 1, 2]);
+    assert_eq!(tree.instances().map(|rows| rows.len()), Ok(7));
+}
+
+#[test]
 fn nesting_is_bounded() {
     let depth = MAX_ASSEMBLY_DEPTH as u64;
     let s = structure(&chain(depth));
@@ -766,4 +783,57 @@ fn refusals_say_why() {
     let placed = two()
         + "#60=SHAPE_REPRESENTATION('',(),$);\n#80=SHAPE_REPRESENTATION('',(),$);\n#90=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#91=PRODUCT_DEFINITION_SHAPE('','',#90);\n#93=(REPRESENTATION_RELATIONSHIP('','',#60,#80)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#92)SHAPE_REPRESENTATION_RELATIONSHIP());\n#94=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#93,#91);\n";
     assert_eq!(refused(&placed), "relationship #93: missing entity #92");
+}
+
+/// A name or a style kept at every place that lists it is counted each time, and the file is
+/// refused past what may be kept.
+#[test]
+fn what_a_file_repeats_is_counted() {
+    let mut t = String::from(BASE);
+    t += &context(20, MM);
+    t += &product(50, "Widget");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('brep',(#101,#101,#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#70=STYLED_ITEM('',(#71,#71),#101);\n#71=PRESENTATION_STYLE_ASSIGNMENT((#72,#72));\n#72=SURFACE_STYLE_USAGE(.BOTH.,#73);\n#73=SURFACE_SIDE_STYLE('',());\n";
+    let ex = file(&t);
+    let within = |ex, text, styles| read_within(ex, Copies::new(text, styles)).unwrap();
+    // Three times 'Cube'; two assignments of two styles, eight steps each.
+    let (names, steps) = (12, 0);
+    let whole = (read(&ex).unwrap(), Vec::new());
+    assert_eq!(within(&ex, names, steps), whole);
+    // One letter less: the third is left out, and nothing else.
+    let (short, said) = within(&ex, names - 1, steps);
+    let kept = |s: &ProductStructure| -> Vec<String> {
+        let items = s.representations.iter().flat_map(|r| &r.items);
+        items.map(|i| i.name.clone()).collect()
+    };
+    assert_eq!(
+        (kept(&short), kept(&whole.0)),
+        (
+            vec!["Cube".into(), "Cube".into(), String::new()],
+            vec!["Cube".to_string(); 3]
+        )
+    );
+    assert_eq!((&short.styles, said.len()), (&whole.0.styles, 1));
+    assert!(said[0].contains("names"), "{said:?}");
+    // An item with more styles than fit has none, and one after it keeps its own.
+    let many = t.replace("(#72,#72)", &format!("({}#72)", "#72,".repeat(20)))
+        + "#80=STYLED_ITEM('',(#72),#101);\n";
+    let many = file(&many);
+    let (short, said) = within(&many, names, 0);
+    assert_eq!(read(&many).unwrap().styles.len(), 2);
+    let of: Vec<u64> = short.styles.iter().map(|s| s.entity).collect();
+    assert_eq!((of, said.len()), (vec![80], 1));
+    assert!(said[0].contains("colours"), "{said:?}");
+    // Entries that are no references are steps too, and a name that doesn't fit is not copied.
+    let idle = file(&t.replace("(#72,#72)", &format!("({}#72)", "$,".repeat(200))));
+    assert_eq!(within(&idle, names, 0).0.styles.len(), 0);
+    let mut copies = Copies::new(3, 0);
+    let made: Vec<usize> = ["Cube", "Cub", "C"]
+        .iter()
+        .map(|n| copies.name(n).capacity())
+        .collect();
+    assert_eq!(
+        (made, copies.text, copies.no_name),
+        (vec![0, 3, 0], 0, true)
+    );
 }

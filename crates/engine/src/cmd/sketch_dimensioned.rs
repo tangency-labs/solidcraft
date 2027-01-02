@@ -120,7 +120,15 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         let evaluated = if on_sheet {
             crate::cmd::features::typed_value(&s.doc, rhs, kind)?
         } else {
-            crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(rhs, kind), kind)?
+            let rhs = s.doc.with_design_unit(rhs, kind);
+            match kind {
+                // As its dimension will read it: `5/2` in an inch design is 2.5 in.
+                Kind::Length => {
+                    crate::cmd::features::typed(&rhs)?;
+                    solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &rhs, kind)?
+                }
+                _ => crate::cmd::features::typed_value(&s.doc, &rhs, kind)?,
+            }
         };
         if role == "length" {
             overall_length = Some(evaluated);
@@ -172,7 +180,6 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         curves.get(index).filter(|v| v.is_string()).cloned().ok_or_else(|| bad(cmd, "creator did not return the expected curve"))
     };
     let mut added = serde_json::Map::new();
-    let mut defined: Vec<String> = Vec::new();
     for (role, value) in wanted(roles, dimensions, as_drawn) {
         let (entities, ty) = match (create, role) {
             ("sketch.line" | "sketch.line.midpoint", "length") => (vec![curve(0)?], "length"),
@@ -227,8 +234,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
                 let e = expr(&json!({"value": value}), "value").unwrap_or_default();
                 match definition(&e) {
                     Some((name, rhs)) => {
-                        let added = scratch.execute("parameters.add", &json!({"name": name, "expression": rhs, "unit": "deg"}))?;
-                        defined.push(added.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
+                        scratch.execute("parameters.add", &json!({"name": name, "expression": rhs, "unit": "deg"}))?;
                         Some(json!(format!("-({name})")))
                     }
                     // A typed `=90 deg` marks a formula only at the start: the marker comes off
@@ -256,9 +262,6 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
                     dimension["if_redundant"] = json!("driven");
                 }
                 let result = scratch.execute("sketch.dimension", &dimension)?;
-                if let Some(name) = result.get("defined").and_then(Value::as_str) {
-                    defined.push(name.to_string());
-                }
                 added.insert(role.to_string(), result);
             }
             // A size as drawn (no value: the current one) that the sketch already determines, such
@@ -291,6 +294,9 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Session::execute records the wrapper's before snapshot. Nested history must not leak.
     scratch.undo.clear();
+    // The parameters the shape's own values defined (a centre's coordinate) and those of the dimensions.
+    let new = scratch.doc.params.iter().filter(|p| !p.model && s.doc.param(&p.name).is_none());
+    let defined: Vec<String> = new.map(|p| p.name.clone()).collect();
     s.accept_computed(scratch)?;
     let reply = DrawDimensionedResult::new(out, added, defined, locate.then_some(located));
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -328,11 +334,11 @@ fn solved_now(scratch: &Session, params: &Value) -> Option<crate::sketch::Sketch
     let cmd = "sketch.draw.dimensioned";
     if scratch.sheet_sketching() {
         let entry = super::sketch_store::sheet_target(scratch, params, cmd).ok()?;
-        return Some(scratch.drawing(cmd).ok()?.solve_sheet_sketch(&scratch.doc, entry.sketch).ok()?.sketch);
+        return Some(scratch.drawing(cmd).ok()?.open_sheet_sketch(&scratch.doc, entry.sketch).ok()?.sketch);
     }
     let id = super::sketch_store::target(scratch, params, cmd).ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
-    super::solve_current(&mut sketch, &scratch.doc).ok()?;
+    super::solve_current(&mut sketch, &scratch.doc, super::measured_now(scratch).as_ref()).ok()?;
     Some(sketch)
 }
 
@@ -349,7 +355,7 @@ fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool
 fn solve_now(scratch: &Session, params: &Value) -> Option<SketchSolve> {
     let id = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned").ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
-    let report = super::solve_current(&mut sketch, &scratch.doc).ok()?;
+    let report = super::solve_current(&mut sketch, &scratch.doc, super::measured_now(scratch).as_ref()).ok()?;
     Some(super::solve_info(&report))
 }
 

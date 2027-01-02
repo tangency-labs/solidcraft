@@ -19,7 +19,8 @@
 use cad_geom::label_place;
 use cad_values::Vec2;
 use egui::{Pos2, Rect};
-use solidcraft_engine::sketch::{DimFrame, DimLayout, default_text_offset, dim_layout_reaching};
+use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::sketch::{DimFrame, DimLayout, decode_text, default_text_offset, dim_layout_reaching, encode_text};
 
 /// What the spot must keep clear of, as drawn this frame (screen points).
 pub(super) struct Scene<'a> {
@@ -117,6 +118,30 @@ pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -
         DimFrame::HalfAxis { .. } => {}
     }
     out
+}
+
+/// `text` (stored form) moved along the dimension line to the middle of the dimension, at the
+/// distance it has (#26661): halfway between a length's extension lines, halfway round an angle
+/// or an arc. A radius or diameter has no two ends to be between, so its value stays.
+pub(super) fn in_the_middle(frame: &DimFrame, text: Vec2) -> Vec2 {
+    match *frame {
+        DimFrame::Linear { .. } => Vec2::new(0.0, text.y),
+        // The length from the ellipse's centre to the end on the value's side, which says what is
+        // measured.
+        DimFrame::HalfAxis { dir, len, .. } => {
+            let end = if label_place::on_end_side(Vec2::ZERO, -dir, text) { dir * -len } else { dir * len };
+            let axis = DimFrame::Linear { p0: Vec2::ZERO, p1: end, dir };
+            decode_text(&axis, in_the_middle(&axis, encode_text(&axis, text)))
+        }
+        DimFrame::Angular { d0, sweep, .. } => label_place::polar(label_place::direction(d0) + sweep * 0.5, text.length()),
+        DimFrame::ArcLength { start, sweep, .. } => label_place::polar(start + sweep * 0.5, text.length()),
+        DimFrame::Radial { .. } => text,
+    }
+}
+
+/// Whether `text` (stored form) already is where [`in_the_middle`] puts it.
+pub(super) fn is_in_the_middle(frame: &DimFrame, text: Vec2) -> bool {
+    (in_the_middle(frame, text) - text).length() <= 1e-9 * text.length()
 }
 
 /// The best spot of [`candidates`] for the dimension, in stored form, or None when every one
@@ -268,7 +293,6 @@ fn seg_hits_rect(a: Pos2, b: Pos2, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_engine::geom::prelude::*;
 
     /// A horizontal 100-point line at the origin, one sketch unit per point, laid out with a
     /// 20 x 10 value box.
@@ -476,6 +500,26 @@ mod tests {
         let value = [Rect::from_center_size(Pos2::new(10.0, 25.0), egui::vec2(8.0, 8.0))];
         let scene = Scene { texts: &value, lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 45.0)));
+    }
+
+    /// #26661: the middle of every kind of dimension at the value's own distance: a length keeps
+    /// its side of the line, a half-axis the end it measures to, a radius its place.
+    #[test]
+    fn the_middle_keeps_the_distance_the_side_and_the_end() {
+        let near = |a: Vec2, b: Vec2| assert!((a - b).length() < 1e-9, "{a:?} is not {b:?}");
+        near(in_the_middle(&line_frame(), Vec2::new(70.0, -30.0)), Vec2::new(0.0, -30.0));
+        let half = DimFrame::HalfAxis { center: Vec2::new(5.0, 5.0), dir: Vec2::new(0.0, 1.0), len: 20.0 };
+        near(in_the_middle(&half, Vec2::new(-8.0, 3.0)), Vec2::new(-8.0, 10.0));
+        near(in_the_middle(&half, Vec2::new(8.0, -30.0)), Vec2::new(8.0, -10.0));
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let angle = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::new(0.0, 1.0), sweep: quarter };
+        let on_bisector = Vec2::new(-1.0, 1.0) * (10.0 / 2f64.sqrt());
+        near(in_the_middle(&angle, Vec2::new(-8.0, 6.0)), on_bisector);
+        assert!(is_in_the_middle(&angle, on_bisector) && !is_in_the_middle(&angle, Vec2::new(-8.0, 6.0)));
+        let arc = DimFrame::ArcLength { center: Vec2::ZERO, radius: 4.0, start: quarter, sweep: quarter };
+        near(in_the_middle(&arc, Vec2::new(-6.0, 8.0)), on_bisector);
+        let radial = DimFrame::Radial { center: Vec2::ZERO, radius: 4.0, diameter: false, arc: None };
+        near(in_the_middle(&radial, Vec2::new(-6.0, 8.0)), Vec2::new(-6.0, 8.0));
     }
 
     /// Stored positions decode back to the sketch points they came from.

@@ -756,6 +756,34 @@ fn open_bodies_have_no_inertia_and_leave_the_closed_ones_alone() {
 }
 
 #[test]
+fn occurrence_properties_resolve_a_unique_part_beside_an_oversized_branch() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name":"Bracket","grounded":false}))["occurrence"].as_u64().unwrap();
+    let pin = run(&mut s, "component.create", json!({"name":"Pin","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.move", json!({"occurrence":bracket,"translate":[2,3,8]}));
+    let mut parent = 0;
+    for _ in 0..20 {
+        let group = s.doc_mut().add_component(None, parent).unwrap();
+        s.doc_mut().add_occurrence(group, parent, solidcraft_doc::IDENTITY).unwrap();
+        parent = group;
+    }
+    let cmd = "occurrence.properties";
+    for (id, path) in [(bracket, vec![bracket]), (pin, vec![bracket, pin])] {
+        let expected = run(&mut s, cmd, json!({"occurrence":id,"path":path}));
+        assert!((expected["total"]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+        assert_eq!(run(&mut s, cmd, json!({"occurrence":id})), expected);
+    }
+    // A change of the parent can make the same child ambiguous. Never pick a copy silently.
+    let owner = s.doc.occurrences.iter().find(|o| o.id == bracket).unwrap().component;
+    s.doc_mut().add_occurrence(owner, 0, solidcraft_doc::IDENTITY).unwrap();
+    assert!(s.execute(cmd, &json!({"occurrence":pin})).is_err());
+    assert!(s.execute(cmd, &json!({"occurrence":pin,"path":[bracket,pin]})).is_ok());
+    assert!(s.execute("component.properties", &json!({"component":0})).is_err());
+}
+
+#[test]
 fn compact_exponentially_instanced_assembly_refuses_partial_totals() {
     let mut s = Session::default();
     let mut last_occurrence = 0;
@@ -1148,6 +1176,73 @@ fn parallel_component_properties_matches_sequential_bit_for_bit() {
 
     assert_eq!(par["body_count"], 14);
     assert_eq!(par, seq, "parallel component.properties must match sequential output bit-for-bit");
+}
+
+#[test]
+fn body_visual_style_applies_and_clears_a_selection_in_one_undo_step() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+    let mut s = Session::default();
+    for (name, x) in [("Plate", 0), ("Cover", 20)] {
+        run(&mut s, "solid.box", json!({"length":10,"width":8,"height":3,"corner":[x,0,0],"body_name":name,"operation":"new"}));
+    }
+    let cmd = "body.visual_style";
+    run(&mut s, cmd, json!({"body":"Cover","style":"shaded"}));
+    assert_eq!(s.doc.body_visual_styles.len(), 1);
+    let before = s.undo.len();
+    let both = json!({"bodies":["Cover","Plate"],"style":"wireframe"});
+    assert_eq!(run(&mut s, cmd, both.clone()), both);
+    assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+    assert_eq!(s.undo.len(), before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Cover"], Shaded);
+    assert!(!s.doc.body_visual_styles.contains_key("Plate"));
+    // Neither repeated style nor an already inherited choice may discard redo.
+    run(&mut s, cmd, json!({"body":"Cover","style":"shaded"}));
+    run(&mut s, cmd, json!({"body":"Plate","style":"inherit"}));
+    assert_eq!(s.undo.len(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+    let clear = json!({"bodies":["Cover","Plate"],"style":"inherit"});
+    assert_eq!(run(&mut s, cmd, clear.clone()), clear);
+    assert!(s.doc.body_visual_styles.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+}
+
+#[test]
+fn body_visual_style_on_a_placed_name_updates_the_definition() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"K"}));
+    run(&mut s, "solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10}));
+    run(&mut s, "occurrence.copy", json!({"component":"K","translate":[30,0,0]}));
+    let r = run(&mut s, "body.visual_style", json!({"body":"KB (K:2)","style":"wireframe"}));
+    assert_eq!(r["bodies"], json!(["KB"]));
+    assert_eq!(s.doc.body_visual_styles["KB"], solidcraft_doc::BodyVisualStyle::Wireframe);
+}
+
+#[test]
+fn body_visual_style_rejects_bad_names_and_styles_before_any_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":8,"height":3,"body_name":"Plate"}));
+    let cmd = "body.visual_style";
+    run(&mut s, cmd, json!({"body":"Plate","style":"wireframe"}));
+    let before = (s.doc.to_json(), s.undo.len());
+    for bad in [
+        json!({"body":"Plate"}),
+        json!({"body":"Plate","style":null}),
+        json!({"body":"Plate","style":"ghost"}),
+        json!({"style":"inherit"}),
+        json!({"bodies":[],"style":"inherit"}),
+        json!({"body":"Plate","bodies":["Plate"],"style":"inherit"}),
+        json!({"body":false,"bodies":["Plate"],"style":"inherit"}),
+        json!({"bodies":["Plate",2],"style":"inherit"}),
+        json!({"bodies":["Plate","Missing"],"style":"inherit"}),
+    ] {
+        assert!(s.execute(cmd, &bad).is_err(), "{bad}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), before, "{bad}");
+    }
 }
 
 /// Edge Lines (#21975): one body, an overlay label on a plate, is drawn without its edge lines

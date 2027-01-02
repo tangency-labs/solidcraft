@@ -78,6 +78,10 @@ pub trait Runtime: Backend {
     fn corner_edges_not_computed(&self, _code: &crate::ErrorCode) -> bool {
         false
     }
+    /// Whether `code` is a result refused because it is not a closed solid.
+    fn not_a_closed_solid(&self, _code: &crate::ErrorCode) -> bool {
+        false
+    }
 }
 
 /// A failed kernel call's stable code (the call, the kernel's number for the kind of failure, the

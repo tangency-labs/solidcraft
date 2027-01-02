@@ -19,6 +19,7 @@ fn schemas_and_the_key_check_agree() {
             "integrator",
             "output_interval",
             "output_path",
+            "require_closure",
             "step",
             "study",
             "summary_only",
@@ -71,5 +72,8 @@ fn the_new_parameters_read_what_the_handler_takes() {
     assert!(!reads(json!({"duration": 1, "forces": [{"type": "magnet"}]})));
     assert!(!reads(json!({"duration": 1, "forces": [{"type": "load", "occurrence": "B", "newtons": 1}]})));
     assert!(reads(json!({"duration": 1, "use_joint_dynamics": true, "include_reactions": true, "summary_only": false, "output_path": "run.json"})));
+    assert!(reads(json!({"duration": 1, "require_closure": true})));
+    assert!(reads(json!({"duration": 1, "require_closure": false})));
+    assert!(!reads(json!({"duration": 1, "require_closure": "yes"})));
     assert!(!reads(json!({"duration": 1, "summary_only": "yes"})));
 }
