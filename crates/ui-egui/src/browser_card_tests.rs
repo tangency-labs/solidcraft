@@ -282,6 +282,58 @@ fn group_selected_and_renamed_shows_exact_name_without_count_suffix_in_label() {
     assert_eq!(grouped, Some(("Brackets", 2)), "cached group keeps exact label and separate item count");
 }
 
+/// The texts painted right of a row's name, inside the Browser's card.
+fn texts_after_name(h: &Harness, name: &str) -> Vec<String> {
+    let label = rect_of(&format!("row_label:{name}")).unwrap_or_else(|| panic!("row_label:{name}"));
+    let card = rect_of("browser:card").expect("the Browser's card");
+    let mut texts = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape {
+                let middle = t.pos.y + t.galley.rect.center().y;
+                if label.y_range().contains(middle) && t.pos.x >= label.right() && t.pos.x < card.right() {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+        });
+    }
+    texts
+}
+
+/// #39669: the Bodies, Sketches and Construction rows show how many items they hold, open or
+/// closed, with the ones in groups counted and the names left as they are.
+#[test]
+fn folder_rows_show_how_many_items_they_hold() {
+    let mut h = Harness::new();
+    let add = |h: &mut Harness, name: &str, x: i32| {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    };
+    for (name, x) in [("One", 0), ("Two", 20), ("Three", 40)] {
+        add(&mut h, name, x);
+    }
+    h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One","Two"],"name":"Pair"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    for offset in [20, 30] {
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":offset})).unwrap();
+    }
+    h.settle();
+    assert_eq!(texts_after_name(&h, "Bodies"), ["3"], "two bodies in the group and one beside it");
+    assert_eq!(texts_after_name(&h, "Pair"), ["2"]);
+    assert_eq!(texts_after_name(&h, "Sketches"), ["1"]);
+    assert_eq!(texts_after_name(&h, "Construction"), ["2"]);
+
+    h.step(&json!({"click":{"handle":"fold:Bodies"}})).unwrap();
+    h.step(&json!({"move":[5,5]})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Three").is_none(), "the folder is closed");
+    assert_eq!(texts_after_name(&h, "Bodies"), ["3"], "closed, it still says how many");
+    add(&mut h, "Four", 60);
+    h.settle();
+    assert_eq!(texts_after_name(&h, "Bodies"), ["4"], "a new body counts at once");
+}
+
 /// Renaming a component to a name another component has takes the next free number; a name
 /// nobody has stays as typed.
 #[test]
