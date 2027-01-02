@@ -53,3 +53,20 @@ fn a_parameter_given_as_a_size_in_an_edit_is_followed() {
     run(&mut s, "parameters.change", json!({"name": "Throat", "expression": "6 mm"}));
     assert_eq!(throat(&s), Some(5.0), "a number typed over the parameter stays");
 }
+
+/// #46460: in a design in inches, an edit to a number that the parameter comes to takes the
+/// expression out together with the unit it was kept in, and the edit is taken.
+#[test]
+fn a_number_typed_over_a_parameter_in_an_inch_design_is_taken() {
+    let mut s = Session::default();
+    // (the parts in mm, then the design in inches)
+    let weld = crate::tests::tee_weld(&mut s, 0, json!({"size": {"a": "Throat"}}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "Throat", "expression": "3 mm"}));
+    run(&mut s, "weld.create", weld);
+    let id = s.doc.welds[0].id;
+    assert_eq!(s.doc.welds[0].settings.expression_units, [("size.a".to_owned(), "in".to_owned())].into());
+    run(&mut s, "weld.edit", json!({"ids": [id], "set": {"size": {"a": "3 mm"}}}));
+    let settings = &s.doc.welds[0].settings;
+    assert!(settings.expressions.is_empty() && settings.expression_units.is_empty(), "{:?} {:?}", settings.expressions, settings.expression_units);
+}

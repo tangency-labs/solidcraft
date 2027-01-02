@@ -2811,6 +2811,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 settings.expressions.insert(field.clone(), text.to_owned());
             }
         }
+        // (and the unit of one taken out with it)
+        let kept: Vec<String> = settings.expressions.keys().cloned().collect();
+        settings.expression_units.retain(|field, _| kept.contains(field));
         settings.read_expressions_in(&s.doc.rule_units(), Some(&record.settings));
         settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         // (a weld saved before a check was added keeps its other settings open to change)
