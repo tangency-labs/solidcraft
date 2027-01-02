@@ -1625,7 +1625,8 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
 /// to another line (`relation_3d`) for Parallel, Perpendicular, Collinear and Tangent, and holds a
-/// 3D point on one (`coincident_3d`) for Coincident (#30208).
+/// 3D point on one (`coincident_3d`) for Coincident (#30208), or at its middle (`midpoint_3d`) for
+/// MidPoint (#45724).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -1634,6 +1635,7 @@ pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
             | "sketch.constraint.collinear"
             | "sketch.constraint.tangent"
             | "sketch.constraint.coincident"
+            | "sketch.constraint.midpoint"
     )
 }
 
@@ -1675,7 +1677,7 @@ pub(crate) fn plane_pick_open(app: &SolveApp, tool: &Tool) -> bool {
 /// Whether the constraint tool takes a node of a drawn 3D curve as a point operand.
 /// Other tools see the curve under the node.
 pub(crate) fn takes_drawn_3d_point(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.coincident" | "sketch.constraint.perpendicular")
+    matches!(cmd, "sketch.constraint.coincident" | "sketch.constraint.perpendicular" | "sketch.constraint.midpoint")
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
@@ -1766,7 +1768,13 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             {
                 Some(json!({"sketch": s, "curve": id}).to_string())
             }
-            SketchPoint { id } if takes_points => Some(id.clone()),
+            // A selected node of a 3D curve is named with its sketch, `{sketch}:{wire}:{index}`.
+            SketchPoint { id } if takes_points => Some(
+                solidcraft_engine::Sel::point_sketch(id)
+                    .filter(|(s, _)| Some(*s) == active)
+                    .and_then(|(_, node)| node_pick(sketch?, node))
+                    .unwrap_or_else(|| id.clone()),
+            ),
             // A line's middle is Coincident's point: the line it meets goes with `{midpoint}` (#26244).
             SketchMidpoint { id } if tool.cmd == "sketch.constraint.coincident" && is_line_curve(sketch, id) => {
                 Some(json!({"midpoint": id}).to_string())
@@ -2006,6 +2014,17 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str, feature: Op
     true
 }
 
+/// A node of a 3D curve of `sk`, `{wire}:{index}` as the viewport names it, as the commands read it:
+/// `{wire}@{index}`.
+fn node_pick(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Option<String> {
+    let (wire, index) = id.rsplit_once(':')?;
+    let r = format!("{wire}@{index}");
+    // A corner added with Include 3D Geometry is a one-point linked wire, which Coincident
+    // holds a 3D point to where it is (#29215): the pick is that wire, not the model
+    // vertex under it, which the command would look up again.
+    sk.wire_point(&r).map(|_| r).or_else(|| sk.wires.iter().find(|w| w.id == wire && w.link.is_some() && w.pts.len() == 1).map(|w| w.id.clone()))
+}
+
 /// The active sketch's point (`false`) or curve (`true`) under the cursor. Other sketches'
 /// entities are not this sketch's: they are projected first ([`project_pick`]).
 fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, bool)> {
@@ -2016,16 +2035,8 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
         // a 3D point takes it: for every other tool the node stays the curve under it, as a 2D
         // point does for the tools that take no point.
         Hit::SketchPoint3d { sketch, id, .. } if *sketch == active && takes_drawn_3d_point(cmd) => {
-            let (wire, index) = id.rsplit_once(':')?;
-            let r = format!("{wire}@{index}");
             let st = crate::open_meshing::session_world(&app.session);
-            let sk = &st.sketch(active)?.sketch;
-            // A corner added with Include 3D Geometry is a one-point linked wire, which Coincident
-            // holds a 3D point to where it is (#29215): the pick is that wire, not the model
-            // vertex under it, which the tool would project onto the sketch plane.
-            sk.wire_point(&r)
-                .map(|_| (r, false))
-                .or_else(|| sk.wires.iter().find(|w| w.id == wire && w.link.is_some() && w.pts.len() == 1).map(|w| (w.id.clone(), false)))
+            node_pick(&st.sketch(active)?.sketch, id).map(|r| (r, false))
         }
         Hit::SketchPoint { sketch, id, .. } if *sketch == active => Some((id.clone(), false)),
         Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some((id.clone(), true)),

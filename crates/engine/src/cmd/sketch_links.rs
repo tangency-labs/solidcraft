@@ -879,7 +879,11 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     super::sketch_project::refresh(s, &doc, id, &mut sk);
     let mut scratch = sk.clone();
     let what = src.describe();
-    let fresh = super::sketch_project::add_link(s, &doc, id, &mut scratch, old.kind, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+    // A link that is in 3D space stays there, as on a refresh: a corner on the sketch plane
+    // keeps the point that the constraints name (#45704).
+    let in_space = old.kind == LinkKind::Include && !sk.link_wires(&link).is_empty();
+    let fresh = super::sketch_project::add_link_in_space(s, &doc, id, &mut scratch, old.kind, src, placement, in_space)
+        .map_err(|e| bad(cmd, format!("{what}: {e}")))?;
     let new = scratch.link(&fresh).cloned().ok_or_else(|| bad(cmd, "the new source gave nothing"))?;
     let curves = scratch.link_curves(&fresh);
     let used: std::collections::BTreeSet<usize> = curves.iter().filter_map(|c| scratch.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect();

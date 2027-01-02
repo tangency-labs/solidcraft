@@ -3265,6 +3265,16 @@ fn extend_preview_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec
     solidcraft_engine::cmd::extend_wire_preview(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
 }
 
+/// The model vertex under the cursor with Include 3D Geometry, which takes it in where it is in
+/// space: its marker stands there, not at its place on the sketch plane (#45704).
+fn included_vertex(app: &SolveApp) -> Option<Vec3> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.include_3d")?;
+    match app.viewport.hover {
+        Some(Hit::Vertex { point, .. }) => Some(point),
+        _ => None,
+    }
+}
+
 /// Rubber band for point tools and pick markers.
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     if solidcraft_engine::cmd::construction_line_mode(t.cmd).is_some() {
@@ -3324,7 +3334,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     }
     if !crate::tools::is_constraint_pick_tool(t)
         && let Some((hp, snap)) = &t.hover
-        && let Some(sp) = to(*hp)
+        && let Some(sp) = included_vertex(app).map_or_else(|| to(*hp), |vertex| proj.to_screen(vertex))
     {
         painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, stroke);
     }
@@ -4119,6 +4129,7 @@ fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<
         W::PointOnLine { .. } | W::PointOnCurve { .. } | W::OnPlane { .. } => C::Coincident { p: 0, q: 0 },
         W::AlongAxis { .. } => C::Parallel { a: 0, b: 0 },
         W::Symmetric { .. } => C::Symmetric { p: 0, q: 0, l: 0 },
+        W::Midpoint { .. } => C::Midpoint { p: 0, l: 0 },
         _ => return None,
     })
 }
@@ -4146,6 +4157,7 @@ fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_eng
     match k {
         W::Coincident { a, .. } => sk.wire_point_at(a).into_iter().collect(),
         W::Symmetric { a, b, .. } => [a, b].into_iter().filter_map(|p| sk.point_operand_at(p)).collect(),
+        W::Midpoint { p, .. } => sk.point_operand_at(p).into_iter().collect(),
         W::Fix { p, .. } | W::PointOnLine { p, .. } | W::PointOnCurve { p, .. } | W::OnPlane { p, .. } => sk.wire_point_at(p).into_iter().collect(),
         _ => k
             .wires()
@@ -4322,6 +4334,13 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = active_sketch(app).and_then(|s| st.sketch(s)) else { return };
+    if let Some(vertex) = included_vertex(app) {
+        if let Some(sp) = proj.to_screen(vertex) {
+            crate::tools::highlight_point(painter, sp);
+            paint_snap_badges(app, painter, proj.rect, sp, &snap.labels, true);
+        }
+        return;
+    }
     let Some(sp) = proj.to_screen(ss.plane.to_world(snap.at)) else { return };
     // Avoid double-stroking curves already highlighted by `inference::show` (which runs on `sketch.line`).
     let inf_curves: Vec<String> = (app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"))

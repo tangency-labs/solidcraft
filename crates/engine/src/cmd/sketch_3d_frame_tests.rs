@@ -2675,10 +2675,10 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     assert!(error.to_string().contains("give two points"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 
-    // A vertex is projected to the sketch plane, as for the planar Coincident command.
+    // A vertex keeps its true height (#45704), as the edge below does.
     let result = run(&mut s, "sketch.constraint.coincident", json!({"a": vertex, "b": format!("{line}.start")}));
     assert!(result["constraint"].is_string(), "{result}");
-    near(fit(&s, &line, 0), Vec3::new(0.0, 0.0, 0.0));
+    near(fit(&s, &line, 0), Vec3::new(0.0, 0.0, 10.0));
 
     // The edge pick keeps its true height. The reverse operand order works too.
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": edge}));
@@ -2688,6 +2688,67 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
     let end = solved_fit(&s, sketch, &line, 1);
     near(end, Vec3::new(end.x, 0.0, 25.0));
+    near(solved_fit(&s, sketch, &line, 0), Vec3::new(0.0, 0.0, 25.0));
+}
+
+/// #45704: a corner that lies on the sketch plane when it is picked is a point in space too, so a
+/// 3D line's end held to it follows the corner when a change of the body takes it off the plane.
+/// The same corner included before as a flat point does not stand in for it.
+#[test]
+fn a_3d_line_end_held_to_a_corner_on_the_plane_follows_it_off_the_plane() {
+    for included_before in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "14 mm"}));
+        run(&mut s, "solid.box", json!({"length": 36, "width": 22, "height": "h"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 14], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let sketch = s.active_sketch.unwrap();
+        let line = run(&mut s, "sketch.line3d", json!({"points": [[45, 30, 20], [60, 35, 33]]}))["curves"][0].as_str().unwrap().to_string();
+        let corner = json!({"body": "Body1", "vertex": [36, 22, 14]});
+        if included_before {
+            run(&mut s, "sketch.include_3d", json!({"refs": [corner]}));
+        }
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": corner}));
+        near(fit(&s, &line, 0), Vec3::new(36.0, 22.0, 14.0));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "27 mm"}));
+        near(solved_fit(&s, sketch, &line, 0), Vec3::new(36.0, 22.0, 27.0));
+    }
+}
+
+/// #45704: Repair Link to a corner on the sketch plane keeps the point in space, and with it the
+/// constraint that names it.
+#[test]
+fn a_corner_in_space_repaired_to_one_on_the_plane_keeps_its_constraint() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 36, "width": 22, "height": 14}));
+    sketch_3d_on_xy(&mut s);
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[45, 30, 20], [60, 35, 33]]}))["curves"][0].as_str().unwrap().to_string();
+    let corner = json!({"body": "Body1", "vertex": [36, 22, 14]});
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": corner}));
+    let link = {
+        let state = s.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.links.len(), 1);
+        sk.links[0].id.clone()
+    };
+    let r = run(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"body": "Body1", "vertex": [36, 22, 0]}}));
+    assert_eq!(r["points"], json!([]), "no flat point: {r}");
+    run(&mut s, "sketch.finish", json!({}));
+    near(solved_fit(&s, sketch, &line, 0), Vec3::new(36.0, 22.0, 0.0));
+}
+
+/// #45704: Symmetry in 3D takes a corner where it is in space as well.
+#[test]
+fn symmetry_3d_mirrors_a_point_from_a_corner_in_space() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 36, "width": 22, "height": 14}));
+    sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[-30, 20, 10], [-50, 40, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    let corner = json!({"body": "Body1", "vertex": [36, 22, 14]});
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": corner, "b": format!("{line}.start"), "line": "yz"}));
+    near(fit(&s, &line, 0), Vec3::new(-36.0, 22.0, 14.0));
 }
 
 #[test]
@@ -2701,7 +2762,8 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     let start = fit(&s, &line, 0);
     let direction = fit(&s, &line, 1) - start;
     assert!(direction.len() > 1.0);
-    assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
+    let from_vertex = start - Vec3::new(0.0, 0.0, 10.0);
+    assert!(from_vertex.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
 }
 
 /// #29215: a corner included with Include 3D Geometry is a fixed 3D point, and a 3D line's end
@@ -3702,6 +3764,57 @@ fn midpoint_3d_points_endpoints_and_planar_operands_follow_the_line() {
             .any(|c| matches!(&c.kind, solidcraft_sketch::WireConstraintKind::Midpoint { p: held, line } if *held == p && *line == w))
     );
     near((fit(&s, &w, 0) + fit(&s, &w, 1)) * 0.5, Vec3::ZERO);
+}
+
+/// #45724: 3D MidPoint takes a body's edge and vertex where they are in space, and follows them.
+#[test]
+fn midpoint_3d_takes_a_model_edge_and_vertex_in_space() {
+    for named in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": 26, "width": 18, "height": "h"}));
+        let sketch = sketch_3d_on_xy(&mut s);
+        let a = run(&mut s, "sketch.line3d", json!({"points": [[40, 3, 4], [55, 9, 12]]}))["curves"][0].as_str().unwrap().to_string();
+        let b = run(&mut s, "sketch.line3d", json!({"points": [[30, 40, 2], [44, 50, 8]]}))["curves"][0].as_str().unwrap().to_string();
+        let (start, edge) = (format!("{a}.start"), json!({"body": "Body1", "edge": [20, 0, 10]}));
+        let corner = json!({"body": "Body1", "vertex": [26, 18, 10]});
+        // The edge's middle, then the corner as the middle of the other line: named, or either way round.
+        if named {
+            run(&mut s, "sketch.constraint.midpoint", json!({"point": start, "line": edge}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"point": corner, "line": b}));
+        } else {
+            run(&mut s, "sketch.constraint.midpoint", json!({"a": edge, "b": start}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"a": b, "b": corner}));
+        }
+        near(fit(&s, &a, 0), Vec3::new(13.0, 0.0, 10.0));
+        near((fit(&s, &b, 0) + fit(&s, &b, 1)) * 0.5, Vec3::new(26.0, 18.0, 10.0));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "16 mm"}));
+        near(solved_fit(&s, sketch, &a, 0), Vec3::new(13.0, 0.0, 16.0));
+        near((solved_fit(&s, sketch, &b, 0) + solved_fit(&s, sketch, &b, 1)) * 0.5, Vec3::new(26.0, 18.0, 16.0));
+    }
+}
+
+/// #45724: a round edge has no middle for 3D MidPoint, and two lines are no point and line: refused
+/// with nothing left behind of the edge that was taken in.
+#[test]
+fn midpoint_3d_refuses_a_round_edge_and_two_lines_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 26, "width": 18, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[26, 18, 5]], "radius": 6}));
+    sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[40, 3, 4], [55, 9, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    let (doc, history) = (s.doc.to_json(), (s.undo.len(), s.redo.len()));
+    // On the rounded corner's top edge, a quarter circle about (20, 12).
+    let r = 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let round = json!({"body": "Body1", "edge": [20.0 + r, 12.0 + r, 10.0]});
+    let straight = json!({"body": "Body1", "edge": [10, 0, 10]});
+    for p in [json!({"a": format!("{line}.start"), "b": round}), json!({"a": line, "b": straight})] {
+        let e = s.execute("sketch.constraint.midpoint", &p).unwrap_err().to_string();
+        assert!(e.contains("midpoint needs a point and a straight line"), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), doc, "{p}");
+        assert_eq!((s.undo.len(), s.redo.len()), history, "{p}");
+    }
 }
 
 #[test]
