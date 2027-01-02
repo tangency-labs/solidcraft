@@ -170,7 +170,8 @@ fn a_thickness_varies_and_is_turned_off_again() {
 
 /// Clicked in the view, the first point is the start and the next the end, whether a surface or a
 /// solid's face is thickened: the click between them does not go to the pick box left empty above.
-/// One more click moves the end.
+/// One more click moves the end. The view is zoomed in on the face, as a person picks its corners: from
+/// far off, the Thickness box beside the middle of the sheet lies over the corner to its right.
 #[test]
 fn two_clicks_in_the_view_are_the_start_and_the_end() {
     let sheet = [
@@ -183,6 +184,7 @@ fn two_clicks_in_the_view_are_the_start_and_the_end() {
     for (commands, solid, z) in [(&sheet[..], false, 0.0), (&block[..], true, 10.0)] {
         let mut h = harness(commands);
         h.step(&json!({"call":"ui.view","params":{"view":"iso"}})).unwrap();
+        (h.app.cam.target, h.app.cam.distance) = (Vec3::new(10.0, 10.0, z), 60.0);
         let top = || crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 10.0, z)).expect("the block's top");
         let pick = if solid { top() } else { body("Sheet") };
         open_on(&mut h, vec![pick]);
@@ -191,7 +193,11 @@ fn two_clicks_in_the_view_are_the_start_and_the_end() {
         click_switch(&mut h);
         let corners = [Vec3::new(0.0, 0.0, z), Vec3::new(20.0, 0.0, z), Vec3::new(20.0, 20.0, z)];
         for (clicks, corner) in corners.into_iter().enumerate() {
-            h.step(&json!({"click": {"world": [corner.x, corner.y, corner.z]}})).unwrap();
+            let world = json!({"world": [corner.x, corner.y, corner.z]});
+            let [x, y] = h.at(&world).unwrap();
+            let over = h.ctx.layer_id_at(egui::pos2(x as f32, y as f32)).filter(|layer| Some(*layer) != h.app.viewport.layer);
+            assert_eq!(over, None, "click {clicks}: a window or a box lies over the corner at {x}, {y}");
+            h.step(&json!({"click": world})).unwrap();
             h.frames(2);
             let inputs = &h.app.dialog.as_ref().unwrap().inputs;
             assert_eq!(surfaces(&h), was, "click {clicks} changes no surface: {inputs:?}");
