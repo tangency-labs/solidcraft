@@ -124,7 +124,7 @@ fn on_round(part: usize, edge: usize, parts: &[(&str, &Body)], leg: f64) -> bool
 /// on a flat face stays the current builder's, and so does every joint whose foot stands on flat
 /// faces only.
 pub(super) fn chosen(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    by_picks(s, parts) && !fillet_runs_closed(s, parts)
+    by_picks(s, parts) && !fillet_runs_closed(s, parts) && !super::sphere_takes(s, parts)
 }
 
 /// What the beads of a weld share about one part.

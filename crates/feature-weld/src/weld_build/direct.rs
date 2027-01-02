@@ -471,6 +471,16 @@ pub(super) fn rests_round(body: &Body, line: &Track, radius: f64, runs: &[[f64; 
     Some(held.iter().any(|h| runs.iter().any(|r| shared(h, r))))
 }
 
+/// Whether the whole circle `line` of `radius` lies on `body`: the stretches of [`rests_round`] held all the way
+/// round, with no opening under it. `None` where an edge cannot be read.
+pub(super) fn whole_round(body: &Body, line: &Track, radius: f64) -> Option<bool> {
+    use std::f64::consts::TAU;
+    let least = LEAST / radius;
+    let pieces = track::pieces(places(body, line)?, None, least);
+    let held = track::stretches(&pieces, &lying(body, line, &pieces)?, true, least);
+    Some(held.iter().map(|&[a, b]| b - a).sum::<f64>() >= TAU - 1e-9)
+}
+
 /// How far face `face` of `body` reaches all round from the foot of `ring` on it, notches in its outline apart.
 /// `None` for a bead inside the ring.
 pub(super) fn room_round(body: &Body, face: usize, ring: &Ring) -> Option<f64> {
@@ -854,6 +864,20 @@ pub(super) fn told(
             let (at, stopped) = laid.unwrap_or((middle, cut_short.then_some((1, hi - lo))));
             (-dot(n, m), at, path.unwrap_or(hi - lo), stopped)
         }
+        (FaceSurface::Plane { .. }, wall @ (FaceSurface::Sphere { .. } | FaceSurface::Cone { .. }))
+        | (wall @ (FaceSurface::Sphere { .. } | FaceSurface::Cone { .. }), FaceSurface::Plane { .. }) => {
+            // a cone standing square on the flat face, or a ball it cuts off: the angle between the faces at the foot, which is the
+            // joint, as long as its circle
+            if matches!(wall, FaceSurface::Sphere { .. }) && !super::sphere_takes(s, parts) {
+                return None;
+            }
+            let (foot, _) = super::round_joint(pair, on, parts)?;
+            let length = foot.length();
+            let line = Track::OnFlat { centre: foot.centre, n: foot.up, y: foot.across[0], radius: foot.radius };
+            let laid = laid_along(bead, &line, length).filter(|(_, stopped)| stopped.is_some());
+            let (at, stopped) = laid.unwrap_or((foot.round(0.0, foot.radius, 0.0), None));
+            (foot.cosine(), at, length, stopped)
+        }
         (flat, round) => {
             let (i, origin, axis, radius) = match (flat, round) {
                 (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, radius }) => (0, arr(origin), arr(axis.vec()), radius),
@@ -917,14 +941,19 @@ fn height_fits(c: &StraightCorner, face: FilletFace) -> bool {
 /// That most: the height at which a convex face stands square on a part at one of the `toes` (each from
 /// the root), or the depth at which a concave one runs along it there.
 pub(super) fn height_room(toes: [[f64; 3]; 2], convex: bool) -> Option<f64> {
+    height_room_on(toes, toes.map(|toe| vscale(toe, -1.0)), convex)
+}
+
+/// [`height_room`] on parts that go `back` from each toe to the root, where a part is not straight there (a ball).
+pub(super) fn height_room_on(toes: [[f64; 3]; 2], back: [[f64; 3]; 2], convex: bool) -> Option<f64> {
     let chord = vsub(toes[1], toes[0]);
     let half = 0.5 * dot(chord, chord).sqrt();
-    let at = |toe: [f64; 3], to: [f64; 3]| {
-        let angle = dot(vunit(vscale(toe, -1.0))?, vunit(to)?).clamp(-1.0, 1.0).det_acos();
+    let at = |back: [f64; 3], to: [f64; 3]| {
+        let angle = dot(vunit(back)?, vunit(to)?).clamp(-1.0, 1.0).det_acos();
         let room = if convex { std::f64::consts::FRAC_PI_2 - angle } else { angle };
         Some(half * (0.5 * room).det_tan())
     };
-    Some(at(toes[0], chord)?.min(at(toes[1], vscale(chord, -1.0))?))
+    Some(at(back[0], chord)?.min(at(back[1], vscale(chord, -1.0))?))
 }
 
 /// Whether the leg from the corner `c` to `toe` (from its root) can be laid on face `face` of `body` along

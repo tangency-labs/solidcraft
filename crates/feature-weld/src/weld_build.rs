@@ -38,6 +38,7 @@
 use cad_geom::bend_end::{EndSection, ReliefCorner};
 use cad_geom::circle_points;
 use cad_geom::det::DetMath;
+use cad_geom::round_foot::{RoundFoot, RoundWall};
 use cad_geom::section_points::counter_clockwise;
 use cad_geom::track::{self, Track};
 use cad_geom::turned_wall::{Rim, TurnedWall, circles};
@@ -6071,6 +6072,10 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
     let (open, flush) = feet.as_ref().map_or((false, 0), |f| (f.open, f.flush));
     let short = feet.as_ref().map(|f| f.short.clone()).unwrap_or_default();
     let mut around = feet.map(|f| f.picks);
+    // (a ball foot round which the arm builds the whole ring: the joint goes on as one, through its quick build)
+    if s.all_around && sphere_takes(s, parts) {
+        around = None;
+    }
     // why the bead all around did not build, told with the sides drawn in its place
     let mut around_why = None;
     // all around a part notched over a step: on both levels and up the step between them (B15-8)
@@ -8819,6 +8824,7 @@ fn fillet_side_built(
             picks.extend(rest);
         }
     }
+    let sphere = sphere_takes(s, parts);
     let quick_span = solidcraft_profile::span("weld", "fillet_side_quick");
     if shaped_lying || (ends == [End::Square; 2] && row.is_none() && !wrapped && second_face.is_none()) {
         // (two halves are laid on the flat face's section below)
@@ -8849,7 +8855,9 @@ fn fillet_side_built(
                     }
                     return Some((bead, k));
                 }
-                if let Some(body) = quick_fillet(pick, parts, size, face, run_out) {
+                // (a ball joint's bead is the arm's only for a weld it takes: else no quick bead, as before the arm)
+                let quick = (sphere || !sphere_joint(pick, parts)).then(|| quick_fillet(pick, parts, size, face, run_out)).flatten();
+                if let Some(body) = quick {
                     return Some((body, 1.0));
                 }
                 // (an opening at the joint's end, or beside another one under a toe: up to where the legs lie; not where that
@@ -11570,6 +11578,211 @@ fn bare_places(ring: &Ring, bodies: [&Body; 2], slits: &[[f64; 2]]) -> usize {
     missing + bare(bodies[1 - ring.flat], above)
 }
 
+/// The round foot the joint `pair` (its two points, each on the part, face and normal `on`) runs round: a cone standing square on
+/// the flat face of the joint, or a ball it cuts off, with the bead outside it. With it, which of the joint's two faces is the
+/// flat one. `None` for any other joint.
+fn round_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<(RoundFoot, usize)> {
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, wall) = match (surface(0)?, surface(1)?) {
+        (FaceSurface::Plane { .. }, wall) => (0, wall),
+        (wall, FaceSurface::Plane { .. }) => (1, wall),
+        _ => return None,
+    };
+    let (at, up) = (pair[flat], on[flat].2);
+    let foot = match wall {
+        FaceSurface::Cone { apex, axis, half_angle } => RoundFoot::of_cone(arr(apex), arr(axis.vec()), half_angle, at, up),
+        FaceSurface::Sphere { center, radius } => RoundFoot::of_ball(arr(center), radius, at, up),
+        _ => None,
+    }?;
+    foot.looks_out(pair[1 - flat], on[1 - flat].2).then_some((foot, flat))
+}
+
+/// A fillet round a cone or a ball on the flat face of its joint ([`round_joint`]), as one exact section turned round the axis:
+/// one leg straight out along the face, the other up the cone's wall, or a chord of the ball's, whose arc closes the section
+/// there. `None` where the joint is not a whole ring of its two parts (a leg off either part, the plate too small), with
+/// blended toes or penetration, and otherwise where the kernel's builder takes it.
+fn round_fillet(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+    run_out: Option<f64>,
+    deep: Option<f64>,
+) -> Option<Body> {
+    if run_out.is_some() || deep.is_some() {
+        return None;
+    }
+    let (foot, region) = round_section(pair, on, parts, size, face)?;
+    let frame = Plane { origin: foot.centre.into(), x: foot.up.into(), y: foot.across[0].into() };
+    let mut made = revolve(&frame, &[region], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), std::f64::consts::TAU).ok()?;
+    match (made.pop(), made.is_empty()) {
+        (Some(body), true) => Some(body),
+        _ => None,
+    }
+}
+
+/// The legs of [`round_fillet`]'s bead, up the wall and along the face. Two legs are laid as the kernel's builder lays them, the first
+/// up the wall whichever face is picked first. For a throat they are the two alike that give it, from the root to the face: on a ball
+/// a leg is a chord, so the angle between the two grows with them. `None` where no legs give the throat.
+fn round_legs(foot: &RoundFoot, size: FilletSize, face: FilletFace) -> Option<[f64; 2]> {
+    let throat = match size {
+        FilletSize::Legs(legs) => return legs.iter().all(|leg| *leg > 0.0).then_some(legs),
+        FilletSize::Throat(a) => a,
+    };
+    let sagitta = match face {
+        FilletFace::Flat => 0.0,
+        FilletFace::Convex { height } => height,
+        FilletFace::Concave { depth } => -depth,
+    };
+    let legs_at = |angle: f64| {
+        let asked = solidcraft_kernel::bead::Size::Throat(throat);
+        Some(solidcraft_kernel::bead::legs_and_throat(asked, angle, solidcraft_kernel::bead::BeadFace::Arc(sagitta))?.0)
+    };
+    let mut legs = legs_at(foot.angle())?;
+    for _ in 0..64 {
+        let next = legs_at(foot.leg_angle(legs[0]))?;
+        let moved = (next[0] - legs[0]).abs();
+        legs = next;
+        if moved <= 1e-12 * legs[0] {
+            return (legs[0] > 0.0).then_some(legs);
+        }
+    }
+    None
+}
+
+/// The most the height or depth of `face` may be at its toes on the legs of [`round_legs`] ([`direct::height_room`], from the foot), on the
+/// wall as it goes there: a ball bulges out past its leg.
+fn round_room(foot: &RoundFoot, [on_round, on_flat]: [f64; 2], face: FilletFace) -> Option<f64> {
+    let [up, out] = foot.leg_end(on_round)?;
+    let [down, inward] = foot.way_down([up, out]);
+    let (toes, back) = ([[0.0, on_flat, 0.0], [up, out - foot.radius, 0.0]], [[0.0, -1.0, 0.0], [down, inward, 0.0]]);
+    direct::height_room_on(toes, back, !matches!(face, FilletFace::Concave { .. }))
+}
+
+/// The most the height or depth of `face` may be on the bead of [`round_fillet`] round a ball at `size`. The legs of a throat grow with the
+/// depth of a concave face, and what fits with them, by half the depth at most: the depth that its own legs just take is found in steps.
+/// `None` for any other joint (a cone's is told by the kernel's builder).
+fn most_round_a_ball(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<f64> {
+    let (foot, _) = round_joint(pair, on, parts).filter(|(foot, _)| matches!(foot.wall, RoundWall::Ball { .. }))?;
+    let fits = |by: f64| {
+        let face = match face {
+            FilletFace::Flat => return None,
+            FilletFace::Convex { .. } => FilletFace::Convex { height: by },
+            FilletFace::Concave { .. } => FilletFace::Concave { depth: by },
+        };
+        round_room(&foot, round_legs(&foot, size, face)?, face)
+    };
+    // (the steps come from below, so the last but one fits for sure)
+    let mut most = fits(0.0)?;
+    for _ in 0..64 {
+        let next = fits(most)?;
+        if next - most <= 1e-9 * most {
+            return Some(most);
+        }
+        most = next;
+    }
+    None
+}
+
+/// The section of [`round_fillet`]'s bead (`x` up the axis from the face, `y` out from it), with the foot it runs round: every check
+/// the bead makes on the joint and its size, which [`sphere_takes`] asks too. `None` where the joint is left to the others.
+fn round_section(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<(RoundFoot, Region2)> {
+    let (foot, flat) = round_joint(pair, on, parts)?;
+    let round = 1 - flat;
+    let [on_round, on_flat] = round_legs(&foot, size, face)?;
+    let [up, out] = foot.leg_end(on_round)?;
+    let body = |i: usize| parts[on[i].0].1;
+    // both toe circles lie on their faces all the way round
+    let (centre, n, y) = (foot.centre, foot.up, foot.across[0]);
+    let flat_toe = Track::OnFlat { centre, n, y, radius: foot.radius + on_flat };
+    let round_toe = Track::OnWall { centre, n, y, radius: out, up };
+    if direct::whole_round(body(flat), &flat_toe, foot.radius + on_flat) != Some(true)
+        || direct::whole_round(body(round), &round_toe, out) != Some(true)
+    {
+        return None;
+    }
+    // no bare place round the foot: the circles just beside it, on the face and up the wall, lie on them all the way round too
+    let (beside, over) = (foot.radius + 2.0 * TOUCH, 2.0 * TOUCH);
+    let flat_root = Track::OnFlat { centre, n, y, radius: beside };
+    let round_root = Track::OnWall { centre, n, y, radius: foot.wall_at(over)?, up: over };
+    if direct::whole_round(body(flat), &flat_root, beside) != Some(true) || direct::whole_round(body(round), &round_root, foot.radius) != Some(true) {
+        return None;
+    }
+    // the kernel's bound on a convex or a concave face's height at its toes (from the root, as its straight joint has it): past
+    // it the kernel names the height that fits, so the joint is left to it
+    // (round a ball, where no other builder lays this bead, up to the most itself: [`most_round_a_ball`])
+    let share = if let RoundWall::Ball { .. } = foot.wall { 1.0 } else { direct::BOUND_SHARE };
+    if let FilletFace::Convex { height } | FilletFace::Concave { depth: height } = face
+        && !round_room(&foot, [on_round, on_flat], face).is_some_and(|room| height <= share * room)
+    {
+        return None;
+    }
+    let root = Vec2::new(0.0, foot.radius);
+    let toes = [Vec2::new(0.0, foot.radius + on_flat), Vec2::new(up, out)];
+    let region = match (foot.wall, foot.arc_down([up, out])) {
+        (RoundWall::Ball { radius, up }, Some([start, sweep])) => {
+            let arc = Seg2::Arc { center: Vec2::new(up, 0.0), radius, start, sweep };
+            faced_section(root, toes, [vec![Seg2::Line { a: toes[0], b: root }], vec![arc]], face, None)?
+        }
+        _ => straight_section(root, toes, face, None)?,
+    };
+    Some((foot, region))
+}
+
+/// Whether the arm of [`round_fillet`] takes every joint of the weld `s` (one whole ring on a sphere standing on a flat
+/// face, each its section built at `s`'s size and face), with no second face, both sides, blended toes or penetration:
+/// the curved builder then leaves the weld to it ([`curved::chosen`]), and the lengths are cut from the whole bead
+/// ([`lengths::cut_first`]).
+pub(super) fn sphere_takes(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    // (only the plain fillet: one throat or leg, square ends, one line of picks, all around, the one face; every other
+    // option stays with the curved builder, which lays it as before)
+    let plain = s.weld_type == "fillet"
+        && s.all_around
+        && !s.blend_toes
+        && !s.staggered
+        && !s.different_halves
+        && s.side != "other"
+        && s.ends == "square"
+        && s.passes.is_empty()
+        && s.pass_height.is_none()
+        && s.stretch.is_none()
+        && s.extent.is_none()
+        && s.smooth_edges.is_none()
+        && s.picks.keys().all(|k| k == "line")
+        // (the height of a convex or concave face typed or not: it is the same bead)
+        && matches!(s.size.keys().map(String::as_str).filter(|k| *k != "h").collect::<Vec<_>>()[..], ["a" | "z"] | ["z1", "z2"])
+        && s.other_side.is_none()
+        && fillet_faces(s).1.is_none();
+    if !plain {
+        return false;
+    }
+    let (Ok(size), Ok(line)) = (fillet_size(s), picked(s, "line", parts)) else { return false };
+    let joints = fillet_joints(&line, parts).0;
+    // (a face too high or too deep for a joint is laid as high or deep as fits it, [`face_fit::lowered`])
+    let face = |pick: &FilletPick| face_fit::own(pick, parts, size, fillet_face(s)).map_or_else(|| fillet_face(s), |(lower, _)| lower);
+    !joints.is_empty()
+        && joints.iter().all(|pick| joint_faces(pick, parts).is_some_and(|(pair, on)| round_section(pair, on, parts, size, face(pick)).is_some()))
+}
+
+/// Whether the joint `pick` names stands on a ball (its faces, one a sphere).
+fn sphere_joint(pick: &FilletPick, parts: &[(&str, &Body)]) -> bool {
+    joint_faces(pick, parts)
+        .is_some_and(|(_, on)| on.iter().any(|&(part, face, _)| matches!(face_surface(parts[part].1, face), Some(FaceSurface::Sphere { .. }))))
+}
+
 /// Eight places evenly round the circle of `radius` about `centre` in the plane of `y` and `z`, each
 /// with the way out from the centre there.
 fn ring_feet(centre: [f64; 3], radius: f64, y: [f64; 3], z: [f64; 3]) -> [([f64; 3], [f64; 3]); 8] {
@@ -12253,6 +12466,11 @@ fn quick_run(
                 (Some(ring), true) => Some(Ok((ring, run_outs))),
                 _ => None,
             }
+        }
+        // a cone standing square on the flat face, or a ball it cuts off: one exact section turned round the axis (W208)
+        (FaceSurface::Plane { .. }, FaceSurface::Sphere { .. } | FaceSurface::Cone { .. })
+        | (FaceSurface::Sphere { .. } | FaceSurface::Cone { .. }, FaceSurface::Plane { .. }) => {
+            round_fillet(pair, on, parts, size, face, run_out, deep).map(|body| Ok((body, [None; 2])))
         }
         _ => None,
     }

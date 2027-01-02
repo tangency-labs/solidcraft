@@ -4,7 +4,7 @@
 use cad_values::brep::{Frame, Surface};
 
 use crate::det;
-use crate::vector::{cross, dot};
+use crate::vector::{add, cross, dot};
 
 /// Whether the sphere about `centre` of `radius` and the unbounded `wall` touch, or would with the
 /// sphere's radius changed by at most `reach`; `None` for a wall without a closed form (a spline,
@@ -110,9 +110,82 @@ fn section(p: [f64; 3], frame: &Frame) -> Option<(f64, f64)> {
     Some((length(cross(v, axis)), dot(v, axis)))
 }
 
+/// How far off `middle` the farthest of `points` lies, 0 for none.
+#[must_use]
+pub fn farthest(points: &[[f64; 3]], middle: [f64; 3]) -> f64 {
+    points
+        .iter()
+        .map(|&p| length(sub(p, middle)))
+        .fold(0.0, f64::max)
+}
+
+/// Whether all of `points` lie beyond a plane that touches the ball about `middle` with `radius`, or less than `slack` before it: the
+/// plane square to the mean way out to those of them that are nearest the ball, within `near` of the nearest. What lies between
+/// such points shares nothing with the ball. `false` proves nothing: another plane may do.
+#[must_use]
+pub fn beyond_ball(
+    points: &[[f64; 3]],
+    middle: [f64; 3],
+    radius: f64,
+    near: f64,
+    slack: f64,
+) -> bool {
+    let out: Vec<[f64; 3]> = points.iter().map(|&p| sub(p, middle)).collect();
+    let nearest = out.iter().map(|&p| length(p)).fold(f64::INFINITY, f64::min);
+    let ways = out
+        .iter()
+        .filter(|&&p| length(p) <= nearest + near)
+        .filter_map(|&p| unit(p));
+    unit(ways.fold([0.0; 3], add))
+        .is_some_and(|way| out.iter().all(|&p| dot(p, way) >= radius - slack))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The corners of a unit cube from `at` on: off a ball of 10 when it stands on its top, and not when it is let in by 0.1.
+    #[test]
+    fn a_cell_beyond_a_ball_is_told_and_one_in_it_is_not() {
+        let cube = |at: [f64; 3]| -> Vec<[f64; 3]> {
+            (0..8_u8)
+                .map(|k| [0, 1, 2].map(|i| at[i] + f64::from((k >> i) & 1)))
+                .collect()
+        };
+        assert!(beyond_ball(
+            &cube([-0.5, -0.5, 10.0]),
+            [0.0; 3],
+            10.0,
+            1e-6,
+            1e-9
+        ));
+        assert!(!beyond_ball(
+            &cube([-0.5, -0.5, 9.9]),
+            [0.0; 3],
+            10.0,
+            1e-6,
+            1e-9
+        ));
+        assert!(beyond_ball(
+            &cube([-0.5, -0.5, 9.9]),
+            [0.0; 3],
+            10.0,
+            1e-6,
+            0.11
+        ));
+        assert!(
+            beyond_ball(&cube([6.0, 6.0, 6.0]), [0.0; 3], 10.0, 1e-6, 0.0),
+            "off a corner: 10.39"
+        );
+        assert!(
+            !beyond_ball(&cube([-0.5, -0.5, -0.5]), [0.0; 3], 10.0, 1e-6, 0.0),
+            "inside"
+        );
+        assert!(
+            (farthest(&cube([0.0; 3]), [0.0; 3]) - 3.0_f64.sqrt()).abs() < 1e-12
+                && farthest(&[], [0.0; 3]) == 0.0
+        );
+    }
 
     const REACH: f64 = 1e-3;
 

@@ -7,8 +7,8 @@
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    FilletFace, FilletPick, FilletSize, Ring, WeldNotice, all_touch, direct, dot, far_pick, fitted, joint_faces, leg_room, quick_fillet, ring_at,
-    sized, stand_apart, vadd, vscale, vsub, vunit,
+    FilletFace, FilletPick, FilletSize, Ring, WeldNotice, all_touch, direct, dot, far_pick, fitted, joint_faces, leg_room, most_round_a_ball,
+    quick_fillet, ring_at, sized, stand_apart, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 
@@ -111,6 +111,9 @@ fn told(face: FilletFace, asked: f64, used: f64) -> WeldNotice {
 /// there.
 fn most(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, at_asked: bool) -> Option<(f64, f64)> {
     let (pair, on) = joint_faces(pick, parts)?;
+    if let Some(most) = most_round_a_ball(pair, on, parts, size, face) {
+        return Some((most, 1.0));
+    }
     let (na, nb) = (on[0].2, on[1].2);
     // up each face from the joint, and a point on it
     let ta = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
