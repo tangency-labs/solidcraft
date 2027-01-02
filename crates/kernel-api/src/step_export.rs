@@ -97,6 +97,16 @@ pub struct StepExport {
     pub vertex_ids: Vec<Vec<u64>>,
 }
 
+/// STEP text and the written face identities of a structured product export.
+#[derive(Clone, Debug)]
+pub struct StepProductExport {
+    /// The complete STEP payload.
+    pub text: String,
+    /// `ADVANCED_FACE` ids by product, body, then source record face. A product not reached
+    /// from the root has no entries; a face not used by an exported shell has id 0.
+    pub face_ids: Vec<Vec<Vec<u64>>>,
+}
+
 /// A face the export wrote: input body index and the body's record face index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PmiFace {

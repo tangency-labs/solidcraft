@@ -287,7 +287,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::StepExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); units?: mm|cm|m|in|ft (default mm, whatever the design's units: the unit the file states its lengths in; the model is the same size); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, units?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both support face names and named selections but omit PMI; shared component occurrences must have identical effective face names, otherwise use products; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names, refusing missing faces or conflicting names); without structure, named selections write a flat STEP file, and other named-face exports of a design with components and several bodies list the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same); units?: mm|cm|m|in|ft (default mm, whatever the design's units: the unit the file states its lengths in; the model is the same size); dry_run?: bool (default false; true, with pmi: true: answers which PMI the file would leave out and why, writes no file and needs no path) → {path, bytes, format, ap242_edition?, units?, warnings?, skipped?, pmi?}, or with dry_run {dry_run, format, pmi, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -6124,6 +6124,7 @@ impl StepDelivery {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_step_assembly(
     s: &Session,
     cmd: &str,
@@ -6132,6 +6133,7 @@ fn export_step_assembly(
     root: StepAssemblyRoot,
     options: StepAssemblyOptions,
     curves: Option<&export_curves::Request>,
+    naming: Option<(&solidcraft_io::StepFaceNames, bool)>,
 ) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
@@ -6146,8 +6148,11 @@ fn export_step_assembly(
         }
         None => solidcraft_io::ComponentCurves::new(),
     };
-    let (bytes, mut warnings) =
-        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &sets, &name, root, options))?;
+    let placed = naming.map(|_| s.world_state()).transpose()?;
+    let naming = naming.zip(placed.as_deref()).map(|((names, persistent), placed)| (placed, names, persistent));
+    let (bytes, mut warnings) = solidcraft_profile::scope("export", "write", || {
+        solidcraft_io::step_assembly_from_named(&s.doc, &painted, &sets, &name, root, options, naming)
+    })?;
     warnings.extend(said);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
@@ -6246,7 +6251,7 @@ fn export_to_stamped(
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, delivery, bodies, options, written.curves.as_ref());
         }
-        return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Design, options, written.curves.as_ref());
+        return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Design, options, written.curves.as_ref(), None);
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -7242,20 +7247,21 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
                     "`structure: component` writes every body of the component, and a body is hidden: show it, or leave out `visible_only` or `structure`",
                 ));
             }
-            if !bodies.is_empty() || pmi || persistent || selections || !names.is_empty() {
-                return Err(bad(
-                    cmd,
-                    "`structure: component` cannot be combined with `bodies`, `pmi`, `face_names`, `persistent_face_names` or `named_selections`",
-                ));
+            if !bodies.is_empty() || pmi {
+                return Err(bad(cmd, "`structure: component` cannot be combined with `bodies` or `pmi`"));
+            }
+            if selections {
+                super::named_selection::step_face_names(s, &bodies, &mut names)?;
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
             let options = StepAssemblyOptions { instance_suffix, form };
-            return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Component, options, written.curves.as_ref());
+            let naming = (!names.is_empty() || persistent).then_some((&names, persistent));
+            return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Component, options, written.curves.as_ref(), naming);
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
-    if products && (pmi || persistent || selections || !names.is_empty()) {
-        return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names`, `persistent_face_names` or `named_selections`"));
+    if products && pmi {
+        return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`"));
     }
     if selections {
         super::named_selection::step_face_names(s, &bodies, &mut names)?;
@@ -7317,9 +7323,9 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, delivery, &bodies, options, written.curves.as_ref());
         }
-        return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Design, options, written.curves.as_ref());
+        return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Design, options, written.curves.as_ref(), None);
     }
-    // Named faces are written in a flat file. A design with components otherwise exports as an
+    // Without a structure setting, named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
     let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
@@ -7332,16 +7338,16 @@ fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::
         }
         return Err(bad(
             cmd,
-            format!(
-                "this design's components export as a STEP assembly, which keeps no face names: list the placed bodies to write as one flat file with named faces in `bodies` (it has {listed})"
-            ),
+            format!("list the placed bodies to write as one flat file with named faces in `bodies` (it has {listed}), or use `structure: products`"),
         ));
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
     // Several bodies named, a converted weld's among them: in its folder there too.
     let folders = if products || !flat && bodies.len() > 1 { weld_folders(s) } else { Default::default() };
-    let (bytes, mut warnings) = if products {
+    let (bytes, mut warnings) = if products && (!names.is_empty() || persistent) {
+        solidcraft_io::export_named_step_products_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, &folders, form)?
+    } else if products {
         solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, &folders, form)?
     } else if bodies.iter().any(|b| folders.contains_key(b)) {
         solidcraft_io::export_step_in_folders(&state, &bodies, &sets, &name, &s.doc.metadata, &folders, form)?
@@ -9659,7 +9665,7 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
-    fn step_products_refuse_unknown_structure_and_flat_options_before_writing() {
+    fn step_products_refuse_incompatible_options_before_writing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("parts.step");
         std::fs::write(&path, b"previous export").unwrap();
@@ -9669,9 +9675,6 @@ Shape { geometry Box { size 2 2 2 } }",
             json!({"structure": "unknown"}),
             json!({"structure": true}),
             json!({"structure": "products", "pmi": true}),
-            json!({"structure": "products", "persistent_face_names": true}),
-            json!({"structure": "products", "named_selections": true}),
-            json!({"structure": "products", "face_names": {"Part": {"F2:top": "inlet"}}}),
             json!({"structure": "products", "instance_suffix": false}),
         ] {
             params["path"] = json!(path);
@@ -9759,7 +9762,70 @@ Shape { geometry Box { size 2 2 2 } }",
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text.matches("ADVANCED_FACE('ends',").count(), count);
             assert_eq!(text.matches("ADVANCED_FACE('',").count(), 5 * count);
+            s.execute("file.export_step", &json!({"path":path,"structure":"products","named_selections":true,"bodies":filter})).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), count);
+            assert_eq!(text.matches("ADVANCED_FACE('ends',").count(), count);
+            assert_eq!(text.matches("ADVANCED_FACE('',").count(), 5 * count);
         }
+    }
+
+    #[test]
+    fn step_structured_exports_preserve_named_faces_and_shared_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assembly.step");
+        let mut s = Session::default();
+        let assembly = s.execute("component.create", &json!({"name":"Assembly","grounded":false})).unwrap();
+        let pin = s.execute("component.create", &json!({"name":"Pin","grounded":false})).unwrap();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"PinBody"})).unwrap();
+        s.execute("component.activate", &json!({"component":assembly["component"]})).unwrap();
+        s.execute("occurrence.copy", &json!({"component":pin["component"],"translate":[30,0,0]})).unwrap();
+        s.execute("component.activate", &json!({"component":0})).unwrap();
+        let world = s.world_state().unwrap();
+        let bodies: Vec<_> = world.bodies.iter().map(|body| body.name.clone()).collect();
+        assert_eq!(bodies.len(), 2);
+        let first = solidcraft_doc::naming::face_names(&world.bodies[0])[0].clone();
+        let second = solidcraft_doc::naming::face_names(&world.bodies[1])[0].clone();
+
+        let different = json!({(bodies[0].as_str()): {(first.as_str()):"inlet"}, (bodies[1].as_str()): {(second.as_str()):"outlet"}});
+        s.execute("file.export_step", &json!({"path":path,"structure":"products","face_names":different})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2);
+        assert_eq!(text.matches("ADVANCED_FACE('inlet',").count(), 1);
+        assert_eq!(text.matches("ADVANCED_FACE('outlet',").count(), 1);
+        assert_eq!(text.matches("ADVANCED_FACE('',").count(), 10);
+        // Both a different name and a missing name on one placement are ambiguous on a shared product.
+        let partial = json!({(bodies[0].as_str()): {(first.as_str()):"inlet"}});
+        for face_names in [&different, &partial] {
+            let error = s.execute("file.export_step", &json!({"path":path,"structure":"component","face_names":face_names})).unwrap_err().to_string();
+            assert!(error.contains("structure: products"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+
+        let same = json!({(bodies[0].as_str()): {(first.as_str()):"inlet"}, (bodies[1].as_str()): {(second.as_str()):"inlet"}});
+        for (structure, count) in [("products", 2), ("component", 1)] {
+            s.execute("file.export_step", &json!({"path":path,"structure":structure,"face_names":same,"persistent_face_names":true})).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2);
+            assert_eq!(text.matches("ADVANCED_FACE(").count(), 6 * count);
+            assert_eq!(text.matches("ADVANCED_FACE('inlet',").count(), count);
+            assert_eq!(text.matches("ADVANCED_FACE('',").count(), 0);
+            let missing = json!({(bodies[0].as_str()): {"missing":"outer"}});
+            let unknown = json!({"unknown": {(first.as_str()):"outer"}});
+            for names in [missing, unknown] {
+                let error = s.execute("file.export_step", &json!({"path":path,"structure":structure,"face_names":names})).unwrap_err().to_string();
+                assert!(error.contains("STEP face names"), "{error}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            }
+        }
+        let items: Vec<_> = bodies.iter().map(|body| json!({"type":"face","body":body,"index":0})).collect();
+        s.execute("named_selection.save", &json!({"name":"ends","items":items})).unwrap();
+        s.execute("file.export_step", &json!({"path":path,"structure":"component","named_selections":true})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE('ends',").count(), 1);
+        assert_eq!(text.matches("ADVANCED_FACE('',").count(), 5);
+        s.execute("file.export_step", &json!({"path":path,"structure":"component","named_selections":false})).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("ADVANCED_FACE('',").count(), 6);
     }
 
     /// `persistent_face_names` names every face of a STEP export by its persistent name, the one
