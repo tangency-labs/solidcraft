@@ -15327,6 +15327,280 @@ fn stable_glass_draft_click(h: &mut Harness, handle: &str) -> usize {
 }
 
 #[test]
+fn optical_examples_pick_a_frosted_finish_without_writing_the_design() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body{name:"Glass B".into()}]})).unwrap();
+    let selected = object_selection(&h.app);
+    selection_editor(&mut h.app, &selected);
+    h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
+    let original = h.app.session.doc.clone();
+    h.frames(3);
+    stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.glass")));
+    stable_glass_draft_click(&mut h, "render:optical:examples");
+    h.step(&json!({"click":{"handle":"render.optical.frost"}})).unwrap();
+    h.frames(3);
+    let b = h.app.render_workspace.view.materials.bindings.iter().find(|b| b.target.name == "Glass B").unwrap();
+    assert_eq!(b.glass.model.unwrap().roughness, 0.15);
+    assert!(b.glass_enabled && !b.maps_enabled && !b.coat_enabled);
+    assert!(Arc::ptr_eq(&original, &h.app.session.doc));
+    assert!(h.app.render_workspace.view.job.is_none());
+}
+
+#[test]
+fn optical_examples_compare_two_real_blocks_and_keep_the_smooth_interface_separate() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    let mut results = Vec::new();
+    for mm in [5, 10] {
+        let name = format!("Tint {mm}");
+        h.app.run("solid.box", json!({"body_name":name,"length":5,"width":5,"height":mm,"corner":[mm*20,0,0],"operation":"new"})).unwrap();
+        let target = materials::read_targets(&mut h.app).unwrap().into_iter().find(|t| t.name == name).unwrap();
+        let mut b = materials::Binding::new(target, &h.app);
+        materials::examples::choose(&h.app, &mut b, "render.optical.tint").unwrap();
+        let ([five, ten], reflection) = materials::examples::comparison(&b.glass).unwrap();
+        assert!((reflection - ((1.51_f64 - 1.0) / (1.51 + 1.0)).det_powi(2)).abs() < 1e-14);
+        materials::save_optics(&mut h.app, &b).unwrap();
+        let saved = h.app.session.doc.render.setups["Studio"].optics.iter().find(|o| o.target.definition == name).unwrap();
+        assert_eq!(saved.optics.thickness_mm, 0.0);
+        let sample = if mm == 5 { five } else { ten };
+        for (c, t) in [sample.x, sample.y, sample.z].into_iter().zip([0.84_f64, 0.38, 0.08]) {
+            assert!((c - t.det_powf(f64::from(mm) / 3.0)).abs() < 1e-12);
+        }
+        results.push(sample);
+    }
+    let [a, b] = results.as_slice() else { panic!("both thicknesses") };
+    for (short, long) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+        assert!((long - short * short).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn optical_examples_keep_air_gaps_explicit_and_never_switch_the_renderer() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::GpuRaytrace, false);
+    let target = materials::read_targets(&mut h.app).unwrap().into_iter().find(|t| t.name == "Glass B").unwrap();
+    let mut binding = materials::Binding::new(target, &h.app);
+    let original = h.app.session.doc.clone();
+    let choose = materials::examples::choose;
+    choose(&h.app, &mut binding, "render.optical.vessel").unwrap();
+    assert!(choose(&h.app, &mut binding, "render.optical.liquid").is_err());
+    assert_eq!(binding.glass.recipe, Some("render.optical.vessel"));
+    assert!(!h.app.render_workspace.view.studio.nested_media);
+    h.app.render_workspace.view.studio.nested_media = true;
+    choose(&h.app, &mut binding, "render.optical.liquid").unwrap();
+    assert_eq!(binding.glass.ior, 1.33);
+    assert_eq!(binding.glass.absorption, [0.0; 3]);
+    assert!(choose(&h.app, &mut binding, "render.optical.sheet").is_err());
+    binding.glass.shadows = true;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.nested_help"));
+    h.app.render_workspace.view.studio.nested_media = false;
+    binding.glass.shadows = false;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.optical.nesting"));
+    choose(&h.app, &mut binding, "render.optical.sheet").unwrap();
+    assert_eq!(binding.glass.thickness, 2.0);
+    h.app.render_workspace.view.method = ImageMethod::Raster;
+    assert!(choose(&h.app, &mut binding, "render.optical.tint").is_err());
+    assert_eq!(binding.glass.boundary, materials::Boundary::Thin);
+    assert!(Arc::ptr_eq(&original, &h.app.session.doc));
+    assert!(h.app.render_workspace.view.job.is_none());
+}
+
+#[test]
+fn optical_examples_keep_saved_opaque_finishes_and_check_the_exact_body() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::GpuRaytrace, true);
+    let doc = h.app.session.doc.clone();
+    let targets = materials::read_targets(&mut h.app).unwrap();
+    for name in ["Map", "Coat", "Glass B"] {
+        let target = targets.iter().find(|t| t.name == name).unwrap().clone();
+        let mut b = materials::Binding::new(target, &h.app);
+        let picked = materials::examples::choose(&h.app, &mut b, "render.optical.tint");
+        assert_eq!(picked.is_ok(), name == "Glass B");
+        assert_eq!(b.glass_enabled, name == "Glass B");
+        if picked.is_err() {
+            b.glass_enabled = true;
+            assert_eq!(b.optics_save_reason(&h.app), Some("render.material_glass_exclusive"));
+        }
+    }
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+}
+
+#[test]
+fn optical_examples_refuse_a_solid_on_an_open_patch_and_on_an_unstable_target() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"F"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[80,0],"p1":[90,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch":"F","body_name":"Sheet"})).unwrap();
+    let target = materials::read_targets(&mut h.app).unwrap().into_iter().find(|t| t.name == "Sheet").unwrap();
+    let mut binding = materials::Binding::new(target, &h.app);
+    let before = h.app.session.doc.clone();
+    let choose = materials::examples::choose;
+    assert!(choose(&h.app, &mut binding, "render.optical.tint").is_err());
+    assert!(!binding.glass_enabled);
+    choose(&h.app, &mut binding, "render.optical.sheet").unwrap();
+    binding.glass.boundary = materials::Boundary::Closed;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.optical.open"));
+    assert!(materials::save_optics(&mut h.app, &binding).is_err());
+    binding.target.stable_target = None;
+    assert!(choose(&h.app, &mut binding, "render.optical.sheet").is_err());
+    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+}
+
+#[test]
+fn optical_examples_reopen_recolor_and_unbind_just_one_shot() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    h.app.run("material.assign", json!({"bodies":["Glass B"],"material":"Glass"})).unwrap();
+    let paint = |app: &mut SolveApp, color: &str| {
+        app.run("appearance.assign", json!({"bodies":["Glass B"],"color":color,"opacity":0.25})).unwrap();
+    };
+    paint(&mut h.app, "#123456");
+    let other = h.app.session.doc.render.setups["Studio"].clone();
+    h.app.run("render.settings.set", json!({"name":"Other","set":other})).unwrap();
+    let doc = h.app.session.doc.clone();
+    let target = materials::read_targets(&mut h.app).unwrap().into_iter().find(|t| t.name == "Glass B").unwrap();
+    let key = target.stable_target.clone().unwrap();
+    let mut b = materials::Binding::new(target, &h.app);
+    materials::examples::choose(&h.app, &mut b, "render.optical.plastic").unwrap();
+    assert_eq!(b.glass.absorption, [0.010, 0.003, 0.001]);
+    materials::examples::choose(&h.app, &mut b, "render.optical.frost").unwrap();
+    assert_eq!(b.glass.model.unwrap().roughness, 0.15);
+    b.glass.ior = 1.57;
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    materials::save_optics(&mut h.app, &b).unwrap();
+    assert_eq!(h.app.session.doc.appearances, doc.appearances);
+    assert_eq!(h.app.session.doc.materials, doc.materials);
+    let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    h.app.session = solidcraft_engine_app::session_new(reopened);
+    reset_document(&mut h.app);
+    paint(&mut h.app, "#abcdef");
+    let colored = h.app.session.doc.clone();
+    assert_ne!(colored.appearances, doc.appearances);
+    assert_eq!(colored.render.setups["Other"], other);
+    let saved = colored.render.setups["Studio"].optics.iter().find(|o| o.target == key).unwrap();
+    assert_eq!(saved.optics.ior, 1.57);
+    assert_eq!(saved.optics.model.unwrap().roughness, 0.15);
+    h.app.run("render.optics.unbind", json!({"name":"Studio","target":key,"expected_revision":h.app.session.revision})).unwrap();
+    assert!(h.app.session.doc.render.setups["Studio"].optics.iter().all(|o| o.target != key));
+    assert_eq!(h.app.session.doc.render.setups["Other"], other);
+    assert_eq!(h.app.session.doc.appearances, colored.appearances);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc, colored);
+}
+
+#[test]
+fn glass_save_checks_sheet_shadows_and_advanced_models_for_the_selected_method() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    let target = materials::read_targets(&mut h.app).unwrap().into_iter().find(|t| t.name == "Glass B").unwrap();
+    let mut binding = materials::Binding::new(target, &h.app);
+    binding.glass_enabled = true;
+    binding.glass = materials::Glass::recipe("starter.glass.thin-clear").unwrap();
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    let path = h.app.render_workspace.view.raytrace.path.take().unwrap();
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_sheet_shadows"));
+    h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    binding.glass.model = Some(solidcraft_engine::render::glass_model::GlassModel { roughness: 0.15, ..Default::default() });
+    for method in [ImageMethod::GpuRaytrace, ImageMethod::CpuRaytrace] {
+        h.app.render_workspace.view.method = method;
+        assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_rough_sheet"));
+    }
+    binding.glass.shadows = false;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_indirect"));
+    h.app.render_workspace.view.raytrace.path = Some(path);
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    binding.glass.shadows = true;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_rough_sheet"));
+    binding.glass.shadows = false;
+    binding.glass.model = None;
+    h.app.render_workspace.view.raytrace.path = None;
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    binding.glass.thickness = 10001.0;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_values"));
+}
+
+#[test]
+fn glass_save_keeps_tinted_solids_available_and_checks_scattering() {
+    use solidcraft_engine::render::{job::volume::HomogeneousVolume, transmission::subsurface::Subsurface};
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    let target = materials::read_targets(&mut h.app).unwrap().into_iter().find(|t| t.name == "Glass B").unwrap();
+    let mut binding = materials::Binding::new(target, &h.app);
+    binding.glass_enabled = true;
+    binding.glass = materials::Glass::recipe("starter.glass.amber-tint").unwrap();
+    let path = h.app.render_workspace.view.raytrace.path.take().unwrap();
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    binding.glass.shadows = true;
+    h.app.render_workspace.view.raytrace.path = Some(path);
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_solid_shadows"));
+    h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    binding.glass.subsurface = Some(Subsurface { scattering_per_mm: 0.1, anisotropy: 0.0 });
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.glass_save_solid_shadows"));
+    binding.glass.shadows = false;
+    binding.glass.boundary = materials::Boundary::Thin;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.appearance_editor.scatter_reason"));
+    binding.glass.boundary = materials::Boundary::Closed;
+    h.app.render_workspace.view.method = ImageMethod::CpuRaytrace;
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    h.app.render_workspace.view.studio.denoise = true;
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.cpu_subsurface_denoise_reason"));
+    binding.glass.subsurface.as_mut().unwrap().scattering_per_mm = 0.0;
+    assert_eq!(binding.optics_save_reason(&h.app), None);
+    h.app.render_workspace.view.studio.volume = Some(HomogeneousVolume { extinction_per_mm: 0.003, ..Default::default() });
+    assert_eq!(binding.optics_save_reason(&h.app), Some("render.volume_glass_required"));
+}
+
+#[test]
+fn glass_save_rejects_without_an_edit_then_round_trips_the_corrected_shot() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body{name:"Glass B".into()}]})).unwrap();
+    let selected = object_selection(&h.app);
+    selection_editor(&mut h.app, &selected);
+    h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
+    let path = h.app.render_workspace.view.raytrace.path.take().unwrap();
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
+    h.frames(3);
+    stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.glass")));
+    h.step(&json!({"widget":h.app.tr_by_id("render.material_custom")})).unwrap();
+    h.step(&json!({"click":{"handle":"render:glass:starter.glass.thin-clear"}})).unwrap();
+    h.frames(2);
+    let binding = h.app.render_workspace.view.materials.bindings.iter().find(|b| b.target.name == "Glass B").unwrap();
+    let target = binding.target.stable_target.clone().unwrap();
+    let absorption = binding.glass.absorption;
+    stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.saved")));
+    let save_enabled = |h: &Harness| {
+        let label = h.app.tr_by_id("render.appearance_editor.save");
+        let tree = h.output.accesskit_update.as_ref().unwrap();
+        let (_, button) = tree.nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some(label)).unwrap();
+        !button.is_disabled()
+    };
+    let reason = h.app.tr_by_id("render.glass_save_sheet_shadows");
+    assert!(!save_enabled(&h));
+    assert!(!h.widgets(reason).is_empty());
+    stable_glass_draft_click(&mut h, "render:optics-save");
+    assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+    assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
+    assert_eq!(h.app.render_workspace.view.method, ImageMethod::CpuRaytrace);
+    assert!(h.app.render_workspace.view.raytrace.path.is_none());
+    h.app.render_workspace.view.raytrace.path = Some(path);
+    h.frames(3);
+    assert!(save_enabled(&h));
+    assert!(h.widgets(reason).is_empty());
+    stable_glass_draft_click(&mut h, "render:optics-save");
+    assert_eq!(h.app.session.undo.len(), history.1 + 1);
+    let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(reopened.features, document.features);
+    assert_eq!(reopened.materials, document.materials);
+    assert_eq!(reopened.appearances, document.appearances);
+    let saved = reopened.render.setups["Studio"].optics.iter().find(|b| b.target == target).unwrap();
+    assert_eq!(saved.optics.boundary, solidcraft_engine::doc::render_optics::OpticalBoundary::ThinSheet);
+    assert_eq!(saved.optics.thickness_mm, 2.0);
+    assert_eq!(saved.optics.absorption_per_mm, absorption);
+    assert!(saved.optics.shadow_transmission);
+    assert!(h.app.render_workspace.view.job.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc, document);
+}
+
+#[test]
 fn stable_glass_pointer_draft_composes_saved_glass_maps_coat_and_lens_until_one_explicit_save() {
     use solidcraft_engine::doc::render_optics::{OpticalMaterial, SavedOptics};
     for method in [ImageMethod::CpuRaytrace, ImageMethod::GpuRaytrace] {

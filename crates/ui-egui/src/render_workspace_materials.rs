@@ -22,6 +22,9 @@ use crate::{SolveApp, ui_kit};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{clear_coat::ClearCoat, surface::OpaqueSurface};
 
+#[path = "render_optical_examples.rs"]
+pub(super) mod examples;
+
 const MAX_BINDINGS: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -239,6 +242,66 @@ impl Binding {
             subsurface: self.glass.subsurface,
         }
     }
+    pub(super) fn optics_save_reason(&self, app: &SolveApp) -> Option<&'static str> {
+        let view = &app.render_workspace.view;
+        if !self.enabled
+            || !self.glass_enabled
+            || !self.current(app)
+            || self.maps_enabled
+            || self.coat_enabled
+            || view.method == super::ImageMethod::Raster
+        {
+            return Some("render.appearance_editor.save_reason");
+        }
+
+        if let Some(reason) = examples::target_reason(app, self, self.glass.boundary) {
+            return Some(reason);
+        }
+        // Check edited values against the shot. Actual geometry certification stays with the producer.
+        let optics = self.optics();
+        let cpu = view.method == super::ImageMethod::CpuRaytrace;
+        let path = view.raytrace.path.is_some();
+        let validation = if cpu { optics.validate_for_cpu_path(path) } else { optics.validate() };
+        if validation.is_err() {
+            let thin = self.glass.boundary == Boundary::Thin;
+            if thin && optics.subsurface.is_some() {
+                return Some("render.appearance_editor.scatter_reason");
+            }
+            if optics.shadow_transmission {
+                if thin && optics.model.is_some_and(|model| model.roughness > 0.0) {
+                    return Some("render.glass_save_rough_sheet");
+                }
+                if !thin && (cpu || optics.subsurface.is_some_and(|s| s.active())) {
+                    return Some("render.glass_save_solid_shadows");
+                }
+                if cpu && !path && thin && optics.model.is_none() {
+                    return Some("render.glass_save_sheet_shadows");
+                }
+            }
+            if cpu && !path && (optics.model.is_some() || optics.subsurface.is_some()) {
+                return Some("render.glass_save_indirect");
+            }
+            return Some("render.glass_save_values");
+        }
+        if view.studio.volume.is_some_and(|v| v.active()) {
+            return Some("render.volume_glass_required");
+        }
+        if let Some(reason) = examples::medium_reason(app, &self.glass) {
+            return Some(reason);
+        }
+        if !cpu && view.studio.nested_media && (self.glass.boundary == Boundary::Thin || optics.shadow_transmission) {
+            return Some("render.nested_help");
+        }
+        if optics.subsurface.is_some_and(|s| s.active()) {
+            if cpu && view.studio.denoise {
+                return Some("render.cpu_subsurface_denoise_reason");
+            }
+            if !cpu && (view.studio.denoise || view.studio.transmission_samples != 1) {
+                return Some("render.subsurface_help");
+            }
+        }
+        None
+    }
     fn current(&self, app: &SolveApp) -> bool {
         self.revision == app.session.revision && Weak::ptr_eq(&self.document, &Arc::downgrade(&app.session.doc)) && !app.session.model.is_stale()
     }
@@ -398,6 +461,12 @@ fn overlay_optics(app: &SolveApp, setup: &mut solidcraft_engine::doc::render_set
         }
         let source = setup.optics.iter().find(|saved| &saved.target == target).map(|saved| saved.optics);
         let prospective = (binding.enabled && binding.glass_enabled).then(|| binding.optics());
+        if prospective.is_some()
+            && let Some(reason) =
+                examples::target_reason(app, binding, binding.glass.boundary).or_else(|| examples::medium_reason(app, &binding.glass))
+        {
+            return Err(app.tr_by_id(reason).to_owned());
+        }
         // An already-overlaid request is idempotent. A row in the actual draft
         // still needs its exact saved-source proof, even if its values coincide.
         if source != baseline && source != prospective {
@@ -745,8 +814,11 @@ fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
         binding.maps_enabled = false;
     }
     let recipes: Vec<_> = appearance_pack::STARTER_PACK.iter().filter(|p| matches!(p.recipe, Recipe::Glass(_))).collect();
-    let name =
-        binding.glass.recipe.and_then(appearance_pack::find).map_or_else(|| tr!(app, "render.material_custom").to_owned(), |p| p.name.to_owned());
+    let name = if let Some(key) = binding.glass.recipe.and_then(examples::label) {
+        app.tr_by_id(key).to_owned()
+    } else {
+        binding.glass.recipe.and_then(appearance_pack::find).map_or_else(|| tr!(app, "render.material_custom").to_owned(), |p| p.name.to_owned())
+    };
     let recipe_label = tr!(app, "render.appearance_editor.recipe").to_owned();
     ui_kit::row(ui, &recipe_label, |ui| {
         ui_kit::dropdown_menu(ui, "render_glass_recipe", &name, |ui| {
@@ -768,6 +840,7 @@ fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
             }
         });
     });
+    examples::picker(app, ui, binding);
     let glass = &mut binding.glass;
     let mut changed = false;
     ui.add_enabled_ui(binding.glass_enabled, |ui| {
@@ -861,6 +934,7 @@ fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
     if changed {
         glass.recipe = None;
     }
+    examples::preview(app, ui, binding);
     note(app, ui, "render.appearance_editor.glass_note");
     note(app, ui, if cpu { "render.cpu_material_certification" } else { "render.material_certification" });
 }
@@ -1278,9 +1352,9 @@ fn saved_coat_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Bind
     discard
 }
 
-fn save_optics(app: &mut SolveApp, binding: &Binding) -> Result<(), String> {
-    if !binding.current(app) {
-        return Err(tr!(app, "render.material_revalidate_needed").into());
+pub(super) fn save_optics(app: &mut SolveApp, binding: &Binding) -> Result<(), String> {
+    if let Some(reason) = binding.optics_save_reason(app) {
+        return Err(app.tr_by_id(reason).to_owned());
     }
     // A saved shot owns numerical intent, not the tab's local map/coat bindings.
     // Keep those bindings intact while taking the portable shot snapshot.
@@ -1453,15 +1527,10 @@ fn saved_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
             },
         );
     });
-    let can_save = binding.enabled
-        && binding.glass_enabled
-        && binding.current(app)
-        && !binding.maps_enabled
-        && !binding.coat_enabled
-        && matches!(app.render_workspace.view.method, super::ImageMethod::CpuRaytrace | super::ImageMethod::GpuRaytrace);
+    let save_reason = binding.optics_save_reason(app);
     let mut removed = false;
     ui.horizontal(|ui| {
-        let save = ui_kit::button(ui, tr!(app, "render.appearance_editor.save"), ui_kit::Button::Enabled(can_save));
+        let save = ui_kit::button(ui, tr!(app, "render.appearance_editor.save"), ui_kit::Button::Enabled(save_reason.is_none()));
         crate::scenario::publish_target("render:optics-save", save.rect);
         if save.clicked() {
             match save_optics(app, binding) {
@@ -1484,6 +1553,9 @@ fn saved_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
             });
         }
     });
+    if let Some(reason) = save_reason {
+        note(app, ui, reason);
+    }
     if binding.saved_source.is_some() && binding.active() {
         note(app, ui, "render.material_saved_edit_pending");
         let discard = ui_kit::button(ui, tr!(app, "render.appearance_editor.discard_saved_edit"), ui_kit::Button::Normal);
@@ -1491,9 +1563,6 @@ fn saved_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
         removed |= discard.clicked();
     }
     ui_kit::checkbox(ui, tr!(app, "render.appearance_editor.replace"), &mut binding.replace_saved_optics);
-    if !can_save {
-        note(app, ui, "render.appearance_editor.save_reason");
-    }
     if !binding.current(app) {
         note(app, ui, "render.material_revalidate_needed");
     }
