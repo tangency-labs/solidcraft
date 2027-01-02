@@ -433,7 +433,9 @@ impl Surface {
             // so; a source proved a full turn there already is closed (solidcore#3481). A
             // circle's arc whose rows do not reach the turn is held to it only where the sides
             // asked at its ends would close the turn between them, or where the distance is
-            // past what the rows reach: neither can be built whole (#19788, pinned by
+            // past what the rows reach: neither can be built whole. Just short of the reach the
+            // rows' parameter runs too fast for an exact length, and that refusal stands (#19788,
+            // pinned by
             // `a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each`,
             // `a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left` and
             // `a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured`)

@@ -2912,7 +2912,8 @@ fn a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each(
 /// round beside the first (#19788) asks it to be carried on again: 100 at both ends, or 8 at one,
 /// which is short of closing the turn and still past the reach, gives a quarter of what is left,
 /// 9 pi / 8, where both were refused. A distance within the reach, which ends opposite the first
-/// arc's middle, 9 pi / 4 further on, is met in full.
+/// arc's middle, 9 pi / 4 further on, is met in full; one as good as at its end, 6.9 of 7.07,
+/// where the parameter runs too fast for an exact length, keeps its typed refusal.
 #[test]
 fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
     let kk = k();
@@ -2932,7 +2933,7 @@ fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
     for (asked, distance, want, held) in [
         (&ends[..], 100.0, 1.125 * PI, true),
         (&[first][..], 8.0, 1.125 * PI, true),
-        (&[first][..], 6.9, 6.9, false),
+        (&[first][..], 6.6, 6.6, false),
         (&ends[..], 1.0, 1.0, false),
     ] {
         let e = once
@@ -2967,14 +2968,28 @@ fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
             }
         }
     }
+    refused_just_short_of_its_reach(&once, first, 6.9);
+}
+
+/// `distance` past `side`, just short of what the arc's rows reach, is refused as not exact,
+/// naming a shorter one.
+fn refused_just_short_of_its_reach(s: &Surface, side: BoxSide, distance: f64) {
+    match s.extended_sides(&k(), &[side], Continuity::Natural, distance) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::NotExact,
+            distance: Some(works),
+            ..
+        }) if works > 0.0 && works < distance => {}
+        other => panic!("{side:?} asked {distance}: {:?}", other.map(|e| e.sides)),
+    }
 }
 
 /// A quarter circle of radius 1 ruled to one of 10 about a parallel axis, no cone of revolution:
 /// 5.5 at the side's middle, where a distance is measured. 5 there is 5 / 5.5 of a radian, met in
 /// full though it is longer than the three quarters of the small circle left open, 3 pi / 2; the
-/// arc goes on to the point opposite its middle, 3 pi / 4 of a turn past its end, so 12.9 is met
-/// and 13 (past 5.5 * 3 pi / 4 = 12.96) gives a quarter of the middle's open turn, as 13 at each
-/// end does.
+/// arc goes on to the point opposite its middle, 3 pi / 4 past its end, so 12 is met, and 13 (past
+/// 5.5 * 3 pi / 4 = 12.96) gives a quarter of the middle's open turn, as 13 at each end does. 12.9,
+/// where the parameter runs too fast for an exact length, keeps its typed refusal.
 #[test]
 fn a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured() {
     let h = FRAC_1_SQRT_2;
@@ -2997,7 +3012,7 @@ fn a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured() {
         for (asked, distance, want) in [
             (&sides[..1], 5.0, 5.0),
             (&sides[1..], 5.0, 5.0),
-            (&sides[1..], 12.9, 12.9),
+            (&sides[1..], 12.0, 12.0),
             (&sides[1..], 13.0, quarter),
             (&sides[..], 13.0, quarter),
         ] {
@@ -3015,6 +3030,9 @@ fn a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured() {
                     "{side:?} asked {distance}: {across:?}, by hand {want}"
                 );
             }
+        }
+        for side in sides {
+            refused_just_short_of_its_reach(s, side, 12.9);
         }
     }
 }
