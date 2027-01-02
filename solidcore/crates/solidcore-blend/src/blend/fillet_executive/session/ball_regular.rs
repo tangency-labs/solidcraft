@@ -1105,7 +1105,7 @@ const CENTRE_CORRECTIONS: u32 = 8;
 /// Not the fork's (SolidCraft #44820): the section [`ball_section_at`] asks for, where one of
 /// the two faces is a sphere and the other a plane, a cone, a cylinder, a sphere or a torus,
 /// found in space from the surfaces' equations: the ball's centre lies in the plane square to
-/// the edge at `t`, `offsets` (their sizes) from the two surfaces.
+/// the edge at `t`, the solver's offsets from the two surfaces.
 ///
 /// [`ball_section_at`] looks for the two contacts' parameters. A sphere's have a pole, where one
 /// partial vanishes and which its parameters do not run on across: a floor hollowed to a sphere,
@@ -1124,7 +1124,6 @@ const CENTRE_CORRECTIONS: u32 = 8;
 pub(super) fn ball_section_on_a_sphere(
     k: &Kernel,
     solver: &mut SolverObject,
-    offsets: &[f64; 2],
     edge_curve: &Curve,
     t: f64,
 ) -> Result<Option<TsectPnt>> {
@@ -1162,13 +1161,12 @@ pub(super) fn ball_section_on_a_sphere(
     // of the surface's domain, away from a pole
     ops.setup_offset_values(&TsectPnt::new(), None)?;
     let mut sides = [0.0_f64; 2];
-    for (rail, (((side, face), base), offset)) in sides
-        .iter_mut()
-        .zip(&faces)
-        .zip(&bases)
-        .zip(offsets)
-        .enumerate()
-    {
+    for (rail, ((side, face), base)) in sides.iter_mut().zip(&faces).zip(&bases).enumerate() {
+        let slot = ops
+            .solver()
+            .surface(rail)?
+            .ok_or_else(offset_surface_missing)?;
+        let offset = slot.surface.offset_distance();
         let natural = base.natural_uv_domain_with_nurb(k)?;
         let middle = (natural.min + natural.max) * 0.5;
         let Some(at) = ignored(eval_offset(k, ops.solver_mut(), rail, middle))? else {

@@ -39,9 +39,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::ball_regular::{
-    ball_section_at, ball_section_from, ball_section_on_a_sphere, ops_of, set_ball_radius,
-};
+use super::ball_regular::{ball_section_from, ball_section_on_a_sphere, ops_of, set_ball_radius};
 use super::fit_size::{circle_of, support_of, Support};
 use super::trim_at_creases::curve_plane_crossings;
 use super::{FilletObject, FilletSession, PastWalls, SessionObjects, SolverObject};
@@ -1250,7 +1248,15 @@ fn sections(
                 previous_t.zip(out.last()),
             )?
         } else {
-            section_at(k, target, solver, offsets, curve, t, out.last())?
+            ball_section_at(
+                k,
+                target,
+                solver,
+                curve,
+                t,
+                out.last(),
+                SeamDomain::Extended,
+            )?
         };
         let Some(section) = solved else {
             return Ok(None);
@@ -1264,28 +1270,30 @@ fn sections(
     Ok(Some(out))
 }
 
-/// The ball's section of `solver` at `t` along `curve`, on the trace's domain
-/// ([`SeamDomain::Extended`]). On a sphere beside another analytic face it is found from the
+/// The ball's section of `solver` at `t` along `curve`. On the trace's domain
+/// ([`SeamDomain::Extended`]), on a sphere beside another analytic face, it is found from the
 /// surfaces' equations ([`ball_section_on_a_sphere`], SolidCraft #44820): one station of the
 /// edge without a section is read as "no roll-over", and at the sphere's pole the solve for the
 /// contacts' parameters has none to give. Elsewhere, and where that finds no ball, solved with
-/// `guess` to fall back on ([`ball_section_at`]).
+/// `guess` to fall back on (`ball_regular`'s function of this name).
 ///
 /// # Errors
 /// Those of the two.
-fn section_at(
+fn ball_section_at(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
-    offsets: &[f64; 2],
     curve: &Curve,
     t: f64,
     guess: Option<&TsectPnt>,
+    seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
-    if let Some(section) = ball_section_on_a_sphere(k, solver, offsets, curve, t)? {
-        return Ok(Some(section));
+    if matches!(seam, SeamDomain::Extended) {
+        if let Some(section) = ball_section_on_a_sphere(k, solver, curve, t)? {
+            return Ok(Some(section));
+        }
     }
-    ball_section_at(k, target, solver, curve, t, guess, SeamDomain::Extended)
+    super::ball_regular::ball_section_at(k, target, solver, curve, t, guess, seam)
 }
 
 /// Halvings of the step from one section to the next where the ball's centre leaves the
@@ -3104,7 +3112,15 @@ fn sides_wholly_off(
         }
         // on the trace's domain, as in [`sections`]
         let section = loop {
-            let found = section_at(k, on, solver, &inputs.offsets, &curve, t, previous.as_ref())?;
+            let found = ball_section_at(
+                k,
+                on,
+                solver,
+                &curve,
+                t,
+                previous.as_ref(),
+                SeamDomain::Extended,
+            )?;
             if let Some(found) = found {
                 if is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &found)? {
                     past_a_wall = past_a_wall
