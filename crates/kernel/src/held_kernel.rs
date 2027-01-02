@@ -471,6 +471,9 @@ pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: 
             for lost in imported.not_kept() {
                 log::info!("{what}: {} body did not cross whole to the kernel {name}: {lost}", whose(body));
             }
+            for moved in imported.moved() {
+                log::info!("{what}: {} body was read a little off by the kernel {name}: {moved}", whose(body));
+            }
         }
         Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e}); solidcore runs it", whose(body)),
         _ => {}

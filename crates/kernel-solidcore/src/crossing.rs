@@ -5,7 +5,7 @@
 //! named. The other way round, solidcore reads a body its kernel gives no record of ([`record_of`]).
 
 use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::{BackendError, HandedOver, HeldKernel, Imported, Item, NeutralBody, NotKept};
+use solidcraft_kernel_api::{BackendError, HandedOver, HeldKernel, Imported, Item, Moved, NeutralBody, NotKept};
 
 use crate::body::{Body, RecordCell};
 use crate::held::HeldCell;
@@ -19,6 +19,8 @@ pub(crate) struct Crossed {
     /// What did not cross whole, by the original's face and edge indices, or by the body read's id
     /// where no original is named for it.
     pub(crate) not_kept: Vec<NotKept>,
+    /// What that kernel read a little off, by the same ids.
+    pub(crate) moved: Vec<Moved>,
 }
 
 /// `body` as `kernel` reads it from the neutral model. `None` where the kernel does not read the
@@ -92,7 +94,7 @@ fn matched(given: NeutralBody, read: HandedOver, faces: usize, edges: usize) -> 
     let edges = one_each("edge", &read.edges, edges)?;
     let mut not_kept = given.not_kept;
     not_kept.extend(read.not_kept);
-    Ok(Crossed { imported: Imported { body: read.body, faces, edges }, not_kept })
+    Ok(Crossed { imported: Imported { body: read.body, faces, edges }, not_kept, moved: read.moved })
 }
 
 /// The new id of each of the `count` originals of `pairs`, in their order: one for each. An

@@ -267,6 +267,12 @@ impl Import {
     pub fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
         &self.0.not_kept
     }
+
+    /// What the kernel read a little off where the body has it, by the same indices. Nothing for a
+    /// body imported from its record.
+    pub fn moved(&self) -> &[solidcraft_kernel_api::Moved] {
+        &self.0.moved
+    }
 }
 
 /// `body` (solidcore's, or one another kernel holds) imported into `kernel` from its record
@@ -298,7 +304,7 @@ pub fn import(body: &Body, kernel: &dyn solidcraft_kernel_api::HeldKernel) -> (s
             }
             let Some(crossed) = crate::crossing::crossed(body, kernel)? else { return Ok(None) };
             let exchanged = crate::held::Exchanged::numbered(crossed.imported, record.faces.len(), record.edges.len())?;
-            Ok(Some(Arc::new(crate::held::Exchanged { not_kept: crossed.not_kept, ..exchanged })))
+            Ok(Some(Arc::new(crate::held::Exchanged { not_kept: crossed.not_kept, moved: crossed.moved, ..exchanged })))
         });
         made.map_err(|e| {
             stopped.set(matches!(e, crate::KernelError::Stopped(_)));

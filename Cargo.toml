@@ -71,6 +71,7 @@ scx-num = "=0.13.0"
 scx-planar = "=0.13.0"
 scx-record = "=0.13.0"
 scx-repair = "=0.13.0"
+scx-step = "=0.13.0"
 scx-surface = "=0.13.0"
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }

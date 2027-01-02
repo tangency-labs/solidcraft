@@ -124,7 +124,7 @@ pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_marks, set_step_crossing, step_crossing};
 pub use foot_blend::FootBlends;
-pub use handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral};
+pub use handover::{DefinitionKind, HandedOver, Item, Moved, MovedWhat, NeutralBody, NotKept, NotKeptReason, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
     ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldClosedLoftSection, HeldCurve, HeldCurveKind, HeldEdge, HeldFace,

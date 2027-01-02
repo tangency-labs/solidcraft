@@ -132,7 +132,7 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
         };
         not_kept.extend(lost.map(|(kind, reason)| NotKept { item: Item::Edge(*id), kind, reason }));
     }
-    Ok(HandedOver { body, faces, edges, made_faces, made_edges, not_kept })
+    Ok(HandedOver { body, faces, edges, made_faces, made_edges, not_kept, moved: Vec::new() })
 }
 
 /// The body of `record`, each face read from a surface with a definition given it where solidcore

@@ -52,7 +52,7 @@ pub(crate) enum Said {
 /// of it, with its size. `own` says what a warning of that operation alone means, from
 /// its kind and the face or edge it is about, and is asked first; the words here are for what any
 /// operation can bring. A warning with words in neither is a note with the warning's name: it must not
-/// go unsaid, and scx has still built and checked the body.
+/// go unsaid, and scx has still built the body.
 pub(crate) fn notes(what: &str, warnings: &[Warning], made: &Brep, operands: &[&ScxBody], own: impl Fn(&Warning) -> Option<Said>) -> Vec<Note> {
     let left_out = left_out(made, operands);
     let mut notes: Vec<Note> = Vec::new();

@@ -1,10 +1,10 @@
 //! Bodies read from the neutral model.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use solidcraft_kernel_api::neutral::definition::{Against, BallPatch, Claim, ClaimBasis, CurveForm, Defined, Offset};
-use solidcraft_kernel_api::neutral::{Curve, CurveCarrier, NurbsCurve, NurbsSurface, SurfaceDefinition};
-use solidcraft_kernel_api::{DefinitionKind, HeldTopology, Item, NotKept, NotKeptReason};
+use solidcraft_kernel_api::neutral::{Curve, CurveCarrier, Kind, LengthUnit, NurbsCurve, NurbsSurface, Sense, SurfaceDefinition, key};
+use solidcraft_kernel_api::{DefinitionKind, HeldTopology, Item, Moved, MovedWhat, NotKept, NotKeptReason};
 
 use super::*;
 use crate::samples;
@@ -235,4 +235,251 @@ fn a_body_that_would_not_be_read_as_given_is_refused() {
     let mut stray = whole;
     stray.faces[0].1 = "no such face".into();
     assert!(said(&stray).contains("no such face"), "{}", said(&stray));
+}
+
+/// The box with its far side in x, the plane x = 11, given as the net of degree 2 whose points stand
+/// `rows` off that plane: three across, and three along or, as two patches with a break between them,
+/// six. `knots` are the net's along; `middle` is how far across the points between the two ends stand.
+/// The model states no tolerance. With it the giver's id of the side and the place of its face.
+fn box_with_a_net_for_a_side(rows: &[(f64, [f64; 3])], knots: Vec<f64>, middle: f64) -> (NeutralBody, u64, usize) {
+    let mut given = made(BOX).to_neutral().unwrap().unwrap();
+    let m = &mut given.model;
+    m.tolerance = None;
+    m.faces.iter_mut().for_each(|f| f.tolerance = None);
+    m.edges.iter_mut().for_each(|e| e.tolerance = None);
+    let far = |s: &&mut solidcraft_kernel_api::neutral::Surface| matches!(s.carrier, SurfaceCarrier::Plane { frame } if frame.axis[0].abs() > 0.5 && frame.origin[0] > 10.5);
+    let side = m.surfaces.iter_mut().find(far).unwrap();
+    let SurfaceCarrier::Plane { frame } = side.carrier else { panic!("a plane") };
+    // The net's normal is the plane's: y then z where that is +x, else z then y.
+    let point = |u: f64, v: f64, off: f64| {
+        let (y, z) = if frame.axis[0] > 0.0 { (u, v) } else { (v, u) };
+        [11.0 + off, 2.0 + 20.0 * y, 3.0 + 30.0 * z]
+    };
+    side.carrier = SurfaceCarrier::Nurbs(NurbsSurface {
+        u_degree: 2,
+        v_degree: 2,
+        u_knots: knots,
+        v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: rows.iter().map(|(u, off)| [0.0, middle, 1.0].into_iter().zip(off).map(|(v, off)| point(*u, v, *off)).collect()).collect(),
+        weights: None,
+        u_periodic: false,
+        v_periodic: false,
+    });
+    let surface = side.id.clone();
+    let place = m.faces.iter().position(|f| f.surface == surface).unwrap();
+    let face = m.faces[place].id.clone();
+    // A coedge's own curve there ran in the plane's parameters.
+    let loops: BTreeSet<&str> = m.loops.iter().filter(|l| l.face == face).map(|l| l.id.as_str()).collect();
+    m.coedges.iter_mut().filter(|c| loops.contains(c.owner_loop.as_str())).for_each(|c| c.pcurve = None);
+    let id = given.faces.iter().find(|f| f.1 == face).unwrap().0;
+    (given, id, place)
+}
+
+const ONE_PATCH: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+/// The side as a net whose middle point stands `out` off the plane: the net's own middle is a quarter of
+/// that off it, and its edges are the box's.
+fn box_with_a_side_nearly_flat(out: f64) -> (NeutralBody, u64, usize) {
+    box_with_a_net_for_a_side(&[(0.0, [0.0; 3]), (0.5, [0.0, out, 0.0]), (1.0, [0.0; 3])], ONE_PATCH.to_vec(), 0.5)
+}
+
+/// What was read a little off of `item`.
+fn moved_of(back: &HandedOver, item: Item) -> Moved {
+    let all: Vec<&Moved> = back.moved.iter().filter(|m| m.item == item).collect();
+    let [one] = all.as_slice() else { panic!("{item}: {:?}", back.moved) };
+    **one
+}
+
+/// A net within scx's resolution of a plane is read as that plane where the model states as much for the
+/// face, or states nothing for it and as much for itself; it is refused just past that. The face is named
+/// with how far off it is.
+#[test]
+fn a_face_read_as_a_simpler_surface_is_taken_within_the_stated_tolerance() {
+    let out = 9e-6;
+    let (mut given, side, place) = box_with_a_side_nearly_flat(out);
+    given.model.faces[place].tolerance = Some(1e-5);
+    let back = read(&given).unwrap();
+    let moved = moved_of(&back, Item::Face(side));
+    assert_eq!(moved.what, MovedWhat::Surface);
+    // The net bends by a quarter of `out`, so no plane is nearer all of it than half that.
+    assert!((out / 8.0..=out).contains(&moved.distance), "{moved}");
+    assert!(back.not_kept.is_empty(), "{:?}", back.not_kept);
+
+    let (on, past) = (moved.distance, moved.distance * (1.0 - 1e-9));
+    for (of_the_face, of_the_model, taken) in
+        [(Some(on), None, true), (Some(past), Some(1e-3), false), (None, Some(on), true), (None, Some(past), false)]
+    {
+        given.model.faces[place].tolerance = of_the_face;
+        given.model.tolerance = of_the_model;
+        match read(&given) {
+            Ok(back) => assert!(taken && moved_of(&back, Item::Face(side)) == moved, "{of_the_face:?} {of_the_model:?}: {:?}", back.moved),
+            Err(e) => assert!(!taken && e.to_string().contains("Recognized"), "{of_the_face:?} {of_the_model:?}: {e}"),
+        }
+    }
+
+    // One the giver has no name for is named by its id in the body read.
+    given.model.tolerance = Some(on);
+    given.faces.retain(|f| f.0 != side);
+    let back = read(&given).unwrap();
+    let [now] = back.made_faces.as_slice() else { panic!("{:?}", back.made_faces) };
+    assert_eq!(moved_of(&back, Item::MadeFace(*now)).distance, on);
+}
+
+/// The design's own tolerance, 1e-6 mm, is always allowed: of a model that states a finer one, and of one
+/// that states none.
+#[test]
+fn a_finer_stated_tolerance_than_the_designs_own_refuses_nothing_within_that() {
+    let out = 9e-7;
+    for (out, stated, taken) in [(out, Some(1e-7), true), (out, None, true), (10.0 * out, Some(1e-7), false), (10.0 * out, None, false)] {
+        let (mut given, side, _) = box_with_a_side_nearly_flat(out);
+        given.model.tolerance = stated;
+        match read(&given) {
+            Ok(back) => {
+                let moved = moved_of(&back, Item::Face(side));
+                assert!(taken && (out / 8.0..=out).contains(&moved.distance), "{out} {stated:?}: {moved}");
+                assert!(moved.distance > 1e-7, "{moved} is between the two");
+            }
+            Err(e) => assert!(!taken && e.to_string().contains("Recognized"), "{out} {stated:?}: {e}"),
+        }
+    }
+}
+
+/// A net in two patches whose middles stand `gap` apart where they meet, on a side that bulges by more
+/// than any plane or ball is near.
+fn box_with_a_broken_side(gap: f64) -> (NeutralBody, u64, usize) {
+    let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let row = |u: f64, off: f64| (u, [0.0, off, 0.0]);
+    box_with_a_net_for_a_side(&[row(0.0, 0.0), row(0.25, 1.0), row(0.5, 1.0), row(0.5, 1.0 + gap), row(0.75, 1.0), row(1.0, 0.0)], knots, 0.5)
+}
+
+/// A net joined within the stated tolerance is still a net, and is named as one; never with more than a
+/// thousandth of a millimetre between, whatever the model states.
+#[test]
+fn a_net_that_was_joined_is_named_as_a_net_and_never_taken_past_the_most() {
+    let gap = 8e-6;
+    let (mut given, side, place) = box_with_a_broken_side(gap);
+    given.model.faces[place].tolerance = Some(1e-5);
+    let moved = moved_of(&read(&given).unwrap(), Item::Face(side));
+    assert_eq!(moved.what, MovedWhat::Net);
+    // The patches' middles are a quarter of `gap` apart on the net itself (half across), so one moves by an eighth at least.
+    assert!((gap / 8.0..=gap).contains(&moved.distance), "{moved}");
+
+    let (mut given, _, place) = box_with_a_broken_side(9e-3);
+    given.model.faces[place].tolerance = Some(1e-2);
+    let why = read(&given).unwrap_err().to_string();
+    assert!(why.contains("Recognized"), "{why}");
+}
+
+/// An edge that lies a little off its face's net has its trim line fitted: taken within what the model
+/// states for the edge, refused just past it. The edge itself is where it was.
+#[test]
+fn a_fitted_trim_line_is_taken_within_the_edges_stated_tolerance() {
+    // The net's first row bows by half of this off the box's straight edge.
+    let off = 6e-6;
+    let (mut given, _, place) =
+        box_with_a_net_for_a_side(&[(0.0, [0.0, off, 0.0]), (0.5, [0.0, 2.0, 0.0]), (1.0, [0.0; 3])], ONE_PATCH.to_vec(), 0.3);
+    given.model.faces[place].tolerance = Some(1e-5);
+    given.model.edges.iter_mut().for_each(|e| e.tolerance = Some(1e-5));
+    let back = read(&given).unwrap();
+    let most = back.moved.iter().filter(|m| m.what == MovedWhat::TrimFitted).max_by(|a, b| a.distance.total_cmp(&b.distance));
+    let moved = *most.unwrap_or_else(|| panic!("{:?}", back.moved));
+    // The net leans by a fifth there at most, which shortens the way to it by less than a tenth.
+    assert!((0.9 * off / 2.0..=1e-5).contains(&moved.distance), "{moved}");
+    let Item::Edge(id) = moved.item else { panic!("{moved}") };
+    for (was, is) in corners(&*made(BOX)).into_iter().zip(corners(&*back.body)) {
+        near("a corner read", is, was);
+    }
+
+    let name = given.edges.iter().find(|e| e.0 == id).unwrap().1.clone();
+    for (stated, taken) in [(moved.distance, true), (moved.distance * (1.0 - 1e-9), false)] {
+        given.model.edges.iter_mut().find(|e| e.id == name).unwrap().tolerance = Some(stated);
+        match read(&given) {
+            Ok(back) => assert!(taken && back.moved.contains(&moved), "{stated}: {:?}", back.moved),
+            Err(e) => assert!(!taken && e.to_string().contains("Fitted"), "{stated}: {e}"),
+        }
+    }
+}
+
+/// An edge that lies beside its face's plane has its trim line laid there by projection: taken within
+/// what the model states for the edge, refused just past it. The edge itself is where it was.
+#[test]
+fn a_projected_trim_line_is_taken_within_the_edges_stated_tolerance() {
+    // The plane of the far side in x is moved out by this, and its four edges are not.
+    let off = 8e-6;
+    let mut given = made(BOX).to_neutral().unwrap().unwrap();
+    let m = &mut given.model;
+    m.tolerance = None;
+    m.faces.iter_mut().for_each(|f| f.tolerance = None);
+    m.edges.iter_mut().for_each(|e| e.tolerance = Some(1e-5));
+    // A coedge's own curve would be taken for the edge's.
+    m.coedges.iter_mut().for_each(|c| c.pcurve = None);
+    let mut moved_out = 0;
+    for side in &mut m.surfaces {
+        if let SurfaceCarrier::Plane { frame } = &mut side.carrier
+            && frame.axis[0].abs() > 0.5
+            && frame.origin[0] > 10.5
+        {
+            frame.origin[0] += off;
+            moved_out += 1;
+        }
+    }
+    assert_eq!(moved_out, 1);
+    let back = read(&given).unwrap();
+    assert_eq!(back.moved.len(), 4, "{:?}", back.moved);
+    for moved in &back.moved {
+        assert_eq!(moved.what, MovedWhat::TrimProjected);
+        // Every point of the edge is `off` from the plane; scx's bound is a little above that.
+        assert!((off * (1.0 - 1e-9)..=1e-5).contains(&moved.distance), "{moved}");
+    }
+    for (was, is) in corners(&*made(BOX)).into_iter().zip(corners(&*back.body)) {
+        near("a corner read", is, was);
+    }
+
+    let moved = back.moved[0];
+    let Item::Edge(id) = moved.item else { panic!("{moved}") };
+    let name = given.edges.iter().find(|e| e.0 == id).unwrap().1.clone();
+    for (stated, taken) in [(moved.distance, true), (moved.distance * (1.0 - 1e-9), false)] {
+        given.model.edges.iter_mut().find(|e| e.id == name).unwrap().tolerance = Some(stated);
+        match read(&given) {
+            Ok(back) => assert!(taken && back.moved.contains(&moved), "{stated}: {:?}", back.moved),
+            Err(e) => assert!(!taken && e.to_string().contains("Projected"), "{stated}: {e}"),
+        }
+    }
+}
+
+/// Every note is looked at: a face turned over refuses the body though the note before it is one that is
+/// taken.
+#[test]
+fn a_second_note_of_another_kind_still_refuses() {
+    let (mut given, _, place) = box_with_a_side_nearly_flat(8e-6);
+    given.model.tolerance = Some(1e-5);
+    assert!(read(&given).is_ok());
+    let turned = &mut given.model.faces[(place + 1) % 6];
+    turned.sense = if turned.sense == Sense::Forward { Sense::Reversed } else { Sense::Forward };
+    let why = read(&given).unwrap_err().to_string();
+    assert!(why.contains("TurnedFace"), "{why}");
+}
+
+/// What a note must say to be taken, and what the limit is in a model of another unit.
+#[test]
+fn an_unproved_fit_and_an_unknown_edge_are_refused_and_the_limit_is_in_millimetres() {
+    let mut model = model(&*made(BOX));
+    model.tolerance = Some(1e-4);
+    let (edge, face) = (key::key(Kind::Edge, 0), key::key(Kind::Face, 0));
+    let moves = |notes: &[scx_step::Note]| crate::read::moves(notes, &model, &HashSet::new()).map(|m| m.len()).map_err(|e| e.to_string());
+    let fitted = |edge, proved| scx_step::Note::Fitted { face, edge, bound: 1e-9, proved };
+    assert_eq!(moves(&[fitted(edge, true)]), Ok(1));
+    assert!(moves(&[fitted(edge, true), fitted(edge, false)]).unwrap_err().contains("proved: false"));
+    for unknown in [0, key::key(Kind::Edge, model.edges.len())] {
+        assert!(moves(&[fitted(unknown, true)]).is_err(), "{unknown}");
+        assert!(moves(&[scx_step::Note::Projected { face, edge: unknown, bound: 1e-9 }]).is_err(), "{unknown}");
+    }
+
+    model.units = LengthUnit::Inch;
+    for (stated, limit) in [(Some(1e-5), 2.54e-4), (None, 1e-3), (Some(1e-9), 1e-6)] {
+        let got = crate::read::allowed(stated, &model);
+        assert!((got - limit).abs() <= 1e-12 * limit, "{stated:?}: {got}");
+    }
+    model.tolerance = None;
+    assert_eq!(crate::read::allowed(None, &model), 1e-6);
 }

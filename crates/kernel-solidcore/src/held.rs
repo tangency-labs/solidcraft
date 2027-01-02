@@ -195,6 +195,8 @@ pub(crate) struct Exchanged {
     /// What did not cross whole, by the operand's own indices. Nothing for a record: it is all
     /// there is of the body.
     pub(crate) not_kept: Vec<solidcraft_kernel_api::NotKept>,
+    /// What the kernel read a little off, by the same indices. Nothing for a record.
+    pub(crate) moved: Vec<solidcraft_kernel_api::Moved>,
 }
 
 impl Exchanged {
@@ -233,7 +235,7 @@ impl Exchanged {
         let faces = index(&imported.faces, faces, &own.faces, "face")?;
         let edges = index(&imported.edges, edges, &own.edges, "edge")?;
         let numbering = crate::topology::Numbering { faces, edges, face_ids: imported.faces, edge_ids: imported.edges, ..Default::default() };
-        Ok(Exchanged { cell, numbering, not_kept: Vec::new() })
+        Ok(Exchanged { cell, numbering, not_kept: Vec::new(), moved: Vec::new() })
     }
 }
 

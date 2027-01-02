@@ -2,14 +2,16 @@
 //!
 //! The body read is the one given or it is refused: what scx would turn over, guess at or leave out of
 //! the shape is an error with its name. A face or an edge that scx reads only from its net has its shape
-//! but not what it was made as, and is named in [`HandedOver::not_kept`].
+//! but not what it was made as, and is named in [`HandedOver::not_kept`]. One that scx reads a little off
+//! is taken within the tolerance the model states for it, and is named in [`HandedOver::moved`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use scx_brep::{Document, Entity};
 use scx_cadir::{Gaps, Kind, LeftOut, NotKept as LeftOutOf, WhyLeftOut, key};
+use scx_step::Note;
 use solidcraft_kernel_api::neutral::{BodyKind, CurveCarrier, EdgeCarrier, Model, SurfaceCarrier};
-use solidcraft_kernel_api::{BackendError, DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason};
+use solidcraft_kernel_api::{BackendError, DefinitionKind, HandedOver, Item, Moved, MovedWhat, NeutralBody, NotKept, NotKeptReason};
 
 use crate::body::ScxBody;
 use crate::call::with_cx;
@@ -37,9 +39,8 @@ pub(crate) fn from_neutral(given: &NeutralBody) -> Result<HandedOver<ScxBody>, B
     if let Some((kind, name)) = read.unread.first() {
         return Err(not_asked(WHAT, format_args!("a wire edge or free vertex lies beside the body's faces: {kind:?} {name}")));
     }
-    if let Some(note) = read.notes.first() {
-        return Err(BackendError::Invalid(format!("scx {WHAT}: the body can't be read as it is written: {note:?}")));
-    }
+    let nets: HashSet<u64> = read.recognized.iter().filter(|r| matches!(r.built_on, scx_surface::Surface::Nurbs(_))).map(|r| r.face).collect();
+    let moves = moves(&read.notes, model, &nets)?;
     if !read.findings.is_clean() {
         let first = read.findings.list.first().map(|f| format!("{f:?}")).or_else(|| read.findings.undecided.first().map(|u| format!("{u:?}")));
         return Err(BackendError::InvalidResult(format!("scx {WHAT}: the body read fails scx's check: {}", first.unwrap_or_default())));
@@ -70,8 +71,85 @@ pub(crate) fn from_neutral(given: &NeutralBody) -> Result<HandedOver<ScxBody>, B
             _ => place(&edge_places).map_or(Ok(Vec::new()), became_edges)?.into_iter().map(Item::MadeEdge).collect(),
         })
     })?;
+    let moved = moved(given, &moves, |kind, i| {
+        Ok(match kind {
+            Kind::Face => became_faces(i)?.into_iter().map(Item::MadeFace).collect(),
+            _ => became_edges(i)?.into_iter().map(Item::MadeEdge).collect(),
+        })
+    })?;
     let (made_faces, made_edges) = (unnamed(ids.faces.len(), &faces), unnamed(ids.edges.len(), &edges));
-    Ok(HandedOver { body: held, faces, edges, made_faces, made_edges, not_kept })
+    Ok(HandedOver { body: held, faces, edges, made_faces, made_edges, not_kept, moved })
+}
+
+/// A face or edge of the model, by its kind and place there, that scx read a little off.
+pub(crate) struct Move {
+    kind: Kind,
+    place: usize,
+    what: MovedWhat,
+    distance: f64,
+}
+
+/// What scx read a little off by its `notes`, each within what the model allows there ([`allowed`]);
+/// `nets` are the keys of the faces it built on a net.
+///
+/// # Errors
+/// One is further off, isn't proved or is of something the model doesn't have; or there is any other
+/// note: scx changed or guessed something, and the body isn't the one given.
+pub(crate) fn moves(notes: &[Note], model: &Model, nets: &HashSet<u64>) -> Result<Vec<Move>, BackendError> {
+    let taken = |note: &Note| {
+        let (key, what, distance) = match *note {
+            Note::Recognized { face, deviation } => (face, if nets.contains(&face) { MovedWhat::Net } else { MovedWhat::Surface }, deviation),
+            // Without the proof the distance isn't one for the whole edge.
+            Note::Fitted { edge, bound, proved: true, .. } => (edge, MovedWhat::TrimFitted, bound),
+            // Proved wherever scx proves what it records, as it does here: `with_cx` keeps its default.
+            Note::Projected { edge, bound, .. } => (edge, MovedWhat::TrimProjected, bound),
+            _ => return None,
+        };
+        let (kind, place) = key::entity(key)?;
+        let stated = match kind {
+            Kind::Face => model.faces.get(place)?.tolerance,
+            Kind::Edge => model.edges.get(place)?.tolerance,
+            _ => return None,
+        };
+        (distance <= allowed(stated, model)).then_some(Move { kind, place, what, distance })
+    };
+    let said = |note| BackendError::Invalid(format!("scx {WHAT}: the body can't be read as it is written: {note:?}"));
+    notes.iter().map(|note| taken(note).ok_or_else(|| said(note))).collect()
+}
+
+/// How far a face or edge that states `stated` may be read off where `model` has it, mm: what it
+/// states, else what the model does, from the design's own tolerance to the most solidcore's reader
+/// takes at its word.
+pub(crate) fn allowed(stated: Option<f64>, model: &Model) -> f64 {
+    const OWN: f64 = 1e-6;
+    const MOST: f64 = 1e-3;
+    stated.or(model.tolerance).map_or(OWN, |t| (t * model.units.millimetres()).clamp(OWN, MOST))
+}
+
+/// `moves` by the giver's ids; one the giver named no original for by `made`, its ids in the body
+/// read. The greatest distance, where one is several times off in the same way.
+fn moved(given: &NeutralBody, moves: &[Move], made: impl Fn(Kind, usize) -> Result<Vec<Item>, BackendError>) -> Result<Vec<Moved>, BackendError> {
+    if moves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (faces, edges) = (originals(&given.faces), originals(&given.edges));
+    let mut most: BTreeMap<(Item, MovedWhat), f64> = BTreeMap::new();
+    for m in moves {
+        let own = match m.kind {
+            Kind::Face => given.model.faces.get(m.place).and_then(|f| faces.get(f.id.as_str())).map(|id| Item::Face(*id)),
+            _ => given.model.edges.get(m.place).and_then(|e| edges.get(e.id.as_str())).map(|id| Item::Edge(*id)),
+        };
+        for item in own.map_or_else(|| made(m.kind, m.place), |item| Ok(vec![item]))? {
+            let most = most.entry((item, m.what)).or_insert(m.distance);
+            *most = most.max(m.distance);
+        }
+    }
+    Ok(most.into_iter().map(|((item, what), distance)| Moved { item, what, distance }).collect())
+}
+
+/// The giver's ids by the names of the model's faces or edges.
+fn originals(pairs: &[(u64, String)]) -> HashMap<&str, u64> {
+    pairs.iter().map(|(id, name)| (name.as_str(), *id)).collect()
 }
 
 /// The faces and edges scx read only from their nets (`left_out`), by the giver's ids; one the giver
@@ -85,8 +163,7 @@ fn not_kept(
     if left_out.is_empty() {
         return Ok(Vec::new());
     }
-    let faces: HashMap<&str, u64> = given.faces.iter().map(|(id, name)| (name.as_str(), *id)).collect();
-    let edges: HashMap<&str, u64> = given.edges.iter().map(|(id, name)| (name.as_str(), *id)).collect();
+    let (faces, edges) = (originals(&given.faces), originals(&given.edges));
     let forms = Forms::of(&given.model);
     let said: HashSet<(Item, DefinitionKind)> = given.not_kept.iter().map(|lost| (lost.item, lost.kind)).collect();
     let mut all = Vec::with_capacity(left_out.len());

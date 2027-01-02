@@ -24,6 +24,7 @@ scx = [
     "dep:scx-planar",
     "dep:scx-record",
     "dep:scx-repair",
+    "dep:scx-step",
     "dep:scx-surface",
 ]
 # The bodies in src/samples.rs, for other crates' tests: only `[dev-dependencies]` turn it on.
@@ -43,4 +44,5 @@ scx-num = { workspace = true, optional = true }
 scx-planar = { workspace = true, optional = true }
 scx-record = { workspace = true, optional = true }
 scx-repair = { workspace = true, optional = true }
+scx-step = { workspace = true, optional = true }
 scx-surface = { workspace = true, optional = true }

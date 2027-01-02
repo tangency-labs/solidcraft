@@ -7700,6 +7700,7 @@ dependencies = [
  "scx-planar",
  "scx-record",
  "scx-repair",
+ "scx-step",
  "scx-surface",
  "solidcraft-kernel-api",
 ]
