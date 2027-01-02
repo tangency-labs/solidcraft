@@ -38,7 +38,7 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      stopped_by: {a, b, at: [x,y,z] (where they touch, world), a_part, b_part: {component, path: [occurrence names], path_ids} \
      (where each touching body sits)} | \"loop\" | \"limit\" | \"budget\" (stopped_at: the last value checked clear) | null, \
      samples: [{value, min_gap_mm?, pair?, parts?}], min_gap? (report_gaps: {part: {mm, at_value, to}}, the nearest each part came to another), unit, gap_method \
-     (\"brep\": solid gaps; \"mesh\": at least one pair used contact triangles), gap_tolerance_mm (largest gap error allowance), \
+     (\"brep\": measured on the solids), gap_tolerance_mm (largest gap error allowance), \
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
      bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
@@ -308,7 +308,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by,
         samples: r.samples,
         refine_mm: refine,
-        gap_method: r.gap_accuracy.method(),
+        gap_method: "brep",
         gap_tolerance_mm: r.gap_accuracy.error,
         pairs: r.pairs,
         touching_at_start: r.touching,
@@ -436,7 +436,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         values,
         refine_mm: refine,
-        gap_method: accuracy.method().into(),
+        gap_method: "brep".into(),
         gap_tolerance_mm: accuracy.error,
         pairs: first.as_ref().map_or(0, |f| f.pairs),
         touching_at_start: first.as_ref().map(|f| f.touching.clone()).unwrap_or_default(),
@@ -454,7 +454,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Drive the value `sw` names from `sw.from` toward `sw.to` on a copy of `s`, checking the pairs
 /// of `geometry` at each sample, and bisect the first contact. The pairs in `given_up` are measured
-/// on their triangles from the start.
+/// to their wider tolerance from the start.
 fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp, cmd: &str) -> Result<Swept> {
     let Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free } = sw;
     let (dofs, angle) =
@@ -530,12 +530,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     // each other at every sample used up the work cap within a few degrees. For each such pair,
     // whether it was left out at every sample so far.
     let start_doc = t.doc.clone();
-    let left_out: std::cell::RefCell<BTreeMap<usize, bool>> = std::cell::RefCell::default();
-    let unchanged = |i: usize, doc: &Document| {
-        let turned = resting.turned_in_place(i, &start_doc, doc, touch);
-        let mut seen = left_out.borrow_mut();
-        let every = seen.entry(i).or_insert(turned);
-        *every &= turned;
+    let start_frames = resting.frames_in(&start_doc)?;
+    let left_out: std::cell::RefCell<Vec<Option<bool>>> = std::cell::RefCell::new(vec![None; resting.pair_count()]);
+    let unchanged = |i: usize, frames: &[solidcraft_doc::Mat]| {
+        let turned = resting.turned_in_frames(i, &start_frames, frames, touch);
+        if let Some(every) = left_out.borrow_mut().get_mut(i) {
+            *every = Some(every.unwrap_or(true) && turned);
+        }
         turned
     };
     // A pair touching at the start whose depth bracket does not decide (a face without a depth
@@ -657,7 +658,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
         if !resting.has_pairs() {
             return Ok(None);
         }
-        let depths = resting.depths_but(t, &mut work.spent, budget, touch, |i| unchanged(i, &t.doc))?;
+        let depths = resting.depths_but(t, &mut work.spent, budget, touch, unchanged)?;
         // Pairs their brackets prove deeper first, then those the brackets leave open. An
         // intersection that failed stops the sweep ("intersections") only when no pair is found.
         let pairs = || depths.iter().zip(&rest_depth).enumerate().filter_map(|(i, (d, start))| d.map(|d| (i, d, start, margin(i))));
@@ -944,7 +945,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     // or work cap that leaves a pair unchecked is reported: the sweep's end was not checked against
     // every pair.
     let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
-    let depths = if checks_end { within(resting.depths_but(&t, &mut work.spent, budget, touch, |i| unchanged(i, &t.doc)), &mut ran)? } else { None };
+    let depths = if checks_end { within(resting.depths_but(&t, &mut work.spent, budget, touch, unchanged), &mut ran)? } else { None };
     if let Some(depths) = depths {
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);
@@ -995,7 +996,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     }
     let pairs = geometry.pair_count() + resting.pair_count();
     let mut turning: Vec<[String; 2]> = Vec::new();
-    for (a, b) in left_out.into_inner().into_iter().filter(|(_, every)| *every).filter_map(|(i, _)| resting.members(i)) {
+    for (a, b) in left_out.into_inner().into_iter().enumerate().filter(|(_, every)| *every == Some(true)).filter_map(|(i, _)| resting.members(i)) {
         if !turning.iter().any(|[x, y]| (*x == a.1 && *y == b.1) || (*x == b.1 && *y == a.1)) {
             turning.push([a.1, b.1]);
         }

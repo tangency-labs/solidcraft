@@ -13,7 +13,11 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
   and which turns at most 150° is read as a corner drawn in: the lines run on to where they meet, which
   bends at the rule's radius (or the one typed for the flange), and the flange says so, with how far the bend starts from where it was
   drawn. Any other arc is a roll that keeps its radius. In a turn past 150° the arc sets how far apart
-  its two sides lie, so it stays as drawn.
+  its two sides lie, so it stays as drawn. Each sharp corner between two lines is a
+  bend, which takes its radius times tan(angle / 2) off both lines, measured on the face the sketch lies on: the inside
+  radius there, or the inside radius plus the thickness on the outside of the bend. A line shorter than the bends at its
+  ends need is refused, with the length it has and the length it needs. Beside a corner drawn in, a line counts up to
+  where the lines meet.
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
@@ -368,7 +372,11 @@ opposite ways, ends that would overlap in the flat pattern) stays open, and the 
 reports a warning saying where. A flange added by a later feature closes the corner with the
 flange already there in the same way: the earlier flange runs on to meet it. To keep a flange
 off a corner instead, give it a `start_setback` or `end_setback` (see above) at that end: it
-stops that far short of the corner, and the flange already there keeps its end as it was.
+stops that far short of the corner, and the flange already there keeps its end as it was. That
+takes a feature of its own for each flange: where two edges of one feature meet, neither
+applies, and when that leaves a feature's set-backs unused, its warning says so. Look at the
+corner afterwards: where the bend reliefs of two set-back flanges cross, they part the corner
+from the base, and a longer set-back keeps them clear of each other.
 
 The flanges of one edge flange feature can each have an angle and a height of their own. An
 entry of `edges` is a point `[x, y, z]`, which takes the feature's `height` and `angle`, or an
@@ -647,7 +655,8 @@ pocket of the panel round it, as deep as its floor lies behind that panel's face
 than the sheet is thick is refused. A recess not picked may be a pocket the design means: its
 faces are panels, or, where only the face it is cut into is picked, its opening is a hole of
 that panel. A bend across a pocket is refused as for any pocket, so fold or flange clear of an
-engraving.
+engraving. A pocket cut inside a bend while the sheet is unfolded is refused too, unless
+folding the sheet keeps nearly all of it.
 
 The `face` can also be the name `model.faces` lists for it (`"face":"F1:+z"`), which saves
 computing a point on a face with holes or a curved outline: `model.faces` gives every face a

@@ -7223,6 +7223,39 @@ fn esc_during_a_placed_drag_moves_nothing() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
 }
 
+/// Ctrl+Z with a drag held on the sheet ends the drag and takes back the last step. Going on, the
+/// release moved what was dragged, and the step just taken back could no longer be redone. A drag
+/// the sheet has already moved while the pointer rested goes back where it began.
+#[test]
+fn ctrl_z_during_a_sheet_drag_ends_it_and_leaves_the_step_to_redo() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let placed = h.app.session.doc.to_json();
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [50, 50], "content": "Last step"})).unwrap();
+    let noted = h.app.session.doc.to_json();
+    let from = screen_of(&mut h, table);
+    let by = egui::vec2(40.0, 25.0);
+    let ctrl_z = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    drag_in_frames(&mut h, from, by, 20);
+    assert!(crate::dim_view::preview().is_some(), "the drag is going");
+    h.frame_with_modifiers(vec![ctrl_z.clone()], egui::Modifiers::COMMAND);
+    assert!(crate::dim_view::dragged().is_none(), "Ctrl+Z ended the drag");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.doc.to_json(), placed, "the note is taken back and the table stays");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), noted, "the note can be redone");
+
+    let from = screen_of(&mut h, table);
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), noted, "the rest moved the table");
+    h.frame_with_modifiers(vec![ctrl_z], egui::Modifiers::COMMAND);
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.doc.to_json(), noted, "the table is back where the drag began");
+}
+
 /// A drag that goes on after a command ran with the button held moves in a step after that
 /// command's: the command's own step stays, so one undo takes back the drag's later move alone.
 #[test]
@@ -10315,6 +10348,31 @@ fn painted_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<std::sync::Arc<e
 /// Whether `a` and `b` are the very same meshes, in order (not equal copies).
 fn same_meshes(a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+}
+
+#[test]
+fn highlighting_and_dragging_match_membership_in_sheet_order() {
+    let mut groups = Vec::new();
+    for owner in [8, 0, 3, 9, u64::MAX, 3, 1] {
+        for kind in [ObjectKind::Note, ObjectKind::ViewLabel] {
+            groups.push(GroupMarks { owner, kind, callout: false, marks: Vec::new(), roles: Vec::new(), points: 0 });
+        }
+    }
+    let lists: &[&[u64]] = &[&[], &[3], &[0, 3, 3, 9, u64::MAX], &[9, 0, 3, 8, 3], &[7, 42]];
+    for &owners in lists {
+        for &labels in lists {
+            let select = Only { owners, labels }.group_filter();
+            for &except in lists {
+                let excluded = owner_lookup(except);
+                let kept = |g: &GroupMarks| !excluded(g.owner) && select(g);
+                let expected = |g: &GroupMarks| {
+                    !except.contains(&g.owner) && (owners.contains(&g.owner) || (g.kind == ObjectKind::ViewLabel && labels.contains(&g.owner)))
+                };
+                let indices = |f: &dyn Fn(&GroupMarks) -> bool| groups.iter().enumerate().filter_map(|(i, g)| f(g).then_some(i)).collect::<Vec<_>>();
+                assert_eq!(indices(&kept), indices(&expected));
+            }
+        }
+    }
 }
 
 /// What a selected or hovered object's highlight paints is stroked once and kept (#30733): the

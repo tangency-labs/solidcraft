@@ -115,6 +115,9 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// Company joint rule sets, offered by the Joint Plate dialog of every design in this profile
+            /// (#21885). No page reset discards this user-authored library.
+            joint_rule_sets: crate::joint_rule_sets::Library = crate::joint_rule_sets::Library::default();
             /// The material library entries the user starred, by qualified id (`<library id>/<entry id>`),
             /// across every library (`library.entry.favorite`). A starred appearance entry is in
             /// `render_library_favorites`, by its look. Per user, never the design; no page reset
@@ -204,6 +207,14 @@ macro_rules! unpaged_preferences {
             /// Save as mesh: whether the last file had its parts laid out side by side (#36380). A choice of that
             /// window, kept for its next opening; no Preferences page shows it.
             save_mesh_side_by_side: bool = false;
+            /// Save as mesh and the Send windows: the clearance last typed for threads modeled in the
+            /// file (#24613), as typed. No Preferences page shows or resets it.
+            save_mesh_thread_clearance: String = String::new();
+            /// Save as mesh and the Send windows: a design's cosmetic threads are modeled in the file
+            /// (#24613). Set in those windows, which show it for a design that has such threads, and
+            /// kept for the next one; no Preferences page shows or resets it. Off (the default): the
+            /// file shows them as the design does.
+            save_mesh_threads: bool = false;
             /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
             save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).

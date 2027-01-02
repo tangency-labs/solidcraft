@@ -20,6 +20,7 @@ use super::joints::{
     apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
     effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
 };
+use super::optional_flag;
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -174,7 +175,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          (ui.camera's reply; fields left out keep the default view: view.apply's camera, or the home view framing the model, for a \
          view both assembled and exploded); fps? (1…50, default 20); grid?, axes? (default true: the ground grid and the origin's \
          axes) - draws the study as it plays, the joint as it is driven or the view as it explodes, with the headless renderer → \
-         path, format, frames, width, height, fps (GIF), bytes, renderer, unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
+         path, format, frames, width, height, fps (GIF), bytes, renderer, warning? (what the CPU rasterizer leaves out; for a view, that it moves no part that is shown, as when those parts are hidden, suppressed or deleted), unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
          design is not changed, nor its placements)",
         ),
     CommandSpec::new("motion.trace", "Motion Trace", crate::checked!("motion.trace", trace))
@@ -601,76 +602,6 @@ fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, tol: f64, intersections
     }
     *intersections_left = intersections_left.checked_sub(1)?;
     contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite() && *volume >= 0.0)
-}
-
-/// The fixed skew direction of [`inside`]'s ray.
-// Fixed ray coordinates, not an approximation used to compute Euler's constant.
-#[allow(clippy::approx_constant)]
-const RAY: Vec3 = Vec3::new(0.577_215_664_9, 0.327_118_441_9, 0.751_891_438_7);
-
-/// Ray parity along a skew direction (no axis-aligned edge hits).
-fn inside(p: Vec3, tris: &[[Vec3; 3]]) -> bool {
-    tris.iter().filter(|t| ray_crosses(p, t)).count() % 2 == 1
-}
-
-/// Whether the ray from `p` along [`RAY`] crosses triangle `t` (one that lies all but along
-/// the ray never does).
-fn ray_crosses(p: Vec3, t: &[Vec3; 3]) -> bool {
-    let [a, b, c] = t;
-    let (e1, e2) = (*b - *a, *c - *a);
-    let h = RAY.cross(e2);
-    let det = e1.dot(h);
-    if det.abs() < 1e-14 {
-        return false;
-    }
-    let f = 1.0 / det;
-    let sv = p - *a;
-    let u = f * sv.dot(h);
-    if !(0.0..=1.0).contains(&u) {
-        return false;
-    }
-    let q = sv.cross(e1);
-    let v = f * RAY.dot(q);
-    if v < 0.0 || u + v > 1.0 {
-        return false;
-    }
-    f * e2.dot(q) > 0.0
-}
-
-/// The point of triangle abc nearest p.
-fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
 }
 
 /// Whether joint `id` keeps its value when a study or a drive asks for another: it is suppressed,
@@ -1307,7 +1238,7 @@ fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 
 fn enable_sets(s: &mut Session, p: &Value) -> Result<Value> {
-    let enabled = bool_(p, "enabled").unwrap_or(true);
+    let enabled = optional_flag(p, "enabled", true, "contact.enable_sets")?;
     s.doc_mut().assembly.contact_enabled = enabled;
     typed_reply("contact.enable_sets", ContactSwitch { enabled, all: None, param_warnings: Vec::new() })
 }

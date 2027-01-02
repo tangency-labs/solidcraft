@@ -785,3 +785,162 @@ fn a_pick_beside_a_shaft_still_finds_the_shaft() {
     let refused = s.execute("parts.insert", &washer(0.0)).map_err(|e| e.to_string());
     assert!(refused.as_ref().is_err_and(|e| e.contains("no cylindrical face there")), "{refused:?}");
 }
+
+/// The hexalobular (Torx) screws of ISO 14579, ISO 14583 and ISO 14581 stand together after the
+/// cross recess pan head, are found by their standards' names, and hold the standards' figures.
+#[test]
+fn hexalobular_screws_are_listed_by_their_standards() {
+    let all = run(&mut crate::session(), "parts.library", json!({}));
+    let ids: Vec<&str> = all["families"].as_array().map(|a| a.iter().filter_map(|f| f["family"].as_str()).collect()).unwrap_or_default();
+    let order = ["pan_head_screw", "socket_head_cap_screw_hexalobular", "pan_head_screw_hexalobular", "countersunk_screw_hexalobular"];
+    assert!(ids.windows(4).any(|w| w == order), "{ids:?}");
+    for (family, names, standard, last, count) in [
+        ("socket_head_cap_screw_hexalobular", ["ISO_14579", "torx_socket_head_cap_screw"], "ISO 14579", "M20", 13),
+        ("pan_head_screw_hexalobular", ["iso_14583", "Torx_Pan_Head_Screw"], "ISO 14583", "M10", 9),
+        ("countersunk_screw_hexalobular", ["iso_14581", "torx_countersunk_screw"], "ISO 14581", "M10", 9),
+    ] {
+        for asked in names.iter().chain([&family]) {
+            let l = run(&mut crate::session(), "parts.library", json!({"family": asked}));
+            let sizes: Vec<&str> = l["sizes"].as_array().map(|a| a.iter().filter_map(|x| x["size"].as_str()).collect()).unwrap_or_default();
+            assert_eq!((l["family"].as_str(), l["standard"].as_str()), (Some(family), Some(standard)), "{asked}");
+            assert_eq!((sizes.first().copied(), sizes.last().copied(), sizes.len()), (Some("M2"), Some(last), count), "{asked}");
+        }
+    }
+    for (family, size, head, drive, depth) in [
+        ("socket_head_cap_screw_hexalobular", "M3", [5.5, 3.0], "T10", 1.01),
+        ("socket_head_cap_screw_hexalobular", "M8", [13.0, 8.0], "T45", 2.92),
+        ("socket_head_cap_screw_hexalobular", "M20", [30.0, 20.0], "T90", 8.69),
+        ("pan_head_screw_hexalobular", "M3.5", [7.0, 2.6], "T15", 1.07),
+        ("pan_head_screw_hexalobular", "M10", [20.0, 7.5], "T50", 3.62),
+        ("countersunk_screw_hexalobular", "M4", [9.4, 2.7], "T20", 1.14),
+        ("countersunk_screw_hexalobular", "M6", [12.6, 3.3], "T30", 1.39),
+    ] {
+        let l = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        let row = l["sizes"].as_array().and_then(|a| a.iter().find(|x| x["size"] == size)).cloned().unwrap_or_default();
+        assert_eq!(["head_diameter", "head_height"].map(|k| row[k].as_f64().unwrap_or_default()), head, "{family} {size}");
+        assert_eq!((row["drive"].as_str(), row["socket_depth"].as_f64()), (Some(drive), Some(depth)), "{family} {size}");
+    }
+}
+
+/// Every size of the three families is built at its table's head, with its thread, name and part
+/// number, and is resized. The volumes are worked out from the standards' dimensions, not from this
+/// code: the shank with its tip chamfer and the head, less the socket, whose outline (a lobe of
+/// radius Re on every 60°, tangent to the curves between them) is integrated by angle.
+#[test]
+fn hexalobular_screws_are_built_in_every_size() {
+    let volume = |s: &Session| s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    for (family, name, number, volumes) in [
+        ("socket_head_cap_screw_hexalobular", "Torx SHCS", "ISO 14579", [("M3", 10.0, 136.7331), ("M6", 20.0, 995.7009)]),
+        ("pan_head_screw_hexalobular", "Torx Pan Head", "ISO 14583", [("M3", 10.0, 115.0001), ("M6", 20.0, 940.7850)]),
+        ("countersunk_screw_hexalobular", "Torx CSK", "ISO 14581", [("M3", 10.0, 84.6926), ("M6", 20.0, 678.1315)]),
+    ] {
+        let countersunk = family == "countersunk_screw_hexalobular";
+        let l = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        for row in l["sizes"].as_array().unwrap() {
+            let size = row["size"].as_str().unwrap();
+            let mut s = crate::session();
+            let out = run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": 30}));
+            let named = format!("{name} {size}x30");
+            assert_eq!(out["name"], named, "{out}");
+            assert_eq!(part_number(&s, &out["component"]), Some(format!("{number} {size}x30")));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{named}");
+            let (lo, hi) = bounds(&s, &named);
+            let (dk, k) = (row["head_diameter"].as_f64().unwrap(), row["head_height"].as_f64().unwrap());
+            assert!((hi[0] - lo[0] - dk).abs() < 1e-6 && (lo[2] + 30.0).abs() < 1e-6, "{named}: {lo:?} {hi:?}");
+            // A pan head's crown is open at the top, where the socket takes its highest point off.
+            let top = if countersunk { 0.0 } else { k };
+            let below = if family == "pan_head_screw_hexalobular" { 0.2 * k } else { 1e-6 };
+            assert!(hi[2] < top + 1e-6 && hi[2] > top - below, "{named}: {hi:?}");
+            assert!(s.model.state().threads.iter().any(|t| t.designation == size), "{named}");
+        }
+        for (size, len, expected) in volumes {
+            let mut s = crate::session();
+            run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": len}));
+            let got = volume(&s);
+            assert!((got - expected).abs() < 1e-2, "{family} {size}x{len}: {got} against {expected}");
+        }
+        let mut s = crate::session();
+        let part = run(&mut s, "parts.insert", json!({"family": family, "size": "M6", "length": 20}));
+        let r = run(&mut s, "parts.resize", json!({"component": part["component"], "size": "M8"}));
+        assert_eq!(r["name"], format!("{name} M8x20"), "{r}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{family}");
+        for size in ["M1.6", "M7", "M24"] {
+            let e = crate::session().execute("parts.insert", &json!({"family": family, "size": size})).unwrap_err().to_string();
+            assert!(e.contains(size), "{family} {size}: {e}");
+        }
+    }
+    let e = crate::session().execute("parts.insert", &json!({"family": "iso_14581", "size": "M6", "length": 3})).unwrap_err().to_string();
+    assert!(e.contains("counts its head"), "{e}");
+}
+
+/// A hexalobular countersunk screw too short for a shank between its head and the chamfer at its tip
+/// is refused, and the next listed length is built with its thread, however little shank it has.
+#[test]
+fn a_hexalobular_countersunk_screw_has_a_shank_past_its_head_and_tip() {
+    for (size, short, next) in [("M3.5", 2.5, 3.0), ("M4", 3.0, 4.0), ("M5", 3.0, 4.0), ("M6", 3.0, 4.0), ("M8", 5.0, 6.0), ("M10", 5.0, 6.0)] {
+        let insert = |length: f64| json!({"family": "countersunk_screw_hexalobular", "size": size, "length": length});
+        let e = crate::session().execute("parts.insert", &insert(short)).unwrap_err().to_string();
+        assert!(e.contains("chamfer at its tip"), "{size}x{short}: {e}");
+        let mut s = crate::session();
+        run(&mut s, "parts.insert", insert(next));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{size}x{next}");
+        let (lo, hi) = bounds(&s, &format!("Torx CSK {size}x{next}"));
+        assert!((lo[2] + next).abs() < 1e-6 && hi[2].abs() < 1e-6, "{size}x{next}: {lo:?} {hi:?}");
+        assert!(s.model.state().threads.iter().any(|t| t.designation == size), "{size}x{next}");
+    }
+}
+
+/// The thread of a hexalobular screw can be cut into its body, and in a hole the screw takes the
+/// size the hole was made for.
+#[test]
+fn a_hexalobular_screw_takes_a_modelled_thread_and_a_holes_size() {
+    for family in ["socket_head_cap_screw_hexalobular", "pan_head_screw_hexalobular", "countersunk_screw_hexalobular"] {
+        let mut s = crate::session();
+        let out = run(&mut s, "parts.insert", json!({"family": family, "size": "M4", "length": 10, "thread": "modeled"}));
+        assert_eq!(out["thread"], "modeled", "{out}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{family}");
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10}));
+        run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "direction": [0, 0, -1], "diameter": 5.5}));
+        let out = run(&mut s, "parts.insert", json!({"family": family, "length": 20, "at": [17.75, 15, 10]}));
+        assert!(out["name"].as_str().is_some_and(|n| n.ends_with("M5x20")), "{out}");
+    }
+}
+
+/// #45023: `body_name` names the body of every family, and the reply lists the body made, named or
+/// not. A name another body has isn't given twice, as with `solid.box`.
+#[test]
+fn an_insert_names_its_body_and_replies_with_the_name() {
+    let library = run(&mut crate::session(), "parts.library", json!({}));
+    let families: Vec<&str> = library["families"].as_array().unwrap().iter().filter_map(|f| f["family"].as_str()).collect();
+    assert!(families.len() > 20, "{families:?}");
+    for family in families {
+        let sizes = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        let mut s = crate::session();
+        let made = run(&mut s, "parts.insert", json!({"family": family, "size": sizes["sizes"][0]["size"], "body_name": "Hardware"}));
+        assert_eq!(made["created_bodies"], json!(["Hardware"]), "{family}: {made}");
+        let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(bodies, ["Hardware"], "{family}");
+    }
+
+    let mut s = crate::session();
+    let nut = |p: Value| {
+        let mut nut = json!({"family": "hex_nut", "size": "M4"});
+        nut.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        nut
+    };
+    // Placed twice, it is one component with one body, so one name.
+    let first = run(&mut s, "parts.insert", nut(json!({"placements": [{"point": [0, 0, 0]}, {"point": [0, 20, 0]}], "body_name": "Nut"})));
+    assert_eq!((&first["created_bodies"], first["occurrences"].as_array().map(Vec::len)), (&json!(["Nut"]), Some(2)), "{first}");
+    let unnamed = run(&mut s, "parts.fastener", nut(json!({"point": [20, 0, 0]})));
+    assert_eq!(unnamed["created_bodies"], json!(["Body1"]), "{unnamed}");
+    let taken = run(&mut s, "parts.fastener", nut(json!({"point": [40, 0, 0], "body_name": "Nut"})));
+    let box_ = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Nut"}));
+    for made in [&taken, &box_] {
+        let name = made["created_bodies"][0].as_str().unwrap();
+        assert!(name != "Nut" && s.model.state().bodies.iter().filter(|b| b.name == name).count() == 1, "{made}");
+    }
+    // A new size keeps the name.
+    run(&mut s, "parts.resize", json!({"component": first["component"], "size": "M5"}));
+    assert!(s.model.state().bodies.iter().any(|b| b.name == "Nut"));
+}

@@ -23,7 +23,7 @@ const MAX_ENTITIES: usize = MAX_POINTS + MAX_CURVES + MAX_CONSTRAINTS;
 const MAX_VALIDATION_WORK: usize = 2_000_000;
 const MAX_STORED_TEXT_BYTES: usize = 4096;
 const MAX_LOCAL_ID_BYTES: usize = 512;
-const AUXILIARY: [&str; 7] = ["links", "patterns", "offsets", "freeform_offsets", "freeform_chain_offsets", "wires", "equations"];
+const AUXILIARY: [&str; 8] = ["links", "patterns", "offsets", "freeform_offsets", "freeform_chain_offsets", "clear_offsets", "wires", "equations"];
 
 /// What a drawing sketch belongs to. A sheet's sketch is in paper millimetres, from the sheet's
 /// lower-left corner. A view's sketch is in model millimetres in the view's plane, in the plane's
@@ -134,6 +134,14 @@ impl SheetSketch {
             }
         }
         Ok(Some((next, n)))
+    }
+}
+
+impl SheetSketch {
+    /// The design parameters its dimensions and point coordinates name. A sketch that was let into
+    /// a drawing keeps the limits [`parameter_names`] checks.
+    pub(crate) fn parameters(&self) -> BTreeSet<String> {
+        parameter_names(&self.sketch).unwrap_or_default()
     }
 }
 
@@ -314,6 +322,7 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
             && sk.offsets.is_empty()
             && sk.freeform_offsets.is_empty()
             && sk.freeform_chain_offsets.is_empty()
+            && sk.clear_offsets.is_empty()
             && sk.wires.is_empty(),
         || "not supported yet: sheet sketch links, patterns, offsets or 3D wires".into(),
     )?;

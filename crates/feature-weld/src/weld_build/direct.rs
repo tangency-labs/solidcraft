@@ -175,16 +175,29 @@ fn stretches_within(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64,
         let asked: Vec<Vec3> = pieces.iter().flat_map(places).collect();
         let found = body.points_within_faces(&asked, near).ok().filter(|found| found.len() == asked.len())?;
         let asked = found.chunks(3).zip(asked.chunks(3));
+        let mut unheld = Vec::new();
         for ((held, &[from, to]), (found, asked)) in held.iter_mut().zip(&pieces).zip(asked) {
             let (&[middle, start, end], Some(&p)) = (found, asked.first()) else { return None };
-            let bends = start && !rim(from) || end && !rim(to);
-            if !middle && (bends || !matches!(body.classify_point(p), Ok(PointClass::Outside))) {
-                return None;
+            if !middle {
+                if start && !rim(from) || end && !rim(to) {
+                    return None;
+                }
+                unheld.push(p);
             }
             *held &= middle;
         }
+        if !all_outside(body, &unheld) {
+            return None;
+        }
     }
     Some(track::stretches(&pieces, &held, ends.is_none(), least))
+}
+
+/// Whether every one of `points` is outside `body`, asked all at once: a row of holes leaves as many
+/// pieces as holes, and a point at a time each one reads the whole body again (#44336).
+fn all_outside(body: &Body, points: &[Vec3]) -> bool {
+    points.is_empty()
+        || body.classify_points(points).is_ok_and(|found| found.len() == points.len() && found.iter().all(|c| *c == PointClass::Outside))
 }
 
 /// The places where an edge of `body` lying in the face of `track` crosses it. `None` where an edge has
@@ -202,10 +215,11 @@ fn crossings(body: &Body, track: &Track) -> Option<Vec<(f64, bool)>> {
         if track.may_cross(&points, straight, chord) {
             let curve = body.edge_curve(e)?;
             let places = track.crossings(straight, curve.interval(), |t| curve.point(t).map(arr))?;
-            out.extend(places.into_iter().map(|t| (t, is_rim(body, faces, track.at(t)))));
+            let pair = <[u32; 2]>::try_from(faces.as_slice()).ok();
+            out.extend(places.into_iter().map(|t| (t, pair)));
         }
     }
-    Some(out)
+    Some(rims(body, track, out))
 }
 
 /// [`crossings`], the places alone.
@@ -213,12 +227,15 @@ fn places(body: &Body, track: &Track) -> Option<Vec<f64>> {
     Some(crossings(body, track)?.into_iter().map(|(at, _)| at).collect())
 }
 
-/// Whether the two `faces` of `body` that meet in an edge at `p` meet at an angle there ([`RIM`]), as a
-/// face and the side of an opening in it do. Not where either has no normal there.
-fn is_rim(body: &Body, faces: &[u32], p: [f64; 3]) -> bool {
-    let normal = |f: u32| body.face_normal_at(f as usize, p.into()).ok().flatten().map(arr);
-    let &[a, b] = faces else { return false };
-    matches!((normal(a), normal(b)), (Some(n), Some(m)) if dot(n, m) < RIM)
+/// Each of the `places` on `track` with whether the two faces of `body` that meet in its edge there meet
+/// at an angle ([`RIM`]), as a face and the side of an opening in it do. Not where either has no normal
+/// there. The normals are asked all at once: one at a time, each reads the whole body again (#44336).
+fn rims(body: &Body, track: &Track, places: Vec<(f64, Option<[u32; 2]>)>) -> Vec<(f64, bool)> {
+    let asked: Vec<(usize, Vec3)> =
+        places.iter().filter_map(|&(t, faces)| faces.map(|faces| faces.map(|f| (f as usize, Vec3::from(track.at(t)))))).flatten().collect();
+    let mut normals = body.face_normals_at(&asked).unwrap_or_default().into_iter();
+    let mut normal = || normals.next().flatten().map(arr);
+    places.into_iter().map(|(t, faces)| (t, faces.is_some() && matches!((normal(), normal()), (Some(n), Some(m)) if dot(n, m) < RIM))).collect()
 }
 
 /// Whether both `bodies` lie all along the piece `[a, b]` of the corner `c`, each asked `off` out from it

@@ -127,8 +127,10 @@ A listener can also opt in to linked-file observations:
 "listeners": [{"entry": "refresh", "on": ["design.changed", "design.links_changed"]}]
 ```
 
-`on` must be a nonempty list of distinct events from `design.changed` and
-`design.links_changed`; either event can be declared alone. Both use the existing
+`on` must be a nonempty list of distinct events from `design.changed`,
+`design.links_changed` and `view.changed`; each can be declared alone. `view.changed`
+needs `view@0.1` instead and is described in [Reading the view](plugin-panels.md#reading-the-view).
+The two design events use the existing
 `design@0.1` capability and read-only command entries. No WIT world or interface
 changes are needed. The separate event preserves the exact payload and delivery
 conditions of existing `design.changed` listeners.
@@ -218,6 +220,11 @@ otherwise the first containing face in `model.faces` order is used. Every `on`
 point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
+
+A point can lie on the boundary where no single normal exists, such as the tip of a
+drilled hole. To ask for the classes alone, send `"classes_only":true` without `face`. The
+reply is `{body, classes_only, results}` with one `{"class":"…"}` per point: `inside`,
+`outside`, `on`, or `undecided` where the kernel cannot tell a region's material.
 
 ## Measuring distance to a body
 

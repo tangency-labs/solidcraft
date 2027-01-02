@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/extend-seam-instead-of-rim-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: an extruded closed spline, extended at one rim, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

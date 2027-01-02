@@ -295,8 +295,9 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         let mesh: Arc<Mesh> = body.mesh_uncached().ok()?;
         let channel = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
         let color = s.doc.body_color(body).map_or(crate::view::colors::BODY, |[r, g, b]| Rgb(channel(r), channel(g), channel(b)));
-        let face_colors =
-            s.doc.face_colors(body).into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
+        let faces = s.doc.face_colors(body);
+        let face_opacity = faces.iter().map(|(face, look)| (*face as u32, look.opacity as f32)).collect();
+        let face_colors = faces.into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
         let opacity = s.doc.model_body_opacity(body) as f32;
         for (i, edge) in mesh.edges.iter().enumerate() {
             if mesh.shaded_edge_visible(i) {
@@ -315,8 +316,10 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             mesh,
             color,
             face_colors,
+            face_opacity,
             finish: None,
             turns: Vec::new(),
+            cones: crate::view::face_cones(&body.body),
             opacity,
             shown,
             closed: body.is_closed(),

@@ -40,6 +40,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.query",
+            reason: "reads the annotations of a model for a script or an agent, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.rebind",
+            reason: "shows a script or an agent what a dimension would become on another face, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.save_check",
             reason: "takes measured points from a program and saves their flatness check",
         })
@@ -117,6 +129,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "adds up the lengths a program gives it and changes nothing",
         })
     },
+    crate::dialogs_check_body::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "motion.motor_check",

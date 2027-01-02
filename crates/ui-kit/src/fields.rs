@@ -798,6 +798,10 @@ pub trait SearchRowPainter {
     fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
     /// Paint `option` inside `rect` using `ink`.
     fn paint_row(&mut self, ui: &mut Ui, rect: egui::Rect, option: &SearchOption<'_>, ink: egui::Color32) -> SearchRowPaint;
+    /// The heading `option` is under: shown above the first listed option of each run of one heading.
+    fn heading(&self, _option: &SearchOption<'_>) -> Option<&str> {
+        None
+    }
     /// Hint that an off-screen row just outside the viewport may scroll into view soon.
     fn prefetch(&mut self, _option: &SearchOption<'_>) {}
     /// Called once per frame after visible and overscan rows have been visited.
@@ -1075,14 +1079,27 @@ fn searchable_dropdown_with(
             let spacing = ui.spacing().item_spacing.y;
             let stride = item_h + spacing;
             let trailing_pending = !fit_contents && pending.is_some();
-            let total_rows = visible.len() + usize::from(trailing_pending);
+            // The rows as listed: an option's place in `visible`, or the heading above the next one.
+            let mut lines: Vec<Result<usize, String>> = Vec::with_capacity(visible.len());
+            let mut under: Option<String> = None;
+            for (index, option) in visible.iter().enumerate() {
+                let heading = row_painter.heading(option).map(str::to_owned);
+                if heading != under
+                    && let Some(text) = &heading
+                {
+                    lines.push(Err(text.clone()));
+                }
+                under = heading;
+                lines.push(Ok(index));
+            }
+            let total_rows = lines.len() + usize::from(trailing_pending);
             let total_height = if total_rows == 0 { 0.0 } else { (total_rows as f32 * stride - spacing).max(0.0) };
             scroll_area.show_viewport(ui, |ui, viewport| {
                 let list_width = dimension(ui.available_width().max(popup_min_width));
                 ui.set_min_size(vec2(list_width, total_height));
                 let origin = ui.max_rect().min;
                 if (up || down)
-                    && let Some(cursor_idx) = cursor
+                    && let Some(cursor_idx) = cursor.and_then(|cursor| lines.iter().position(|line| *line == Ok(cursor)))
                 {
                     let cursor_rect =
                         egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + cursor_idx as f32 * stride), vec2(list_width, item_h));
@@ -1090,15 +1107,24 @@ fn searchable_dropdown_with(
                 }
                 let first = if stride > 0.0 { (viewport.min.y / stride).floor().max(0.0) as usize } else { 0 };
                 let last = if stride > 0.0 { ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(total_rows) } else { total_rows };
-                let visible_end = last.min(visible.len());
+                let visible_end = last.min(lines.len());
                 let visible_start = first.min(visible_end);
                 let text_pad = ui.spacing().button_padding.x;
                 let text_width = (list_width - 2.0 * text_pad).max(0.0);
                 row_painter.begin(ui, vec2(text_width, item_h));
                 let button_font = egui::TextStyle::Button.resolve(ui.style());
-                for index in visible_start..visible_end {
+                for at in visible_start..visible_end {
+                    let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + at as f32 * stride), vec2(list_width, item_h));
+                    let index = match lines.get(at) {
+                        Some(Ok(index)) => *index,
+                        Some(Err(heading)) => {
+                            let rect = row_rect.shrink2(vec2(text_pad, 0.0));
+                            paint_text(ui, rect, heading, egui::FontId::proportional(t.font_small), t.form_dim, false);
+                            continue;
+                        }
+                        None => continue,
+                    };
                     let Some(option) = visible.get(index) else { continue };
-                    let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + index as f32 * stride), vec2(list_width, item_h));
                     let selected = cursor.map_or_else(|| is_current_option(Some(&*row_painter), option, current), |cursor| cursor == index);
                     let row_id = ui.make_persistent_id(("search_row", index, option.value));
                     let response = ui.interact(row_rect, row_id, egui::Sense::click());
@@ -1131,19 +1157,19 @@ fn searchable_dropdown_with(
                 }
                 const OVERSCAN: usize = 4;
                 let pre_start = visible_start.saturating_sub(OVERSCAN);
-                let post_end = (visible_end + OVERSCAN).min(visible.len());
+                let post_end = (visible_end + OVERSCAN).min(lines.len());
                 for index in (pre_start..visible_start).chain(visible_end..post_end) {
-                    if let Some(option) = visible.get(index) {
+                    if let Some(option) = lines.get(index).and_then(|line| line.as_ref().ok()).and_then(|index| visible.get(*index)) {
                         row_painter.prefetch(option);
                     }
                 }
                 row_painter.end(ui.ctx());
                 if trailing_pending
                     && let Some(pending) = pending
-                    && (first..last).contains(&visible.len())
+                    && (first..last).contains(&lines.len())
                 {
                     let pending_rect =
-                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + visible.len() as f32 * stride), vec2(list_width, item_h));
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + lines.len() as f32 * stride), vec2(list_width, item_h));
                     paint_text(ui, pending_rect, pending, egui::TextStyle::Body.resolve(ui.style()), t.form_dim, false);
                 }
             });
@@ -1751,6 +1777,7 @@ fn editor_with(
     if completion {
         super::note_numeric_edit(ui, &response, Some(value), edited, completed);
         super::note_value_focus(ui.ctx(), &response);
+        super::note_typed_expression(&response, value);
     }
     if completed {
         response.mark_changed();
@@ -3634,6 +3661,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     t.input_bevel(ui, &response);
     super::note_value_focus(ui.ctx(), &response);
+    super::note_typed_expression(&response, value);
     let pass = ui.ctx().cumulative_pass_nr();
     let field = (response.id, value.chars().count());
     ui.ctx().data_mut(|data| {

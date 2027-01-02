@@ -110,6 +110,7 @@ mod weld_tests {
                     gap_mm: None,
                     angle_deg: None,
                     fillet: None,
+                    groove_depth_mm: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -1353,6 +1354,7 @@ fn boundary_fill_classifies_cells_on_exact_surfaces() {
                 tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
+                cell_sides: Vec::new(),
                 operation: Operation::NewBody,
                 remove_tools: true,
             },
@@ -1399,6 +1401,28 @@ fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
     fields.compare(&file, &legacy, "newer_file_feature", &[]);
     assert!(fields.restore_into(&mut legacy).is_empty());
     assert_eq!(serde_json::from_value::<SavedSection>(legacy["saved_sections"][0].clone()).unwrap(), saved);
+}
+
+/// Which cell a point picked saves with the fill, and a fill saved without it reads and saves as it did.
+#[test]
+fn boundary_fill_cell_sides_save_and_a_fill_without_them_saves_as_before() {
+    let old = serde_json::json!({"type": "boundary_fill", "tools": ["A", "B"], "cells": [[0.0, 0.0, 5.0]]});
+    let mut kind: FeatureKind = serde_json::from_value(old).unwrap();
+    assert!(serde_json::to_value(&kind).unwrap().get("cell_sides").is_none());
+    let FeatureKind::BoundaryFill { cell_sides, .. } = &mut kind else { panic!("Boundary Fill") };
+    assert!(cell_sides.is_empty());
+    let cell = FillCell {
+        at: Position(Vec3::new(0.0, 0.0, 5.0)),
+        inside: vec![BodyName("A".into())],
+        outside: vec![BodyName("B".into())],
+        toward: vec![Dir(Vec3::Z)],
+    };
+    cell_sides.push(cell.clone());
+    let saved = serde_json::to_value(&kind).unwrap();
+    let at = serde_json::json!([{"at": [0.0, 0.0, 5.0], "inside": ["A"], "outside": ["B"], "toward": [[0.0, 0.0, 1.0]]}]);
+    assert_eq!(saved["cell_sides"], at);
+    let FeatureKind::BoundaryFill { cell_sides, .. } = serde_json::from_value(saved).unwrap() else { panic!("Boundary Fill") };
+    assert_eq!(cell_sides, [cell]);
 }
 
 /// A design saved before Boundary Fill took planes has none, and one without planes saves as it did.
@@ -2766,6 +2790,7 @@ fn a_boundary_fill_removing_its_tools_does_not_say_the_cut_removes_them() {
                 tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
+                cell_sides: Vec::new(),
                 operation: Operation::Cut,
                 remove_tools: true,
             },
@@ -5234,24 +5259,38 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     // A moved copy of what a suppressed feature makes, with no evaluation to tell its bodies.
     let mut doc = Document::new("moved copy of a feature's bodies");
     let made = mirror(&mut doc, "A", "B");
-    let kind = FeatureKind::Move {
+    let shift = |features: &[u64], copy: bool| FeatureKind::Move {
         bodies: Vec::new(),
-        body_features: vec![FeatureId(made)],
+        body_features: features.iter().map(|id| FeatureId(*id)).collect(),
         translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
         rotate_axis: None,
         rotate_about: None,
         origin: None,
         angle: None,
-        copy: true,
+        copy,
         carry: Vec::new(),
         leave: Vec::new(),
         follows_bodies: None,
         copy_frames: Vec::new(),
     };
-    let moved = doc.add_feature(kind, None).unwrap();
+    let moved = doc.add_feature(shift(&[made], true), None).unwrap();
     doc.feature_mut(moved).unwrap().body_names = vec!["C".into()];
     doc.feature_mut(made).unwrap().suppressed = true;
     assert_eq!(recolour(&mut doc, "A", &blue), ["B", "C"]);
+
+    // `C` was copied from `A`, moved, while the Remove of `A` and what makes `B` were off. With `B` on and the Moves
+    // off, that Remove would leave `B` as the only body to copy: `B` is not taken for the original.
+    let mut doc = Document::new("a Remove that was off");
+    let (a, b) = (mirror(&mut doc, "S", "A"), mirror(&mut doc, "T", "B"));
+    let gone = doc.add_feature(FeatureKind::Remove { bodies: vec!["A".into()], body_features: Vec::new() }, None).unwrap();
+    let both = doc.add_feature(shift(&[a, b], false), None).unwrap();
+    let copied = doc.add_feature(shift(&[both], true), None).unwrap();
+    doc.feature_mut(copied).unwrap().body_names = vec!["C".into()];
+    for off in [gone, both, copied] {
+        doc.feature_mut(off).unwrap().suppressed = true;
+    }
+    assert!(recolour(&mut doc, "B", &blue).is_empty(), "{:?}", doc.appearances.bodies);
+    assert!(!doc.appearances.bodies.contains_key("C"));
 }
 
 #[test]
@@ -8157,6 +8196,17 @@ fn a_surface_tool_face_is_a_pick_on_its_own_body() {
             vec![tool],
             [Some("T"), None],
         ),
+        // The reference face of an Angle extension comes first, on the body that is extended (#35407).
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "0 mm", "face": [1, 2, 3], "up_to": {"face": at}}),
+            vec![face, tool],
+            [Some("B"), Some("T")],
+        ),
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "1 mm", "face": [1, 2, 3]}),
+            vec![face],
+            [Some("B"), None],
+        ),
         (
             serde_json::json!({"type": "split_face", "body": "B", "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
             vec![face, tool],
@@ -8191,6 +8241,66 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     // Other kinds keep their own rule: a thread's slot is its target body, the rest none.
     let thread: FeatureKind = serde_json::from_value(serde_json::json!({"type": "thread", "face": [3, 0, 2], "target_bodies": ["T"]})).unwrap();
     assert_eq!(thread.face_slot_body(0), Some("T"));
+}
+
+/// Each face of an Untrim says for itself whether it is picked where its body is shown (#34052): the
+/// first with the feature's `shown_pick`, as a one-face Untrim always has, each further one with
+/// its own, left out when it is not. Each keeps its own body when a body is renamed.
+#[test]
+fn each_face_of_an_untrim_says_which_model_it_is_picked_in() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 2.0, 0.0]}, "shown_pick": true,
+        "additional_faces": [{"body": "B", "point": [3.0, 2.0, 0.0]}, {"body": "C", "point": [5.0, 2.0, 0.0], "shown_pick": true}]
+    });
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    let faces = |kind: &FeatureKind| kind.untrim_faces().into_iter().map(|f| (f.body.0, f.point.0.x, f.shown_pick)).collect::<Vec<_>>();
+    assert_eq!(faces(&kind), [("A".to_string(), 1.0, true), ("B".to_string(), 3.0, false), ("C".to_string(), 5.0, true)]);
+    assert_eq!(kind.face_points().iter().map(|p| p.x).collect::<Vec<_>>(), [1.0, 3.0, 5.0]);
+    assert_eq!([0, 1, 2, 3].map(|slot| kind.face_slot_body(slot)), [Some("A"), Some("B"), Some("C"), None]);
+    kind.remap_bodies(&std::collections::BTreeMap::from([("C".into(), "Renamed".into())]));
+    assert_eq!(kind.input_bodies(), ["A", "B", "Renamed"]);
+    // A design saved before `additional_faces` has the one face.
+    let one: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_untrim", "face": {"body": "A", "point": [1, 2, 0]}})).unwrap();
+    assert_eq!(faces(&one), [("A".to_string(), 1.0, false)]);
+}
+
+/// Each face of an Untrim kept on its body (`picks_on_bodies`, #41126) moves only with that body, the
+/// first with its hole, and stays where its body does not move; one kept in the feature's component
+/// moves with the feature. Only the bodies picks are kept on are named, and the field is left out
+/// where it is not set.
+#[test]
+fn each_face_of_an_untrim_moves_with_the_body_it_is_kept_on() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 0.0, 0.0]}, "holes": [[2.0, 0.0, 0.0]], "shown_pick": true, "picks_on_bodies": true,
+        "additional_faces": [
+            {"body": "B", "point": [3.0, 0.0, 0.0], "shown_pick": true},
+            {"body": "C", "point": [5.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true},
+            {"body": "D", "point": [7.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true}
+        ]
+    });
+    let along = |x: f64, y: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    let moved = |body: &str| match body {
+        "A" => Some(along(100.0, 0.0)),
+        "D" => Some(along(200.0, 0.0)),
+        _ => None,
+    };
+    let points = |kind: &mut FeatureKind| kind.source_picks_mut().into_iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    assert!(kind.keeps_picks_on_bodies());
+    assert_eq!(kind.bodies_picked_on(), ["A", "C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(101.0, 0.0), (102.0, 0.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
+    // The first in the component's frame, a further one on its body: the feature keeps picks on bodies.
+    let mut further = saved;
+    for key in ["shown_pick", "picks_on_bodies"] {
+        further.as_object_mut().unwrap().remove(key);
+    }
+    let mut kind: FeatureKind = serde_json::from_value(further).unwrap();
+    assert_eq!(kind.bodies_picked_on(), ["C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(1.0, 10.0), (2.0, 10.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
 }
 
 /// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
@@ -8887,14 +8997,37 @@ fn captured_move_frame_takes_a_world_motion_into_each_move_of_a_step() {
     let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
     let motion = rigid(Vec3::new(2.0, 4.0, -6.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 2.0, 3.0), 0.9);
     for (index, at) in [(0, inner_at), (1, inner_at), (2, outer_at)] {
-        let (frame, carried) = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
-        assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "move {index} carries the part where the step puts it");
+        let step_frame = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let carried = step_frame.carried(&path).unwrap();
+            assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "{path:?} is carried where the step puts it");
+        }
+        let frame = step_frame.frame;
         let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
         let mut edited = moves.clone();
         edited[index] = step(moves[index].occurrence, moves[index].space, mat_mul(&in_frame, &moves[index].eval_delta(&vals).unwrap()));
         assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "move {index} takes the motion");
     }
     assert!(doc.captured_move_frame(&vals, &moves, 3).unwrap().is_none());
+
+    // The outer move first: a world move of the inner part is replayed on top of it, a local one
+    // goes along with it. The frame for the inner part's path takes the motion either way.
+    for later in [
+        vec![moves[1].clone()],
+        vec![moves[0].clone()],
+        vec![moves[1].clone(), step(outer_id, MoveSpace::World, rigid(Vec3::new(3.0, 0.0, 1.0), Vec3::ZERO, Vec3::Y, 0.5))],
+    ] {
+        let mut moves = vec![moves[2].clone()];
+        moves.extend(later);
+        let step_frame = doc.captured_move_frame(&vals, &moves, 0).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let frame = step_frame.frame_at(&path).unwrap();
+            let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
+            let mut edited = moves.clone();
+            edited[0] = step(outer_id, MoveSpace::Local, mat_mul(&in_frame, &moves[0].eval_delta(&vals).unwrap()));
+            assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "{path:?} takes the motion");
+        }
+    }
 }
 
 #[test]
@@ -11220,6 +11353,79 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let mut all_bad_model = Model::new();
     all_bad_model.evaluate(&all_bad);
     assert!(all_bad_model.saved(&all_bad).is_none());
+}
+
+/// #37085: a saved model without room for every state opens by evaluating only the features whose
+/// state it left out, also after a failing feature. The failure it kept stands, and so do the
+/// features after it: they were all rebuilt, so one failing feature cost a large design its whole
+/// saved model at every open.
+#[test]
+fn a_saved_failure_does_not_rebuild_the_features_after_it_when_another_state_was_left_out() {
+    let failing = |doc: &mut Document, component: u64, name: &str| {
+        let kind =
+            serde_json::json!({"type": "box", "corner": [50.0, 0.0, 0.0], "length": "0", "width": "10", "height": "10", "operation": "new_body"});
+        add_in(doc, component, name, kind);
+        doc.find_feature(name).unwrap().id
+    };
+    let mut doc = Document::new("Failure in a thinned cache");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    boxed(&mut doc, part, "First", 0.0, &["FirstBody"]);
+    boxed(&mut doc, 0, "Second", 100.0, &["SecondBody"]);
+    let broken = failing(&mut doc, 0, "Broken");
+    boxed(&mut doc, part, "Third", 200.0, &["ThirdBody"]);
+    let broken_later = failing(&mut doc, part, "BrokenLater");
+    boxed(&mut doc, 0, "Fourth", 300.0, &["FourthBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("saved model");
+    let without = |at: usize, keys: &[&str]| {
+        let mut thinned = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        let record = thinned.records["features"][at].as_object_mut().unwrap();
+        for key in keys {
+            record.remove(*key).unwrap();
+        }
+        thinned
+    };
+    for (at, f) in doc.features.iter().enumerate() {
+        // A failure left out whole is how a refusal that lists its faces is saved.
+        let failed = f.id == broken || f.id == broken_later;
+        let thinned = without(at, if failed { &["state", "error"] } else { &["state"] });
+        let mut opened = Model::adopt(&doc, &thinned).unwrap();
+        assert_eq!(opened.last_recomputed, 1, "only `{}` was left out", f.name);
+        for id in [broken, broken_later] {
+            assert_eq!(opened.result(id).unwrap().error, model.result(id).unwrap().error, "without `{}`", f.name);
+        }
+        same_as_opened(&opened, &doc, &format!("opened without the state of `{}`", f.name));
+        opened.evaluate(&doc);
+        assert_eq!(opened.last_recomputed, 0, "the next evaluation finds every result, without `{}`", f.name);
+    }
+}
+
+/// A failure taken from a saved model that left another state out still follows the names its
+/// error quotes: renaming the component it names evaluates the feature again (#37085).
+#[test]
+fn a_saved_failure_naming_a_component_follows_its_rename_after_a_thinned_open() {
+    let mut doc = Document::new("Renamed after opening");
+    let plate = doc.add_component(Some("OldName"), 0).unwrap();
+    let cutter = doc.add_component(Some("Cutter"), 0).unwrap();
+    boxed(&mut doc, plate, "Plate", 0.0, &["PlateBody"]);
+    // Its component has no body, so the refusal names the component of the body it overlaps.
+    let kind = serde_json::json!({"type": "box", "corner": [2.0, 2.0, 0.0], "length": "4", "width": "4", "height": "10", "operation": "cut"});
+    add_in(&mut doc, cutter, "MissCut", kind);
+    let cut = doc.find_feature("MissCut").unwrap().id;
+    boxed(&mut doc, 0, "After", 100.0, &["AfterBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = |m: &Model| m.result(cut).unwrap().error.clone().unwrap_or_default();
+    assert!(error(&model).contains("OldName"), "{}", error(&model));
+    let mut thinned = model.saved(&doc).expect("saved model");
+    thinned.records["features"][0].as_object_mut().unwrap().remove("state");
+    let mut opened = Model::adopt(&doc, &thinned).unwrap();
+    assert_eq!((opened.last_recomputed, error(&opened)), (1, error(&model)));
+    doc.components.iter_mut().find(|c| c.id == plate).unwrap().name = "NewName".into();
+    opened.evaluate(&doc);
+    assert!(error(&opened).contains("NewName"), "{}", error(&opened));
+    same_as_opened(&opened, &doc, "renamed after opening");
 }
 
 /// The vertices of the only body of `doc`, sorted, as exact boundary points.

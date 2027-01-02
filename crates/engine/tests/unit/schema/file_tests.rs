@@ -35,7 +35,26 @@ fn schemas_and_the_key_check_agree() {
             "visible_only",
         ],
     );
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
+    assert_keys(
+        input_schema_for::<ExportMeshParams>(),
+        &[
+            "bodies",
+            "chord",
+            "curved_faces",
+            "face_names",
+            "feature_edges",
+            "flat_faces",
+            "named_selections",
+            "path",
+            "quality",
+            "require_named_faces",
+            "solids",
+            "stamp",
+            "units",
+            "unnamed_solid",
+            "visible_only",
+        ],
+    );
     assert_keys(
         input_schema_for::<ExportStlParams>(),
         &[
@@ -43,12 +62,17 @@ fn schemas_and_the_key_check_agree() {
             "bodies",
             "chord",
             "curved_faces",
+            "face_names",
             "flat_faces",
             "lay_on_print_faces",
+            "named_selections",
             "path",
             "quality",
+            "require_named_faces",
             "side_by_side",
             "solids",
+            "units",
+            "unnamed_solid",
             "visible_only",
         ],
     );
@@ -91,6 +115,8 @@ fn schemas_and_the_key_check_agree() {
             "exact_brep",
             "expand_linked",
             "face_ids",
+            "face_names",
+            "feature_edges",
             "flat_faces",
             "floating_base",
             "follower_margin",
@@ -108,6 +134,7 @@ fn schemas_and_the_key_check_agree() {
             "model_threads",
             "model_uris",
             "name",
+            "named_selections",
             "objects",
             "options",
             "overwrite",
@@ -120,6 +147,7 @@ fn schemas_and_the_key_check_agree() {
             "quality",
             "read_back",
             "render_setup",
+            "require_named_faces",
             "self_collision",
             "side_by_side",
             "simple_collisions",
@@ -129,6 +157,9 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "tendons",
+            "thread_clearance",
+            "units",
+            "unnamed_solid",
             "velocity",
             "visible_only",
             "writer",
@@ -211,6 +242,55 @@ fn the_step_unit_schema_lists_what_the_type_reads() {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "units": units}));
         assert_eq!(read.is_ok(), reads, "{units}");
     }
+}
+
+/// `file.export_step` accepts `named_selections` as either a boolean or a non-empty list of
+/// saved face-only selection names, allowing callers to export one discipline's face set even
+/// when other saved selections overlap the same faces.
+#[cfg(feature = "solidcore")]
+#[test]
+fn export_step_accepts_a_list_of_named_selections_and_skips_unlisted_overlaps() {
+    let d = folder("step-named-list");
+    let at = |name: &str| d.join(name).to_string_lossy().to_string();
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let mut s = crate::schema::tests::session_at(level);
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "body_name": "Manifold"})).unwrap();
+        s.execute("named_selection.save", &json!({"name": "cfd_inlet", "items": [{"type": "face", "body": "Manifold", "point": [0, 15, 10]}]}))
+            .unwrap();
+        s.execute("named_selection.save", &json!({"name": "fea_flange_load", "items": [{"type": "face", "body": "Manifold", "point": [0, 15, 10]}]}))
+            .unwrap();
+        s.execute("named_selection.save", &json!({"name": "fea_fixed_base", "items": [{"type": "face", "body": "Manifold", "point": [20, 15, 0]}]}))
+            .unwrap();
+
+        // Exporting all selections (`true`) fails fast on the overlapping -X face.
+        let all_err = s.execute("file.export_step", &json!({"path": at("all.step"), "named_selections": true})).unwrap_err().to_string();
+        assert!(all_err.contains("cfd_inlet") && all_err.contains("fea_flange_load"), "{all_err}");
+        assert!(!d.join("all.step").exists());
+
+        // Selecting the FEA subset exports cleanly with `fea_flange_load` and `fea_fixed_base`,
+        // omitting `cfd_inlet`.
+        let step_path = at(&format!("fea_{level:?}.step"));
+        let reply = s.execute("file.export_step", &json!({"path": step_path, "named_selections": ["fea_flange_load", "fea_fixed_base"]})).unwrap();
+        assert!(reply.get("param_warnings").is_none(), "{reply}");
+        let step_text = std::fs::read_to_string(&step_path).unwrap();
+        assert!(step_text.contains("ADVANCED_FACE('fea_flange_load'"), "{step_text}");
+        assert!(step_text.contains("ADVANCED_FACE('fea_fixed_base'"), "{step_text}");
+        assert!(!step_text.contains("cfd_inlet"), "{step_text}");
+
+        // Invalid lists, unknown selection names, and `structure` combinations fail without writing.
+        for bad_call in [
+            json!({"path": at("bad_empty.step"), "named_selections": []}),
+            json!({"path": at("bad_blank.step"), "named_selections": ["  "]}),
+            json!({"path": at("bad_missing.step"), "named_selections": ["no_such_selection"]}),
+            json!({"path": at("bad_struct.step"), "named_selections": ["fea_flange_load"], "structure": "products"}),
+        ] {
+            assert!(s.execute("file.export_step", &bad_call).is_err(), "{level:?}: {bad_call}");
+        }
+        for name in ["bad_empty.step", "bad_blank.step", "bad_missing.step", "bad_struct.step"] {
+            assert!(!d.join(name).exists(), "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The words the open contract takes are the ones the handler's readers take, and its limits
