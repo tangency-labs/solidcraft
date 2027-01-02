@@ -1762,6 +1762,28 @@ fn c2_sort_points(
     let srf = c2_srf_index(which_surf)?;
     let approx_tol_3d = ops.solver().approx_tol_3d;
 
+    // Not upstream: where both contacts left the edge's faces (`crossed_seams`), the points'
+    // UVs are on the faces they went to, and the edge's trim curve is on neither. The rail ends
+    // were collected with the starts in front and the ends behind: that is their order. A
+    // section at a knot of the edge is on the edge's own faces, where no ball rolls here.
+    if ops.solver().crossed_seams.is_some() {
+        let mut centres: Vec<Point3> = Vec::new();
+        for &r in pass.all.iter().filter(|r| matches!(r, TsRef::Vertexuse(_))) {
+            let uv = st.store.get(cx.fillets, r)?.uv_pos(SrfIndex::First);
+            if uv.x == -BIG_DOUBLE || uv.y == -BIG_DOUBLE || st.tsect_pnts.contains(&r) {
+                continue;
+            }
+            // the two rails' ends of one section have one ball
+            let centre = offset_evaluate_point(cx.k, ops, 0, uv)?;
+            if centres.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
+                continue;
+            }
+            centres.push(centre);
+            st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+            st.tsect_pnts.push(r);
+        }
+        return Ok(());
+    }
     // Not upstream: where both sides rolled onto other faces, no trim curve is in the parameters
     // of the feet ([`side_rolled_off`]), and the ball's centre is dropped to the edge itself, as
     // the recalculation's 3D test does. A closed edge keeps the trim curve: both its ends are one
