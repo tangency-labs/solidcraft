@@ -63,6 +63,59 @@ fn an_image_is_read_saved_without_its_path_and_one_undo_step() {
     assert!(s.drawing("test").unwrap().sheet_images.by_id(id).is_some());
 }
 
+#[test]
+fn calibrating_an_image_fixes_the_first_point_and_only_resizes_that_placement() {
+    let (dir, file) = on_disk("calibrate", &png(32, 16));
+    let (mut s, sheet) = drawing();
+    let params = json!({"sheet": sheet, "file": file, "rect_mm": RECT});
+    let image = s.execute(ADD, &params).unwrap()["image"].clone();
+    let other = s.execute(ADD, &params).unwrap()["image"].clone();
+    std::fs::remove_dir_all(dir).unwrap();
+    let before = s.drawing("test").unwrap().clone();
+    // A 12 by 16 diagonal measures 20 mm. Doubling it leaves the first point 10 mm
+    // from the left edge and 10 mm above the bottom, at the same (15, 25) on paper.
+    let p = json!({"image": image, "a_mm": [15, 25], "b_mm": [27, 41], "distance_mm": 40});
+    let reply = s.execute(CALIBRATE, &p).unwrap();
+    let schema = output_schema_for::<CalibrateResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    let scaled = [5.0, 15.0, 105.0, 65.0];
+    assert_eq!(reply, json!({"image": image, "rect_mm": scaled}));
+    let after = s.drawing("test").unwrap().clone();
+    let id = |key: &Value| ids::decode(key.as_str().unwrap()).unwrap();
+    assert_eq!(after.sheet_images.by_id(id(&image)).unwrap().rect_mm, scaled);
+    assert_eq!(after.sheet_images.by_id(id(&other)).unwrap().rect_mm, RECT);
+    assert_eq!(after.images, before.images);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(**s.drawing("test").unwrap(), *before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(**s.drawing("test").unwrap(), *after);
+}
+
+#[test]
+fn invalid_image_calibration_leaves_the_drawing_and_history_alone() {
+    let (dir, file) = on_disk("bad-calibration", &png(32, 16));
+    let (mut s, sheet) = drawing();
+    let image = s.execute(ADD, &json!({"sheet": sheet, "file": file, "rect_mm": RECT})).unwrap()["image"].clone();
+    std::fs::remove_dir_all(dir).unwrap();
+    let before = s.drawing("test").unwrap().clone();
+    for (a, b, distance) in [
+        ([15, 25], [15, 25], 20.0),
+        ([9, 25], [15, 25], 20.0),
+        ([15, 25], [15, 46], 20.0),
+        ([15, 25], [20, 25], 0.0),
+        ([15, 25], [20, 25], -1.0),
+        ([15, 25], [20, 25], f64::MAX),
+    ] {
+        let p = json!({"image": image, "a_mm": a, "b_mm": b, "distance_mm": distance});
+        assert!(s.execute(CALIBRATE, &p).is_err(), "{p}");
+    }
+    let missing = json!({"image": sheet, "a_mm": [15, 25], "b_mm": [16, 25], "distance_mm": 2});
+    assert!(s.execute(CALIBRATE, &missing).is_err());
+    assert_eq!(**s.drawing("test").unwrap(), *before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.drawing("test").unwrap().sheet_images.is_empty());
+}
+
 /// The same logo on two sheets is one file, and it goes when the last of them goes. Other bytes are
 /// another file. A sheet's delete takes its placements, and the file stays for the other sheet.
 #[test]
