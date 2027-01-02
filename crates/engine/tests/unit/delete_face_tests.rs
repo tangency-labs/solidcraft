@@ -1543,6 +1543,69 @@ fn the_walls_and_top_of_a_chamfered_boss_take_all_of_it() {
     }
 }
 
+/// #46681: the walls and the tops of two bosses of different size in one pick, each with a chamfered
+/// top, take both off a plate 130 x 60 x 30. The second went whole, and the first's chamfers ran on
+/// to each other over it: 247366.1 with 10 faces, up to z = 48.9.
+#[test]
+fn the_walls_and_tops_of_two_chamfered_bosses_take_both() {
+    let boss = |x: f64, y: f64, l: f64, w: f64, h: f64| {
+        let at =
+            |z: f64| vec![json!([x + l / 2.0, y, z]), json!([x + l / 2.0, y + w, z]), json!([x, y + w / 2.0, z]), json!([x + l, y + w / 2.0, z])];
+        let block = json!({"corner": [x, y, 30], "length": l, "width": w, "height": h, "operation": "join", "targets": ["P"]});
+        let mut picks = at(30.0 + h / 3.0);
+        picks.push(json!([x + l / 2.0, y + w / 2.0, 30.0 + h]));
+        (block, at(30.0 + h), picks)
+    };
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 130, "width": 60, "height": 30, "body_name": "P"}));
+    let mut all = Vec::new();
+    for ((block, top, picks), d) in [(boss(9.0, 12.5, 34.0, 21.5, 11.5), 3.5), (boss(69.0, 30.5, 29.0, 20.0, 16.0), 5.7)] {
+        run(&mut s, "solid.box", block);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": top, "distance": d}));
+        all.extend(picks);
+    }
+    let id = run(&mut s, "face.delete", json!({"body": "P", "faces": all}))["feature"].as_u64().unwrap();
+    let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|grown| grown.notice()));
+    assert_eq!(said.as_deref(), Some("Delete Face: also removed 8 faces (the rest of this boss or pocket)"));
+    let got = volume(&mut s, "P");
+    assert!((got - 130.0 * 60.0 * 30.0).abs() < 1e-3, "{got}");
+    assert_eq!(faces(&s, "P"), 6);
+}
+
+/// #46681: the walls and the top of a chamfered boss in one pick with the four walls alone of a pocket
+/// beside it, whose corners and floor are chamfered. The boss still goes whole, and the pocket's slopes
+/// run on up to the plate, as where each is picked by itself. Left as a roof, the boss was larger than
+/// before: 537990.4 with 23 faces.
+#[test]
+fn a_chamfered_boss_goes_whole_beside_a_pocket_picked_by_its_walls() {
+    let bar = |corner: [f64; 3], size: [f64; 3], operation: &str| json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": operation, "targets": ["P"]});
+    let boss = [[32.0, 20.0, 3.0], [32.0, 44.0, 3.0], [10.0, 32.0, 3.0], [54.0, 32.0, 3.0], [32.0, 32.0, 8.0]];
+    let pocket = [[84.0, 20.0, -3.0], [84.0, 60.0, -3.0], [69.0, 40.0, -3.0], [99.0, 40.0, -3.0]];
+    let left = |picks: &[[f64; 3]]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, -40], "length": 134, "width": 100, "height": 40, "body_name": "P"}));
+        run(&mut s, "solid.box", bar([10.0, 20.0, 0.0], [44.0, 24.0, 8.0], "join"));
+        let rim = json!([[32, 20, 8], [32, 44, 8], [10, 32, 8], [54, 32, 8]]);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": rim, "distance": 3}));
+        run(&mut s, "solid.box", bar([69.0, 20.0, -8.0], [30.0, 40.0, 8.0], "cut"));
+        let corners = json!([[69, 20, -4], [99, 20, -4], [99, 60, -4], [69, 60, -4]]);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": corners, "distance": 2}));
+        let floor = json!([[84, 20, -8], [84, 60, -8], [69, 40, -8], [99, 40, -8], [70, 21, -8], [98, 21, -8], [98, 59, -8], [70, 59, -8]]);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": floor, "distance": 3}));
+        let before = volume(&mut s, "P");
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        (before - volume(&mut s, "P"), faces(&s, "P"))
+    };
+    let (by_boss, _) = left(&boss);
+    let (by_pocket, _) = left(&pocket);
+    // (44 x 24 x 5, and above it 3 high to 38 x 18)
+    let whole = 44.0 * 24.0 * 5.0 + 3.0 / 6.0 * (44.0 * 24.0 + 4.0 * 41.0 * 21.0 + 38.0 * 18.0);
+    assert!((by_boss - whole).abs() < 1e-3, "{by_boss} for {whole}");
+    let (both, n) = left(&[&boss[..], &pocket[..]].concat());
+    assert!((both - by_boss - by_pocket).abs() < 1e-3, "{both} for {by_boss} and {by_pocket}");
+    assert_eq!(n, 19);
+}
+
 /// #46681: picks on a plate 120 x 80 x 30 that no single boss or pocket holds stay refused, where
 /// more faces went along than the chamfers of it, without a word:
 /// - a pocket's walls and floor with a boss's four walls, its top left out, and two walls and the
