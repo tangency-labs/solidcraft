@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/convert-mesh-cubes-on-an-edge-0.80.0.sc` | SolidCraft | made for the test, not from anyone's model: a mesh of two 10 mm cubes that share one edge, converted to a solid with the repair, and one edge rounded, saved by SolidCraft 0.80.0 | MIT OR Apache-2.0 |

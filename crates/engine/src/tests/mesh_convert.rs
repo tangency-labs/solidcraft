@@ -905,6 +905,121 @@ fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
     assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
 }
 
+/// #45543: two 10 mm cubes that meet along one edge, which has four facets. Repaired, they became
+/// a solid of 1833.333 mm3 for 2000, and nothing was said. They are refused, saying that the two
+/// share an edge, and the design stays as it was; without the repair the refusal does not send
+/// the user to it, as it cannot close them either.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cubes_that_share_an_edge_are_refused_with_and_without_repair() {
+    let mut s = mesh_of_facets(&[box_facets([0.; 3], [10.; 3]), box_facets([10., 10., 0.], [20., 20., 10.])].concat());
+    let before = s.doc.to_json();
+    let checked = run(&mut s, "mesh.check", json!({"body": "Mesh"}));
+    assert_eq!(checked["repair"]["closed"], false, "{checked}");
+    assert_eq!(checked["repair"]["crowded_edges"], 1, "{checked}");
+    assert_eq!(checked["repair"]["triangles_removed"], 0, "{checked}");
+    for method in ["standard", "reconstruct"] {
+        let convert = json!({"body": "Mesh", "method": method, "repair": true});
+        let refused = s.execute("mesh.convert", &convert).unwrap_err().to_string();
+        assert!(refused.contains("closed shells appear to share edges"), "{method}: {refused}");
+        let as_given = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
+        assert!(!as_given.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {as_given}");
+    }
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+}
+
+/// Two cylinders of 24 sides, 10 mm thick and 5 mm high, that touch along a line still convert with
+/// the repair: 776.457 mm3 by hand, and the repair takes 0.367 off one of them at the line, which
+/// leaves their sides flat. The conversion takes corners nearer than 1e-7 of the mesh's diagonal for
+/// one, here 2.29e-6 mm. Nearer than that they are on one line too; a little farther apart they are
+/// left as given and come out as two round cylinders, 785.398 mm3.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cylinders_that_touch_along_a_line_convert_with_the_repair() {
+    for (gap, faces, volume) in [(0., 54, 776.0897), (2e-6, 54, 776.0897), (3e-6, 6, 785.3982), (0.0005, 6, 785.3982)] {
+        let mut facets = Vec::new();
+        for (to, off) in [(1., 0.), (-1., gap)] {
+            let at = |i: u32, z: f64| {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(i % 24) / 24.).det_sin_cos();
+                [to * (5. * cos - 5.) + off, to * 5. * sin, z]
+            };
+            let (low, high) = ([to * -5. + off, 0., 0.], [to * -5. + off, 0., 5.]);
+            for i in 0..24 {
+                let (a, b, c, d) = (at(i, 0.), at(i + 1, 0.), at(i + 1, 5.), at(i, 5.));
+                facets.extend([[low, b, a], [high, d, c], [a, b, c], [a, c, d]]);
+            }
+        }
+        let mut s = mesh_of_facets(&facets);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{gap}");
+        let got = solidcraft_kernel::measure(solid).unwrap().volume;
+        assert!((got - volume).abs() < 1e-3, "{gap}: {got} for {volume}");
+        assert_eq!(solid.face_count(), faces, "{gap}");
+    }
+}
+
+/// A 10 mm cube with each side cut 10 x 10, and a speck 0.3 mm high on an edge between two facets of
+/// its top, converts to the cube, 6 faces and 1000 mm3, as it did before solids that touch along an
+/// edge were refused (#45543).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_cube_with_a_speck_on_an_edge_of_its_facets_converts_with_the_repair() {
+    let mut facets = Vec::new();
+    for axis in 0..3 {
+        for (side, out) in [(0., false), (10., true)] {
+            for i in 0..100 {
+                let (u, v) = (f64::from(i % 10), f64::from(i / 10));
+                let at = |du: f64, dv: f64| {
+                    let mut p = [side; 3];
+                    (p[(axis + 1) % 3], p[(axis + 2) % 3]) = (u + du, v + dv);
+                    p
+                };
+                let (a, b, c, d) = (at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.));
+                facets.extend(if out { [[a, b, c], [a, c, d]] } else { [[a, c, b], [a, d, c]] });
+            }
+        }
+    }
+    let (a, b, c, d) = ([4., 5., 10.], [5., 5., 10.], [4.5, 5.1, 10.3], [4.5, 4.9, 10.3]);
+    facets.extend([[a, b, d], [b, a, c], [a, d, c], [b, c, d]]);
+    let mut s = mesh_of_facets(&facets);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh() && solid.validity().is_empty());
+    assert_eq!(solid.face_count(), 6);
+    let got = solidcraft_kernel::measure(solid).unwrap().volume;
+    assert!((got - 1000.).abs() < 1e-6, "{got}");
+}
+
+/// #45543: the cubes 1/2048 mm apart, and two boxes of 756 and 528 mm3, convert to the two boxes
+/// with the repair as without it. The cubes came back as 2166.723 mm3 with it.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_boxes_a_hair_apart_along_an_edge_convert_as_given_with_and_without_repair() {
+    let gap = 1. / 2048.;
+    let boxes = |a: [f64; 3], b: [f64; 3]| {
+        let far = [a[0] + gap + b[0], a[1] + gap + b[1], b[2]];
+        [box_facets([0.; 3], a), box_facets([a[0] + gap, a[1] + gap, 0.], far)].concat()
+    };
+    for (facets, volume) in [(boxes([10.; 3], [10.; 3]), 2000.), (boxes([14., 9., 6.], [8., 11., 6.]), 1284.)] {
+        for repair in [false, true] {
+            let mut s = mesh_of_facets(&facets);
+            run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh(), "{volume}, repair {repair}");
+            assert!(solid.validity().is_empty(), "{volume}, repair {repair}");
+            assert_eq!(solid.face_count(), 12, "{volume}, repair {repair}");
+            let got = solidcraft_kernel::measure(solid).unwrap().volume;
+            assert!((got - volume).abs() < 1e-6, "{got} for {volume}, repair {repair}");
+        }
+    }
+}
+
 /// The `repair` field the Convert Mesh feature is saved with, if any.
 fn saved_repair(s: &Session) -> Option<serde_json::Value> {
     let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();

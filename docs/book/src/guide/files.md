@@ -541,7 +541,10 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 
 **Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
-the repair cannot close is refused, naming the edges left.
+the repair cannot close is refused, naming the edges left. Solids that touch along a shared edge
+are refused too, as the repair cannot tell where to part them; solids a hair apart there stay
+apart. Round ones that share a line, like two cylinders side by side, are closed where that cuts no
+more than 1 % off each of them, all its lines together.
 
 Before converting, scripts can run `mesh.check` with `{"body":"Scan"}` or omit `body` for
 the selected mesh. The reply names the source in its component, its triangle count and

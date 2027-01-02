@@ -81,34 +81,7 @@ fn repair_says_where_one_closed_surface_touches_itself_along_an_edge() {
     // The cubes at (0, 0, 0) and (1, 1, 0) meet only along the edge x = y = 10, z 0..10, which
     // has four facets; the cubes above join them into one surface. The repair cannot close it,
     // and says where it touches itself.
-    let cells = [[0, 0, 0], [1, 1, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]];
-    let mut points = Vec::new();
-    let mut triangles = Vec::new();
-    for c in cells {
-        for axis in 0..3 {
-            for side in [0, 1] {
-                let mut beyond = c;
-                beyond[axis] += if side == 1 { 1 } else { -1 };
-                if cells.contains(&beyond) {
-                    continue;
-                }
-                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
-                if side == 0 {
-                    corners.reverse();
-                }
-                let first = u32::try_from(points.len()).unwrap();
-                for [du, dv] in corners {
-                    let mut p = c;
-                    p[axis] += side;
-                    p[u] += du;
-                    p[v] += dv;
-                    points.push(p.map(|k| f64::from(k) * 10.0));
-                }
-                triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
-            }
-        }
-    }
+    let (points, mut triangles) = skin(&[[0, 0, 0], [1, 1, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]]);
     let answer = repair(&points, &triangles, NEVER).unwrap();
     assert!(!answer.report.closed(), "{:?}", answer.report);
     assert!(!answer.report.shells_sharing_edges, "{:?}", answer.report);
@@ -120,32 +93,764 @@ fn repair_says_where_one_closed_surface_touches_itself_along_an_edge() {
 
     // Two boxes meeting along an edge are shells sharing it, said as such; an open mesh and a
     // facet given twice are no such surface.
-    let (shells, shell_triangles) = {
-        let (mut p, mut t) = cuboid([0., 0., 0.], [10., 10., 10.]);
-        let (q, u) = cuboid([10., 10., 0.], [20., 20., 10.]);
-        t.extend(u.into_iter().map(|t| t.map(|c| c + 8)));
-        p.extend(q);
-        (p, t)
-    };
+    let (shells, shell_triangles) = together(&[
+        cuboid([0., 0., 0.], [10., 10., 10.]),
+        cuboid([10., 10., 0.], [20., 20., 10.]),
+    ]);
     assert_eq!(
         pinched_edges(&shells, &shell_triangles, NEVER).unwrap(),
         None
     );
     let shared = repair(&shells, &shell_triangles, NEVER).unwrap().report;
-    if !shared.closed() {
-        assert!(
-            shared.shells_sharing_edges
-                && shared.pinched_edges == 0
-                && shared.first_pinched_edge.is_none(),
-            "{shared:?}"
-        );
-    }
+    assert!(!shared.closed(), "{shared:?}");
+    assert!(
+        shared.shells_sharing_edges
+            && shared.pinched_edges == 0
+            && shared.first_pinched_edge.is_none(),
+        "{shared:?}"
+    );
     assert_eq!(
         pinched_edges(&points, &triangles[1..], NEVER).unwrap(),
         None
     );
     triangles.push(triangles[0]);
     assert_eq!(pinched_edges(&points, &triangles, NEVER).unwrap(), None);
+}
+
+/// 10 mm cubes at `cells` as one skin: the faces no two of them share, each of two facets over
+/// four corners of its own, cell by cell.
+fn skin(cells: &[[i32; 3]]) -> (Vec<V3>, Vec<Tri>) {
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for c in cells {
+        for axis in 0..3 {
+            for side in [0, 1] {
+                let mut beyond = *c;
+                beyond[axis] += if side == 1 { 1 } else { -1 };
+                if cells.contains(&beyond) {
+                    continue;
+                }
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+                if side == 0 {
+                    corners.reverse();
+                }
+                let first = u32::try_from(points.len()).unwrap();
+                for [du, dv] in corners {
+                    let mut p = *c;
+                    p[axis] += side;
+                    p[u] += du;
+                    p[v] += dv;
+                    points.push(p.map(|k| f64::from(k) * 10.0));
+                }
+                triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+            }
+        }
+    }
+    (points, triangles)
+}
+
+/// The meshes `parts` as one, each over corners of its own.
+fn together(parts: &[(Vec<V3>, Vec<Tri>)]) -> (Vec<V3>, Vec<Tri>) {
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    for (p, t) in parts {
+        let first = u32::try_from(points.len()).unwrap();
+        points.extend_from_slice(p);
+        triangles.extend(t.iter().map(|t| t.map(|c| c + first)));
+    }
+    (points, triangles)
+}
+
+/// A plate of 570 mm³, 1 mm thick, its edge at x = 19, z = 30 along the y axis.
+fn plate_of_570() -> (Vec<V3>, Vec<Tri>) {
+    cuboid([0.0; 3], [19.0, 1.0, 30.0])
+}
+
+/// A 1 mm cube and, after it, the plate it touches along that edge.
+fn cube_on_a_plate() -> (Vec<V3>, Vec<Tri>) {
+    together(&[cuboid([19.0, 0.0, 30.0], [20.0, 1.0, 31.0]), plate_of_570()])
+}
+
+/// The 10 mm cube at `cell`, its sides `turned` cut along their other diagonals ([`recut`]).
+fn cube(cell: [i32; 3], turned: &[usize]) -> (Vec<V3>, Vec<Tri>) {
+    let low = cell.map(|k| 10.0 * f64::from(k));
+    recut(cuboid(low, low.map(|x| x + 10.0)), turned)
+}
+
+/// The box with its sides `turned` (below, above, front, right, back, left) cut along their other
+/// diagonals.
+fn recut((points, mut triangles): (Vec<V3>, Vec<Tri>), turned: &[usize]) -> (Vec<V3>, Vec<Tri>) {
+    for side in turned {
+        let (one, other) = (
+            2 * side + usize::from(*side == 0),
+            2 * side + usize::from(*side > 0),
+        );
+        let ([a, b, c], [_, _, d]) = (triangles[one], triangles[other]);
+        (triangles[one], triangles[other]) = ([a, b, d], [b, c, d]);
+    }
+    (points, triangles)
+}
+
+/// A wedge 10 mm high, facing out: its edge stands on `at`, and its two sides run 10 mm from it
+/// at `from` and `to` degrees. It holds 500 mm³ times the sine of the angle between them.
+fn wedge(at: [f64; 2], from: f64, to: f64) -> (Vec<V3>, Vec<Tri>) {
+    let foot = |degrees: f64| {
+        let a = degrees.to_radians();
+        [at[0] + 10.0 * det::cos(a), at[1] + 10.0 * det::sin(a)]
+    };
+    upright([at, foot(from), foot(to)])
+}
+
+/// A roof 100 mm wide, 8.8 mm high and 10 mm long, 4400 mm³, its ridge of 160 degrees on the z axis
+/// moved by `y` and pointing the way `to` says: up (1) or down (-1).
+fn roof(to: f64, y: f64) -> (Vec<V3>, Vec<Tri>) {
+    upright([[0.0, 0.0], [-50.0, -8.8], [50.0, -8.8]].map(|p| [to * p[0], to * p[1] + y]))
+}
+
+/// A prism 10 mm high over the triangle `base`, given anticlockwise, facing out.
+fn upright(base: [[f64; 2]; 3]) -> (Vec<V3>, Vec<Tri>) {
+    let points = [0.0, 10.0]
+        .iter()
+        .flat_map(|z| base.map(|[x, y]| [x, y, *z]))
+        .collect();
+    let triangles = vec![
+        [0, 2, 1],
+        [3, 4, 5],
+        [0, 1, 4],
+        [0, 4, 3],
+        [1, 2, 5],
+        [1, 5, 4],
+        [2, 0, 3],
+        [2, 3, 5],
+    ];
+    (points, triangles)
+}
+
+/// A hollow of four facets, facing in, with one edge 20 mm up from `[at, at, 0]`. It is
+/// 20 x (10 x 10 - 3 x 3) / 6 = 303.333 mm³.
+fn hollow(at: f64) -> (Vec<V3>, Vec<Tri>) {
+    let points = vec![
+        [at, at, 0.0],
+        [at, at, 20.0],
+        [at + 10.0, at + 3.0, 10.0],
+        [at + 3.0, at + 10.0, 10.0],
+    ];
+    (points, vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+}
+
+/// A bar 10 mm thick and 5 mm high with one of its upright edges at x = `at` in the plane y = 0,
+/// on the side of it that `to` says: left (1) or right (-1).
+fn bar(sides: u32, to: f64, at: f64) -> (Vec<V3>, Vec<Tri>) {
+    let (points, triangles) = cylinder(sides, 5.0, 5.0);
+    let moved = |[x, y, z]: V3| [to * (x - 5.0) + at, to * y, z];
+    (points.into_iter().map(moved).collect(), triangles)
+}
+
+/// The mesh turned inside out.
+fn inside_out((points, triangles): (Vec<V3>, Vec<Tri>)) -> (Vec<V3>, Vec<Tri>) {
+    let turned = triangles.iter().map(|[a, b, c]| [*a, *c, *b]).collect();
+    (points, turned)
+}
+
+/// The mesh with its facet `turned` the other way round.
+fn with_turned((points, mut triangles): (Vec<V3>, Vec<Tri>), turned: usize) -> (Vec<V3>, Vec<Tri>) {
+    let [a, b, c] = triangles[turned];
+    triangles[turned] = [a, c, b];
+    (points, triangles)
+}
+
+/// The mesh without its facet `gone`.
+fn without((points, mut triangles): (Vec<V3>, Vec<Tri>), gone: usize) -> (Vec<V3>, Vec<Tri>) {
+    triangles.remove(gone);
+    (points, triangles)
+}
+
+/// The mesh turned 30 degrees about the z axis.
+fn on_the_slant((points, triangles): (Vec<V3>, Vec<Tri>)) -> (Vec<V3>, Vec<Tri>) {
+    let a = 30f64.to_radians();
+    let (c, s) = (det::cos(a), det::sin(a));
+    let turn = |[x, y, z]: V3| [x * c - y * s, x * s + y * c, z];
+    (points.into_iter().map(turn).collect(), triangles)
+}
+
+#[test]
+fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
+    // #45543: two 10 mm cubes that meet along one edge, which has four facets. Two went and the
+    // hole was filled, one facet of each cube taken with the other's: 1833.333 mm³ for 2000, and
+    // nothing said. Now every facet stays, and the mesh is refused for the edge.
+    let low = || cuboid([0.0; 3], [10.0; 3]);
+    let across = || cuboid([10.0, 10.0, 0.0], [20.0, 20.0, 10.0]);
+    let edge = [0.0, 0.0];
+    // Two plates face to face, the faces between them cut along different diagonals.
+    let plate = cuboid([0.0; 3], [10.0, 10.0, 1.0]);
+    let mut upper = cuboid([0.0, 0.0, 1.0], [10.0, 10.0, 2.0]);
+    upper.1[0] = [0, 3, 1];
+    upper.1[1] = [1, 3, 2];
+    // Each with how many facets go (the walls where two solids stand face to face), and whether
+    // the repair says that shells share edges (it does where no edge has more than four facets).
+    let cases = [
+        ("cubes", together(&[low(), across()]), 0, true),
+        (
+            "cubes on the slant",
+            on_the_slant(together(&[low(), across()])),
+            0,
+            true,
+        ),
+        (
+            "boxes of 756 and 528 mm³",
+            together(&[
+                cuboid([0.0; 3], [14.0, 9.0, 6.0]),
+                cuboid([14.0, 9.0, 0.0], [22.0, 20.0, 6.0]),
+            ]),
+            0,
+            true,
+        ),
+        (
+            "three wedges",
+            together(&[
+                wedge(edge, 0.0, 60.0),
+                wedge(edge, 120.0, 180.0),
+                wedge(edge, 240.0, 300.0),
+            ]),
+            0,
+            false,
+        ),
+        (
+            "two wedges face to face, and one across",
+            together(&[
+                wedge(edge, 0.0, 60.0),
+                wedge(edge, 60.0, 120.0),
+                wedge(edge, 210.0, 270.0),
+            ]),
+            4,
+            false,
+        ),
+        (
+            "two plates face to face, and one across",
+            together(&[plate, upper, cuboid([10.0, 10.0, 0.0], [20.0, 20.0, 1.0])]),
+            4,
+            false,
+        ),
+        (
+            "two bars of six sides",
+            together(&[bar(6, 1.0, 0.0), bar(6, -1.0, 0.0)]),
+            0,
+            true,
+        ),
+        (
+            "two roofs, ridge on ridge",
+            together(&[roof(1.0, 0.0), roof(-1.0, 0.0)]),
+            0,
+            true,
+        ),
+        (
+            "cubes, one facet the other way round",
+            with_turned(together(&[low(), across()]), 0),
+            0,
+            false,
+        ),
+        (
+            "cubes, far from a block a hundred times their size",
+            together(&[low(), across(), cuboid([100.0; 3], [210.0; 3])]),
+            0,
+            true,
+        ),
+        // One given inside out: 120 mm³ came back for 600 + 720, and 569 for 571.
+        (
+            "a box beside one inside out",
+            together(&[
+                recut(cuboid([0.0; 3], [10.0, 10.0, 6.0]), &[4]),
+                inside_out(cuboid([10.0, 10.0, 0.0], [25.0, 18.0, 6.0])),
+            ]),
+            0,
+            true,
+        ),
+        (
+            "a 1 mm cube, inside out, on an edge of a plate",
+            together(&[
+                inside_out(cuboid([19.0, 0.0, 30.0], [20.0, 1.0, 31.0])),
+                plate_of_570(),
+            ]),
+            0,
+            true,
+        ),
+        // 476 mm³ came back for 571, as the plate lost a sixth; 570.833 if it is given first.
+        (
+            "a 1 mm cube on an edge of a plate",
+            cube_on_a_plate(),
+            0,
+            true,
+        ),
+        (
+            "a cube and a hollow in it",
+            together(&[cuboid([0.0; 3], [20.0; 3]), hollow(0.0)]),
+            0,
+            true,
+        ),
+        (
+            "two hollows in a block",
+            together(&[
+                cuboid([-15.0, -15.0, -5.0], [25.0, 25.0, 15.0]),
+                inside_out(low()),
+                inside_out(across()),
+            ]),
+            0,
+            true,
+        ),
+    ];
+    for (name, (points, triangles), gone, shells) in cases {
+        let r = repaired(&points, &triangles).report;
+        assert!(!r.closed(), "{name}: {r:?}");
+        assert_eq!((r.crowded_edges, r.open_edges), (1, 0), "{name}: {r:?}");
+        assert_eq!(r.triangles_after, triangles.len() - gone, "{name}: {r:?}");
+        assert_eq!(r.shells_sharing_edges, shells, "{name}: {r:?}");
+    }
+
+    // A tetrahedron with three more on the sides of one of its faces, which has no other edge and
+    // faces one way: 290 mm³, and 587.5 came back, also without that face.
+    let tetra = |corners: [V3; 4]| {
+        let facets = vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]];
+        (corners.to_vec(), facets)
+    };
+    let (a, b, c) = ([0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
+    let four = together(&[
+        tetra([a, b, [0.0, 0.0, 10.0], c]),
+        tetra([a, b, [5.0, -2.0, -5.0], [5.0, -5.0, -2.0]]),
+        tetra([a, c, [-5.0, 5.0, -2.0], [-2.0, 5.0, -5.0]]),
+        tetra([b, c, [7.0, 7.0, -5.0], [9.0, 9.0, -2.0]]),
+    ]);
+    for (points, triangles) in [without(four.clone(), 2), four] {
+        let r = repaired(&points, &triangles).report;
+        assert!(!r.closed(), "{r:?}");
+        assert_eq!((r.crowded_edges, r.open_edges), (3, 0), "{r:?}");
+        assert_eq!(r.triangles_after, triangles.len(), "{r:?}");
+    }
+
+    // Five cubes, two of which share the edge x = y = 10, z 10..20. Facets on it are on other edges
+    // of four too, and stay there: taken off, 5166.667 mm³ came back for 5000.
+    let r = repaired_parts(&[
+        cube([0, 1, 1], &[4, 5]),
+        cube([0, 0, 2], &[0, 3, 4]),
+        cube([0, 0, 1], &[4]),
+        cube([1, 0, 2], &[4]),
+        cube([1, 1, 1], &[]),
+    ]);
+    assert_eq!(
+        (r.report.crowded_edges, r.report.open_edges),
+        (1, 0),
+        "{:?}",
+        r.report
+    );
+
+    // The same with one facet missing: one of the top, far from the edge, and one at the edge,
+    // which leaves it an odd number. Of the cube on the plate it can be any of the 24: 476,
+    // 574.167 or 576 mm³ came back for 571. So did 697.426 for the two bars, 715.468 by hand,
+    // and 873.333 for the cube with a blade standing half in it, 1020 by hand.
+    let mut lacking = vec![
+        ("top".into(), together(&[low(), without(across(), 2)])),
+        (
+            "at the edge".into(),
+            together(&[low(), without(across(), 5)]),
+        ),
+        (
+            "top, a hair apart".into(),
+            together(&[
+                low(),
+                without(cuboid([10.0005, 10.0005, 0.0], [20.0005, 20.0005, 10.0]), 2),
+            ]),
+        ),
+        (
+            "one of three wedges, at the edge".into(),
+            together(&[
+                wedge(edge, 0.0, 60.0),
+                wedge(edge, 120.0, 180.0),
+                without(wedge(edge, 240.0, 300.0), 2),
+            ]),
+        ),
+        (
+            "a bar of six sides, at the edge, beside one of 36".into(),
+            together(&[without(bar(6, 1.0, 0.0), 8), bar(36, -1.0, 0.0)]),
+        ),
+        (
+            "a cube, at the edge, and a blade half in it".into(),
+            together(&[
+                without(low(), 6),
+                tetra([
+                    [10.0, 10.0, 0.0],
+                    [10.0, 10.0, 10.0],
+                    [4.0, 8.0, 5.0],
+                    [4.0, 12.0, 5.0],
+                ]),
+            ]),
+        ),
+    ];
+    for gone in 0..24 {
+        let name = format!("the cube on the plate, facet {gone}");
+        lacking.push((name, without(cube_on_a_plate(), gone)));
+    }
+    for (name, (points, triangles)) in lacking {
+        let r = repaired(&points, &triangles).report;
+        assert!(!r.closed(), "{name}: {r:?}");
+        assert_eq!(
+            (r.crowded_edges, r.facets_unhooked),
+            (1, 0),
+            "{name}: {r:?}"
+        );
+    }
+
+    // A cube with a wedge of 480 mm³ on each of two edges that meet, without the facet between
+    // them: two of its sides are shared edges, which keep three facets and are not open.
+    // 2326.667 mm³ came back for 1960.
+    let beside = upright([[10.0, 10.0], [20.0, 12.0], [12.0, 20.0]]);
+    let lying = beside.0.iter().map(|[x, y, z]| [*y, *z, *x]).collect();
+    let over = (lying, beside.1.clone());
+    let r = repaired_parts(&[without(cube([0; 3], &[3]), 7), beside, over]).report;
+    assert!(!r.closed(), "{r:?}");
+    assert_eq!((r.crowded_edges, r.facets_unhooked), (2, 0), "{r:?}");
+}
+
+#[test]
+fn solids_a_hair_apart_along_an_edge_stay_as_they_were_given() {
+    // #45543: the same cubes 0.0005 mm apart, nearer than two corners that are one: 2166.725 mm³
+    // came back for 2000. Each row's volume is its solids' added up (a hollow's taken off).
+    let low = || cuboid([0.0; 3], [10.0; 3]);
+    let across = |gap: f64| {
+        cuboid(
+            [10.0 + gap, 10.0 + gap, 0.0],
+            [20.0 + gap, 20.0 + gap, 10.0],
+        )
+    };
+    // Seven cubes in a ring that is open at one corner, where the last one's corner is moved
+    // 0.0005 mm in from the first's: 7000 mm³ less 10 x 10 x 0.0005.
+    let ring = [
+        [0, 0, 0],
+        [-1, 0, 0],
+        [-1, 1, 0],
+        [-1, 2, 0],
+        [0, 2, 0],
+        [1, 2, 0],
+        [1, 1, 0],
+    ];
+    let (mut ring_points, ring_triangles) = skin(&ring);
+    let last = ring_points.len() - 5 * 4;
+    for p in &mut ring_points[last..] {
+        if p[0] == 10.0 && p[1] == 10.0 {
+            *p = [10.0005, 10.0005, p[2]];
+        }
+    }
+    let wedges = 1500.0 * det::sin(60f64.to_radians());
+    // Two cylinders of 24 sides, one of them 0.0005 mm off the line at the top alone.
+    let cylinders = 3000.0 * det::sin(15f64.to_radians());
+    let mut leaning = bar(24, -1.0, 0.0);
+    for p in &mut leaning.0 {
+        p[0] += 0.0001 * p[2];
+    }
+    for (name, (points, triangles), volume) in [
+        ("cubes", together(&[low(), across(0.0005)]), 2000.0),
+        (
+            "cubes on the slant",
+            on_the_slant(together(&[low(), across(0.0005)])),
+            2000.0,
+        ),
+        (
+            "cubes a millionth apart",
+            together(&[low(), across(0.000001)]),
+            2000.0,
+        ),
+        (
+            "a 1 mm cube and a plate",
+            together(&[
+                cuboid([19.0005, 0.0, 30.0005], [20.0005, 1.0, 31.0005]),
+                plate_of_570(),
+            ]),
+            571.0,
+        ),
+        (
+            "cubes, one given inside out",
+            together(&[low(), inside_out(across(0.0005))]),
+            2000.0,
+        ),
+        (
+            "boxes",
+            together(&[
+                cuboid([0.0; 3], [14.0, 9.0, 6.0]),
+                cuboid([14.0004, 9.0004, 0.0], [22.0004, 20.0004, 6.0]),
+            ]),
+            756.0 + 528.0,
+        ),
+        (
+            "three wedges",
+            together(&[
+                wedge([0.0, 0.0], 0.0, 60.0),
+                wedge([-0.0005, 0.0003], 120.0, 180.0),
+                wedge([0.0, -0.0006], 240.0, 300.0),
+            ]),
+            wedges,
+        ),
+        (
+            "a cube and a hollow in it",
+            together(&[cuboid([0.0; 3], [20.0; 3]), hollow(0.0005)]),
+            8000.0 - 20.0 * 91.0 / 6.0,
+        ),
+        (
+            "two hollows in a block",
+            together(&[
+                cuboid([-15.0, -15.0, -5.0], [25.0, 25.0, 15.0]),
+                inside_out(low()),
+                inside_out(across(0.0005)),
+            ]),
+            32000.0 - 2000.0,
+        ),
+        (
+            "roofs, ridge on ridge",
+            together(&[roof(1.0, 0.0), roof(-1.0, 0.0005)]),
+            8800.0,
+        ),
+        (
+            "cylinders",
+            together(&[bar(24, 1.0, 0.0), bar(24, -1.0, 0.0005)]),
+            cylinders,
+        ),
+        (
+            "cylinders that meet at one end of the line",
+            together(&[bar(24, 1.0, 0.0), leaning]),
+            cylinders,
+        ),
+        (
+            "cubes, far from a block a hundred times their size",
+            together(&[low(), across(0.0005), cuboid([100.0; 3], [210.0; 3])]),
+            2000.0 + 1_331_000.0,
+        ),
+        (
+            "one solid beside itself",
+            (ring_points, ring_triangles),
+            7000.0 - 0.05,
+        ),
+    ] {
+        let r = repaired(&points, &triangles);
+        assert_eq!(r.report.triangles_after, triangles.len(), "{name}");
+        assert_eq!(r.report.triangles_removed, 0, "{name}: {:?}", r.report);
+        assert!(r.report.closed(), "{name}: {:?}", r.report);
+        assert!(shown_closed(&r.mesh), "{name}");
+        let v = r.mesh.volume_mm3();
+        assert!((v - volume).abs() < 1e-6, "{name}: {v} for {volume}");
+    }
+}
+
+#[test]
+fn walls_flaps_and_solids_in_one_another_are_still_put_right() {
+    // What an edge of more than two facets is otherwise: none of these only touch there.
+    let low = || cuboid([0.0; 3], [10.0; 3]);
+    // Side by side, the faces between them cut along different diagonals.
+    let beside = |gap: f64| cuboid([10.0 + gap, 0.0, 0.0], [20.0 + gap, 10.0, 10.0]);
+    let flaps = |x: f64, y: f64| {
+        let points = vec![[0.0; 3], [x, y, 0.0], [x, y, 10.0], [0.0, 0.0, 10.0]];
+        (points, vec![[0, 1, 2], [0, 2, 3]])
+    };
+    let wall = (
+        vec![
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [10.0, 0.0, 10.0],
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    );
+    for (name, (points, triangles), volume) in [
+        ("face to face", together(&[low(), beside(0.0)]), 2000.0),
+        (
+            "face to face but for a hair",
+            together(&[low(), beside(0.0005)]),
+            2000.05,
+        ),
+        // The wedge keeps two thirds of its 383 mm³, inside the cube, and Convert Mesh unites them.
+        (
+            "a wedge inside a cube, on its edge",
+            together(&[low(), wedge([0.0, 0.0], 20.0, 70.0)]),
+            1000.0 + 1000.0 / 3.0 * det::sin(50f64.to_radians()),
+        ),
+        (
+            "two flaps on an edge of a cube",
+            together(&[low(), flaps(-1.0, 0.0), inside_out(flaps(0.0, -1.0))]),
+            1000.0,
+        ),
+        (
+            "a wall across a box",
+            together(&[skin(&[[0, 0, 0], [1, 0, 0]]), wall]),
+            2000.0,
+        ),
+    ] {
+        let r = repaired(&points, &triangles);
+        assert!(r.report.closed(), "{name}: {:?}", r.report);
+        assert!(shown_closed(&r.mesh), "{name}");
+        let v = r.mesh.volume_mm3();
+        assert!((v - volume).abs() < 1e-6, "{name}: {v} for {volume}");
+    }
+
+    // A cube on another without the face it stands on: three facets at each edge between them.
+    // Any other facet of it missing, the upper cube is open, but not at such an edge.
+    let upper = without(without(cuboid([0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), 0), 0);
+    assert_solid(&repaired_parts(&[low(), upper.clone()]), 2000.0, 1e-6);
+    for gone in 0..upper.1.len() {
+        let open = without(upper.clone(), gone);
+        assert_solid(&repaired_parts(&[low(), open]), 2000.0, 1e-6);
+    }
+}
+
+#[test]
+fn a_speck_on_an_edge_of_a_solid_is_still_debris() {
+    // Four facets 0.1 mm high on the diagonal of a 10 mm cube's top: 4.4 mm² beside 600. The edge
+    // keeps the cube's two, and the speck goes, as it did before solids that only touch were kept
+    // (#45543).
+    let speck = |gap: f64| {
+        let (foot, top) = (10.0 + gap, 10.1 + gap);
+        let points = vec![
+            [0.0, 0.0, foot],
+            [10.0, 10.0, foot],
+            [5.1, 4.9, top],
+            [4.9, 5.1, top],
+        ];
+        (points, vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    };
+    for gap in [0.0, 0.0005] {
+        let r = repaired_parts(&[cuboid([0.0; 3], [10.0; 3]), speck(gap)]);
+        assert_eq!(r.mesh.triangles.len(), 12, "{gap}: {:?}", r.report);
+        assert_solid(&r, 1000.0, 1e-6);
+    }
+}
+
+#[test]
+fn corners_are_not_made_one_where_that_makes_a_solid_touch_itself() {
+    // A 10 mm cube with one corner pushed in to 0.004 mm from another: 333.4 mm³. The surface folds
+    // there, and its corners were made one, which gave an edge four facets: 666.667 came back.
+    let (mut points, triangles) = cube([0, 0, 0], &[2]);
+    points[7] = [10.0, 0.0, 0.004];
+    let r = repaired(&points, &triangles);
+    assert_eq!(r.report.corners_merged, 0, "{:?}", r.report);
+    assert_solid(&r, 333.4, 1e-6);
+}
+
+fn repaired_parts(parts: &[(Vec<V3>, Vec<Tri>)]) -> Repaired {
+    let (points, triangles) = together(parts);
+    repaired(&points, &triangles)
+}
+
+#[test]
+fn round_solids_that_touch_along_a_line_are_still_closed() {
+    // Two cylinders side by side, and two bores, of 24 sides each. The edge they share can lose
+    // two facets: 0.367 mm³ of the 776.457 and 903.543 by hand, where the 24 sides leave out 8.9
+    // of the circles' 785.398. Exactly on one line, a millionth of a millimetre from it, which
+    // Convert Mesh takes for the line, and without a facet at the edge. Of three in a row the
+    // middle one is on the line with one and a hair from the other: both lines are repaired, as
+    // the middle one cannot be held out of one alone.
+    let left = || bar(24, 1.0, 0.0);
+    let block = || cuboid([-12.0, -7.0, 0.0], [12.0, 7.0, 5.0]);
+    for (name, parts, volume) in [
+        ("cylinders", vec![left(), bar(24, -1.0, 0.0)], 776.0897),
+        ("a hair apart", vec![left(), bar(24, -1.0, 1e-6)], 776.0897),
+        (
+            "three in a row",
+            vec![bar(24, 1.0, -10.0005), left(), bar(24, -1.0, 1e-6)],
+            1163.953,
+        ),
+        (
+            "a facet missing",
+            vec![left(), without(bar(24, -1.0, 0.0), 26)],
+            776.0897,
+        ),
+        // 2.521 mm³ came back for 778.937: the whole bar was turned with its first facet.
+        (
+            "the first facet the other way round",
+            vec![with_turned(left(), 0), bar(36, -1.0, 0.0)],
+            778.5698,
+        ),
+        (
+            "bores",
+            vec![block(), inside_out(left()), inside_out(bar(24, -1.0, 0.0))],
+            903.9103,
+        ),
+    ] {
+        let r = repaired_parts(&parts);
+        assert!(r.report.closed(), "{name}: {:?}", r.report);
+        assert_solid(&r, volume, 1e-3);
+    }
+
+    // Three of 12 sides in a row: 0.7 % would go from the middle one at each of its two lines.
+    // And two, one of them inside out.
+    let twelve = |to: f64, at: f64| bar(12, to, at);
+    for (name, parts, edges) in [
+        (
+            "three of 12 sides",
+            vec![twelve(1.0, -10.0), twelve(1.0, 0.0), twelve(-1.0, 0.0)],
+            2,
+        ),
+        (
+            "one inside out",
+            vec![left(), inside_out(bar(24, -1.0, 0.0))],
+            1,
+        ),
+    ] {
+        let r = repaired_parts(&parts).report;
+        assert!(!r.closed(), "{name}: {r:?}");
+        assert_eq!((r.crowded_edges, r.open_edges), (edges, 0), "{name}: {r:?}");
+    }
+}
+
+#[test]
+fn facets_round_an_edge_are_read_in_order_without_the_walls() {
+    // Facets on the edge from corner 0 to corner 1, by where their third corner lies round it
+    // and whether they run from 0 to 1.
+    let read = |facets: &[([f64; 2], bool)]| -> Option<Vec<(usize, bool)>> {
+        let mut points = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 10.0]];
+        let mut on = Vec::new();
+        for (number, ([x, y], forth)) in facets.iter().enumerate() {
+            let c = u32::try_from(points.len()).unwrap();
+            points.push([*x, *y, 3.0]);
+            on.push((number, if *forth { [0, 1, c] } else { [1, 0, c] }));
+        }
+        let round = round_edge(&points, (0, 1), &on)?;
+        Some(round.iter().map(|(n, way, _)| (*n, *way)).collect())
+    };
+    let (east, north, west, south) = ([10.0, 0.0], [0.0, 10.0], [-10.0, 0.0], [0.0, -10.0]);
+    assert_eq!(
+        read(&[(east, true), (west, true), (north, false), (south, false)]),
+        Some(vec![(3, false), (0, true), (2, false), (1, true)])
+    );
+    // Two that lie on one another to a millionth, run opposite ways and are left out, beside the
+    // first and across from it, where the turn ends.
+    let hair = |[x, y]: [f64; 2]| [x, y + 1e-6];
+    let under = |[x, y]: [f64; 2]| [x, y - 1e-6];
+    assert_eq!(
+        read(&[
+            (east, true),
+            (hair(east), false),
+            (north, true),
+            (south, false)
+        ]),
+        Some(vec![(3, false), (2, true)])
+    );
+    assert_eq!(
+        read(&[
+            (east, true),
+            (hair(west), true),
+            (under(west), false),
+            (north, false)
+        ]),
+        Some(vec![(0, true), (3, false)])
+    );
+    // Two that run the same way say nothing, nor does a facet no higher than a weld.
+    assert_eq!(
+        read(&[(east, true), (hair(east), true), (north, false)]),
+        None
+    );
+    assert_eq!(
+        read(&[(east, true), (hair(west), true), (under(west), true)]),
+        None
+    );
+    assert_eq!(
+        read(&[(east, true), ([0.0005, 0.0], false), (north, false)]),
+        None
+    );
 }
 
 /// A closed prism of `sides` round a circle of `radius` (mm) from z = 0 to `height`, facing out;
@@ -1371,8 +2076,9 @@ fn an_edge_of_thousands_of_facets_is_untangled_within_the_work_limit_and_can_be_
     let go = &|| Ok(());
     let mut triangles = fan.clone();
     let mut work = 0;
+    let none = BTreeMap::new();
     assert_eq!(
-        untangle(&points, &mut triangles, &mut work, go),
+        untangle(&points, &mut triangles, &none, &mut work, go),
         Ok(3_000 - 2)
     );
     assert_eq!(edge_uses(&triangles).get(&key(0, 1)), Some(&2));
@@ -1388,13 +2094,13 @@ fn an_edge_of_thousands_of_facets_is_untangled_within_the_work_limit_and_can_be_
     // Past the work limit the repair stops, and it stops when cancelled.
     let mut work = MOST_FILL_WORK;
     assert_eq!(
-        untangle(&points, &mut fan.clone(), &mut work, go),
+        untangle(&points, &mut fan.clone(), &none, &mut work, go),
         Err(RepairError::Limit)
     );
     let mut work = 0;
     let cancelled = &|| Err(RepairError::Cancelled);
     assert_eq!(
-        untangle(&points, &mut fan.clone(), &mut work, cancelled),
+        untangle(&points, &mut fan.clone(), &none, &mut work, cancelled),
         Err(RepairError::Cancelled)
     );
 }
@@ -5440,7 +6146,7 @@ fn cancel_stops_the_pair_search_on_one_edge_while_it_runs() {
     };
     let mut work = 0;
     assert_eq!(
-        untangle(&points, &mut fan, &mut work, &stop),
+        untangle(&points, &mut fan, &BTreeMap::new(), &mut work, &stop),
         Err(RepairError::Cancelled)
     );
     assert_eq!(checks.get(), 2);

@@ -14,12 +14,19 @@
 //!    over the corners it has. An open edge with an open corner of another face on it (to a
 //!    micrometre, between its ends) is split there, so faces that meet part way along an edge
 //!    share whole edges (a T-junction, common in exports from CAD).
-//! 2. Each sheet is turned one way ([`difference::orient`]), so a hole's rim runs one way.
+//! 2. Each sheet is turned one way ([`difference::orient`]), so a hole's rim runs one way: a
+//!    closed one out, another the way most of its facets were given.
 //! 3. An edge that more than two facets share (a fin, a flap, a wall inside the part) keeps the
 //!    two that best continue each other: one each way along it, held to the rest by the most
 //!    ordinary edges, bending least. The others go, and the holes they leave are filled next
 //!    (cutting and stitching, A. Guéziec, G. Taubin, F. Lazarus, B. Horn, "Cutting and
-//!    Stitching: Converting Sets of Polygons to Manifold Surfaces", IEEE TVCG 2001).
+//!    Stitching: Converting Sets of Polygons to Manifold Surfaces", IEEE TVCG 2001). An edge
+//!    along which solids only touch has nothing to take off: where they share it, it keeps all
+//!    its facets, and the mesh is not closed ([`touching_edges`]). Where they lie a hair apart,
+//!    step 1 would make them share it, so all but one of them are kept as they were given
+//!    ([`made_to_touch`]). Round ones that share a line, nearly flat there, are parted or joined
+//!    as at any other edge, and a speck on an edge of a solid is debris, where that cuts a
+//!    hundredth of a solid or less off it ([`MOST_CUT`]).
 //! 4. Each hole, a loop of edges that only one facet has, is filled with new facets over the
 //!    rim's own corners. A loop of up to [`MOST_OPTIMAL`] edges gets the triangulation of least
 //!    bending: the one whose largest angle against its neighbours (the facets round the hole,
@@ -63,8 +70,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
+use super::boundary::coincident_vertices;
 use super::difference;
 use super::mesh::{weld_mapped, Mesh, Refusal};
+use super::winding;
 use crate::math::{det, Vec3};
 use crate::mesh_reduce::volume::solid_angle_terms;
 use cad_geom::disjoint::root;
@@ -189,7 +198,7 @@ pub struct RepairReport {
     pub shells_sharing_edges: bool,
     /// The input is one closed, consistently wound surface that touches itself along this many
     /// edges (each of four facets, two running either way), and not shells sharing them: the
-    /// repair cannot close it, as the facets it takes off such an edge leave holes round it.
+    /// repair cannot close it, as no two facets of such an edge go together more than the others.
     /// Only reported after an unsuccessful repair.
     pub pinched_edges: usize,
     /// The ends of the first edge the surface touches itself along ([`Self::pinched_edges`]),
@@ -271,8 +280,9 @@ fn repair_within(
         return Err(RepairError::Invalid);
     }
     // A closed piece that the repair would erase (a needle whose corners the weld or a merge
-    // makes one, its facets then given twice and dropped) is kept as it was given, beside the
-    // rest repaired without it. Each round holds out at least one more piece.
+    // makes one, its facets then given twice and dropped), or join to another it only touches,
+    // is kept as it was given, beside the rest repaired without it. Each round holds out at
+    // least one more piece.
     let mut rest: Vec<usize> = (0..triangles.len()).collect();
     let mut held: Vec<usize> = Vec::new();
     let (mut rounds, mut gone_through) = (0usize, 0usize);
@@ -495,7 +505,8 @@ struct Given {
 enum Attempt {
     /// The mesh repaired, and its facets as given with what the passes made of them.
     Done(Box<Repaired>, Box<Given>),
-    /// The triangles (by index into those given) of closed pieces the repair would erase.
+    /// The triangles (by index into those given) of closed pieces the repair would erase, or
+    /// join to another they only touch.
     Lost(Vec<usize>),
 }
 
@@ -539,14 +550,17 @@ fn attempt(
     // A piece closed as given that the weld takes out whole (a needle shorter than
     // [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the same
     // facet each way, both dropped) is held out and the rest repaired again.
-    let lost = lost_to_map(
+    let to = |c: u32| became.get(c as usize).copied().unwrap_or(c);
+    let mut lost = lost_to_map(positions, &points, &exact, &oriented, &given.members, &to);
+    // So is one the weld makes touch along an edge.
+    lost.extend(made_to_touch(
         positions,
         &points,
         &exact,
-        &oriented,
         &given.members,
-        &|c| became.get(c as usize).copied().unwrap_or(c),
-    );
+        &edge_uses(&tris),
+        &to,
+    ));
     if !lost.is_empty() {
         let mut out: Vec<usize> = lost
             .iter()
@@ -580,7 +594,7 @@ fn attempt(
     // facet a collapse or a merge moved and the facet it became: the facets as given are
     // followed through these to step 7.
     let mut pieces: Vec<(Tri, Tri)> = Vec::new();
-    one_pass(
+    let mut left = one_pass(
         &points,
         &mut tris,
         &mut report,
@@ -593,9 +607,9 @@ fn attempt(
     // micrometres; those near each other are made one, and the mesh goes through a pass again,
     // which puts right what the merge leaves (facets given twice, edges of more than two).
     for _ in 1..MOST_PASSES {
-        // A part left open as flat to within rounding is kept as the pass left it (see
-        // `one_pass`): no later pass may take it out.
-        if report.sheets_left_open > 0 {
+        // A part left open as flat to within rounding, or solids left touching along an edge, are
+        // kept as the pass left them (see `one_pass`): no later pass may take them out.
+        if left != Left::Done {
             break;
         }
         let (tris_before, report_before, pieces_before) =
@@ -645,14 +659,15 @@ fn attempt(
             &mut pieces,
             &stop,
         ) {
-            Ok(()) => {}
             // The whole mesh was one fold (a solid of next to no thickness): merging its corners
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
-            Err(RepairError::Invalid) => {
+            // So it is where the merge made parts touch along an edge that did not before.
+            Ok(Left::Touching) | Err(RepairError::Invalid) => {
                 (tris, report) = (tris_before, report_before);
                 pieces.truncate(pieces_before);
                 break;
             }
+            Ok(after) => left = after,
             Err(other) => return Err(other),
         }
     }
@@ -682,6 +697,17 @@ fn attempt(
     ))
 }
 
+/// What one pass leaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Nothing that refuses the mesh: another pass may follow.
+    Done,
+    /// A part open as flat to within rounding, which refuses the mesh.
+    Flat,
+    /// Solids that touch along an edge, which refuse the mesh.
+    Touching,
+}
+
 /// Steps 1 (after the weld) to 6 of the repair, once, on `tris` over `points`; the report adds
 /// up what each pass does.
 fn one_pass(
@@ -692,7 +718,7 @@ fn one_pass(
     reach: &mut [f64],
     pieces: &mut Vec<(Tri, Tri)>,
     stop: &dyn Fn() -> Result<(), RepairError>,
-) -> Result<(), RepairError> {
+) -> Result<Left, RepairError> {
     let doubled = drop_doubles(tris);
     report.facets_doubled += doubled;
     report.triangles_removed += doubled;
@@ -704,15 +730,22 @@ fn one_pass(
     stop()?;
     report.edges_split += split_at_corners(points, tris, work, pieces, stop)?;
 
-    // 2. Each sheet one way, so the rim of every hole runs one way round.
+    // 2. Each sheet one way, so the rim of every hole runs one way round: the way most of its
+    // facets were given, and a closed one out. The edges where solids only touch are read between
+    // the two, as a hollow faces in.
+    stop()?;
+    winding::orient_like_source(tris, |_| {}).map_err(|_| RepairError::Invalid)?;
+    stop()?;
+    let touching = touching_edges(points, tris);
     stop()?;
     difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
 
     // 3. An edge of more than two facets keeps the pair that continue each other best; the
     // others (flaps, fins, walls inside) go, and the holes they leave are filled below. The
-    // sheets are turned one way again over the edges that pairing made ordinary.
+    // sheets are turned one way again over the edges that pairing made ordinary. An edge where
+    // solids only touch keeps its facets.
     stop()?;
-    let unhooked = untangle(points, tris, work, stop)?;
+    let unhooked = untangle(points, tris, &touching, work, stop)?;
     report.facets_unhooked += unhooked;
     report.triangles_removed += unhooked;
     if unhooked > 0 {
@@ -755,9 +788,11 @@ fn one_pass(
         index += 1;
         keep
     });
-    // The corners of the fills undone as flat: the pieces round them are kept below, however
-    // small, so that the mesh is refused with them rather than closed without them.
-    let uncertain: BTreeSet<u32> = removed_fill.iter().flatten().copied().collect();
+    // The corners of the fills undone as flat, and of the edges where solids touch: the pieces
+    // round them are kept below, however small, so that the mesh is refused with them rather than
+    // closed without them.
+    let mut uncertain: BTreeSet<u32> = removed_fill.iter().flatten().copied().collect();
+    uncertain.extend(touching.keys().flat_map(|(a, b)| [*a, *b]));
     // What the last pass left: a later pass sees the same sheets again.
     report.sheets_left_open = sheets.len();
     report.triangles_added += hole_of.len();
@@ -769,10 +804,14 @@ fn one_pass(
     let before = tris.len();
     report.pieces_removed += remove_debris(points, tris, &uncertain);
     report.triangles_removed += before - tris.len();
-    // A part flat to within rounding was left open: the mesh is refused with it, so nothing that
-    // could take its facets out (laying folds flat, a later pass) runs.
+    // A part flat to within rounding was left open, or solids touching along an edge: the mesh is
+    // refused with them, so nothing that could take their facets out (laying folds flat, a later
+    // pass) runs.
+    if !touching.is_empty() {
+        return Ok(Left::Touching);
+    }
     if !uncertain.is_empty() {
-        return Ok(());
+        return Ok(Left::Flat);
     }
 
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
@@ -807,7 +846,7 @@ fn one_pass(
             stop,
         )?;
     }
-    Ok(())
+    Ok(Left::Done)
 }
 
 /// Most passes the repair makes: the first, and the passes after merging crowded folds.
@@ -985,10 +1024,442 @@ fn bend(a: Option<V3>, b: Option<V3>) -> f64 {
     }
 }
 
-/// Every edge of more than two facets left with two: of the facets that run along it one way
-/// and those that run the other, the pair held to the rest of the mesh by the most edges of two
-/// facets, and of those the pair that bends least from one to the other. The other facets on the
-/// edge go. Returns how many went.
+/// The facets on the edge from `a` to `b`, each given with a number, in the order they come going
+/// round it: their numbers, whether each runs from `a` to `b`, and their angles round the edge
+/// (radians). Two that lie on one another and run opposite ways are left out: the wall where two
+/// solids stand face to face, with nothing between, or a fin. `None` where two that run the same
+/// way do, or a facet has no height over the edge. Facets lie on one another when their corners
+/// are nearer than two corners that are one ([`SAME_CORNER`]).
+fn round_edge(
+    points: &[V3],
+    (a, b): (u32, u32),
+    facets: &[(usize, Tri)],
+) -> Option<Vec<(usize, bool, f64)>> {
+    let at = |c: u32| points.get(c as usize).copied();
+    let from = at(a)?;
+    let axis = unit(sub(at(b)?, from))?;
+    let mut start: Option<V3> = None;
+    // Each facet's angle from the first, its height over the edge, its number and its way.
+    let mut round: Vec<(f64, f64, usize, bool)> = Vec::new();
+    for (number, t) in facets {
+        let apex = sub(at(t.iter().copied().find(|c| *c != a && *c != b)?)?, from);
+        let along = dot(apex, axis);
+        let out = sub(apex, axis.map(|x| x * along));
+        let height = dot(out, out).sqrt();
+        if height <= SAME_CORNER {
+            return None;
+        }
+        let zero = *start.get_or_insert(out);
+        let angle = det::atan2(dot(cross(axis, zero), out), dot(zero, out));
+        round.push((angle, height, *number, sides(*t).contains(&(a, b))));
+    }
+    round.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let meet = |x: &(f64, f64, usize, bool), y: &(f64, f64, usize, bool), turn: f64| {
+        (y.0 + turn - x.0) * x.1.min(y.1) <= SAME_CORNER
+    };
+    let mut clear: Vec<(f64, f64, usize, bool)> = Vec::new();
+    for next in round {
+        match clear.last() {
+            Some(last) if meet(last, &next, 0.0) => {
+                if last.3 == next.3 {
+                    return None;
+                }
+                clear.pop();
+            }
+            _ => clear.push(next),
+        }
+    }
+    // The last of the turn against the first.
+    let mut left = clear.as_slice();
+    while let [first, between @ .., last] = left {
+        if !meet(last, first, std::f64::consts::TAU) {
+            break;
+        }
+        if last.3 == first.3 {
+            return None;
+        }
+        left = between;
+    }
+    let order = left.iter().map(|(angle, _, n, way)| (*n, *way, *angle));
+    Some(order.collect())
+}
+
+/// Most that a round surface turns from one facet to the next (radians) for [`touch_in_a_line`]:
+/// a circle has twelve sides or more.
+const MOST_ROUND_TURN: f64 = 0.55;
+
+/// Whether a surface runs on nearly flat from one facet of a round ([`round_edge`]) to the next.
+fn runs_on(x: &(usize, bool, f64), y: &(usize, bool, f64)) -> bool {
+    (y.2 - x.2).rem_euclid(std::f64::consts::TAU) >= std::f64::consts::PI - MOST_ROUND_TURN
+}
+
+/// Whether two surfaces that each run on nearly flat touch along the edge that has the facets
+/// `round` ([`round_edge`]), as two cylinders side by side do, or two bores.
+fn touch_in_a_line(round: &[(usize, bool, f64)]) -> bool {
+    match round {
+        [a, b, c, d] => (runs_on(a, b) && runs_on(c, d)) || (runs_on(b, c) && runs_on(d, a)),
+        _ => false,
+    }
+}
+
+/// Whether facets with the solid ahead of them and behind them take turns in a round
+/// ([`round_edge`]), by the way each runs along the edge.
+fn take_turns(round: &[(usize, bool, f64)], way: &dyn Fn(&(usize, bool, f64)) -> bool) -> bool {
+    let next = round.iter().cycle().skip(1);
+    !round.is_empty() && round.iter().zip(next).all(|(x, y)| way(x) != way(y))
+}
+
+/// The facets of a round ([`round_edge`]) but those of specks: of pieces or sheets whose area is
+/// under [`DEBRIS_SHARE`] of the largest one's there.
+fn but_specks(
+    round: &[(usize, bool, f64)],
+    area: &dyn Fn(usize) -> f64,
+) -> Vec<(usize, bool, f64)> {
+    let largest = round.iter().map(|(f, ..)| area(*f)).fold(0.0, f64::max);
+    let solid = |(f, ..): &&(usize, bool, f64)| area(*f) >= DEBRIS_SHARE * largest;
+    round.iter().filter(solid).copied().collect()
+}
+
+/// What is cut off a solid whose facets `s` and `t` are taken off their edge `(a, b)` and the hole
+/// filled over their other two corners: the volume of the tetrahedron of the four.
+fn cut_between(points: &[V3], (a, b): (u32, u32), s: Tri, t: Tri) -> Option<f64> {
+    let other = |t: Tri| t.into_iter().find(|c| *c != a && *c != b);
+    let at = |c: u32| points.get(c as usize).copied();
+    let (c, d) = (other(s)?, at(other(t)?)?);
+    Some(dot(area_vector(points, a, b, c), sub(d, at(a)?)).abs() / 6.0)
+}
+
+/// Two corners nearer than this share of a mesh's diagonal (taken as 1 mm or more) are one corner
+/// to the conversion of the mesh into a solid (`weld` in `mesh_reconstruction`), at most.
+const CONVERTED_AS_ONE: f64 = 1e-7;
+
+/// The closed pieces of `members` (each by its facets, as indices into `tris`, whose corners are at
+/// `positions`) to hold out of the weld, which makes each corner `c` the corner `to(c)`, at
+/// `points`, so that it joins no two solids along an edge where they only touch ([`round_edge`]).
+/// As given they lie a hair apart there, and each is the boundary of a solid; welded, the edge has
+/// four facets or more, which no longer say whose they are. Of the pieces at such an edge, the one
+/// of the most facets stays to be repaired with the rest; a piece that touches itself is held out.
+/// Solids that come to lie face to face are left to the weld, which makes one of them, and so is a
+/// speck that the repair takes off a solid and cuts no more than [`MOST_CUT`] off that.
+///
+/// Round solids that touch along a line can be repaired when they share it ([`touching_edges`]),
+/// and not converted when they are held out and lie nearer than [`CONVERTED_AS_ONE`]: pieces that
+/// do so along some line are left to the weld at every such line. `uses` counts the facets at each
+/// edge of the welded mesh.
+fn made_to_touch(
+    positions: &[V3],
+    points: &[V3],
+    tris: &[Tri],
+    members: &[Vec<usize>],
+    uses: &HashMap<(u32, u32), u32>,
+    to: &dyn Fn(u32) -> u32,
+) -> BTreeSet<usize> {
+    if uses.values().all(|n| *n < 4) {
+        return BTreeSet::new();
+    }
+    let mut at_edge: BTreeMap<(u32, u32), Vec<(usize, Tri)>> = BTreeMap::new();
+    // The piece of each facet, one past the last for what is in none.
+    let mut piece_of = vec![members.len(); tris.len()];
+    for (piece, facets) in members.iter().enumerate() {
+        for facet in facets {
+            if let Some(of) = piece_of.get_mut(*facet) {
+                *of = piece;
+            }
+            let Some([a, b, c]) = tris.get(*facet).map(|t| t.map(to)) else {
+                continue;
+            };
+            if a == b || b == c || c == a {
+                continue;
+            }
+            for (x, y) in sides([a, b, c]) {
+                if uses.get(&key(x, y)).is_some_and(|n| *n > 3) {
+                    let on = at_edge.entry(key(x, y)).or_default();
+                    on.push((*facet, [a, b, c]));
+                }
+            }
+        }
+    }
+    let measured = measure(positions, tris, &piece_of);
+    let of = |facet: usize| {
+        let piece = piece_of.get(facet).and_then(|piece| measured.get(piece));
+        piece.copied().unwrap_or_default()
+    };
+    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in positions {
+        for ((low, high), x) in low.iter_mut().zip(&mut high).zip(p) {
+            *low = low.min(*x);
+            *high = high.max(*x);
+        }
+    }
+    let across = sub(high, low);
+    let one = CONVERTED_AS_ONE * dot(across, across).sqrt().max(1.0);
+    // Whether the corners given to a round's facets at the end `end` of its edge, where each solid
+    // has its own, all lie farther apart than that.
+    let apart = |end: u32, round: &[(usize, bool, f64)]| {
+        let corner = |facet: usize| tris.get(facet)?.iter().copied().find(|c| to(*c) == end);
+        let given: BTreeSet<u32> = round.iter().filter_map(|(f, ..)| corner(*f)).collect();
+        let given = given.iter().filter_map(|c| positions.get(*c as usize));
+        let first = coincident_vertices(&given.copied().collect::<Vec<V3>>(), one);
+        first.len() > 1 && first.iter().enumerate().all(|(n, first)| n == *first)
+    };
+    // The pieces at each edge where solids touch, and whether they are round and touch in a line;
+    // and those that do so as good as on it.
+    let mut touching: Vec<(BTreeSet<usize>, bool)> = Vec::new();
+    let mut on_one_line: BTreeSet<usize> = BTreeSet::new();
+    for (edge, facets) in at_edge {
+        let Some(round) = round_edge(points, edge, &facets).filter(|round| round.len() > 3) else {
+            continue;
+        };
+        let solids = but_specks(&round, &|facet| of(facet).area);
+        if let [(s, ..), (t, ..)] = solids.as_slice() {
+            let welded = |facet: &usize| facets.iter().find(|(f, _)| f == facet).map(|(_, t)| *t);
+            let both = welded(s).zip(welded(t));
+            let cut = both.and_then(|(s, t)| cut_between(points, edge, s, t));
+            if cut.is_some_and(|cut| cut <= MOST_CUT * of(*s).volume.abs()) {
+                continue;
+            }
+        }
+        let here = facets.iter().filter_map(|(f, _)| piece_of.get(*f).copied());
+        let here: BTreeSet<usize> = here.collect();
+        let in_a_line = touch_in_a_line(&solids);
+        if in_a_line && !apart(edge.0, &round) && !apart(edge.1, &round) {
+            on_one_line.extend(here);
+        } else {
+            touching.push((here, in_a_line));
+        }
+    }
+    let mut held: BTreeSet<usize> = BTreeSet::new();
+    for (here, in_a_line) in touching {
+        if in_a_line && !here.is_disjoint(&on_one_line) {
+            continue;
+        }
+        let stays = if here.len() > 1 {
+            here.iter()
+                .filter(|piece| !held.contains(*piece))
+                .max_by_key(|piece| {
+                    let facets = members.get(**piece).map_or(0, Vec::len);
+                    (facets, std::cmp::Reverse(**piece))
+                })
+                .copied()
+        } else {
+            None
+        };
+        held.extend(here.into_iter().filter(|piece| Some(*piece) != stays));
+    }
+    held
+}
+
+/// Most of a sheet's area that may be missing from it for [`touching_edges`] to take it for the
+/// boundary of a solid with holes. A box without one of its sides lacks a fifth or less of what it
+/// has, if that side is no larger than the others; two square sheets that stand square on each
+/// other lack 0.7 of it, and a flat sheet all.
+const MOST_HOLE: f64 = 0.25;
+
+/// Most of a solid's volume that the repair may cut off it at the edges where it touches others,
+/// all of them together. Two of its facets may go at such an edge, and the hole is filled over
+/// their other two corners, so the tetrahedron of the four is lost: of a cylinder of twelve sides
+/// 0.7 %, of a gable roof a third, and nothing where the two are in one plane.
+const MOST_CUT: f64 = 0.01;
+
+/// The facets on each edge of more than two (the key of its ends), by their indices into `tris`.
+fn crowded_edges(
+    tris: &[Tri],
+    uses: &HashMap<(u32, u32), u32>,
+) -> BTreeMap<(u32, u32), Vec<(usize, Tri)>> {
+    let mut at_edge: BTreeMap<(u32, u32), Vec<(usize, Tri)>> = BTreeMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        for (a, b) in sides(*t) {
+            if uses.get(&key(a, b)).is_some_and(|n| *n > 2) {
+                at_edge.entry(key(a, b)).or_default().push((i, *t));
+            }
+        }
+    }
+    at_edge
+}
+
+/// The facets that are missing one by one: where each side of a hole of three is an open edge of
+/// `tris`, or one of more than two facets with two that run one way in a row round it
+/// ([`round_edge`]).
+fn missing_facets(points: &[V3], tris: &[Tri], uses: &HashMap<(u32, u32), u32>) -> Vec<Tri> {
+    // The sides that lack a facet, each the way the facet runs that is there: open edges, and
+    // those of more than two facets.
+    let all_sides = tris.iter().flat_map(|t| sides(*t));
+    let open: Vec<(u32, u32)> = all_sides
+        .filter(|(a, b)| uses.get(&key(*a, *b)) == Some(&1))
+        .collect();
+    let mut crowded: Vec<(u32, u32)> = Vec::new();
+    for (edge, facets) in crowded_edges(tris, uses) {
+        let round = round_edge(points, edge, &facets).unwrap_or_default();
+        let next = round.iter().cycle().skip(1);
+        if let Some((one, _)) = round.iter().zip(next).find(|(x, y)| x.1 == y.1) {
+            crowded.push(if one.1 { edge } else { (edge.1, edge.0) });
+        }
+    }
+    let mut left: BTreeSet<(u32, u32)> = open.iter().chain(&crowded).copied().collect();
+    // The corners that these sides run to from each corner, and those they come from.
+    let mut after: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (a, b) in open.iter().chain(&crowded) {
+        after.entry(*a).or_default().push(*b);
+        before.entry(*b).or_default().push(*a);
+    }
+    // A corner `c` with such sides from `a` to `c` and from `c` to `b`, open ones first.
+    let between = |left: &BTreeSet<(u32, u32)>, a: u32, b: u32| -> Option<u32> {
+        let (from_a, to_b) = (after.get(&a)?, before.get(&b)?);
+        let fewer = if from_a.len() < to_b.len() {
+            from_a
+        } else {
+            to_b
+        };
+        let both = |c: &u32| left.contains(&(a, *c)) && left.contains(&(*c, b));
+        fewer.iter().copied().find(both)
+    };
+    let mut missing = Vec::new();
+    for (b, a) in crowded.iter().chain(&open) {
+        if !left.contains(&(*b, *a)) {
+            continue;
+        }
+        if let Some(c) = between(&left, *a, *b) {
+            left.remove(&(*b, *a));
+            left.remove(&(*a, c));
+            left.remove(&(c, *b));
+            missing.push([*a, *b, c]);
+        }
+    }
+    missing
+}
+
+/// The edges along which solids only touch, each with its facets, the walls left out: more than
+/// one solid, or one solid twice, with open space between. Going round such an edge, facets with
+/// the solid ahead of them and behind them take turns ([`round_edge`]), four or more, each on a
+/// sheet that bounds a solid: its facets, joined across edges of two (walls where solids stand
+/// face to face left out), face all ways alike, but for holes that are small beside it
+/// ([`MOST_HOLE`]). Facets that are missing one by one are put back to read all this
+/// ([`missing_facets`]), and an edge that lacks one counts also where solids then stand in one
+/// another, as the repair cannot tell which of them has the hole. The sheets of `tris` each face
+/// one way, as most of their facets were given. A hollow faces in, and so does a solid given
+/// inside out: where the facets do not take turns as they are, but do with the sheets that face
+/// in turned, solids touch too.
+///
+/// Edges like these can also go all round a part of a solid's boundary, a sheet of its own then
+/// that faces one way. It counts too, as no side of it is open.
+///
+/// A flap, a fin or a wall inside is no such sheet, and where solids run through each other, or
+/// stand face to face, the facets do not take turns. Two kinds are left to the repair where that
+/// cuts no more than [`MOST_CUT`] off a solid: round solids that touch along a line
+/// ([`touch_in_a_line`]), none of them inside out, and specks on one solid ([`but_specks`]).
+fn touching_edges(points: &[V3], tris: &[Tri]) -> BTreeMap<(u32, u32), Vec<usize>> {
+    let given = tris.len();
+    let mut uses = edge_uses(tris);
+    if uses.values().all(|n| *n < 3) {
+        return BTreeMap::new();
+    }
+    let mut tris = tris.to_vec();
+    let missing = missing_facets(points, &tris, &uses);
+    let its_sides = missing.iter().flat_map(|t| sides(*t));
+    let lacking: BTreeSet<(u32, u32)> = its_sides.map(|(a, b)| key(a, b)).collect();
+    if !missing.is_empty() {
+        tris.extend(missing);
+        uses = edge_uses(&tris);
+    }
+    let rounds: Vec<_> = crowded_edges(&tris, &uses)
+        .into_iter()
+        .filter_map(|(edge, facets)| Some((edge, round_edge(points, edge, &facets)?)))
+        .collect();
+    let mut joined = pieces_joining(&tris, |side| uses.get(&side) == Some(&2));
+    for (_, round) in &rounds {
+        if let [(x, true, _), (y, false, _)] | [(x, false, _), (y, true, _)] = round.as_slice() {
+            let (x, y) = (root(&mut joined, *x), root(&mut joined, *y));
+            if let Some(slot) = joined.get_mut(x) {
+                *slot = y;
+            }
+        }
+    }
+    let sheet: Vec<usize> = (0..tris.len()).map(|i| root(&mut joined, i)).collect();
+    let sheet_of = |facet: usize| sheet.get(facet).copied().unwrap_or(facet);
+    // Each sheet's area and volume, and its facets' directions by their doubled areas added up,
+    // which over a closed surface come to nothing.
+    let measured = measure(points, &tris, &sheet);
+    let of = |facet: usize| measured.get(&sheet_of(facet)).copied().unwrap_or_default();
+    let mut facing: HashMap<usize, V3> = HashMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        let n = area_vector(points, t[0], t[1], t[2]);
+        let sum = facing.entry(sheet_of(i)).or_default();
+        *sum = [sum[0] + n[0], sum[1] + n[1], sum[2] + n[2]];
+    }
+    // The edges where the facets take turns, those with a round of two among them; and those
+    // where they do once the sheets that face in are turned.
+    let (mut in_turns, mut once_turned) = (BTreeSet::new(), BTreeSet::new());
+    for (edge, round) in &rounds {
+        if lacking.contains(edge) || take_turns(round, &|facet| facet.1) {
+            in_turns.insert(*edge);
+        } else if take_turns(round, &|(f, way, _)| *way == (of(*f).volume < 0.0)) {
+            once_turned.insert(*edge);
+        }
+    }
+    let turns = |edge: &(u32, u32)| in_turns.contains(edge) || once_turned.contains(edge);
+    let is_open = |t: &Tri| {
+        let mut all = sides(*t).into_iter().map(|(a, b)| key(a, b));
+        all.any(|side| uses.get(&side) != Some(&2) && !turns(&side))
+    };
+    let facets = tris.iter().enumerate().filter(|(_, t)| is_open(t));
+    let open: BTreeSet<usize> = facets.map(|(i, _)| sheet_of(i)).collect();
+    let bounds_a_solid = |facet: usize| {
+        let sum = facing.get(&sheet_of(facet)).copied().unwrap_or_default();
+        !open.contains(&sheet_of(facet)) || dot(sum, sum).sqrt() <= 2.0 * MOST_HOLE * of(facet).area
+    };
+    // What the repair would cut off each sheet's solid at the edges that may be left to it.
+    let area = |facet: usize| of(facet).area;
+    let mut cut: HashMap<usize, f64> = HashMap::new();
+    for (edge, round) in &rounds {
+        let solids = but_specks(round, &area);
+        let one_solid = solids.len() == 2 && round.len() > 2;
+        if !turns(edge) || !(one_solid || touch_in_a_line(&solids)) {
+            continue;
+        }
+        for (x, y) in solids.iter().zip(solids.iter().cycle().skip(1)) {
+            let Some((s, t)) = tris.get(x.0).zip(tris.get(y.0)) else {
+                continue;
+            };
+            let lost = cut_between(points, *edge, *s, *t).unwrap_or(0.0);
+            // The two facets of one solid are two pairs, one each way round.
+            let lost = match (one_solid, runs_on(x, y)) {
+                (true, _) => lost / 2.0,
+                (false, true) => lost,
+                (false, false) => continue,
+            };
+            for sheet in BTreeSet::from([sheet_of(x.0), sheet_of(y.0)]) {
+                *cut.entry(sheet).or_default() += lost;
+            }
+        }
+    }
+    let loses_little = |(facet, ..): &(usize, bool, f64)| {
+        let lost = cut.get(&sheet_of(*facet)).copied().unwrap_or(0.0);
+        lost <= MOST_CUT * of(*facet).volume.abs()
+    };
+    let only_touch = |edge: &(u32, u32), round: &[(usize, bool, f64)]| {
+        let solids = but_specks(round, &area);
+        let repairable = solids.len() < 3 || (touch_in_a_line(&solids) && in_turns.contains(edge));
+        round.len() > 2
+            && turns(edge)
+            && round.iter().all(|(facet, ..)| bounds_a_solid(*facet))
+            && !(repairable && solids.iter().all(loses_little))
+    };
+    let of_those_given = |round: Vec<(usize, bool, f64)>| {
+        let facets = round.into_iter().map(|(f, ..)| f);
+        facets.filter(|f| *f < given).collect()
+    };
+    rounds
+        .into_iter()
+        .filter(|(edge, round)| only_touch(edge, round))
+        .map(|(edge, round)| (edge, of_those_given(round)))
+        .collect()
+}
+
+/// Every edge of more than two facets but those in `touching` left with two: of the facets that
+/// run along it one way and those that run the other, the pair held to the rest of the mesh by the
+/// most edges of two facets, and of those the pair that bends least from one to the other. The
+/// other facets on the edge go, but those given with an edge in `touching`. Returns how many went.
 ///
 /// The most held pair is one of the most held facets each way, so only those are paired; each
 /// facet's held edges and normal are worked out once, and the bend is compared by its cosine.
@@ -997,6 +1468,7 @@ fn bend(a: Option<V3>, b: Option<V3>) -> f64 {
 fn untangle(
     points: &[V3],
     tris: &mut Vec<Tri>,
+    touching: &BTreeMap<(u32, u32), Vec<usize>>,
     work: &mut u64,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<usize, RepairError> {
@@ -1029,8 +1501,12 @@ fn untangle(
         })
         .collect();
     let score = |f: usize| scored.get(&f).copied().unwrap_or((0, None));
+    let stay: BTreeSet<usize> = touching.values().flatten().copied().collect();
     let mut gone: BTreeSet<usize> = BTreeSet::new();
     for (&(a, b), facets) in &on {
+        if touching.contains_key(&(a, b)) {
+            continue;
+        }
         let live: Vec<usize> = facets
             .iter()
             .copied()
@@ -1089,7 +1565,8 @@ fn untangle(
                 None => continue,
             }
         };
-        gone.extend(live.into_iter().filter(|f| !keep.contains(f)));
+        let goes = |f: &usize| !keep.contains(f) && !stay.contains(f);
+        gone.extend(live.into_iter().filter(goes));
     }
     if gone.is_empty() {
         return Ok(0);
