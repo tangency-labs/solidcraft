@@ -71,12 +71,21 @@ pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
 /// no point of it moves further than that end, and the chords are those of the curve that meets its
 /// neighbours. Of chords already taken only the one at the gap would move, turned by the gap over
 /// its own short length.
+///
+/// A loop with a weighted piece is closed whatever its gap, not only from [`TAPER_GAP`] on. Two
+/// chords meet at a small angle, so the walls of two that miss each other by a gap cross that gap
+/// over the angle's sine away from the corner, and the kernel refuses the seam: for 5e-7 mm and the
+/// 4° between the chords of a quarter circle, 8e-6 mm away. Two smooth curves have no such seam.
 pub(crate) fn oriented_to_taper(r: &Region2, chords: Chords) -> Result<NumberedRegion> {
-    Ok(oriented(r)?.map_loops(|l| l.end_to_end(TAPER_GAP, JOINT_MOVE).in_chords(chords).merged_lines(continues_straight)))
+    Ok(oriented(r)?.map_loops(|l| {
+        let open = if weighted(&l.lp) { 0.0 } else { TAPER_GAP };
+        l.end_to_end(open, JOINT_MOVE).in_chords(chords).merged_lines(continues_straight)
+    }))
 }
 
 /// How far apart (mm) the ends of a tapered extrusion's curves are left: a little under the 1e-6
-/// the kernel's draft takes for one closed loop, for the rounding of the ends.
+/// the kernel's draft takes for one closed loop, for the rounding of the ends. A loop with a
+/// weighted piece is closed all the way ([`oriented_to_taper`]).
 const TAPER_GAP: f64 = 0.9e-6;
 
 /// How far apart the ends of a straight extrusion's curves are left, as a part of the kernel's

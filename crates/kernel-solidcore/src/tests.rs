@@ -9165,42 +9165,48 @@ fn tapers_of_weighted_splines_that_miss_their_neighbours_by_a_hair() {
     let slot = |d: f64| 2.0 * (20.0 - d) * (5.0 - d) + 0.5 * PI * (5.0 - d) * (5.0 - d);
     let plate = |d: f64| (45.0 - 2.0 * d) * (30.0 - 2.0 * d);
     let edge = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
-    for gap in [0.0, 5e-7, 2.5e-6, 1.1e-5, 9e-5, 2.4e-4] {
+    let mut wrong = Vec::new();
+    for gap in [0.0, 5e-8, 5e-7, 2.5e-6, 1.1e-5, 9e-5, 2.4e-4] {
         let outline = Region2 { outer: weighted_slot(gap), holes: vec![] };
         let hole = Region2 { outer: edge.clone(), holes: vec![weighted_slot(gap).reversed()] };
         for taper in [0.0, -0.1, 0.1] {
             let cases = [("outline", &outline, simpson(&slot, taper)), ("hole", &hole, simpson(&plate, taper) - simpson(&slot, -taper))];
             for (what, region, want) in cases {
-                let body = extrude_tapered(&Plane::XY, region, h, 1.0, taper, crate::DraftCorner::default())
-                    .unwrap_or_else(|e| panic!("{what}, taper {taper}, gap {gap}: {e}"));
-                let got = measure(&body).unwrap().volume;
-                assert!((got - want).abs() < 0.48 + 198.0 * gap, "{what}, taper {taper}, gap {gap}: {got} for {want}");
+                let made = extrude_tapered(&Plane::XY, region, h, 1.0, taper, crate::DraftCorner::default());
+                match made.and_then(|body| measure(&body)) {
+                    Ok(got) if (got.volume - want).abs() < 0.48 + 198.0 * gap => {}
+                    Ok(got) => wrong.push(format!("{what}, taper {taper}, gap {gap:e}: {} for {want}", got.volume)),
+                    Err(e) => wrong.push(format!("{what}, taper {taper}, gap {gap:e}: {e}")),
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// #23836 with #34064: whichever chords a tapered extrusion takes a weighted piece in, the finer
 /// ones or the coarser of its second try, they start and end where its neighbours do, and every
-/// corner of them lies as near the curve's own as the gap that was closed.
+/// corner of them lies as near the curve's own as the gap that was closed, also where the kernel
+/// takes ends that far apart for one.
 #[test]
 fn the_chords_of_a_weighted_piece_meet_the_neighbours_it_missed() {
     use cad_geom::rational_piece::{chord_points, even_chord_points};
-    let gap = 9e-5;
-    for chords in [chord_points, even_chord_points] {
-        let plate = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
-        for (outer, holes) in [(weighted_slot(gap), vec![]), (plate, vec![weighted_slot(gap).reversed()])] {
-            let region = Region2 { outer, holes };
-            let taken = crate::build::oriented_to_taper(&region, chords).unwrap();
-            for l in taken.loops() {
-                let segs = &l.lp.segs;
-                assert!(segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
-                for (i, s) in segs.iter().enumerate() {
-                    let next = &segs[(i + 1) % segs.len()];
-                    assert!(s.end().dist(next.start()) <= 1e-6, "{i}: {s:?} then {next:?}");
-                    let q = s.start();
-                    if q.x > 20.01 && q.y.abs() < 5.01 {
-                        assert!((q.dist(Vec2::new(20.0, 0.0)) - 5.0).abs() <= 2.0 * gap, "{q:?}");
+    for gap in [5e-7, 9e-5] {
+        for chords in [chord_points, even_chord_points] {
+            let plate = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
+            for (outer, holes) in [(weighted_slot(gap), vec![]), (plate, vec![weighted_slot(gap).reversed()])] {
+                let region = Region2 { outer, holes };
+                let taken = crate::build::oriented_to_taper(&region, chords).unwrap();
+                for l in taken.loops() {
+                    let segs = &l.lp.segs;
+                    assert!(segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+                    for (i, s) in segs.iter().enumerate() {
+                        let next = &segs[(i + 1) % segs.len()];
+                        assert!(s.end().dist(next.start()) <= 1e-12, "gap {gap:e}, {i}: {s:?} then {next:?}");
+                        let q = s.start();
+                        if q.x > 20.01 && q.y.abs() < 5.01 {
+                            assert!((q.dist(Vec2::new(20.0, 0.0)) - 5.0).abs() <= 2.0 * gap, "{q:?}");
+                        }
                     }
                 }
             }

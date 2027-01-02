@@ -827,6 +827,54 @@ fn weighted_splines_a_hair_apart_taper_on_every_route() {
     }
 }
 
+/// #23836 with #34064: a circle of radius 5 drawn as two weighted halves that miss each other by a
+/// hair at both joints, as an outline and as a hole in a plate. A half circle as one cubic has
+/// the weights 1, 1/3, 1/3, 1: no conic of a profile holds it (its middle weight would be 0), so it
+/// is tapered in chords. They meet at a small angle, and the kernel takes ends up to 1e-6 mm
+/// apart as they are: over a height of 2 the walls of such chords were refused, and with two such
+/// gaps the profile was open.
+///
+/// By hand: `d` inside the circle lies one of radius 5 - d, and `d` inside the plate of 45 by 30
+/// one of 45 - 2 d by 30 - 2 d. With the slope 0.1, d goes to 0.2 inward or outward, and the
+/// circle's volume is 2 pi (5^3 - 4.8^3) / 0.6 = 150.880 or 2 pi (5.2^3 - 5^3) / 0.6 = 163.447;
+/// the plate's is 2670.107 inward and 2730.107 outward (Simpson's rule, exact for a square in d),
+/// and its hole leans the other way. The chords stay within 0.01 mm of 10 pi mm of curve: 0.63 mm^3.
+#[test]
+fn weighted_halves_of_a_circle_a_hair_apart_taper() {
+    let lean = (0.1f64).det_atan().to_degrees();
+    let (inward, outward) = (150.880, 163.447);
+    let mut wrong = Vec::new();
+    for gap in [0.0, 5e-7, 5e-6] {
+        for hole in [false, true] {
+            for (taper, want) in [(-lean, if hole { 2670.107 - outward } else { inward }), (lean, if hole { 2730.107 - inward } else { outward })] {
+                let (x, y) = (5.0 - 0.6 * gap, 0.8 * gap);
+                let right = [[5.0, -5.0], [15.0, -5.0], [15.0, 5.0], [5.0, 5.0]];
+                let left = [[x, y + 5.0], [x - 10.0, y + 5.0], [x - 10.0, y - 5.0], [x, y - 5.0]];
+                let mut s = crate::session();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}));
+                if hole {
+                    run(&mut s, "sketch.line", json!({"points": [[-10, -15], [35, -15], [35, 15], [-10, 15]], "closed": true}));
+                }
+                for points in [right, left] {
+                    let weights = [1.0, 1.0 / 3.0, 1.0 / 3.0, 1.0];
+                    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": weights}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                match s.execute("solid.extrude", &json!({"sketch": "Prof", "distance": 2, "taper": taper, "body_name": "T"})) {
+                    Ok(_) => {
+                        let got = volume_of(&mut s, "T");
+                        if (got - want).abs() >= 0.63 {
+                            wrong.push(format!("gap {gap:e}, hole {hole}, taper {taper}: {got} for {want}"));
+                        }
+                    }
+                    Err(e) => wrong.push(format!("gap {gap:e}, hole {hole}, taper {taper}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A taper that closes most of a weighted profile (5 mm in over 10 mm, past its tightest bend of
 /// 4.13 mm) still builds, as it does in 0.75.0's chords (204.55; the exact walls give 205.68).
 #[test]
