@@ -11676,6 +11676,11 @@ impl Document {
         if let Some(m) = self.materials.get(body) {
             return Some((MaterialSource::Own, m.as_str()));
         }
+        self.followed_material_entry(body, creators)
+    }
+
+    /// [`Self::resolved_material_entry`], but for the body's own entry.
+    pub(crate) fn followed_material_entry<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> Option<(MaterialSource<'a>, &'a str)> {
         let mut visited: Vec<&str> = Vec::new();
         let mut budget = self.features.len().saturating_mul(8).max(64);
         self.resolved_inherited_material(body, body, creators, &mut visited, &mut budget)
