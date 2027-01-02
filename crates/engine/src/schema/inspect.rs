@@ -106,6 +106,11 @@ pub struct ClassifyPointsParams {
     #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "super::types::FaceRef")]
     pub face: Option<super::types::FaceRef>,
+    /// Gives each point's class alone, with no face and no normal. A boundary point without a
+    /// single outward normal, such as the tip of a drilled hole, has an answer only this way.
+    /// Not with `face`, which picks a normal. Default: false.
+    #[serde(default)]
+    pub classes_only: bool,
 }
 
 fn body_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
@@ -153,7 +158,7 @@ pub struct BodyDistance {
     pub face: String,
 }
 
-/// Read the exact draft and curvature of a body's surface at one point.
+/// Read selected measurements on a body's surface at one point.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ValueAtParams {
@@ -171,6 +176,21 @@ pub struct ValueAtParams {
     #[serde(default, deserialize_with = "super::features_more::rib_pull")]
     #[schemars(with = "Option<super::types::AxisDir>")]
     pub pull: Option<super::types::AxisDir>,
+    /// Wall measurement method. Defaults to the active Thickness method, otherwise ray.
+    pub method: Option<crate::ThicknessMethod>,
+    /// Exclude points this close to sharp convex edges, in design units or as a length expression.
+    /// From 0 to less than 1e6 mm. Defaults to the active Thickness margin, otherwise 0.
+    pub edge_margin: Option<super::types::LengthExpr>,
+    /// Build direction for overhang. Defaults to the active Overhang direction, otherwise +Z.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "super::types::AxisDir")]
+    pub direction: Option<super::types::AxisDir>,
+    /// Overhang limit from vertical in degrees. Defaults to the active limit, otherwise 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Extra degrees allowed above the limit. Defaults to the active allowance, otherwise 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
 }
 
 /// A value `inspect.value_at` reads.
@@ -179,6 +199,8 @@ pub struct ValueAtParams {
 pub enum SurfaceValue {
     Draft,
     Curvature,
+    Thickness,
+    Overhang,
 }
 
 /// The exact values at one point of a body's surface.
@@ -201,6 +223,18 @@ pub struct ValueAtResult {
     /// Left out when not asked for, and where the face has no curvature (`note` says so).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curvature: Option<SurfaceCurvature>,
+    /// Wall thickness in mm. Zero is a measurement. Omitted if unavailable or not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_mm: Option<f64>,
+    /// Signed angle from vertical in degrees. A downward face reads +90, an upward one −90.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang_deg: Option<f64>,
+    /// Whether this point is beyond the effective overhang limit and off the build plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang: Option<bool>,
+    /// Contact with the build plate defined by the visible scene along the build direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_build_plate: Option<bool>,
     /// Whether the values are the exact face's. Always true: a mesh body is refused.
     pub exact: bool,
     /// Why a value asked for is left out.
@@ -221,6 +255,63 @@ pub struct SurfaceCurvature {
     pub min_per_mm: f64,
     /// The radius of the tighter bend, whichever way it goes. Null where the face is flat.
     pub min_radius_mm: Option<f64>,
+}
+
+/// The reply of `inspect.classify_points`: with faces and normals, or with `classes_only` without.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ClassifyPointsReply {
+    /// Each boundary point with its face and outward normal.
+    Detailed(ClassifyPointsResult),
+    /// With `classes_only`.
+    Classes(PointClassesResult),
+}
+
+/// Exact point classes alone, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointClassesResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// Always true: no point has a face or a normal.
+    pub classes_only: bool,
+    /// One answer per input point.
+    pub results: Vec<PointClassRow>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One point's class.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointClassRow {
+    /// The point's relation to material.
+    pub class: PointClassName,
+}
+
+/// A point's relation to material.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PointClassName {
+    /// In the body's material.
+    Inside,
+    /// Outside the body or in a hole or cavity.
+    Outside,
+    /// On a face, edge or vertex, with or without a normal there.
+    On,
+    /// In a region of which the kernel cannot tell whether it is material. Not outside.
+    Undecided,
+}
+
+impl From<solidcraft_kernel::points::PointLocation> for PointClassName {
+    fn from(location: solidcraft_kernel::points::PointLocation) -> Self {
+        use solidcraft_kernel::points::PointLocation;
+        match location {
+            PointLocation::Inside => Self::Inside,
+            PointLocation::Outside => Self::Outside,
+            PointLocation::On => Self::On,
+            PointLocation::Undecided => Self::Undecided,
+        }
+    }
 }
 
 /// Exact point classes, in input order.
@@ -809,11 +900,13 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
-/// `material.assign` takes its bodies and one of `material` and `entry`.
+/// `material.assign` takes its bodies and one of `material`, `entry` and `follow: true`.
 fn bodies_and_material_required(schema: &mut Schema) {
     require_keys(schema, &["bodies"]);
-    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
-    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
+    let follow = json!({"required": ["follow"], "properties": {"follow": {"enum": [true]}}});
+    let both = |key: &str| json!({"allOf": [follow, {"required": [key]}]});
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}, follow]));
+    schema.insert("not".into(), json!({"anyOf": [{"required": ["material", "entry"]}, both("material"), both("entry")]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
@@ -1488,7 +1581,8 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default, deserialize_with = "body_name", skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// Give each body's name and its definition's and measure nothing. Default: false. Not read
+    /// Give each body's name and its definition's and measure nothing. With `limit` and no body or
+    /// box filter, pages can reach placements beyond the geometry walk. Default: false. Not read
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
@@ -1498,12 +1592,14 @@ pub struct MeasureKeys {
     #[serde(default)]
     pub summary: Option<bool>,
     /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
-    /// measuring bodies. Default: false. Refused with `items`.
+    /// measuring bodies. Without a body or box filter this counts repeated placements beyond the
+    /// geometry walk when the assembly depth and count fit. Default: false. Refused with `items`.
     #[serde(default)]
     pub count_only: Option<bool>,
     /// At most this many bodies in the reply; adds `offset` and `truncated`, while `body_count`
-    /// keeps the total matching count and `total` sums the returned page. Default: all. Refused
-    /// with `items`, not read with `count_only`.
+    /// keeps the total matching count and `total` sums the returned page. Large name pages may be
+    /// shortened to limit memory use. When `truncated`, advance `offset` by the number of returned
+    /// bodies. Default: all. Refused with `items`, not read with `count_only`.
     #[serde(default, deserialize_with = "page_limit")]
     #[schemars(range(min = 1))]
     pub limit: Option<usize>,
@@ -2096,6 +2192,11 @@ pub struct MaterialAssignParams {
     /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// `true`, in place of `material`: the bodies' own material is taken away, so each has the one
+    /// of the Frame Member, Endplate Connector or copied body it comes from again. Refused when a
+    /// body comes from none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<bool>,
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -2111,7 +2212,7 @@ fn material_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct MaterialAssignResult {
     /// The bodies that got the material.
     pub bodies: Vec<String>,
-    /// The material's name as the design has it.
+    /// The material's name as the design has it. With `follow`, the one the first body now has.
     pub material: String,
     /// The library entry given, when `entry` named the material.
     #[serde(default, skip_serializing_if = "Option::is_none")]

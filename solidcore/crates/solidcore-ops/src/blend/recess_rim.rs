@@ -18,9 +18,7 @@ use solidcore::blend::recess_rim::{plan, RecessRim, Side};
 use solidcore::{EdgeId, FaceId, Vec3};
 
 use super::taken_whole::{finished, mark_made};
-use super::{
-    blend_expect, blend_impl_in, Blend, BlendOptions, Corners, EdgeOverflow, InTurn, SplitEnds,
-};
+use super::{blend_expect, blend_impl_in, Blend, BlendOptions, Corners, EdgeOverflow, InTurn};
 use crate::session::with_body;
 use crate::sweep::Curve;
 use crate::{Body, BooleanOp, Error, Result};
@@ -181,7 +179,6 @@ fn rounded(
                 ..options
             },
             InTurn::Yes,
-            SplitEnds::No,
         )
     });
     match made {

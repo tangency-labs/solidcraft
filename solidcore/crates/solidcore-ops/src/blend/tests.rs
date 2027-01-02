@@ -69,7 +69,6 @@ fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
         Corners::Filled,
         BlendOptions::default(),
         InTurn::No,
-        SplitEnds::No,
     )
 }
 
@@ -147,6 +146,65 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
         room_reason(NoRoomReason::CreaseAcrossTangentEdge),
         Some(RoomReason::RailLeavesFace)
     );
+}
+
+/// #36093 review: whether a refusal is a failure that was only given a size is its own reason's to
+/// say. It was a mark the session left beside the refusal, which stayed when a later try refused
+/// for want of room: that refusal then went on to a build meant for blends that failed. And a
+/// round's end that could not be met with a sphere is still what a turn of the sphere's seam
+/// answers once it names a size, which hid it from that turn.
+#[test]
+fn a_failure_given_a_size_is_known_by_the_refusal_s_own_reason() {
+    use RoomReason as R;
+    let refused = |why| Error::TooLarge {
+        size: 4.0,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why,
+        builds: false,
+        below: None,
+    };
+    let failures = [
+        R::PastFacesNotBuilt,
+        R::PastFacesCornerNotBuilt,
+        R::PastFacesEndNotBuilt,
+    ];
+    for why in failures {
+        assert!(refused(Some(why)).is_a_failure_given_a_size(), "{why:?}");
+        assert!(why.sized_on_its_faces(), "{why:?}");
+        assert_eq!(
+            refused(Some(why)).remedy(),
+            Some(crate::error::Remedy::Resize { fit: None }),
+            "no bound: {why:?}"
+        );
+        assert_eq!(
+            side_face_across_seam(&refused(Some(why))),
+            why == R::PastFacesEndNotBuilt,
+            "{why:?}"
+        );
+    }
+    for why in [
+        None,
+        Some(R::RailLeavesFace),
+        Some(R::RailLeavesFaceAtEnd),
+        Some(R::FaceConsumed),
+        Some(R::CornerNotBuilt),
+        Some(R::PastFaces),
+    ] {
+        assert!(!refused(why).is_a_failure_given_a_size(), "{why:?}");
+        // a want of room given a size is one still, for whoever builds such a blend another way
+        assert_eq!(
+            refused(why).is_no_room_given_a_size(),
+            matches!(why, Some(R::PastFaces | R::RailLeavesFaceAtEnd)),
+            "{why:?}"
+        );
+        assert_eq!(
+            why.is_some_and(R::sized_on_its_faces),
+            why == Some(R::PastFaces)
+        );
+        assert!(!side_face_across_seam(&refused(why)), "{why:?}");
+    }
 }
 
 /// #13832: each cause the kernel gives for a corner no setback builds is the operation's own of
@@ -390,8 +448,10 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
         .unwrap()
         .is_valid());
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
 
     let mut made = boxed(&mut k);
@@ -432,6 +492,47 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     );
 }
 
+/// tangency-labs/solidcraft#40400: a closed result the validity check refuses says where: here
+/// one face of a box has a domain its edges' trims lie outside of, and the point given is the
+/// middle of one of the box's edges, each of which runs from a corner to the next (0 or 10 in two
+/// coordinates, 5 in the third). The words name the point and do not call the box open.
+#[test]
+fn a_closed_result_the_check_refuses_says_where() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = boxed(&mut k);
+    create_missing_uv_trim_curves(&k, &mut made).unwrap();
+    let f = made.face_list()[0];
+    made.face_mut(f).unwrap().uv_domain = Extent2d::from_bounds(100.0, 100.0, 110.0, 110.0);
+    assert!(is_manifold_solid(&made).unwrap(), "the box is closed");
+    let e = done(&mut k, &mut made, expect, Contract::Closed)
+        .unwrap()
+        .unwrap_err();
+    assert!(e.not_solid_test().is_some(), "{e:?}");
+    let at = e.not_solid_at().unwrap();
+    let near = |x: f64, want: f64| (x - want).abs() < 1e-9;
+    assert_eq!(at.iter().filter(|&&x| near(x, 5.0)).count(), 1, "{at:?}");
+    assert_eq!(
+        at.iter()
+            .filter(|&&x| near(x, 0.0) || near(x, 10.0))
+            .count(),
+        2,
+        "{at:?}"
+    );
+    let words = e.to_string();
+    let [x, y, z] = at;
+    assert!(
+        words.contains(&format!("through ({x:.3}, {y:.3}, {z:.3})")),
+        "{words}"
+    );
+    assert!(!words.contains("not a closed solid"), "{words}");
+}
+
 /// solidcore#3370: a Roll-over's result under `Contract::Closed` is held to its input's
 /// validity even where the input is not proved a solid facing out. A box with its material
 /// outside passes the validity check at level 2 and is a closed manifold, but its volume is
@@ -462,8 +563,11 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
     let v = made.vertex_list()[0];
     made.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
     assert_eq!(
-        finish(&mut k, made, proved).unwrap().err(),
-        Some(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        finish(&mut k, made, proved)
+            .unwrap()
+            .err()
+            .and_then(|e| e.not_solid_test()),
+        Some(SolidTest::PointersInvalid)
     );
 
     let made = boxed(&mut k);
@@ -500,8 +604,10 @@ fn an_input_checked_by_the_caller_is_taken_once_and_only_as_it_came_in() {
     assert_eq!(expect, own);
     let mut made = moved(&mut k);
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
     // once: the same body again is checked
     blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
@@ -746,7 +852,6 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
             edges: &edges,
             each: &[100.0; 2],
             edge_turns: &[],
-            split: SplitEnds::No,
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
@@ -806,7 +911,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &low_picks,
         each: &[4.767; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let opts = BlendOptions {
         edge_overflow: EdgeOverflow::RollPast,
@@ -856,7 +960,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &tall_picks,
         each: &[3.0; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let tall_cc = tall.copy().unwrap();
     let tall_cx = tall.copy().unwrap();
@@ -1161,7 +1264,6 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
@@ -1210,7 +1312,6 @@ fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
@@ -1327,8 +1428,12 @@ fn a_selected_run_out_keeps_its_build_failure() {
         Err(Error::NotSolid)
     ));
     assert!(matches!(
-        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
-        Ok(Some(made)) if made == [3]
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(Blended {
+            dropped: vec![false],
+            holes: Vec::new(),
+            made: vec![3],
+        }))),
+        Ok(Some(blend)) if blend.made == [3]
     ));
 }
 

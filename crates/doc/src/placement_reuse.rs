@@ -132,6 +132,7 @@ impl Model {
             assert_eq!(**known, afresh, "refingerprint_shared: the parameters changed since the evaluation");
         }
         self.refingerprint_with(doc, keep, known);
+        self.keep_tail_pinned(doc, keep);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
             self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
@@ -775,7 +776,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             path,
             path_body,
             path_edges: _,
-            orientation: _,
+            orientation,
             twist: _,
             scale: _,
             rails,
@@ -796,6 +797,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
+                && orientation.faces().is_none_or(|on| body_owned_by(doc, components, before, &on.body.0, f.component))
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
@@ -1392,20 +1394,32 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 /// Every non-placement field is named, so a new input requires an explicit decision here.
 /// Assembly records do not feed any of the feature kinds accepted by `local_geometry`.
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
+    let (x, y) = (&a.features, &b.features);
+    same_beside_features(a, b) && (x.shared_with(y) || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| same_feature(x, y))))
+}
+
+/// [`same_geometry_inputs`] of all but the features. [`super::step_solves`] compares the inputs of
+/// the timeline's joint solves with it too: a field left out here must be one no joint solve reads,
+/// or one compared there (the occurrences, the assembly, the welds).
+pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
         rounds_named_before: _,
+        unstitch_names_unsettled: _,
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        unsure_picks: _,
         threads_as_symbols,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -1419,7 +1433,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         runs_on,
         metadata,
         params,
-        features,
+        features: _,
         marker,
         // `next_id` only hands out ids: every field whose values it numbers is compared here,
         // so a placement that takes an id leaves every evaluation input as it was (#1147).
@@ -1455,6 +1469,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         print_faces,
         // Read only by Use Rebuilt Body: no feature's geometry depends on it.
         kept_faces: _,
+        // Read only as an edit brings such a body back: no feature's geometry depends on it.
+        kept_pieces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
@@ -1484,6 +1500,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         hidden_sketch_copies,
         placement_orders,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.
@@ -1502,13 +1520,16 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
+        kept_on_solidcore: _,
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
         weld_standard: _,
         weld_bodies: _,
+        weld_parts: _,
         weld_symbol_look: _,
         weld_execution_class: _,
+        weld_procedures: _,
         bend_notes: _,
         // Design notes record changes; no feature reads them.
         design_notes: _,
@@ -1525,8 +1546,6 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
-        && (features.shared_with(&b.features)
-            || (features.len() == b.features.len() && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
@@ -1581,7 +1600,7 @@ fn same_eval_component(a: &crate::Component, b: &crate::Component) -> bool {
 
 /// Compare feature definitions without traversing immutable imported payloads. A replacement
 /// allocation conservatively evaluates again, even when it happens to contain equal bytes.
-fn same_feature(a: &Feature, b: &Feature) -> bool {
+pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
     let Feature {
         id,
         name,
@@ -1625,14 +1644,19 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
+        names_by_pick,
+        pieces_by_face,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        material: _,         // No geometry reads it.
+        scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
     *id == b.id
@@ -1677,9 +1701,12 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *names_by_pick == b.names_by_pick
+        && *pieces_by_face == b.pieces_by_face
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {

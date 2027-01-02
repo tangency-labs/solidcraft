@@ -540,6 +540,9 @@ const MAX_TOUCH_READINGS: usize = 10_000;
 pub const MAX_TOUCH_SHARE: f64 = 0.25;
 /// Seconds the cap has to be held out in a step's direction before letting go finishes it.
 pub const HOLD_SECONDS: f64 = 0.4;
+/// Seconds after a cap's step is done during which the next step doesn't count a push yet: time to
+/// see which motion comes next (#32862).
+pub const PAUSE_SECONDS: f64 = 1.0;
 /// Seconds the reading has to stay steady, back close to rest, to count as let go even outside the
 /// rest wander: the cap stopped short of rest, as a drifting stick does, or spacenavd with a
 /// relative-axis device (#2778). Back close to rest means the axis that went furthest this step is
@@ -593,7 +596,9 @@ pub enum Stage {
 /// and at least twice as far from rest as that axis wandered with hands off. A noisy axis
 /// doesn't hold up a quiet one. "Let go" means every axis is back within its rest or touch
 /// wander, or the reading has gone steady close to rest
-/// ([`SETTLE_SECONDS`], [`SETTLED_SHARE`]).
+/// ([`SETTLE_SECONDS`], [`SETTLED_SHARE`]). The next step then waits [`PAUSE_SECONDS`] before a
+/// push counts, so the last motion made once more isn't taken for the next one. A push still held
+/// when the pause ends counts from there.
 ///
 /// A trackball can't be held out: its reading is a speed, back at rest whenever the ball stops,
 /// between strokes and between the clicks of a scroll ring. So for a [`Kind::Trackball`] a step
@@ -621,6 +626,10 @@ pub struct Wizard {
     reach: [f64; 6],
     /// The readings the previous step settled on: while a reading stays within their spread, nobody has touched the cap.
     settled: Option<Samples>,
+    /// Seconds left before a push counts in this step ([`PAUSE_SECONDS`]).
+    pause: f64,
+    /// Whether the cap was pushed during that pause.
+    early: bool,
     /// How often this step was let go too soon.
     restarts: u32,
     /// What the device has done that the kind picked doesn't: a cap let go too soon again and
@@ -648,6 +657,8 @@ impl Default for Wizard {
             peaks: [0.0; 6],
             reach: [0.0; 6],
             settled: None,
+            pause: 0.0,
+            early: false,
             restarts: 0,
             dropped: false,
             held: false,
@@ -727,6 +738,11 @@ impl Wizard {
         }
     }
 
+    /// Whether the current step doesn't count a push yet ([`PAUSE_SECONDS`]), so the window can say so.
+    pub fn pausing(&self) -> bool {
+        matches!(self.stage, Stage::Step(_)) && self.pause > 0.0
+    }
+
     /// How far through the current stage, 0..=1: the time at rest, or held out.
     pub fn progress(&self) -> f64 {
         match self.stage {
@@ -799,6 +815,8 @@ impl Wizard {
                 }
             }
             Stage::Step(index) => {
+                let pausing = self.pause > 0.0;
+                self.pause = (self.pause - seconds).max(0.0);
                 // Still where the last step settled: the cap hasn't been touched yet. Deliberately
                 // skips the peak and hold bookkeeping; a device that rests exactly there reads as
                 // untouched until it moves, which is what it is.
@@ -849,6 +867,7 @@ impl Wizard {
                         let next = self.next_step(index + 1);
                         self.enter(next);
                         self.settled = Some(settled);
+                        self.pause = PAUSE_SECONDS;
                     } else if self.seconds > 0.0 {
                         // Let go too soon: the hold starts over, and only a whole one is kept.
                         self.recording.clear_step(index);
@@ -856,10 +875,20 @@ impl Wizard {
                         self.settled = Some(settled);
                         self.restarts += 1;
                         self.dropped |= self.restarts >= RESTARTS_FOR_TRACKBALL;
+                    } else if self.early {
+                        // Pushed and let go before the step listened: forgotten, and the pause runs on.
+                        let pause = self.pause;
+                        self.enter(Stage::Step(index));
+                        self.settled = Some(settled);
+                        self.pause = pause;
                     }
                 } else if away >= 1.0 && !settling {
-                    self.recording.step(index, raw);
-                    self.seconds += seconds;
+                    if pausing {
+                        self.early = true;
+                    } else {
+                        self.recording.step(index, raw);
+                        self.seconds += seconds;
+                    }
                 }
             }
             Stage::Done => {}
@@ -919,6 +948,7 @@ impl Wizard {
         }
         self.stage = stage;
         self.seconds = 0.0;
+        (self.pause, self.early) = (0.0, false);
         self.peaks = [0.0; 6];
         // A new stage's steadiness starts with its own readings.
         (self.run, self.steady) = (Samples::default(), 0.0);
@@ -1162,7 +1192,7 @@ mod tests {
         rest_then(&mut wizard);
         for reading in PRO {
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.result().unwrap().unwrap().dead_zone_share, 0.15);
         wizard.set_dead_zone_share(f32::NAN);
@@ -1237,11 +1267,91 @@ mod tests {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
             assert_eq!(wizard.progress(), 1.0);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.stage(), Stage::Done);
         let calibration = wizard.result().unwrap().unwrap();
         assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed));
+    }
+
+    /// #32862: the same push repeated before the next motion was read counted for that motion.
+    #[test]
+    fn a_push_repeated_right_after_a_step_doesnt_count_for_the_next_one() {
+        let mut wizard = Wizard::default();
+        rest_then(&mut wizard);
+        hold(&mut wizard, PRO[0], 0.5);
+        hold(&mut wizard, STILL[0], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+        assert!(wizard.pausing());
+        hold(&mut wizard, PRO[0], 0.5);
+        hold(&mut wizard, STILL[0], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+        assert_eq!(wizard.progress(), 0.0);
+        assert!(!wizard.recording.has_step(1));
+        assert!(wizard.pausing(), "a push during the pause doesn't end it");
+        hold(&mut wizard, STILL[0], PAUSE_SECONDS);
+        assert!(!wizard.pausing());
+    }
+
+    #[test]
+    fn a_push_still_held_when_the_pause_ends_counts_from_there() {
+        let mut wizard = Wizard::default();
+        rest_then(&mut wizard);
+        hold(&mut wizard, PRO[0], 0.5);
+        wizard.feed(STILL[0], 0.02);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+        hold(&mut wizard, PRO[1], PAUSE_SECONDS);
+        assert_eq!(wizard.progress(), 0.0);
+        hold(&mut wizard, PRO[1], HOLD_SECONDS + 0.04);
+        assert_eq!(wizard.progress(), 1.0);
+        hold(&mut wizard, STILL[0], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(2));
+        assert_eq!(wizard.recording.steps[1].mean().map(|mean| mean[0].round() as i16), Some(PRO[1][0]));
+    }
+
+    /// Pushes let go during the pause leave nothing behind: not a hold, not a peak that a later
+    /// release is measured against, and not a cap that "can't be held out".
+    #[test]
+    fn pushes_let_go_during_the_pause_are_forgotten() {
+        // Five taps that come back to rest, and one long push that stops short of rest: it is
+        // steady there only once the pause is over.
+        for (pushes, push, rest, let_go) in [(5, 0.1, STILL[0], 0.1), (1, 0.8, STUCK[2], SETTLE_SECONDS + 0.1)] {
+            let mut wizard = Wizard::default();
+            rest_then(&mut wizard);
+            hold(&mut wizard, PRO[0], 0.5);
+            wizard.feed(STILL[0], 0.02);
+            for _ in 0..pushes {
+                hold(&mut wizard, PRO[0], push);
+                hold(&mut wizard, rest, let_go);
+            }
+            assert_eq!((wizard.stage(), wizard.progress(), wizard.restarts), (Stage::Step(1), 0.0, 0), "{rest:?}");
+            assert_eq!((wizard.peaks, wizard.early, wizard.mismatch()), ([0.0; 6], false, None), "{rest:?}");
+            assert!(!wizard.recording.has_step(1), "{rest:?}");
+            hold(&mut wizard, rest, PAUSE_SECONDS);
+            hold(&mut wizard, PRO[1], 0.5);
+            hold(&mut wizard, STILL[0], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(2), "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn going_back_or_skipping_listens_at_once() {
+        for skip in [false, true] {
+            let mut wizard = Wizard::default();
+            rest_then(&mut wizard);
+            hold(&mut wizard, PRO[0], 0.5);
+            hold(&mut wizard, STILL[0], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(1));
+            if skip {
+                wizard.skip()
+            } else {
+                wizard.back()
+            }
+            let index = if skip { 2 } else { 0 };
+            assert_eq!(wizard.stage(), Stage::Step(index));
+            hold(&mut wizard, PRO[index], 0.5);
+            assert_eq!(wizard.progress(), 1.0);
+        }
     }
 
     #[test]
@@ -1266,7 +1376,7 @@ mod tests {
         rest_then(&mut wizard);
         for reading in &PRO[..2] {
             hold(&mut wizard, *reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.stage(), Stage::Step(2));
         wizard.back();
@@ -1286,7 +1396,7 @@ mod tests {
         for (index, reading) in PRO.map(weak).into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
@@ -1350,7 +1460,7 @@ mod tests {
             for (index, reading) in steps.into_iter().enumerate() {
                 assert_eq!(wizard.stage(), Stage::Step(index));
                 hold(&mut wizard, reading, 0.5);
-                hold(&mut wizard, [0; 6], 0.1);
+                hold(&mut wizard, [0; 6], 0.1 + PAUSE_SECONDS);
             }
             let calibration = wizard.result().unwrap().unwrap();
             assert_eq!(calibration.apply(steps[1])[0], -FULL_SCALE);
@@ -1369,7 +1479,7 @@ mod tests {
         for (index, reading) in steps.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!((calibration.axes[0].source, calibration.axes[0].full), (0, [50, 500]));
@@ -1387,7 +1497,7 @@ mod tests {
         for (index, reading) in steps.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index), "{rest:?}");
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, rest[0], 0.1);
+            hold(&mut wizard, rest[0], 0.1 + PAUSE_SECONDS);
         }
         wizard
     }
@@ -1419,7 +1529,7 @@ mod tests {
         for (index, reading) in PRO.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             // While the cap hasn't been touched, the last step's stuck reading isn't a hold.
-            hold(&mut wizard, STUCK[index], 1.0);
+            hold(&mut wizard, STUCK[index], PAUSE_SECONDS + 1.0);
             assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(index), 0.0));
             hold(&mut wizard, reading, 0.5);
             hold(&mut wizard, STUCK[index + 1], SETTLE_SECONDS + 0.1);
@@ -1466,7 +1576,7 @@ mod tests {
             assert_eq!(wizard.stage(), Stage::Step(index));
             if index > 0 {
                 // Sitting where the last step settled isn't a hold.
-                jitter(&mut wizard, STUCK[index], NOISE, 1.0);
+                jitter(&mut wizard, STUCK[index], NOISE, PAUSE_SECONDS + 1.0);
                 assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(index), 0.0));
             }
             hold(&mut wizard, reading, 0.5);
@@ -1491,7 +1601,7 @@ mod tests {
             let mut wizard = Wizard::default();
             hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
             hold(&mut wizard, [250, 0, 0, 0, 0, 0], 0.5);
-            cycle(&mut wizard, &[[10, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
+            cycle(&mut wizard, &[[10, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
             assert_eq!(wizard.stage(), Stage::Step(1));
             wizard
         };
@@ -1530,7 +1640,7 @@ mod tests {
             assert_eq!(wizard.stage(), Stage::Step(index));
             if index > 0 {
                 // Dithering where the last step settled doesn't fill this one.
-                cycle(&mut wizard, &dither(STUCK[index]), 1.0);
+                cycle(&mut wizard, &dither(STUCK[index]), PAUSE_SECONDS + 1.0);
                 assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(index), 0.0));
             }
             hold(&mut wizard, reading, 0.5);
@@ -1576,7 +1686,7 @@ mod tests {
         hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
         cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
-        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], 0.2);
+        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], PAUSE_SECONDS + 0.2);
         assert_eq!(wizard.progress(), 0.0);
         cycle(&mut wizard, &[[7, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [13, 0, 0, 0, 0, 0]], 0.2);
         assert!(wizard.progress() > 0.0);
@@ -1592,6 +1702,8 @@ mod tests {
         wizard.feed([0; 6], 0.02);
         assert_eq!(wizard.stage(), Stage::Step(1));
         assert_eq!(wizard.settled.map(|settled| settled.count), Some(1));
+        hold(&mut wizard, [0; 6], PAUSE_SECONDS + 0.02);
+        assert_eq!(wizard.settled.map(|settled| settled.count), Some(1));
         hold(&mut wizard, [-100, 0, 0, 0, 0, 0], 0.2);
         assert_eq!((wizard.stage(), wizard.progress() > 0.0), (Stage::Step(1), true));
     }
@@ -1604,7 +1716,7 @@ mod tests {
             let mut wizard = Wizard::default();
             hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
             hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
-            hold(&mut wizard, [10, 0, 0, 0, 0, 0], SETTLE_SECONDS + 0.1);
+            hold(&mut wizard, [10, 0, 0, 0, 0, 0], SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
             assert_eq!(wizard.stage(), Stage::Step(1));
             assert_eq!(wizard.tolerance(0), 4.0);
             wizard
@@ -1678,7 +1790,7 @@ mod tests {
         let lopsided = [[10, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [14, 0, 0, 0, 0, 0]];
         cycle(&mut wizard, &lopsided, SETTLE_SECONDS + 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
-        cycle(&mut wizard, &lopsided, 1.0);
+        cycle(&mut wizard, &lopsided, PAUSE_SECONDS + 1.0);
         assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(1), 0.0));
         hold(&mut wizard, [16, 0, 0, 0, 0, 0], 0.2);
         assert!(wizard.progress() > 0.0);
@@ -1707,7 +1819,7 @@ mod tests {
         assert_eq!(wizard.stage(), Stage::Step(1));
         assert_eq!((wizard.recording.settled[0].min, wizard.recording.settled[0].max), (low, low));
         // Coming back to its true rest afterwards doesn't undo that: the next step is waiting.
-        hold(&mut wizard, STILL[0], 0.5);
+        hold(&mut wizard, STILL[0], PAUSE_SECONDS + 0.5);
         assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(1), 0.0));
         // No frame of where it settled went into the step as held.
         assert_eq!((wizard.recording.steps[0].min[0], wizard.recording.steps[0].max[4]), (PRO[0][0], PRO[0][4]));
@@ -1728,7 +1840,7 @@ mod tests {
         for (index, reading) in PRO.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            cycle(&mut wizard, if index % 2 == 0 { &above } else { &below }, SETTLE_SECONDS + 0.1);
+            cycle(&mut wizard, if index % 2 == 0 { &above } else { &below }, SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         for still in above.iter().chain(&below).chain(&wander) {
@@ -1742,7 +1854,7 @@ mod tests {
         hold(&mut wizard, STUCK[0], REST_SECONDS + TOUCH_SECONDS + 0.1);
         for reading in &PRO[..2] {
             hold(&mut wizard, *reading, 0.5);
-            hold(&mut wizard, STUCK[1], SETTLE_SECONDS + 0.1);
+            hold(&mut wizard, STUCK[1], SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.stage(), Stage::Step(2));
     }
@@ -2030,7 +2142,7 @@ mod tests {
         hold(&mut wizard, [0; 6], 0.1);
         for reading in PRO {
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, [0; 6], 0.1);
+            hold(&mut wizard, [0; 6], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!(calibration.axes[0].dead_zone, 12);
@@ -2059,7 +2171,7 @@ mod tests {
         hold(&mut wizard, [0; 6], 0.1);
         for reading in PRO {
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, [0; 6], 0.1);
+            hold(&mut wizard, [0; 6], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!(calibration.axes[0].dead_zone, 12);

@@ -79,6 +79,24 @@ fn a_marker_names_every_move_it_takes() {
     assert_eq!(origin(&s, other), [0.0, 0.0, 5.0]);
 }
 
+/// Finishing the mode makes its steps one. That step belongs to a plugin only when the plugin made
+/// all of them, so a plugin can't undo the user's own work with its own.
+#[test]
+fn a_finished_mode_belongs_to_a_plugin_only_when_it_made_every_step() {
+    for (second, kept) in [(None, None), (Some("other"), None), (Some("sample"), Some("sample"))] {
+        let (mut s, _) = two_parts();
+        run(&mut s, "assemble.begin", json!({}));
+        for (name, owner) in [("First", Some("sample")), ("Second", second)] {
+            let before = s.undo.len();
+            run(&mut s, "component.create", json!({"name": name}));
+            assert_eq!(s.undo.len(), before + 1, "each command is a step of its own");
+            s.undo.last_mut().unwrap().plugin_owner = owner.map(String::from);
+        }
+        run(&mut s, "assemble.finish", json!({}));
+        assert_eq!(s.undo.last().unwrap().plugin_owner.as_deref(), kept, "second step by {second:?}");
+    }
+}
+
 /// Every mode has one row, and each row's Begin, Finish and Cancel are registered commands.
 #[test]
 fn every_mode_has_one_row_naming_registered_commands() {

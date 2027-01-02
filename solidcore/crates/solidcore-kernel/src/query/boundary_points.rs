@@ -31,7 +31,7 @@ const FACE_POINTS: u32 = 9;
 /// edges of `against` and by [`EDGE_PIECES`] equal steps, and those of a [`FACE_POINTS`] square grid
 /// over each face's domain that lie inside the face. An edge meets a face or an edge within
 /// `tolerance`: one that passes over the rim of a face by less is cut there, by the rim's edge.
-/// Both are read through clones that share their surface caches, and left as they are.
+/// Both are read through private query copies and left as they are.
 ///
 /// # Errors
 ///
@@ -43,8 +43,8 @@ pub fn boundary_points(
     against: &Brep,
     tolerance: f64,
 ) -> Result<Vec<Point3>> {
-    let mut b = b.clone_sharing_surface_caches();
-    let mut against = against.clone_sharing_surface_caches();
+    let mut b = b.clone_for_query();
+    let mut against = against.clone_for_query();
     let mut walls: Vec<(FaceId, Extent3d)> = Vec::new();
     for f in against.face_list().to_vec() {
         walls.push((f, calculate_bounding_box(k, &mut against, f, false)?));
