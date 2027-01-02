@@ -7761,6 +7761,75 @@ fn moved_names_what_it_did_with_a_text_for_each_name() {
     }
 }
 
+/// [`hinged_plates`] with a study, beside `idle` parts that nothing moves, and the steps that turn the hinge: a drive, a
+/// quiet one, a reach and a study's step.
+fn hinge_beside_still_parts(idle: u64, contact: bool) -> (Session, [(&'static str, Value); 4]) {
+    let mut s = hinged_plates(20.0);
+    run(&mut s, "motion.study", json!({"name": "Open", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 100]]}]}));
+    let doc = s.doc_mut();
+    doc.assembly.contact_enabled = contact;
+    let (lid, from) = (doc.occurrences.iter().find(|o| o.name == "Lid:1").unwrap().clone(), doc.next_id);
+    doc.next_id += idle;
+    doc.occurrences.extend((0..idle).map(|k| {
+        let mut still = solidcraft_doc::Occurrence { id: from + k, name: format!("Still:{k}"), ..lid.clone() };
+        still.transform = solidcraft_doc::rigid(Vec3::new(100.0 * (k + 1) as f64, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        still
+    }));
+    let edge = super::world_point(&s, lid.id, Vec3::new(0.0, 40.0, 3.0));
+    let steps = [
+        ("joint.drive", json!({"joint": "Hinge", "value": 25})),
+        ("joint.drive", json!({"joint": "Hinge", "value": 30, "quiet": true, "continuous": true})),
+        ("joint.reach", json!({"occurrence": "Lid:1", "at": [edge.x, edge.y, edge.z], "point": [0, 0, 50], "quiet": true, "continuous": true})),
+        ("motion.play", json!({"study": "Open", "step": 6, "quiet": true})),
+    ];
+    (s, steps)
+}
+
+/// A step that moves one hinge lists where no part is, by a drive, a reach and a study's step, with contact sets on
+/// and off, however many parts stand beside the hinge. (That what moved is what the lists of every part say is
+/// checked at each of them, in every test.)
+#[test]
+fn a_step_lists_no_part_that_does_not_move() {
+    let listed = |idle: u64, contact: bool| {
+        let (mut s, steps) = hinge_beside_still_parts(idle, contact);
+        steps.map(|(command, p)| {
+            super::LISTED.with(|listed| listed.set(0));
+            let reply = run(&mut s, command, p);
+            assert_eq!(reply["moved"], true, "{command}: {reply}");
+            super::LISTED.with(std::cell::Cell::get)
+        })
+    };
+    for contact in [false, true] {
+        assert_eq!([5, 60].map(|idle| listed(idle, contact)), [[0; 4]; 2], "contact sets on: {contact}");
+    }
+}
+
+/// A step that moves one hinge copies the design once, for its undo step to keep the one it started from: the copy its
+/// values are stored in is the one its parts are placed in. So for a drive, a reach and a study's step.
+#[test]
+fn a_step_copies_the_design_once() {
+    use super::super::joints::solve_counts::take_copies;
+    use crate::tests::doc_copies;
+    let copied = |idle: u64| {
+        let (mut s, steps) = hinge_beside_still_parts(idle, false);
+        steps.map(|(command, p)| {
+            let (before, undo) = (s.doc.clone(), s.undo.len());
+            let was = before.to_json();
+            doc_copies::take();
+            take_copies();
+            let reply = run(&mut s, command, p);
+            let copies = doc_copies::take() + take_copies();
+            assert_eq!(reply["moved"], true, "{command}: {reply}");
+            assert_eq!(s.undo.len(), undo + 1, "{command}");
+            assert!(std::sync::Arc::ptr_eq(&s.undo[undo].doc, &before), "{command}: the undo step keeps the design it started from");
+            assert_eq!(before.to_json(), was, "{command}: as it was");
+            drop(before);
+            copies
+        })
+    };
+    assert_eq!([10, 1000].map(copied), [[1; 4]; 2]);
+}
+
 /// #27896: each occurrence's world is looked up once for the design, and `positions` puts it
 /// where the search for each one did, to the bit.
 #[test]

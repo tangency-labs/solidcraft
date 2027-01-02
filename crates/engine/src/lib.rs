@@ -6085,9 +6085,11 @@ impl Session {
         self.joints_settled = Some(SettledJoints { doc: self.doc.clone(), model: Arc::downgrade(&self.model.state()), drag });
     }
 
-    /// Record that cam link tables are up to date for the current document and model state.
+    /// Record that cam link tables are up to date for the current document and model state. A design
+    /// without such tables is not held: its next change would copy it.
     pub(crate) fn cam_tables_recorded(&mut self) {
-        self.cam_tables_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+        let tables = self.doc.assembly.links.iter().any(|l| l.coupling.is_some());
+        self.cam_tables_settled = tables.then(|| (self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
     /// The document at which cam link tables were last refreshed for the current model state.
