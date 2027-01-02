@@ -4954,19 +4954,19 @@ impl<V: Clone> Store<V> {
         let ms = cost_ms(ms);
         self.remove(key);
         let worth = self.worth(ms, bytes);
-        // The copies of a pattern share their definition's unit: the value holds it once.
-        let mut seen = Addresses::default();
-        let units = display
-            .iter()
-            .filter(|unit| seen.insert(unit.id()))
-            .map(|unit| {
-                let id = unit.id();
-                let held = self.units.entry(id).or_insert_with(|| HeldUnit::new(unit));
-                held.holders.push(key);
-                self.dirty.insert(id);
-                id
-            })
-            .collect();
+        // Removing the old value released all its holds. Only this key is appended during
+        // the loop, so even nonconsecutive copies of a pattern hold their shared unit once.
+        let mut units = Vec::new();
+        for unit in display {
+            let id = unit.id();
+            let held = self.units.entry(id).or_insert_with(|| HeldUnit::new(unit));
+            if held.holders.last() == Some(&key) {
+                continue;
+            }
+            held.holders.push(key);
+            self.dirty.insert(id);
+            units.push(id);
+        }
         self.map.insert(key, Stored { value, bytes, ms, worth, units, display_bytes: 0 });
         self.bytes = self.bytes.saturating_add(bytes);
         self.by_worth.insert((worth.to_bits(), key));
@@ -6678,6 +6678,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Those cut by a flared hole in a bend were cut by a plain one as wide as its wide end,
         // which is refused now (#37943): they rebuild once too.
         "sheet-unfolded-flare-in-bend-37943".hash(&mut h);
+        // Saved sheets with a hole cut while unfolded that touched a bend line, or ran over it by a
+        // hair, had a speck cut in the bend or a nick in the hole: they rebuild once too.
+        "sheet-unfolded-cut-touching-a-bend".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Mirror { .. }) {
         // Saved mirrors predating a mirrored body keeping its edges' curves on each face and the
@@ -54960,6 +54963,26 @@ mod cache_retention_tests {
         assert_eq!(store.map[&1].units.len(), 2, "each unit once: {:?}", store.map[&1].units);
         store.charge_display(|_| false, []);
         assert_eq!(store.bytes, 200 + mesh + lines, "the mesh once, both bodies' edge polylines");
+    }
+
+    #[test]
+    fn reinserting_a_key_holds_each_display_unit_once_in_first_seen_order() {
+        let block = |name: &str| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap(), 1);
+        let (a, b) = (units_of(&block("A")), units_of(&block("B")));
+        let mut store: Store<u32> = Store::new(usize::MAX);
+        store.put_with_display(1, 1, 100, 1.0, &a);
+        store.put_with_display(2, 2, 100, 1.0, &a);
+        let repeated: Vec<_> = a.iter().chain(&b).chain(&a).cloned().collect();
+        store.put_with_display(1, 3, 100, 1.0, &repeated);
+        assert_eq!(store.map[&1].units, a.iter().chain(&b).map(|u| u.id()).collect::<Vec<_>>());
+        for unit in &a {
+            assert_eq!(store.units[&unit.id()].holders, [2, 1]);
+        }
+        store.remove(1);
+        assert_eq!(store.units.len(), a.len());
+        for unit in &a {
+            assert_eq!(store.units[&unit.id()].holders, [2]);
+        }
     }
 
     /// The filled display units the kept results hold (read again now) that no state of `model`
