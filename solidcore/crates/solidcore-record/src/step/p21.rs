@@ -1110,6 +1110,17 @@ pub fn parse_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, 
     parse_limited(text, watch, LIMITS)
 }
 
+/// Like [`parse_with`], also showing the caller each definition discarded for a repeated
+/// id. The first definition stays in the exchange. Borrow the others only as they are read
+/// so a diagnostic can record affected references without retaining their parameter trees.
+pub fn parse_with_duplicates(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    discarded: &mut dyn FnMut(u64, &Entity),
+) -> Result<Exchange, Error> {
+    read_exchange(text, watch, LIMITS, Mode::Strict, None, discarded).map(|read| read.exchange)
+}
+
 /// [`parse_with`] for compact numeric aggregates, such as IFC coordinate and index lists.
 /// Allows one parameter per two text bytes instead of four, without raising [`MAX_PARAMS`],
 /// the other absolute limits or the nesting limit. The memory estimate is doubled.
@@ -1191,6 +1202,7 @@ pub fn parse_recovering(
         },
         Mode::Recover,
         None,
+        &mut |_, _| {},
     )
     .map(|read| (read.exchange, read.recovery))
 }
@@ -1224,6 +1236,7 @@ pub fn parse_with_early_end(
         },
         Mode::AllowEarlyEnd,
         None,
+        &mut |_, _| {},
     )
     .map(|read| (read.exchange, read.ends_early))
 }
@@ -1252,7 +1265,7 @@ fn parse_limited(
     watch: Option<&dyn Progress>,
     limits: Limits,
 ) -> Result<Exchange, Error> {
-    read_exchange(text, watch, limits, Mode::Strict, None).map(|read| read.exchange)
+    read_exchange(text, watch, limits, Mode::Strict, None, &mut |_, _| {}).map(|read| read.exchange)
 }
 
 /// As [`parse_with_max_bytes`], charging each DATA instance to a budget shared
@@ -1270,6 +1283,7 @@ pub fn parse_counted(
         Limits::for_bytes(max_bytes),
         Mode::Strict,
         Some(remaining),
+        &mut |_, _| {},
     )
     .map(|read| read.exchange)
 }
@@ -1287,6 +1301,7 @@ fn read_exchange(
     limits: Limits,
     mode: Mode,
     remaining: Option<&mut usize>,
+    discarded: &mut dyn FnMut(u64, &Entity),
 ) -> Result<Parsed, Error> {
     // Before the byte order mark is stripped, so a marked file still counts those bytes.
     let source_bytes = text.len();
@@ -1323,7 +1338,7 @@ fn read_exchange(
         source_bytes,
         ..Exchange::default()
     };
-    match read_sections(&mut lx, &mut ex, watch, limits, remaining) {
+    match read_sections(&mut lx, &mut ex, watch, limits, remaining, discarded) {
         Ok(recovery) => Ok(Parsed {
             exchange: ex,
             recovery,
@@ -1352,6 +1367,7 @@ fn read_sections(
     watch: Option<&dyn Progress>,
     limits: Limits,
     mut remaining: Option<&mut usize>,
+    discarded: &mut dyn FnMut(u64, &Entity),
 ) -> Result<Recovery, Error> {
     let mut skipped = BTreeSet::new();
     let mut unreadable = Vec::new();
@@ -1567,7 +1583,10 @@ fn read_sections(
                     // A duplicate id is invalid; some writers emit them for geometry nobody
                     // reads. Keep the first definition and report it.
                     match ex.entities.entry(id) {
-                        Entry::Occupied(_) => ex.duplicates.push(id),
+                        Entry::Occupied(_) => {
+                            ex.duplicates.push(id);
+                            discarded(id, &Entity { records });
+                        }
                         Entry::Vacant(v) => {
                             v.insert(Entity { records });
                         }
@@ -1802,8 +1821,17 @@ ENDSEC;END-ISO-10303-21;",
     #[test]
     fn an_early_end_cannot_hide_a_limit_or_cancellation() {
         let text = "ISO-10303-21;DATA;\n#1=POINT_REFERENCE(#2);\n#2=POINT_REFERENCE(#1";
-        let refusal =
-            |limits| read_exchange(text, None, limits, Mode::AllowEarlyEnd, None).unwrap_err();
+        let refusal = |limits| {
+            read_exchange(
+                text,
+                None,
+                limits,
+                Mode::AllowEarlyEnd,
+                None,
+                &mut |_, _| {},
+            )
+            .unwrap_err()
+        };
         assert_eq!(
             refusal(Limits {
                 entities: 1,
@@ -2029,7 +2057,9 @@ ENDSEC;END-ISO-10303-21;",
                 ..LIMITS
             },
         ] {
-            assert!(read_exchange(&text, None, limits, Mode::Recover, None).is_err());
+            assert!(
+                read_exchange(&text, None, limits, Mode::Recover, None, &mut |_, _| {}).is_err()
+            );
         }
         let watch = DuplicateProgress {
             reports: Cell::new(1),

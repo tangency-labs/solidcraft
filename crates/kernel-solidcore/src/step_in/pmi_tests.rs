@@ -1123,6 +1123,178 @@ fn a_datum_with_letters_without_end_is_listed_by_their_start() {
     assert_eq!(ids.established.iter().copied().collect::<Vec<_>>(), [216, 220]);
 }
 
+mod sheet_diagnostics {
+    use super::{StepPmi, step_read_pmi};
+
+    // Part 21 excerpts for the diagnostic, not drawings to render. Both sheets use
+    // the same view. Only the first has a layout, reached through a symbol occurrence.
+    const SHEETS: &str = "\
+#1=DRAWING_DEFINITION('P-7',$);
+#2=DRAWING_REVISION('C',#1,$);
+#3=DRAWING_SHEET_REVISION_USAGE(#10,#2,'1');
+#4=(AREA_IN_SET(#20,#2)DRAWING_SHEET_REVISION_USAGE('2'));
+#10=DRAWING_SHEET_REVISION('Plan',(#31,#40,#70),#80,'B');
+#20=(DRAWING_SHEET_REVISION('A')PRESENTATION_AREA()PRESENTATION_REPRESENTATION()REPRESENTATION('Plan',(#32),#80));
+#30=PRESENTATION_VIEW('Plan',(#70),#80);
+#31=MAPPED_ITEM('',#33,#81);
+#32=MAPPED_ITEM('',#33,#82);
+#33=REPRESENTATION_MAP(#81,#30);
+#40=ANNOTATION_SYMBOL_OCCURRENCE('',(),#41);
+#41=(ANNOTATION_SYMBOL()GEOMETRIC_REPRESENTATION_ITEM()MAPPED_ITEM(#42,#81)REPRESENTATION_ITEM(''));
+#42=SYMBOL_REPRESENTATION_MAP(#81,#50);
+#50=DRAWING_SHEET_LAYOUT('A3',(#70),#80);
+#60=DRAWING_SHEET_LAYOUT('Plan',(#70),#80);
+#70=ANNOTATION_TEXT_OCCURRENCE('40 mm',(),$);
+#80=GEOMETRIC_REPRESENTATION_CONTEXT(2);
+#81=CARTESIAN_POINT('',(0.,0.));
+#82=CARTESIAN_POINT('',(30.,0.));";
+
+    fn lines(data: &str) -> Vec<String> {
+        let text = format!("ISO-10303-21;DATA;\n{data}\nENDSEC;END-ISO-10303-21;");
+        let read = step_read_pmi(&text, &[]).unwrap();
+        assert_eq!(read.pmi, StepPmi::default(), "a drawn note must not create semantic PMI");
+        read.not_read.into_iter().filter(|s| s.starts_with("drawing sheet ")).collect()
+    }
+
+    #[test]
+    fn separate_sheet_and_drawing_revisions_survive_renumbering() {
+        let first = "drawing sheet #10, sheet revision B, sheet 1 of drawing P-7 revision C (#2), layout #50: not brought in";
+        let second = "drawing sheet #20, sheet revision A, sheet 2 of drawing P-7 revision C (#2), layout unresolved: not brought in";
+        assert_eq!(lines(SHEETS), [first, second]);
+        let reversed = SHEETS.lines().rev().collect::<Vec<_>>().join("\n");
+        assert_eq!(lines(&reversed), [first, second]);
+        let renumbered = reversed.replace("#10", "#91").replace("#50", "#95");
+        assert_eq!(lines(&renumbered), [second.to_owned(), first.replace("#10", "#91").replace("#50", "#95")]);
+        assert!(lines("#10=PRESENTATION_VIEW('Plan',(),$);#20=DRAWING_SHEET_LAYOUT('Plan',(),$);").is_empty());
+    }
+
+    #[test]
+    fn a_broken_or_ambiguous_layout_never_uses_another_sheets_layout() {
+        let two = SHEETS.replace("#31,#40", "#31,#40,#43");
+        for (data, reason) in [
+            (SHEETS.replace("#81,#50", "#81,#99"), "missing or repeated mapped representation"),
+            (format!("{SHEETS}\n#50=DRAWING_SHEET_LAYOUT('Other',(),$);"), "missing or repeated mapped representation"),
+            (format!("{two}\n#43=ANNOTATION_SYMBOL('',#44,#81);\n#44=SYMBOL_REPRESENTATION_MAP(#81,#60);"), "multiple layouts"),
+            (SHEETS.replace("#42,#81", "#50,#81"), "invalid symbol map"),
+            (SHEETS.replace("DRAWING_SHEET_LAYOUT('A3',(#70),#80)", "DRAWING_SHEET_LAYOUT()"), "invalid sheet layout"),
+        ] {
+            let got = lines(&data);
+            assert_eq!(got.len(), 2);
+            assert!(got[0].contains(&format!("revision C (#2), layout unresolved ({reason})")), "{got:?}");
+            assert_eq!(got[1], lines(SHEETS)[1]);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_competing_usage_never_selects_a_drawing_by_order() {
+        for (data, reason) in [
+            (SHEETS.replace("#10,#2", "#10,#99"), "invalid reference #99"),
+            (SHEETS.replace("#10,#2", "#10,#30"), "invalid reference #30"),
+            (SHEETS.replace("#10,#2", "#99,#2"), "no usage"),
+            (format!("{SHEETS}\n#5=DRAWING_REVISION('D',#1,$);#6=DRAWING_SHEET_REVISION_USAGE(#10,#5,'3');"), "invalid or multiple usages"),
+            (format!("{SHEETS}\n#2=DRAWING_REVISION('D',#1,$);"), "invalid reference #2"),
+            (SHEETS.replace("#20,#2)DRAWING_SHEET_REVISION_USAGE('2')", "#20,#2)DRAWING_SHEET_REVISION_USAGE('1')"), "repeated sheet number"),
+        ] {
+            let got = lines(&data);
+            assert!(got[0].contains(&format!("sheet revision B, drawing revision unresolved ({reason}), layout #50")), "{got:?}");
+            assert!(!got[0].contains("P-7"));
+        }
+        let repeated = lines(&format!("{SHEETS}\n#10=DRAWING_SHEET_REVISION('Other',(),$,'Z');"));
+        assert_eq!(repeated[0], "drawing sheet #10: repeated record, revision and layout unresolved");
+        assert_eq!(repeated[1], lines(SHEETS)[1]);
+    }
+
+    #[test]
+    fn a_repeated_id_cannot_hide_a_sheet_behind_an_unrelated_record() {
+        let point = "#10=CARTESIAN_POINT('',(0.,0.));";
+        let mut expected = lines(SHEETS);
+        expected[0] = "drawing sheet #10: repeated record, revision and layout unresolved".into();
+        assert_eq!(lines(&format!("{point}\n{SHEETS}")), expected);
+        assert_eq!(lines(&format!("{SHEETS}\n{point}")), expected);
+        assert_eq!(lines(&format!("{point}\n{point}\n{SHEETS}")), expected);
+        assert_eq!(lines(&format!("{point}#10=DRAWING_SHEET_REVISION('Plan',(),$,'B');")), expected[..1]);
+        assert!(lines(&format!("{point}\n{point}")).is_empty());
+    }
+
+    #[test]
+    fn every_target_of_an_ambiguous_usage_loses_its_drawing_link_in_either_order() {
+        let third = "#90=DRAWING_SHEET_REVISION('Plan',(),#80,'T');#91=DRAWING_SHEET_REVISION_USAGE(#90,#2,'3');";
+        let original = "#3=DRAWING_SHEET_REVISION_USAGE(#10,#2,'1');";
+        let expected = [
+            "drawing sheet #10, sheet revision B, drawing revision unresolved (invalid or multiple usages), layout #50: not brought in",
+            "drawing sheet #20, sheet revision A, drawing revision unresolved (invalid or multiple usages), layout unresolved: not brought in",
+            "drawing sheet #90, sheet revision T, sheet 3 of drawing P-7 revision C (#2), layout unresolved: not brought in",
+        ];
+        for (a, b) in [(10, 20), (20, 10)] {
+            let areas = format!("#3=(AREA_IN_SET(#{a},#2)AREA_IN_SET(#{b},#2)DRAWING_SHEET_REVISION_USAGE('1'));");
+            let simple = format!("#3=DRAWING_SHEET_REVISION_USAGE(#{a},#2,'1');");
+            let complex = format!("#3=(AREA_IN_SET(#{b},#2)DRAWING_SHEET_REVISION_USAGE('1'));");
+            let discarded = format!("#3=CARTESIAN_POINT('',(0.,0.));{areas}");
+            for usage in [areas, format!("{simple}{complex}"), format!("{complex}{simple}"), discarded] {
+                let data = SHEETS.replace(original, &usage);
+                assert_eq!(lines(&format!("{data}\n{third}")), expected, "{usage}");
+            }
+        }
+    }
+
+    #[test]
+    fn discarded_usage_targets_have_a_limit_even_with_one_repeated_id() {
+        use std::fmt::Write as _;
+        let mut data = SHEETS.to_string();
+        for id in 1..=4096 {
+            writeln!(data, "#3=DRAWING_SHEET_REVISION_USAGE(#{id},#2,'1');").unwrap();
+        }
+        assert_eq!(lines(&data).len(), 2);
+        // Same number of repeated IDs, but one more distinct target.
+        let over = data.replace(
+            "#3=DRAWING_SHEET_REVISION_USAGE(#4096,#2,'1');",
+            "#3=(AREA_IN_SET(#4096,#2)AREA_IN_SET(#4097,#2)DRAWING_SHEET_REVISION_USAGE('1'));",
+        );
+        let text = format!("ISO-10303-21;DATA;\n{over}ENDSEC;END-ISO-10303-21;");
+        let not_read = step_read_pmi(&text, &[]).unwrap().not_read;
+        let sheets: Vec<_> = not_read.iter().filter(|line| line.starts_with("drawing sheet")).collect();
+        assert_eq!(sheets, ["drawing sheets: too many sheet usages to list them safely"]);
+    }
+
+    #[test]
+    fn cancelling_while_reading_repeated_usages_returns_no_partial_report() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Stop(AtomicBool);
+        impl crate::watch::Watch for Stop {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let repeated = "#3=DRAWING_SHEET_REVISION_USAGE(#10,#2,'1');\n".repeat(4097);
+        let text = format!("ISO-10303-21;DATA;\n{SHEETS}\n{repeated}ENDSEC;END-ISO-10303-21;");
+        let result = crate::watch::watching(std::sync::Arc::new(Stop(AtomicBool::new(false))), || step_read_pmi(&text, &[]));
+        assert!(matches!(result, Err(crate::KernelError::Failed(message)) if message == "STEP import cancelled"));
+    }
+
+    #[test]
+    fn sheet_identifiers_are_never_truncated_into_matches() {
+        let long = "A".repeat(super::super::NAME_LEN + 1);
+        let got = lines(&SHEETS.replace("'B'", &format!("'{long}'")).replace("'P-7'", &format!("'{long}'")));
+        assert!(got[0].contains("sheet revision unresolved, drawing revision unresolved"), "{got:?}");
+        assert!(got.iter().all(|line| !line.contains("AAAA")));
+    }
+
+    #[test]
+    fn excess_sheets_give_one_warning_instead_of_a_partial_list() {
+        use std::fmt::Write as _;
+        let mut data = String::new();
+        for id in 1..=4097 {
+            writeln!(data, "#{id}=DRAWING_SHEET_REVISION('Plan',(),$,'B');").unwrap();
+        }
+        let text = format!("ISO-10303-21;DATA;\n{data}ENDSEC;END-ISO-10303-21;");
+        let read = step_read_pmi(&text, &[]).unwrap();
+        assert_eq!(read.not_read, ["drawing sheets: too many sheets or repeated record numbers to list them safely"]);
+    }
+}
+
 /// #38934: a file whose PMI is only drawn says how much there is, whether callouts hold the
 /// drawings or, as older files have it, the drawings stand alone.
 #[test]
