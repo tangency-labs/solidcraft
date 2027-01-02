@@ -4399,7 +4399,8 @@ fn join_cuts(cuts: &mut Vec<Cut>, known: usize, with: &[&Region2], dev: &Develop
 ///
 /// So are the slivers beside an obround relief's half round, where the cut took what the panel ran
 /// on past the relief and the outline lost the relief with it: they are narrower than the relief,
-/// which the layout would trim. Where the outline still has the relief's material, keeping what runs
+/// which the layout would trim. They are what the layout before the cut left standing there, outside
+/// its bands and the relief's slot (see [`stood`]). Where the outline still has the relief's material, keeping what runs
 /// on there would fill the relief, so it is trimmed.
 ///
 /// A cut that ends on the bend's line takes the relief from the outline and leaves the panel's edge
@@ -4424,9 +4425,11 @@ pub(crate) fn keep_overhangs(
     let mut marks: Vec<((usize, usize, usize), bool)> =
         overhangs.into_iter().filter(|end| !before.overhangs.contains(end)).map(|end| (end, true)).collect();
     // An end with no slot before the cut stays as it was: trimmed, its slivers kept already, or
-    // standing without a mark.
+    // standing without a mark. Only what stood beside the relief is kept: of the relief itself the
+    // outline may still have what lies under a bend that leans out over it, which is the bend's, so a
+    // cut through the relief leaves the plate nothing there (#43134).
     marks.extend(narrow.into_iter().filter_map(|end| match lost_slot(sk, &before, out, end, tol) {
-        Some(keep) => Some((end, keep)),
+        Some(lost) => Some((end, lost && stood(&before, &left, out, end, tol))),
         None => stood(&before, &left, out, end, tol).then_some((end, true)),
     }));
     for ((joint, side, end), keep) in marks {
