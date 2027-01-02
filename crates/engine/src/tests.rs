@@ -7881,6 +7881,7 @@ mod countersink_seat_saved;
 mod cove_round_past_strip_saved;
 mod crossed_rods_saved;
 mod crossing_cylinders_touching_saved;
+mod crossing_rods_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
 mod curvature_mitre_saved;
