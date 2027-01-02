@@ -1073,16 +1073,34 @@ pub(crate) enum MoveConstraint {
     ComplexConstrained { reason: String },
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum ConstraintKey {
+    Placements(Vec<Vec<u64>>),
+    Bodies(Vec<String>),
+}
+
 #[derive(Clone)]
 struct ConstraintCache {
     doc_ptr: usize,
     revision: u64,
-    places: Vec<Vec<u64>>,
+    key: ConstraintKey,
     result: MoveConstraint,
 }
 
 thread_local! {
     static CONSTRAINT_CACHE: std::cell::RefCell<Option<ConstraintCache>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static BODY_CONSTRAINT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn body_constraint_lookups() -> usize {
+    BODY_CONSTRAINT_LOOKUPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_body_constraint_lookups() {
+    BODY_CONSTRAINT_LOOKUPS.with(|c| c.set(0));
 }
 
 impl MoveConstraint {
@@ -1113,11 +1131,24 @@ fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], 
     }
 }
 
-/// How the picked components are constrained by grounding, rigid groups, or joints.
-/// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
-/// most once per edit/selection instead of multiple times per frame.
+/// How the picked components (or repeated-part bodies routed through `occurrence.move`) are
+/// constrained by grounding, rigid groups, linked subassemblies, or joints.
+/// Cached per `(doc pointer, session revision, picked placements or body names)` so neither
+/// `move_body_placements` nor `joints::solve` runs again on repeated calls within a frame.
 pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
-    constraint_of(app, placements(d))
+    let places = placements(d);
+    let key = if !places.is_empty() {
+        ConstraintKey::Placements(places)
+    } else if !copies(d) && d.editing.is_none() {
+        let names = items(d, 0).body_names();
+        if names.is_empty() {
+            return MoveConstraint::Free;
+        }
+        ConstraintKey::Bodies(names)
+    } else {
+        return MoveConstraint::Free;
+    };
+    constraint_for(app, key)
 }
 
 /// What the joints leave free of the components placed at `places` (see [`constraint`]).
@@ -1125,18 +1156,73 @@ pub(crate) fn constraint_of(app: &SolveApp, places: Vec<Vec<u64>>) -> MoveConstr
     if places.is_empty() {
         return MoveConstraint::Free;
     }
+    constraint_for(app, ConstraintKey::Placements(places))
+}
+
+/// The constraint of `key`, from the cache while the design and the picks are the same.
+fn constraint_for(app: &SolveApp, key: ConstraintKey) -> MoveConstraint {
     let doc_ptr = std::sync::Arc::as_ptr(&app.session.doc) as usize;
     let revision = app.session.revision;
     if let Some(cached) = CONSTRAINT_CACHE
-        .with(|c| c.borrow().as_ref().filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.places == places).map(|e| e.result.clone()))
+        .with(|c| c.borrow().as_ref().filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.key == key).map(|e| e.result.clone()))
     {
         return cached;
     }
-    let result = compute_constraint(app, &places);
+    let result = match &key {
+        ConstraintKey::Placements(places) => compute_constraint(app, places),
+        ConstraintKey::Bodies(names) => {
+            #[cfg(test)]
+            BODY_CONSTRAINT_LOOKUPS.with(|c| c.set(c.get() + 1));
+            match app.session.move_body_placements(names) {
+                Ok(Some(body_places)) => compute_body_placement_constraint(app, &body_places),
+                Ok(None) => MoveConstraint::Free,
+                Err(why) => MoveConstraint::FullyConstrained {
+                    reason: solidcraft_ui_text::format("dialog.move_constraint_fixed", &[("reason", why.to_string().as_str())]),
+                },
+            }
+        }
+    };
     CONSTRAINT_CACHE.with(|c| {
-        *c.borrow_mut() = Some(ConstraintCache { doc_ptr, revision, places, result: result.clone() });
+        *c.borrow_mut() = Some(ConstraintCache { doc_ptr, revision, key, result: result.clone() });
     });
     result
+}
+
+/// Bodies mode moving repeated placements of one part routes through `occurrence.move`
+/// (`frames::placements_moved`): if any target placement is held inside a rigid group, linked
+/// subassembly, or 0-DOF joint (so `solid.move` will refuse or revert it), report it up front
+/// instead of previewing a body-only move that cannot execute (#33161).
+fn compute_body_placement_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
+    let s = &app.session;
+    let mut blocked: Vec<(u64, String)> = Vec::new();
+    for path in places {
+        let Some(&occ_id) = path.last() else { continue };
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
+        if let Err(err) = s.drag_group(path) {
+            blocked.push((occ_id, err.to_string()));
+        }
+    }
+    if blocked.is_empty() {
+        return MoveConstraint::Free;
+    }
+    for &(occ_id, ref why) in &blocked {
+        if s.held_by_rigid_group(occ_id).is_some() {
+            return MoveConstraint::FullyConstrained {
+                reason: solidcraft_ui_text::format("dialog.move_constraint_fixed", &[("reason", why.as_str())]),
+            };
+        }
+    }
+    let sol = joints::solve(&s.doc, &s.model.state());
+    for &(occ_id, ref why) in &blocked {
+        if sol.dof.get(&occ_id).copied().unwrap_or(6) == 0 {
+            return MoveConstraint::FullyConstrained {
+                reason: solidcraft_ui_text::format("dialog.move_constraint_zero_dof", &[("reason", why.as_str())]),
+            };
+        }
+    }
+    MoveConstraint::Free
 }
 
 fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
@@ -1533,6 +1619,10 @@ pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)
     if contact::active(app, d) {
         // The command itself, on the preview's worker: only it knows where the component stops.
         cmds.retain(|(id, _)| id == "occurrence.move");
+        return;
+    }
+    if matches!(constraint(app, d), MoveConstraint::FullyConstrained { .. } | MoveConstraint::ComplexConstrained { .. }) {
+        cmds.clear();
         return;
     }
     let places = placements(d);

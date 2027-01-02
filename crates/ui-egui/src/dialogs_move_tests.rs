@@ -5474,6 +5474,149 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }
 
+/// #33161: in Bodies mode without Create Copy, selecting a subset of repeated-part bodies held
+/// inside a rigid group reports FullyConstrained up front, disables values/triad, and clears the
+/// preview instead of showing a misleading body-only preview. Ticking Create Copy lifts the block,
+/// and selecting every body in the holding assembly stays free (#31152).
+#[test]
+fn repeated_bodies_subset_in_rigid_group_is_fully_constrained_in_move_copy_bodies_mode() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Asm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Frame"})).unwrap();
+    h.app.run("component.create", json!({"name": "Enclosure", "parent": "Asm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"})).unwrap();
+    h.app.run("occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [50, 0, 0]})).unwrap();
+    h.app.run("joint.rigid_group", json!({"occurrences": ["Asm:1", "Enclosure:1", "Enclosure:2"]})).unwrap();
+    h.settle();
+
+    let box_names: Vec<String> =
+        h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("BoxBody")).collect();
+    assert_eq!(box_names.len(), 2, "{box_names:?}");
+
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = box_names.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    let c = constraint(&h.app, d);
+    assert!(matches!(c, MoveConstraint::FullyConstrained { .. }), "expected FullyConstrained, got {c:?}");
+    let note = c.note().unwrap();
+    assert!(note.contains("rigid group"), "reason should mention rigid group: {note}");
+    assert!(!can_edit_values(&h.app, d));
+    assert!(triad(&h.app, d).is_none(), "held repeated subset must show no triad");
+    assert!(commands(&h.app, d).unwrap().is_empty(), "held repeated subset must emit no commands");
+    let mut prev = vec![("solid.move".to_string(), json!({"bodies": box_names, "translate": [250, 0, 0]}))];
+    preview(&h.app, d, &mut prev);
+    assert!(prev.is_empty(), "held repeated subset must clear misleading preview");
+
+    // Ticking Create Copy allows copying the selected bodies freely.
+    h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
+    assert!(matches!(constraint(&h.app, h.app.dialog.as_ref().unwrap()), MoveConstraint::Free));
+    assert!(can_edit_values(&h.app, h.app.dialog.as_ref().unwrap()));
+
+    // Unticking Create Copy and adding the remaining body (Frame) lifts to Asm:1 (#31152), free to move.
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("copy".into(), json!(false));
+        d.inputs[0].items.push(Sel::Body { name: "Frame".into() });
+    }
+    assert!(matches!(constraint(&h.app, h.app.dialog.as_ref().unwrap()), MoveConstraint::Free));
+    assert!(triad(&h.app, h.app.dialog.as_ref().unwrap()).is_some());
+}
+
+/// #33161: in Bodies mode without Create Copy, repeated-part placements locked at 0 DOF by a
+/// rigid joint to a fixed part report FullyConstrained up front instead of letting the user drag
+/// and silently snapping back on OK.
+#[test]
+fn repeated_bodies_locked_by_rigid_joint_are_fully_constrained_in_move_copy_bodies_mode() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Base"})).unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "BaseBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("component.create", json!({"name": "Box"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence": "Box:1", "translate": [40, 0, 0]})).unwrap();
+    let box2 = copy["occurrence"].as_u64().unwrap();
+    let base = h.app.session.doc.occurrences.iter().find(|o| o.name == "Base:1").unwrap().id;
+    let box1 = h.app.session.doc.occurrences.iter().find(|o| o.name == "Box:1").unwrap().id;
+    h.app.run("joint.as_built", json!({"name": "J1", "type": "rigid", "a": base, "b": box1})).unwrap();
+    h.app.run("joint.as_built", json!({"name": "J2", "type": "rigid", "a": base, "b": box2})).unwrap();
+    h.settle();
+
+    let box_names: Vec<String> =
+        h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("BoxBody")).collect();
+    assert_eq!(box_names.len(), 2, "{box_names:?}");
+
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = box_names.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    let c = constraint(&h.app, d);
+    assert!(matches!(c, MoveConstraint::FullyConstrained { .. }), "expected FullyConstrained, got {c:?}");
+    let note = c.note().unwrap();
+    assert!(note.contains("0 DOF") && note.contains("J1"), "reason should name 0 DOF and J1: {note}");
+    assert!(!can_edit_values(&h.app, d));
+    assert!(triad(&h.app, d).is_none());
+    assert!(commands(&h.app, d).unwrap().is_empty());
+}
+
+/// #33188 review: repeated `constraint` calls with the same body selection reuse the cache
+/// without querying the session again — for ordinary moves (`Free`), rigid-group refusals, and
+/// nested-subset refusals alike — and invalidate when picks or `session.revision` change.
+#[test]
+fn bodies_mode_constraint_reuses_cache_without_requerying_session() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Outer", "activate": true})).unwrap();
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Shell"})).unwrap();
+    let p = h.app.run("component.create", json!({"name": "Inner", "activate": true})).unwrap();
+    h.app.run("solid.box", json!({"corner": [20, 0, 0], "length": 6, "width": 6, "height": 6, "body_name": "Pin"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let outer_occ = h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+    let inner_occ = p["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.copy", json!({"occurrence": outer_occ})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let shells: Vec<String> = world.bodies.iter().filter(|b| b.name.starts_with("Shell")).map(|b| b.name.clone()).collect();
+    let pins: Vec<String> = world.bodies.iter().filter(|b| b.name.starts_with("Pin")).map(|b| b.name.clone()).collect();
+    assert_eq!(shells.len(), 2, "{shells:?}");
+    assert_eq!(pins.len(), 2, "{pins:?}");
+
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+
+    // 1. Ordinary move (non-repeated body): `Ok(None)` -> `Free` is cached too.
+    d.inputs[0].items = vec![Sel::Body { name: shells[0].clone() }];
+    reset_body_constraint_lookups();
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::Free));
+    assert_eq!(body_constraint_lookups(), 1);
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::Free));
+    assert_eq!(body_constraint_lookups(), 1, "second call with same ordinary body must hit cache");
+
+    // 2. Refusal from `move_body_placements` (repeated outer body without nested inner bodies).
+    d.inputs[0].items = shells.iter().map(|n| Sel::Body { name: n.clone() }).collect();
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::FullyConstrained { .. }));
+    assert_eq!(body_constraint_lookups(), 2);
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::FullyConstrained { .. }));
+    assert_eq!(body_constraint_lookups(), 2, "second call with same refused subset must hit cache");
+
+    // 3. Refusal from `compute_body_placement_constraint` (rigid group holding inner placements).
+    h.app.run("joint.rigid_group", json!({"occurrences": [outer_occ, inner_occ]})).unwrap();
+    d.inputs[0].items = pins.iter().map(|n| Sel::Body { name: n.clone() }).collect();
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::FullyConstrained { .. }));
+    assert_eq!(body_constraint_lookups(), 3);
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::FullyConstrained { .. }));
+    assert_eq!(body_constraint_lookups(), 3, "second call with same rigid-group subset must hit cache");
+
+    // 4. Revision bump invalidates the cache.
+    h.app.session.revision += 1;
+    assert!(matches!(constraint(&h.app, &d), MoveConstraint::FullyConstrained { .. }));
+    assert_eq!(body_constraint_lookups(), 4, "revision bump must invalidate cache");
+}
+
 /// A Move/Copy opened from the viewport's right-click menu starts with its pivot on the point
 /// under the cursor.
 fn menu_move(over: Option<(&str, [f64; 3])>) -> SolveApp {

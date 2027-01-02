@@ -2191,7 +2191,7 @@ fn first_moved_body(s: &Session, input: Option<&solidcraft_doc::ModelState>, obj
 
 pub(crate) fn split_move(s: &Session, params: &Value) -> crate::Result<Option<Vec<Value>>> {
     let outermost_move = DEPTH.with(std::cell::Cell::get) == 1 && OUTER_MOVE.with(std::cell::Cell::get);
-    if !outermost_move || !placed(s) || placements_moved(s, params).is_some() {
+    if !outermost_move || !placed(s) || placements_moved(s, params)?.is_some() {
         return Ok(None);
     }
     // A matrix can turn about the world origin, so normalize it before grouping frames.
@@ -2313,7 +2313,7 @@ fn map_local_with_input(
     // Several placements of one part moved together are moved as placements, in the world
     // (`placements_moved`), and components copied (`occurrences`) likewise: their names and vectors
     // stay as given. Bodies listed with them are mapped by `copy_components`.
-    if id == "solid.move" && (params.get("occurrences").is_some() || placements_moved(s, params).is_some()) {
+    if id == "solid.move" && (params.get("occurrences").is_some() || !matches!(placements_moved(s, params), Ok(None))) {
         return None;
     }
     if id == "timeline.redefine" {
@@ -3245,10 +3245,11 @@ mod tests;
 /// listed moved it that many times, each placement turning the move its own way, so the copies
 /// flew apart. When `bodies` name one part through two or more placements, each listed body's
 /// placement is moved instead, in the world, as `occurrence.move` moves it. A placement held by
-/// a rigid group (an imported assembly) moves with the outermost placement that holds it, and one
-/// inside another placement being moved is not moved again. Bodies of the root component, which
-/// have no placement, are moved as bodies (`bodies`). `None`: an ordinary move of bodies (no part
-/// named through two placements, or a copy).
+/// a rigid group (an imported assembly) moves with the outermost holding placement whose placed
+/// bodies were all listed (never lifting when unselected bodies sit in that ancestor, #33161),
+/// and one inside another placement being moved is not moved again. Bodies of the root component,
+/// which have no placement, are moved as bodies (`bodies`). `None`: an ordinary move of bodies
+/// (no part named through two placements, or a copy).
 pub(crate) struct PlacementMove {
     /// Occurrence paths (root first) to move.
     pub paths: Vec<Vec<u64>>,
@@ -3256,39 +3257,110 @@ pub(crate) struct PlacementMove {
     pub bodies: Vec<String>,
 }
 
-pub(crate) fn placements_moved(s: &Session, params: &Value) -> Option<PlacementMove> {
+pub(crate) fn placements_moved(s: &Session, params: &Value) -> crate::Result<Option<PlacementMove>> {
     if params.get("copy").and_then(Value::as_bool) == Some(true) || !placed(s) || has_body_features(params) {
-        return None;
+        return Ok(None);
     }
-    let names: Vec<&str> = params.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    let Some(names): Option<Vec<&str>> = params.get("bodies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()) else {
+        return Ok(None);
+    };
+    placements_moved_for_bodies(s, &names)
+}
+
+pub(crate) fn placements_moved_for_bodies(s: &Session, names: &[&str]) -> crate::Result<Option<PlacementMove>> {
+    if !placed(s) {
+        return Ok(None);
+    }
     let st = s.model.state();
     let doc = s.placed_document();
     let frames = doc.body_frames_with_source(&st);
-    let listed: Vec<&(String, String, u64, Vec<u64>, Mat)> = names.iter().filter_map(|n| frames.iter().find(|f| f.0 == *n)).collect();
-    // One part (a component's body) named through two different placements.
-    let repeated = listed.iter().enumerate().any(|(i, a)| listed[..i].iter().any(|b| b.1 == a.1 && b.2 == a.2 && b.3 != a.3));
-    if !repeated {
-        return None;
+    let by_name: std::collections::HashMap<&str, usize> = frames.iter().enumerate().map(|(i, f)| (f.0.as_str(), i)).collect();
+    let listed: Vec<&(String, String, u64, Vec<u64>, Mat)> = names.iter().filter_map(|n| by_name.get(n).map(|&i| &frames[i])).collect();
+    // Map each part (`(source_body, component)`) to its first picked placement (`Some`), or `None`
+    // once seen at two or more distinct placements (repeated).
+    let mut part_placements: std::collections::HashMap<(&str, u64), Option<&[u64]>> = std::collections::HashMap::with_capacity(listed.len());
+    let mut repeated = false;
+    for f in &listed {
+        part_placements
+            .entry((f.1.as_str(), f.2))
+            .and_modify(|seen| {
+                if seen.is_some_and(|first| first != f.3.as_slice()) {
+                    *seen = None;
+                    repeated = true;
+                }
+            })
+            .or_insert(Some(f.3.as_slice()));
     }
+    if !repeated {
+        return Ok(None);
+    }
+    let listed_names: std::collections::HashSet<&str> = listed.iter().map(|f| f.0.as_str()).collect();
+    // Precompute, in one pass over unselected bodies, which placement prefixes contain any
+    // unselected body (`has_unselected_under`) or any unselected body in a deeper subassembly
+    // (`has_unselected_deeper_under`).
+    let mut has_unselected_under: std::collections::HashSet<&[u64]> = std::collections::HashSet::new();
+    let mut has_unselected_deeper_under: std::collections::HashSet<&[u64]> = std::collections::HashSet::new();
+    for f in &frames {
+        if listed_names.contains(f.0.as_str()) {
+            continue;
+        }
+        for len in 1..=f.3.len() {
+            has_unselected_under.insert(&f.3[..len]);
+            if len < f.3.len() {
+                has_unselected_deeper_under.insert(&f.3[..len]);
+            }
+        }
+    }
+    let all_under_listed = |prefix: &[u64]| !has_unselected_under.contains(prefix);
     let mut paths: Vec<Vec<u64>> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<Vec<u64>> = std::collections::HashSet::new();
     let mut bodies = Vec::new();
-    for (world, _, _, path, _) in listed {
+    for (world, src, comp, path, _) in &listed {
         if path.is_empty() {
             bodies.push(world.clone());
             continue;
         }
-        // Up through the rigid groups that hold it (as `occurrence.move` asks for).
+        let is_repeated = part_placements.get(&(src.as_str(), *comp)).is_some_and(Option::is_none);
+        // Do not route a non-repeated body through its placement when that placement also holds
+        // unselected bodies (e.g. a holding assembly's own body listed alongside only a subset of
+        // its repeated children): moving that ancestor placement would prune the children and move
+        // unselected parts too (#33161).
+        if !is_repeated && !all_under_listed(path) {
+            bodies.push(world.clone());
+            continue;
+        }
+        // Refuse when a repeated body's placement holds unselected bodies in a deeper subassembly:
+        // moving the placement would carry those unselected children, while moving the repeated
+        // definition twice as bodies would duplicate or pull both placements apart. Sibling
+        // bodies at the exact same path continue to follow the placement (#4768).
+        if is_repeated && has_unselected_deeper_under.contains(path.as_slice()) {
+            return Err(crate::EngineError::Other(format!(
+                "cannot move `{world}` as part of a repeated body selection because its placement contains unselected bodies in nested subassemblies; select every nested body or move each placement separately"
+            )));
+        }
+        // Up through the rigid groups that hold it (as `occurrence.move` asks for), only when
+        // every body placed under that ancestor was listed: otherwise lifting would silently
+        // move unselected bodies of the holding assembly or linked subassembly (#33161).
         let mut k = path.len();
-        while k > 1 && path.get(k - 1).is_some_and(|o| s.held_by_rigid_group(*o).is_some()) {
+        while k > 1 && path.get(k - 1).is_some_and(|o| s.held_by_rigid_group(*o).is_some()) && all_under_listed(&path[..k - 1]) {
             k -= 1;
         }
         let target = path[..k].to_vec();
-        if !paths.contains(&target) {
+        if seen_paths.insert(target.clone()) {
             paths.push(target);
         }
     }
     // A placement inside another one being moved goes with it.
-    let all = paths.clone();
-    paths.retain(|p| !all.iter().any(|q| q.len() < p.len() && p.starts_with(q)));
-    Some(PlacementMove { paths, bodies })
+    paths.retain(|p| !(1..p.len()).any(|len| seen_paths.contains(&p[..len])));
+    Ok(Some(PlacementMove { paths, bodies }))
+}
+
+impl Session {
+    /// Occurrence paths that `solid.move` moves as placements when moving `bodies` without
+    /// `copy` (two or more placements of one part), or `None` for an ordinary body move.
+    /// The error is the one that move is refused with.
+    pub fn move_body_placements(&self, bodies: &[String]) -> crate::Result<Option<Vec<Vec<u64>>>> {
+        let names: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        Ok(placements_moved_for_bodies(self, &names)?.map(|p| p.paths))
+    }
 }
