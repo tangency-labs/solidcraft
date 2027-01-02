@@ -16257,10 +16257,16 @@ fn box_under_overhang() -> Body {
 /// slightly twisted sides meet a flat end face.
 #[allow(clippy::disallowed_methods)] // the test's own part, not ops computing geometry
 fn bars_with_a_twisted_arm() -> Body {
+    bars_with_a_twisted_arm_leaning(0.0)
+}
+
+/// [`bars_with_a_twisted_arm`] with the section's two short sides leaning inwards by `lean` at the
+/// top, so that they are not square to its long sides.
+fn bars_with_a_twisted_arm_leaning(lean: f64) -> Body {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     let (s, c) = 25f64.to_radians().sin_cos();
     let section = |x: f64, turned: bool| -> Vec<Curve> {
-        let p = [[0.0, 0.0], [18.0, 0.0], [18.0, 5.0], [0.0, 5.0]].map(|[y, z]| {
+        let p = [[0.0, 0.0], [18.0, 0.0], [18.0 - lean, 5.0], [lean, 5.0]].map(|[y, z]| {
             if turned {
                 [x, y * c - z * s + 14.25, y * s + z * c]
             } else {
@@ -16321,6 +16327,58 @@ fn rounds_on_opposite_edges_of_a_twisted_corner_build_together() {
                 "{picks:?} r {r}: taken {taken:.6}, {want:.6}"
             );
         }
+    }
+}
+
+/// A round on either short inside edge of [`bars_with_a_twisted_arm`], between the arm's
+/// twisted side and the end face of the bar beside it. At each end of such an edge four edges
+/// meet, and the two end faces (the arm's twisted bottom or top and the bar's flat one) meet in
+/// a crease square to the edge, or nearly so where the section's short sides lean. With its End on one of them, continued, the round's rail ends
+/// off the other one's edge, and the round was refused at every radius. Its End lies on both,
+/// split along the crease.
+///
+/// The material each adds, worked out apart from the kernel: in the frame of the bar whose end
+/// face the round touches, the ball's centre for each height is solved from its distance r to the
+/// plane and to the arm's bilinear side; the round is the envelope of those balls, and the space
+/// between it and the two walls, cut by the bar's flat faces on one side of the end plane and by
+/// the arm's ruled ones on the other, is summed over a grid of 3000 x 6000 columns. A grid of
+/// 1500 x 3000 gives the same to 1 in 10,000. The leaning sections are summed by a second program of
+/// 1600 x 3200 columns, which gives the other six to 1 in 1,000.
+#[test]
+fn a_round_beside_a_twisted_loft_side_ends_on_both_end_faces() {
+    all_fixes();
+    // 14.25 - 2.5 sin 25°, 2.5 cos 25°: the middle of the edge on the turned bar
+    let (turned, straight) = ([35.0, 13.193_454, 2.265_769], [20.0, 18.0, 2.5]);
+    for (lean, at, r, want) in [
+        (0.0, turned, 0.5, 0.016_443),
+        (0.0, turned, 2.0, 0.267_218),
+        (0.0, turned, 6.0, 2.517_498),
+        (0.0, straight, 0.5, 0.015_390),
+        (0.0, straight, 2.0, 0.251_306),
+        (0.0, straight, 6.0, 2.399_797),
+        (0.05, [35.0, 13.216_112, 2.276_335], 2.0, 0.270_110),
+        (0.05, [20.0, 17.975, 2.5], 2.0, 0.254_923),
+        (0.7, [35.0, 13.510_662, 2.413_686], 2.0, 0.304_285),
+        (0.7, [20.0, 17.65, 2.5], 2.0, 0.299_195),
+        (-0.7, [35.0, 12.876_247, 2.117_853], 2.0, 0.223_845),
+        (-0.7, [20.0, 18.35, 2.5], 2.0, 0.198_946),
+    ] {
+        let b = bars_with_a_twisted_arm_leaning(lean);
+        let before = b.volume(1e-10).unwrap();
+        let edge = edge_at(&b, at);
+        blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("lean {lean} {at:?} r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "lean {lean} {at:?} r {r}: {}",
+            report.text
+        );
+        let added = b.volume(1e-10).unwrap() - before;
+        assert!(
+            (added - want).abs() < 1e-3 * want,
+            "lean {lean} {at:?} r {r}: added {added:.6}, {want:.6}"
+        );
     }
 }
 

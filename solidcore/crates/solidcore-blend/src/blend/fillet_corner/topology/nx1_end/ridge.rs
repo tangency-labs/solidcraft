@@ -169,6 +169,73 @@ fn into_face(k: &Kernel, target: &mut Brep, eu: EdgeuseId, vertex: VertexId) -> 
         .unitize()
 }
 
+/// Where neither end face alone ends both rails of a round of radius `r` at the corner at `vertex`
+/// (module docs): how far past the vertex the end faces are needed, as [`RidgeEnd::reach`]. Read on
+/// the tangent planes of the faces there: each end face holds its side edge and the edge the two
+/// meet along, which leaves the vertex along `between`, and each side face the blended edge. `None`
+/// where one end face ends both, and where all four faces are planes, which is [`ridge_end`]'s.
+///
+/// # Errors
+/// Those of the topology lookups and curve evaluations.
+#[allow(clippy::too_many_arguments)] // the corner and the round's size
+pub(super) fn ends_on_both(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeuseId,
+    sides: [EdgeuseId; 2],
+    vertex: VertexId,
+    between: Vec3,
+    r: f64,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let blended = need(
+        eu1::edge(target, filleted)?,
+        "filleted edge use without edge",
+    )?;
+    let blend_uses = [filleted, super::super::radial(target, filleted)?];
+    let mut rays = [Vec3::ZERO; 2];
+    let mut normals = [Vec3::ZERO; 2];
+    let mut flat = true;
+    for ((side, ray), normal) in sides.into_iter().zip(&mut rays).zip(&mut normals) {
+        let edge = need(eu1::edge(target, side)?, "side edge use without edge")?;
+        let Some(along) = super::tangent_leaving(k, target, edge, vertex)? else {
+            return Ok(None);
+        };
+        let Ok(n) = along.cross(between).unitize() else {
+            return Ok(None);
+        };
+        *normal = n;
+        // the blended edge's use on the side face this side edge bounds
+        let across = super::super::radial(target, side)?;
+        let near = eu1::face(target, across)?;
+        for face in [eu1::face(target, side)?, near] {
+            flat = flat && matches!(face, Some(f) if plane_normal(target, f)?.is_some());
+        }
+        let mut near_use = None;
+        for eu in blend_uses {
+            if near.is_some() && eu1::face(target, eu)? == near {
+                near_use = Some(eu);
+            }
+        }
+        let Some(near_use) = near_use else {
+            return Ok(None);
+        };
+        *ray = into_face(k, target, near_use, vertex)?;
+    }
+    let Some(leaving) = super::tangent_leaving(k, target, blended, vertex)? else {
+        return Ok(None);
+    };
+    if flat {
+        return Ok(None);
+    }
+    let found = Wedge::new(rays, -leaving.unitize()?, normals)
+        .and_then(|wedge| wedge.split([r; 2], Section::Arc, tol));
+    Ok(found.map(|found| {
+        let [on_first, on_second] = found.rails.map(Vec3::length);
+        found.split.length().max(on_first).max(on_second)
+    }))
+}
+
 /// The blend's section and its centre's offsets from the two side planes, in the order of the
 /// solver's rails; `None` for a section that is neither a ball's arc nor a chamfer's segment.
 fn section_of(solver: &SolverObject) -> Result<Option<(Section, [f64; 2])>> {
