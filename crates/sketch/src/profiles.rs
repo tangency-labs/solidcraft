@@ -300,14 +300,16 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 /// the turns at the two nodes disagree and the walk around the circle's region finds no way
 /// through. Where both ends agree a wider arc bounds a region with the line: it leaves the line at
 /// both, or is so flat that it runs along it at both.
-fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
+///
+/// With `caps` listed, only the turns decide, as before 0.80 ([`HairlineCaps`]).
+fn touches_along(line: &Edge, arc: &Edge, tol: f64, caps: HairlineCaps) -> bool {
     let Seg2::Line { a, b } = line.seg else { return false };
     let along = if line.u == arc.u { arc.seg } else { arc.seg.reversed() };
     let beside = |p: Vec2| side_of(&Shape::Line { a, b }, p).abs() <= 2.0 * tol;
     if line.u == line.v || ![along.start(), along.mid(), along.end()].into_iter().all(beside) {
         return false;
     }
-    if (Loop2 { segs: vec![line.seg, along.reversed()] }).mean_width() <= MERGE_TOL {
+    if caps == HairlineCaps::LeftOut && (Loop2 { segs: vec![line.seg, along.reversed()] }).mean_width() <= MERGE_TOL {
         return true;
     }
     // How far the arc turns off the line at either end, towards the side it bows to.
@@ -330,6 +332,7 @@ fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
 fn without_overlaps(
     edges: &[Edge],
     tol: f64,
+    caps: HairlineCaps,
     one_course: &impl Fn(&Edge, &Edge) -> bool,
     joins: impl Fn(usize, usize) -> bool,
 ) -> Vec<Option<usize>> {
@@ -344,8 +347,8 @@ fn without_overlaps(
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
             same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol
         }
-        (Seg2::Line { .. }, Seg2::Arc { .. }) => joins(a.u, a.v) && touches_along(a, b, tol),
-        (Seg2::Arc { .. }, Seg2::Line { .. }) => joins(a.u, a.v) && touches_along(b, a, tol),
+        (Seg2::Line { .. }, Seg2::Arc { .. }) => joins(a.u, a.v) && touches_along(a, b, tol, caps),
+        (Seg2::Arc { .. }, Seg2::Line { .. }) => joins(a.u, a.v) && touches_along(b, a, tol, caps),
         _ => false,
     };
     let mut kept: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
@@ -383,12 +386,12 @@ const MAX_JOIN_TRIES: usize = 100;
 fn settled_overlaps(
     n: usize,
     edges: &[Edge],
-    tol: f64,
+    (tol, caps): (f64, HairlineCaps),
     corners: Option<&[Vec2]>,
     one_course: &impl Fn(&Edge, &Edge) -> bool,
     course: &impl Fn(usize) -> Option<Seg2>,
 ) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
-    let joined = without_overlaps(edges, tol, one_course, |_, _| true);
+    let joined = without_overlaps(edges, tol, caps, one_course, |_, _| true);
     let is_line = |e: &Edge| matches!(e.seg, Seg2::Line { .. });
     let touching: Vec<&Edge> = edges
         .iter()
@@ -424,7 +427,7 @@ fn settled_overlaps(
             })
             .collect()
     };
-    let mut twins = without_overlaps(edges, tol, one_course, |_, _| false);
+    let mut twins = without_overlaps(edges, tol, caps, one_course, |_, _| false);
     let apart = regions(&twins);
     // Whether a region is lost with `twins` left out: it is there where the regions on the same
     // side of its pieces make up its area. What is missing thinner than [`LOBE_WIDTH`], as where
@@ -449,7 +452,7 @@ fn settled_overlaps(
     let mut groups = vec![touches];
     for _ in 0..MAX_JOIN_TRIES {
         let Some(group) = groups.pop() else { break };
-        let with_group = without_overlaps(edges, tol, one_course, |u, _| settled.contains(&touch_at(u)) || group.contains(&touch_at(u)));
+        let with_group = without_overlaps(edges, tol, caps, one_course, |u, _| settled.contains(&touch_at(u)) || group.contains(&touch_at(u)));
         if !loses(&with_group) {
             settled.extend(group);
             twins = with_group;
@@ -2314,7 +2317,7 @@ pub fn find_profiles(sk: &Sketch) -> Vec<Profile> {
 /// [`find_profiles`] with the drawn curves alone: no construction line or centerline is tried as a
 /// missing side.
 pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
-    search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area).profiles
+    search_without_closing_lines(sk, MAX_EDGES, true, true, Listing::NOW).profiles
 }
 
 /// How far apart two areas may be that only rounding told apart when areas were summed about the origin:
@@ -2349,15 +2352,57 @@ pub fn runs_of_one_size(sk: &Sketch, profiles: &[Profile]) -> Vec<std::ops::Rang
 /// [`find_profiles`], for the numbers an older design saved. Profiles on the same first curve are
 /// listed largest first, and of equal ones, as a circle's halves on a line through its centre, only
 /// the rounding of their areas said which came first: the areas were summed about the sketch's
-/// origin then, and [`Profile::area`] is summed about the loop's own start (#16276).
+/// origin then, and [`Profile::area`] is summed about the loop's own start (#16276). A profile that
+/// is none any more has the number [`profile_numbers_up_to_0_79`] gives it.
 pub fn profile_numbers_up_to_0_61(sk: &Sketch) -> Vec<usize> {
+    numbers_now(sk, area_about_origin)
+}
+
+/// For each number a profile had in the list up to 0.79, its number in the list of
+/// [`find_profiles`]. The cap where a circle rises a hair over a line was a profile then
+/// ([`HairlineCaps`]), and those after it had a higher number (#46902). A profile that is none any
+/// more, such as that cap, gets the length of the list returned, a number no profile has.
+pub fn profile_numbers_up_to_0_79(sk: &Sketch) -> Vec<usize> {
+    numbers_now(sk, shown_area)
+}
+
+/// The number each profile of the list with the hairline caps, listed by `area`, has in the list of
+/// [`find_profiles`]; the length of that older list for one that is not there.
+fn numbers_now(sk: &Sketch, area: fn(&Profile) -> f64) -> Vec<usize> {
     let now = find_profiles(sk);
-    let then = search_listed_by(sk, MAX_EDGES, true, true, area_about_origin).profiles;
+    // Not cached: the cache holds the islands as they are found now.
+    let then = search_listed_by(sk, MAX_EDGES, true, false, Listing { area, caps: HairlineCaps::Listed }).profiles;
     let same = |a: &Profile, b: &Profile| a.area.to_bits() == b.area.to_bits() && a.outer_curves == b.outer_curves && a.region == b.region;
-    then.iter()
+    let as_it_was: Vec<Option<usize>> = then
+        .iter()
         .enumerate()
-        .map(|(n, old)| if now.get(n).is_some_and(|p| same(p, old)) { n } else { now.iter().position(|p| same(p, old)).unwrap_or(n) })
+        .map(|(n, old)| if now.get(n).is_some_and(|p| same(p, old)) { Some(n) } else { now.iter().position(|p| same(p, old)) })
+        .collect();
+    let taken: HashSet<usize> = as_it_was.iter().flatten().copied().collect();
+    let gone = then.len();
+    then.iter()
+        .zip(&as_it_was)
+        .map(|(old, found)| {
+            // The circle beside a cap took its area in: the same region but for a hair.
+            let beside_a_cap = || {
+                let apart = |p: &Profile| p.centroid.dist(old.centroid);
+                let close = now.iter().enumerate().filter(|(i, p)| !taken.contains(i) && same_but_for_a_hair(old, p));
+                close.min_by(|(_, p), (_, q)| apart(p).total_cmp(&apart(q))).map(|(i, _)| i)
+            };
+            found.or_else(beside_a_cap).unwrap_or(gone)
+        })
         .collect()
+}
+
+/// Whether `now` is the region of `old` with or without caps thinner than [`MERGE_TOL`] at its edge: as
+/// large but for a strip that wide round it, and as far each way. No cap is, beside the region it
+/// was cut from.
+fn same_but_for_a_hair(old: &Profile, now: &Profile) -> bool {
+    let around = |p: &Profile| std::iter::once(&p.region.outer).chain(&p.region.holes).flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>();
+    let (a, b) = (old.region.bounds(), now.region.bounds());
+    (old.area - now.area).abs() <= MERGE_TOL * around(old).max(around(now))
+        && a.min.dist(b.min) <= ENDPOINT_JOIN_TOL
+        && a.max.dist(b.max) <= ENDPOINT_JOIN_TOL
 }
 
 /// The profiles of a sketch, and whether some were possibly left out.
@@ -2464,8 +2509,26 @@ fn closing_line_candidates(sk: &Sketch) -> Vec<usize> {
     candidates.into_iter().filter(|(_, (a, b))| meets_loose_end(*a) && meets_loose_end(*b)).map(|(i, _)| i).collect()
 }
 
-/// The area profiles on the same first curve are listed by, largest first.
-type ListingArea = fn(&Profile) -> f64;
+/// Whether the cap where a circle rises so little over a line that it is thinner than [`MERGE_TOL`]
+/// is a profile. It was one up to 0.79, and a design saved then can pick the profiles after it by
+/// their number (#46902).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HairlineCaps {
+    LeftOut,
+    Listed,
+}
+
+/// Which profiles are listed, and in which order.
+#[derive(Clone, Copy)]
+struct Listing {
+    /// The area profiles on the same first curve are listed by, largest first.
+    area: fn(&Profile) -> f64,
+    caps: HairlineCaps,
+}
+
+impl Listing {
+    const NOW: Listing = Listing { area: shown_area, caps: HairlineCaps::LeftOut };
+}
 
 fn shown_area(p: &Profile) -> f64 {
     p.area
@@ -2479,10 +2542,10 @@ fn area_about_origin(p: &Profile) -> f64 {
 }
 
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
-    search_listed_by(sk, max_edges, split, cached, shown_area)
+    search_listed_by(sk, max_edges, split, cached, Listing::NOW)
 }
 
-fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
+fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: Listing) -> ProfileSearch {
     let first = search_without_closing_lines(sk, max_edges, split, cached, listing);
     if !first.profiles.is_empty() {
         return first;
@@ -2511,7 +2574,7 @@ fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, li
     ProfileSearch { incomplete: first.incomplete || retry.incomplete, profiles }
 }
 
-fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
+fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: Listing) -> ProfileSearch {
     let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
     // The islands this search finds or puts are not dropped for its later ones.
@@ -2520,18 +2583,18 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
         .iter()
         .map(|group| {
             if !cached {
-                return Arc::new(island_drawn_once(sk, group, max_edges));
+                return Arc::new(island_drawn_once(sk, group, max_edges, listing.caps));
             }
             let key = fingerprint(sk, group, max_edges);
             if let Some(hit) = island_cache::get(key) {
                 return hit;
             }
-            let island = Arc::new(island_drawn_once(sk, group, max_edges));
+            let island = Arc::new(island_drawn_once(sk, group, max_edges, listing.caps));
             island_cache::put(key, &island, since);
             island
         })
         .collect();
-    ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found, listing) }
+    ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found, listing.area) }
 }
 
 /// How the walk round the regions turns where pieces of several free-form curves meet.
@@ -2550,8 +2613,8 @@ enum Turns {
 /// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
 /// Lines and arcs drawn twice beside an area that is found are left out only where that brings
 /// another area back (#44824).
-fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
+fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize, caps: HairlineCaps) -> Island {
+    let all = island_loops(sk, curves, max_edges, Turns::ByCurves, caps);
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
@@ -2567,7 +2630,7 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         return all;
     }
     let only_crumbs = straight && !settled && area(&all) <= strip(&all);
-    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces, caps)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
     // Lines and arcs are cut exactly where they cross, so two drawings of them are mostly left as
@@ -2577,7 +2640,7 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let beside_an_area = straight && !settled && !only_crumbs;
     for (lines_too, only_lost) in [(only_crumbs, false)].into_iter().chain(beside_an_area.then_some((true, true))) {
         let Some(mut drawings) = Drawings::new(sk, curves, lines_too) else { continue };
-        let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+        let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces, caps);
         let better = |one: &Island, leave_out: LeaveOut| {
             let strip = strip(one);
             let found_again = area(one) > area(&all) + strip;
@@ -3222,7 +3285,7 @@ fn node_near(grid: &std::collections::HashMap<(i64, i64), Vec<usize>>, nodes: &[
     None
 }
 
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, caps: HairlineCaps) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -4045,7 +4108,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         })
                     }))
         };
-        settled_overlaps(n, &edges, tol, corners, &one_course, &course)
+        settled_overlaps(n, &edges, (tol, caps), corners, &one_course, &course)
     };
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
@@ -7494,6 +7557,41 @@ mod tests {
         assert_eq!(profile_numbers_up_to_0_61(&sk), [0, 2, 1]);
     }
 
+    /// #46902: a circle that rises less than the merge tolerance over a line had a cap of its own in
+    /// the list up to 0.79. Each profile after it is found again by the number it had then, the circle
+    /// that took the cap in by its own, and the cap by none. Without such a cap the numbers stay.
+    #[test]
+    fn numbers_after_a_hairline_cap_up_to_0_79_are_found_again() {
+        for (rise, cap) in [(5e-7, true), (1e-4, false)] {
+            for circle_first in [true, false] {
+                let mut sk = Sketch::new();
+                let capped = |sk: &mut Sketch| {
+                    sk.add_circle(Vec2::new(90.0, 30.0 + rise), 7.0, None, None).unwrap();
+                    sk.add_line(Vec2::new(75.0, 37.0), Vec2::new(105.0, 37.0), None, None, None).unwrap();
+                };
+                if circle_first {
+                    capped(&mut sk);
+                }
+                for x in [0.0, 20.0, 40.0] {
+                    sk.add_circle(Vec2::new(x, 0.0), 4.0, None, None).unwrap();
+                }
+                if !circle_first {
+                    capped(&mut sk);
+                }
+                let case = format!("rise {rise:e}, circle first: {circle_first}");
+                let now = find_profiles(&sk);
+                assert_eq!(now.len(), if cap { 4 } else { 5 }, "{case}");
+                let want: &[usize] = match (cap, circle_first) {
+                    (true, true) => &[0, 5, 1, 2, 3],
+                    (true, false) => &[0, 1, 2, 3, 5],
+                    (false, _) => &[0, 1, 2, 3, 4],
+                };
+                assert_eq!(profile_numbers_up_to_0_79(&sk), want, "{case}");
+                assert_eq!(profile_numbers_up_to_0_61(&sk), want, "{case}: up to 0.61");
+            }
+        }
+    }
+
     /// Equal circles in a row on one line are listed in the order they were drawn, one side of the
     /// line after the other (#16276). Up to 0.61 the rounding of areas summed about the origin gave
     /// them another order.
@@ -8456,7 +8554,7 @@ mod tests {
                         return hit;
                     }
                     *computed += 1;
-                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves));
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves, HairlineCaps::LeftOut));
                     cache.put(key, &island, since);
                     island
                 })
@@ -8494,7 +8592,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, HairlineCaps::LeftOut));
             let moved = 10;
             let held = MAX_WEIGHT / w - moved - 1;
             for k in 1..held + moved {
@@ -8614,7 +8712,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, HairlineCaps::LeftOut));
             let fit = (MAX_WEIGHT / w).min(MAX_ENTRIES);
             let extra = 40;
             for k in 1..fit + extra {
