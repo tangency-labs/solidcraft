@@ -4039,8 +4039,8 @@ pub(super) enum Aside {
     /// Nothing changed: the feature named here used up the body that has the name, and that body
     /// can't be moved without changing what the design builds.
     UsedUp(String),
-    /// Nothing changed: the feature named here took the body that keeps the name, and no single body can be
-    /// moved without changing what the design builds.
+    /// Nothing changed: the feature named here took a body that keeps the name, and that body or
+    /// another one with the name can't be moved without changing what the design builds.
     Kept(String),
 }
 
@@ -4317,28 +4317,38 @@ pub(super) fn set_marker(s: &mut Session, marker: Option<usize>) {
     }
 }
 
-/// The name the body that feature `at` removes or uses up under `name` can take instead, with every
-/// feature built: the first of `name (2)`, `name (3)`… (`name (old)`, `name (old 2)`… for a body the
-/// design keeps settings for) that no body has anywhere in the history,
-/// no feature stores and no Remove keeps. `None` when it can't move without changing what the
-/// design builds: a feature is suppressed or fails (it could make or use a body by either name
-/// that no result shows), a body names template names the body, or another body has had the name
-/// or one of the `sources` (the names the rename then gives `name`) at some point: a rename finds
-/// references by name, so it would move that body's too.
-fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String]) -> Option<String> {
+/// The names the bodies that the features `takers` remove or use up under `name` can take instead,
+/// one each in that order, with every feature built: the first of `name (2)`, `name (3)`…
+/// (`name (old)`, `name (old 2)`… for a body the design keeps settings for) that no body has
+/// anywhere in the history, no feature stores and no Remove keeps. `None` when one can't move
+/// without changing what the design builds: a feature is suppressed or fails (it could make or use
+/// a body by either name that no result shows), a body names template names the body, or one more
+/// body has had the name or one of the `sources` (the names the rename then gives `name`) at some
+/// point: a rename finds references by name, so it would move that body's too. Nor can several
+/// bodies that share something by the name: the component or the offset the design keeps under it, a
+/// configuration table's material column, or the sheet a Remove leaves for the body kept as saved.
+fn removed_body_new_names(s: &Session, name: &str, takers: &[usize], sources: &[String]) -> Option<Vec<String>> {
     if s.doc.features.iter().any(|f| s.model.result(f.id).is_none_or(|r| r.skipped || r.error.is_some())) {
         return None;
     }
-    let before = s.model.result(s.doc.features.get(at.checked_sub(1)?)?.id)?;
-    let producer = before.state.body(name)?.feature;
-    let templated = s.doc.features.iter().any(|f| f.id == producer && matches!(&f.kind, FeatureKind::Pattern { body_name_template: Some(_), .. }));
+    let producer = |at: &usize| Some(s.model.result(s.doc.features.get(at.checked_sub(1)?)?.id)?.state.body(name)?.feature);
+    let producers = takers.iter().map(producer).collect::<Option<Vec<u64>>>()?;
+    let templated =
+        s.doc.features.iter().any(|f| producers.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: Some(_), .. }));
     let one_owner = |n: &str| {
         let mut owners = s.model.results.iter().flat_map(|r| r.state.bodies.iter()).filter(|b| b.name == n).map(|b| b.feature);
         let first = owners.next();
         owners.all(|f| Some(f) == first)
     };
+    let keeps_sheet = |r: &solidcraft_doc::FeatureResult| r.state.surface_sheets.iter().any(|sheet| sheet.body == name);
+    let shared = takers.len() > 1
+        && (s.doc.body_components.contains_key(name)
+            || s.doc.body_offsets.contains_key(name)
+            || s.doc.configs.columns.iter().any(|c| matches!(c, solidcraft_doc::config::Column::Material(body) if body == name))
+            || takers.iter().filter_map(|&at| s.model.result(s.doc.features.get(at)?.id)).any(keeps_sheet));
     if templated
-        || s.model.results.iter().any(|r| r.state.bodies.iter().any(|b| b.name == name && b.feature != producer))
+        || shared
+        || s.model.results.iter().any(|r| r.state.bodies.iter().any(|b| b.name == name && !producers.contains(&b.feature)))
         || !sources.iter().all(|n| one_owner(n))
     {
         return None;
@@ -4358,19 +4368,24 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
         2 => format!("{name} (old)"),
         _ => format!("{name} (old {})", k - 1),
     };
-    // Every name taken can rule out one candidate at most.
-    (2..=taken.len() + 2).map(numbered).find(|c| !taken.contains(c.as_str())).filter(|c| c.chars().count() <= MAX_BODY_NAME)
+    let free = (2..).map(numbered).filter(|c| !taken.contains(c.as_str())).take(takers.len()).collect::<Vec<_>>();
+    free.iter().all(|c| c.chars().count() <= MAX_BODY_NAME).then_some(free)
 }
 
 /// Free `name` for a body that stays when a Remove feature keeps it for the body it removed
 /// (#28147). Remove finds its bodies by name when it builds, so a body renamed to that name would
 /// be removed in its place (#6042). The removed body takes a free numbered name
-/// ([`removed_body_new_name`]), renamed as by hand with the history marker just before its Remove,
+/// ([`removed_body_new_names`]), renamed as by hand with the history marker just before its Remove,
 /// so every feature that names it follows, the Remove too. The marker, the selection and what is
 /// hidden or locked go back as they were; the removed body keeps its display state (hidden,
 /// locked, opacity, Isolate) under its new name. `sources` are the bodies the rename then gives
-/// `name`. Nothing changes when `may_move` is false (a rename the user did not ask for, such as
-/// Relink's name sync), two Remove features keep the name or the body can't move.
+/// `name`. Several Remove features can keep the name, for bodies made one after the other: each of
+/// those bodies moves (#46224). Each keeps the material under the name, which a copy of it in the
+/// model reads by its source's name. Other settings go with the last one: an earlier body with its
+/// own moved aside when a later one was given the name ([`move_recorded_body_aside`]), unless it got
+/// them later, with the history rolled back to it, or in an older design. Nothing changes when
+/// `may_move` is false (a rename the user did not ask for, such as Relink's name sync) or a body
+/// can't move.
 ///
 /// A body another feature used up moves aside in the same way when it was in the model together
 /// with one of the `sources` ([`used_up_names`], #40532).
@@ -4398,10 +4413,11 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         }
     };
     let holder = s.doc.features.get(at).map(|f| f.name.clone()).unwrap_or_default();
-    if holders.len() > 1 || !may_move {
+    if !may_move {
         return Ok(Aside::Kept(holder));
     }
-    Ok(match move_body_aside(s, cmd, name, at, sources) {
+    let takers = if holders.is_empty() { std::slice::from_ref(&at) } else { &holders[..] };
+    Ok(match move_bodies_aside(s, cmd, name, takers, sources) {
         true => Aside::Moved,
         false if holders.is_empty() => Aside::UsedUp(holder),
         false => Aside::Kept(holder),
@@ -4424,39 +4440,62 @@ pub(super) fn move_recorded_body_aside(s: &mut Session, cmd: &str, name: &str, s
     let had = |f: &solidcraft_doc::Feature| s.model.result(f.id).is_some_and(|r| !r.skipped && r.state.body(name).is_some());
     let Some(last) = s.doc.features.iter().take(end).rposition(had) else { return Aside::Free };
     let Some(taker) = s.doc.features.get(last + 1).map(|f| f.name.clone()) else { return Aside::Free };
-    if move_body_aside(s, cmd, name, last + 1, sources) { Aside::Moved } else { Aside::Kept(taker) }
+    if move_bodies_aside(s, cmd, name, &[last + 1], sources) { Aside::Moved } else { Aside::Kept(taker) }
 }
 
-/// Give the body called `name` just before feature `at`, which takes it, a free name
-/// ([`removed_body_new_name`]), as [`move_removed_body_aside`] says. False, and nothing changed,
-/// when it can't move.
+/// Give the body called `name` just before each of the features `takers`, which takes it, a free
+/// name ([`removed_body_new_names`]), as [`move_removed_body_aside`] says. The features are in the
+/// order of the history. False, and nothing changed, when a body can't move.
 ///
 /// The history is rolled on a copy, and what is renamed there is the design as it was: rolling it
 /// solves the joints and places the saved sections again, and in the design itself parts driven
 /// past a captured position went back to it.
-fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &[String]) -> bool {
+fn move_bodies_aside(s: &mut Session, cmd: &str, name: &str, takers: &[usize], sources: &[String]) -> bool {
     let mut copy = s.scratch();
     // Every feature built, those past the marker too, to see every body that ever has the name;
     // and checked: a background check still running may yet fail a feature.
     set_marker(&mut copy, None);
     copy.settle_feature_checks(true);
-    let Some(free) = removed_body_new_name(&copy, name, at, sources) else { return false };
-    set_marker(&mut copy, Some(at));
+    let Some(free) = removed_body_new_names(&copy, name, takers, sources) else { return false };
     let before = s.doc.clone();
-    let rolled = copy.doc_mut();
-    *rolled = (*before).clone();
-    rolled.marker = Some(at);
-    if rename_one(&mut copy, cmd, name, &free, false).is_err() {
-        return false;
+    let mut renamed = (*before).clone();
+    let live = s.model.state();
+    let mut shown = BTreeMap::new();
+    // The last one first: a rename takes along what names the body from where it is made on, so the
+    // references to the earlier bodies of that name stay theirs. What is hidden, locked or see-through
+    // under the name follows the last one.
+    for (&at, free) in takers.iter().zip(&free).rev() {
+        set_marker(&mut copy, Some(at));
+        let rolled = copy.doc_mut();
+        *rolled = renamed;
+        rolled.marker = Some(at);
+        let st = copy.model.state();
+        let placed = copy.doc.body_frames_with_source(&st);
+        if rename_one(&mut copy, cmd, name, free, false).is_err() {
+            return false;
+        }
+        let further = super::sketch_project::collect_placed_renames(&copy.doc, &st, &placed, |own| (own == name).then_some(free.as_str()));
+        // A body in the model that is itself called `Bit (Drill:2)` keeps its own.
+        for (old, new) in further.into_iter().filter(|(old, _)| live.body(old).is_none()).chain([(name.to_string(), free.clone())]) {
+            shown.entry(old).or_insert(new);
+        }
+        renamed = (*copy.doc).clone();
     }
-    let mut renamed = (*copy.doc).clone();
     renamed.marker = before.marker;
+    // The last one took the material along; the others showed it too, and so do their copies.
+    if let Some((last, others)) = free.split_last() {
+        for materials in [&mut renamed.materials, &mut renamed.file_materials] {
+            if let Some(material) = materials.get(last).cloned() {
+                materials.extend(others.iter().map(|other| (other.clone(), material.clone())));
+            }
+        }
+    }
     let (selection, visibility) = (s.selection.clone(), s.visibility.clone());
     *s.doc_mut() = renamed;
     s.refresh_from(&before, false);
     s.selection = selection;
     s.visibility = visibility;
-    follow_moved_bodies(s, &BTreeMap::from([(name.to_string(), free)]));
+    follow_moved_bodies(s, &shown);
     true
 }
 
@@ -5087,9 +5126,10 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
     let pairs = vec![(old.clone(), name.to_string())];
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
+    let from = first_reference(s, s.doc.features.iter().position(|f| f.id == fid), &old, &split_pieces(s, fid));
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
     // A sketch projecting the body in another placement of its component keeps it.
-    super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
+    super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name, from)));
     s.remember_body_rename(&previous, &old, name);
     if moved {
         // The command changed two names, so the refresh after it can't follow this rename on its
@@ -8791,25 +8831,228 @@ mod tests {
         assert_eq!(shown, ["Base", "Base (2)"]);
     }
 
-    /// Two Remove features keep one name, for two bodies made at different times: which one to
-    /// move is not clear, so the name stays refused and the design is unchanged.
+    /// What is hidden, locked or see-through at a further placement only follows the removed body too,
+    /// the last one of two, and not the body given the name. A body that is itself called like that
+    /// placement's keeps its own.
     #[test]
-    fn renaming_a_body_to_a_name_two_removals_keep_is_refused() {
+    fn a_removed_body_keeps_its_display_state_at_a_further_placement() {
+        let placed = "Bit (Drill:2)";
+        for same_name in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Drill", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 7, "width": 7, "height": 7, "body_name": "Plate"}));
+            run(&mut s, "occurrence.copy", json!({"component": "Drill", "translate": [70, 0, 0]}));
+            for (x, remove) in [(20, "RemoveFirst"), (40, "RemoveSecond")] {
+                run(&mut s, "component.activate", json!({"component": "Drill"}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": "Bit"}),
+                );
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                if x == 40 && !same_name {
+                    s.visibility.locked_bodies.push(placed.into());
+                    run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [placed]}));
+                    run(&mut s, "browser.visibility", json!({"items": [placed], "visible": false}));
+                }
+                run(&mut s, "solid.remove", json!({"bodies": ["Bit"], "name": remove}));
+            }
+            if same_name {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 5, "width": 5, "height": 5, "corner": [0, 50, 0], "operation": "new", "body_name": placed}),
+                );
+                run(&mut s, "browser.visibility", json!({"items": [placed], "visible": false}));
+            }
+            run(&mut s, "body.rename", json!({"body": "Plate", "name": "Bit"}));
+            if same_name {
+                assert_eq!(s.visibility.hidden_bodies, [placed]);
+                continue;
+            }
+            let moved = "Bit (3) (Drill:2)".to_string();
+            assert!(s.placed_body_names().into_values().any(|name| name == placed), "the body given the name has this one there");
+            assert_eq!(s.visibility.opacity.bodies(), &std::collections::BTreeMap::from([(moved.clone(), 30)]));
+            assert_eq!((&s.visibility.hidden_bodies, &s.visibility.locked_bodies), (&vec![moved.clone()], &vec![moved.clone()]));
+            run(&mut s, "timeline.rollback", json!({"position": 4}));
+            assert!(s.placed_body_names().into_values().any(|name| name == moved), "the name the removed body has there");
+        }
+    }
+
+    /// Two Remove features keep one name, for two bodies made one after the other: both bodies take
+    /// a number and each Remove follows its own, so the name is free, also with the second pair past
+    /// the history marker (#46224). After a rebuild each step of the history has its bodies as before.
+    #[test]
+    fn renaming_a_body_to_a_name_two_removals_keep_moves_both_bodies_aside() {
+        for (list, past) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("list {list}, past the marker {past}");
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            for (x, length, remove) in [(60, 10, "RemoveFirst"), (90, 20, "RemoveSecond")] {
+                let cube = json!({"length": length, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": "Base"});
+                run(&mut s, "solid.box", cube);
+                run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": remove}));
+            }
+            if past {
+                run(&mut s, "timeline.rollback", json!({"position": 3}));
+            }
+            assert_eq!(names(&s), ["Plate"]);
+            let (before, undo) = (s.doc.clone(), s.undo.len());
+            run(&mut s, "body.rename", if list { json!({"bodies": ["Plate"], "name": "Base"}) } else { json!({"body": "Plate", "name": "Base"}) });
+            assert_eq!(names(&s), ["Base"], "{case}");
+            assert_eq!((removed_by(&s, "RemoveFirst"), removed_by(&s, "RemoveSecond")), (vec!["Base (2)".into()], vec!["Base (3)".into()]), "{case}");
+            assert_eq!((s.doc.marker, s.undo.len()), (before.marker, undo + 1), "{case}");
+
+            let mut fresh = Session::new(serde_json::from_value(serde_json::to_value(&*s.doc).unwrap()).unwrap());
+            for (position, other) in [(1, None), (2, Some(("Base (2)", 1000.0))), (3, None), (4, Some(("Base (3)", 2000.0))), (5, None)] {
+                run(&mut fresh, "timeline.rollback", json!({"position": position}));
+                let made = ["Base"].into_iter().chain(other.map(|(name, _)| name)).collect::<Vec<_>>();
+                assert_eq!(names(&fresh), made, "{case}, position {position}");
+                for (name, volume) in [("Base", 12000.0)].into_iter().chain(other) {
+                    assert!((volume_of(&mut fresh, name) - volume).abs() < 1e-6, "{case}, position {position}: {name}");
+                }
+                assert!(fresh.model.results.iter().all(|r| r.error.is_none()), "{case}, position {position}");
+            }
+        }
+    }
+
+    /// The steps of the report: a body mirrored as `Wing` and the copy removed, twice. A third copy
+    /// takes the name, and each copy is still the source's mirror image.
+    #[test]
+    fn a_mirrored_copy_takes_the_name_two_removed_copies_had() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 22, "width": 14, "height": 8, "corner": [5, 0, 0], "body_name": "Arm"}));
+        for remove in ["RemoveFirst", "RemoveSecond"] {
+            run(&mut s, "solid.mirror", json!({"bodies": ["Arm"], "plane": "YZ", "body_name": "Wing"}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Wing"], "name": remove}));
+        }
+        run(&mut s, "solid.mirror", json!({"bodies": ["Arm"], "plane": "YZ", "body_name": "New"}));
+        run(&mut s, "body.rename", json!({"bodies": ["New"], "name": "Wing"}));
+        assert_eq!(names(&s), ["Arm", "Wing"]);
+        assert_eq!((removed_by(&s, "RemoveFirst"), removed_by(&s, "RemoveSecond")), (vec!["Wing (2)".into()], vec!["Wing (3)".into()]));
+        for (position, copy) in [(2, "Wing (2)"), (4, "Wing (3)"), (6, "Wing")] {
+            run(&mut s, "timeline.rollback", json!({"position": position}));
+            assert_eq!(names(&s), ["Arm", copy]);
+            assert!((volume_of(&mut s, copy) - 2464.0).abs() < 1e-6, "{copy}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{copy}");
+        }
+    }
+
+    /// The name has a material: both bodies keep it under their new names, as both showed it, and the
+    /// body that takes the name starts without it.
+    #[test]
+    fn a_material_goes_with_both_removed_bodies() {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
         for (x, remove) in [(60, "RemoveFirst"), (80, "RemoveSecond")] {
             run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": "Base"}));
+            if remove == "RemoveSecond" {
+                run(&mut s, "material.assign", json!({"bodies": ["Base"], "material": "Steel"}));
+            }
             run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": remove}));
         }
-        assert_eq!(names(&s), ["Plate"]);
-        let before = serde_json::to_value(&*s.doc).unwrap();
-        let undo = s.undo.len();
-        let error = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"})).unwrap_err().to_string();
-        assert!(error.contains("RemoveFirst"), "{error}");
-        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
-        assert_eq!(s.undo.len(), undo, "a refused rename adds no undo entry");
-        assert_eq!(names(&s), ["Plate"]);
-        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        run(&mut s, "body.rename", json!({"bodies": ["Plate"], "name": "Base"}));
+        assert_eq!(names(&s), ["Base"]);
+        assert_eq!((removed_by(&s, "RemoveFirst"), removed_by(&s, "RemoveSecond")), (vec!["Base (old)".into()], vec!["Base (old 2)".into()]));
+        let steel = ["Base (old)", "Base (old 2)"].map(|body| (body.to_string(), "Steel".to_string()));
+        assert_eq!(s.doc.materials, std::collections::BTreeMap::from(steel));
+    }
+
+    /// `Copy` is a mirrored copy of the first of two removed bodies called `Base` and has its material
+    /// from there, by its source's name. It is as heavy as before once `Plate` has that name.
+    #[test]
+    fn a_copy_of_a_removed_body_keeps_its_material_when_two_of_the_name_move_aside() {
+        let mut s = Session::default();
+        let base = json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "Base"});
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", base.clone());
+        run(&mut s, "solid.mirror", json!({"bodies": ["Base"], "plane": "YZ", "body_name": "Copy"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveFirst"}));
+        run(&mut s, "solid.box", base);
+        run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveSecond"}));
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "material.assign", json!({"bodies": ["Base"], "material": "Steel"}));
+        run(&mut s, "timeline.rollback", json!({"position": 6}));
+        assert_eq!(s.doc.resolved_body_material("Copy"), Some("Steel"));
+        run(&mut s, "body.rename", json!({"bodies": ["Plate"], "name": "Base"}));
+        assert_eq!(names(&s), ["Base", "Copy"]);
+        assert_eq!((s.doc.resolved_body_material("Copy"), s.doc.resolved_body_material("Base")), (Some("Steel"), None));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((names(&s), s.doc.resolved_body_material("Copy")), (vec!["Plate".into(), "Copy".into()], Some("Steel")));
+    }
+
+    /// Three bodies called `Bit`, one after the other, each cut a longer pocket in a board before they
+    /// are removed: in the component they are made in, and at a further placement of it, where the
+    /// cut names them `Bit (Drill:2)`. Once `Plate` has the name, every cut still has its own tool.
+    #[test]
+    fn what_names_each_removed_body_follows_it() {
+        for placed in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "Board"}));
+            run(&mut s, "solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [200, 0, 0], "operation": "new", "body_name": "Plate"}));
+            if placed {
+                run(&mut s, "component.create", json!({"name": "Drill", "grounded": false}));
+            }
+            let (x, tool) = if placed { (-50, "Bit (Drill:2)") } else { (20, "Bit") };
+            for (y, length, remove) in [(10, 10, "RemoveFirst"), (40, 20, "RemoveSecond"), (70, 30, "RemoveThird")] {
+                if placed {
+                    run(&mut s, "component.activate", json!({"component": "Drill"}));
+                }
+                let bit = json!({"length": length, "width": 10, "height": 5, "corner": [x, y, 5], "operation": "new", "body_name": "Bit"});
+                run(&mut s, "solid.box", bit);
+                if placed {
+                    run(&mut s, "component.activate", json!({"component": "root"}));
+                    if length == 10 {
+                        run(&mut s, "occurrence.copy", json!({"component": "Drill", "translate": [70, 0, 0]}));
+                    }
+                }
+                run(&mut s, "solid.combine", json!({"target": "Board", "tools": [tool], "operation": "cut", "keep_tools": true}));
+                run(&mut s, "solid.remove", json!({"bodies": ["Bit"], "name": remove}));
+            }
+            let board = 100_000.0 - 500.0 - 1000.0 - 1500.0;
+            assert!((volume_of(&mut s, "Board") - board).abs() < 1e-6, "placed {placed}: {}", volume_of(&mut s, "Board"));
+            run(&mut s, "body.rename", json!({"bodies": ["Plate"], "name": "Bit"}));
+            let mut fresh = Session::new(serde_json::from_value(serde_json::to_value(&*s.doc).unwrap()).unwrap());
+            fresh.refresh();
+            for s in [&mut s, &mut fresh] {
+                assert_eq!(names(s), ["Board", "Bit"], "placed {placed}");
+                let removed = ["RemoveFirst", "RemoveSecond", "RemoveThird"].map(|remove| removed_by(s, remove).join(", "));
+                assert_eq!(removed, ["Bit (2)", "Bit (3)", "Bit (4)"], "placed {placed}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "placed {placed}");
+                let (cut, bit) = (volume_of(s, "Board"), volume_of(s, "Bit"));
+                assert!((cut - board).abs() < 1e-6 && (bit - 343.0).abs() < 1e-6, "placed {placed}: {cut}, {bit}");
+            }
+        }
+    }
+
+    /// A component or an offset the design keeps under the name places both removed bodies, and a
+    /// configuration table's material column gives both their material: neither can move, so the name
+    /// stays refused and the design is unchanged.
+    #[test]
+    fn two_removed_bodies_that_share_a_place_or_a_material_column_stay() {
+        for shared in ["component", "offset", "material column"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            for (x, remove) in [(60, "RemoveFirst"), (80, "RemoveSecond")] {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": "Base"}),
+                );
+                run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": remove}));
+            }
+            let doc = s.doc_mut();
+            match shared {
+                "component" => drop(doc.body_components.insert("Base".into(), 0)),
+                "offset" => drop(doc.body_offsets.insert("Base".into(), solidcraft_doc::IDENTITY)),
+                _ => doc.configs.columns.push(solidcraft_doc::config::Column::Material("Base".into())),
+            }
+            s.refresh();
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let error = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"})).unwrap_err().to_string();
+            assert!(error.contains("RemoveFirst"), "{shared}: {error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{shared}");
+        }
     }
 
     #[test]
