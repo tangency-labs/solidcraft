@@ -167,6 +167,50 @@ fn a_newer_file_is_told_by_its_number_or_an_unknown_change() {
     assert_eq!(FAMILY.newer(2, Some(&["z".to_string()])), None, "a list beside a hand-written format means nothing");
 }
 
+/// A release (nothing pending) writes the names of its last format's changes, so a build from before it,
+/// with the same number and fewer changes, tells its file from its own.
+#[test]
+fn a_releases_file_is_newer_to_the_builds_before_it() {
+    let folded: [(u32, &[Part<AppError>]); 3] = [(4, &V4), (5, &V5), (6, &PENDING)];
+    let release = Family { formats: Formats { hand: &HAND, folded: &folded, pending: &[] }, ..FAMILY };
+    // Only `d` had landed in the build before it; `f` lands after it.
+    let changes = PENDING;
+    let before = Family { formats: Formats { hand: &HAND, folded: &FOLDED, pending: &changes[..1] }, ..FAMILY };
+    let last = Family { formats: Formats { hand: &HAND, folded: &FOLDED, pending: &[] }, ..FAMILY };
+    let names = release.pending_names();
+    assert_eq!((release.current(), before.current(), last.current()), (6, 6, 5));
+    assert_eq!(names, ["d", "e"]);
+    let newer =
+        |reads_up_to, unknown: &[&str]| Some(Newer { format: 6, reads_up_to, unknown_changes: unknown.iter().map(|n| (*n).into()).collect() });
+    assert_eq!(before.newer(6, Some(&names)), newer(6, &["e"]));
+    assert_eq!(before.newer(6, None), None, "without the list it looks like its own");
+    assert_eq!(last.newer(6, Some(&names)), newer(5, &["d", "e"]));
+
+    // The release, and the builds after it, read the file with the list as they do one without.
+    let f = [Part { name: "f", ..V5[0] }];
+    let later = Family { formats: Formats { hand: &HAND, folded: &folded, pending: &f }, ..FAMILY };
+    for build in [&release, &later] {
+        assert_eq!(build.newer(6, Some(&names)), None);
+        for version in [5, 6] {
+            let applied = if version == 6 { names.clone() } else { last.pending_names() };
+            let ran = |applied: Option<&[String]>| {
+                let mut v = json!({"log": []});
+                build.upgrade(&mut v, version, applied).unwrap();
+                v["log"].clone()
+            };
+            assert_eq!(ran(Some(&applied)), ran(None), "{version}");
+            for name in ["a", "c", "d", "e", "f"] {
+                assert_eq!(build.predates_change(version, Some(&applied), name), build.predates_change(version, None, name), "{version} {name}");
+            }
+        }
+    }
+    assert!(!release.needs_upgrade(6, Some(&names)));
+    // What the build before saved still gets the change it lacks.
+    assert!(release.runs_change(6, Some(&before.pending_names()), "e") && !release.runs_change(6, Some(&before.pending_names()), "d"));
+    // A family with only hand-written steps, or none, has no names to write.
+    assert!(Family { formats: Formats { hand: &HAND, folded: &[], pending: &[] }, ..FAMILY }.pending_names().is_empty());
+}
+
 /// `runs_change` says of each change exactly whether `upgrade` runs its step: for every format,
 /// with no list, an empty one, one naming a change and one naming it by its other spelling.
 #[test]

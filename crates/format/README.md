@@ -22,7 +22,7 @@ knows the current format: all translation lives in the steps.
 | `Alias { format, name, known_as }` | Another spelling of a change name that files of one format may carry |
 | `Family::current()` | The format this build writes |
 | `Family::format_string(n)`, `Family::version_of(tag)` | A format's tag, a tag's format (the legacy prefix read too) |
-| `Family::pending_names()` | The changes in flight, written into a file's `format_pending` |
+| `Family::pending_names()` | The changes the written format is made of (the pending ones or, with none pending, the last folded format's), written into a file's `format_pending` |
 | `Family::take_version(&mut json)` | A file's format and its `format_pending`, taken out before anything else is read; a file not of the family is refused |
 | `Family::newer(version, applied)` | `Some(Newer)` when a newer build wrote the file: a number past this build's, or a change it doesn't know |
 | `Family::upgrade(&mut json, version, applied)` | Run the steps that bring the file to this build's format, each once |
