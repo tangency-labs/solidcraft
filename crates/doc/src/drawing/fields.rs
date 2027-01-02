@@ -11,12 +11,14 @@
 //!
 //! - **component:** `name`, `part_number`, `description`, `revision`, `finish` (its part properties; a part with no
 //!   finish property shows its free property of that name), `material`, `mass`, and `properties.<name>`
-//!   (its free-text properties);
+//!   (its free-text properties); `title`, what a drawing of it is called: its description, else its name (#22084);
 //!   for a sheet metal part ([`SheetMetal`]), `thickness`, `sheet_rule`, `k_factor`, `bend_radius`,
 //!   `flat_length` and `flat_width`, each shown only when every sheet metal body it owns gives the
 //!   same value;
 //! - **drawing:** `name`, `number` (its `part_number` property: the drawing's identification
 //!   number; without one, the part number of the component the sheet documents, else its name),
+//!   `file_name` (the name of the file the drawing is in, without its extension: its own drawing file's,
+//!   else the design's; nothing until it is saved, #22084),
 //!   `organization`, `author`, `project` (each its own property, else the documented component's),
 //!   `language` (its language code in capitals, `EN`), `units` (the drawing's resolved primary length
 //!   unit, such as `mm` or `in`), and `properties.<key>` (any of its properties);
@@ -32,19 +34,27 @@
 use std::collections::BTreeMap;
 
 use solidcraft_geom::cell::{Content, MISSING, Part, Source};
+use solidcraft_geom::date;
 use solidcraft_geom::revision::{Field, RevisionRow};
-use solidcraft_geom::title_block::{CellKind, TitleBlock};
+use solidcraft_geom::title_block::{CellKind, TitleBlock, compact_block, default_block, iso_7200_block};
 
 use super::Drawing;
-use crate::display_units::format_length;
+use crate::display_units::{DecimalMarker, format_length};
 use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
 const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
+/// The component's field that titles a drawing of it: its description, or its name while it has none. Design Info and
+/// a note's fields offer the two by themselves. Releases up to 0.70 don't have it, so a title block is saved with the
+/// name in its place ([`super::words`]).
+pub const TITLE: &str = "title";
 /// A component's sheet metal fields ([`SheetMetal`]).
 pub const SHEET_METAL: [&str; 6] = ["bend_radius", "flat_length", "flat_width", "k_factor", "sheet_rule", "thickness"];
 /// The decimals a sheet metal length is shown with: a new dimension's.
 const SHEET_DECIMALS: u8 = 2;
-const DRAWING: [&str; 7] = ["name", "number", "organization", "author", "project", "language", "units"];
+const DRAWING: [&str; 8] = ["name", "number", FILE_NAME, "organization", "author", "project", "language", "units"];
+/// The drawing's field that names the file it is in ([`Values::file_name`]). Releases up to 0.70 don't have
+/// it, so a title block is saved without it ([`super::words`]).
+pub(super) const FILE_NAME: &str = "file_name";
 const SHEET: [&str; 4] = ["name", "number", "count", "scale"];
 /// Before a property's name: the field reads that property.
 const PROPERTIES: &str = "properties.";
@@ -61,6 +71,8 @@ pub struct Component<'a> {
     pub name_split: Option<&'a ComponentNameSplit>,
     /// What it is made of, as its bill of materials row would say: none when nothing is assigned.
     pub material: Option<&'a str>,
+    /// Its finish as the drawing prints it: none for the one its properties name.
+    pub finish: Option<&'a str>,
     /// What one of it weighs, written for the sheet: none when it can't be weighed.
     pub mass: Option<&'a str>,
     /// What its sheet metal bodies agree on: none when no field asked, or it has none.
@@ -107,9 +119,10 @@ pub struct SheetMetal {
 }
 
 impl SheetMetal {
-    /// What `bodies` agree on, written in `units`.
-    pub fn of(bodies: &[SheetBody], units: &str) -> SheetMetal {
-        let length = |mm: f64| mm.is_finite().then(|| format_length(mm, units, SHEET_DECIMALS));
+    /// What `bodies` agree on, written in `units` with decimal mark `marker` (the drawing's own,
+    /// [`Drawing::decimal_marker`]).
+    pub fn of(bodies: &[SheetBody], units: &str, marker: DecimalMarker) -> SheetMetal {
+        let length = |mm: f64| mm.is_finite().then(|| marker.written(&format_length(mm, units, SHEET_DECIMALS)).into_owned());
         let agreed = |read: &dyn Fn(&SheetBody) -> Option<String>| {
             let mut values = bodies.iter().map(read);
             let first = values.next()??;
@@ -119,7 +132,7 @@ impl SheetMetal {
         SheetMetal {
             thickness: agreed(&|b| length(b.thickness)),
             sheet_rule: agreed(&|b| Some(b.rule.to_string())),
-            k_factor: agreed(&|b| unitless(b.k_factor)),
+            k_factor: agreed(&|b| unitless(b.k_factor).map(|k| marker.written(&k).into_owned())),
             bend_radius: agreed(&|b| b.bend_radius.and_then(length)),
             flat_length: agreed(&|b| sides(b).and_then(|(long, _)| length(long))),
             flat_width: agreed(&|b| sides(b).and_then(|(_, short)| length(short))),
@@ -160,8 +173,16 @@ pub enum Documented<'a> {
     Present(Component<'a>),
 }
 
+impl<'a> Component<'a> {
+    /// The finish its properties name: its part property, else its free property of that name.
+    pub fn own_finish(&self) -> Option<&'a str> {
+        self.metadata.finish().or_else(|| self.properties?.get("finish").map(String::as_str))
+    }
+}
+
 impl<'a> Documented<'a> {
-    fn component(self) -> Option<Component<'a>> {
+    /// The component it documents, while the design has it.
+    pub fn component(self) -> Option<Component<'a>> {
         match self {
             Documented::Present(component) => Some(component),
             Documented::Nothing | Documented::Gone => None,
@@ -185,7 +206,7 @@ pub enum FieldState {
 pub fn has_key(source: Source, key: &str) -> bool {
     let property = key.strip_prefix(PROPERTIES).is_some_and(|name| !name.is_empty());
     match source {
-        Source::Component => COMPONENT.contains(&key) || SHEET_METAL.contains(&key) || property,
+        Source::Component => COMPONENT.contains(&key) || key == TITLE || SHEET_METAL.contains(&key) || property,
         Source::Drawing => DRAWING.contains(&key) || property,
         Source::Sheet => SHEET.contains(&key),
         Source::Revision => Field::ALL.iter().any(|f| f.key() == key),
@@ -213,6 +234,13 @@ pub fn overridable(block: Option<&TitleBlock>, name: &str) -> bool {
     block.is_some_and(|block| block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_))))
 }
 
+/// The standard block with a text cell `name`, by the name a script asks for it with (`title_block`): the
+/// built-in one before the older ones. None for a cell none of them has.
+pub fn standard_block_with(name: &str) -> Option<&'static str> {
+    let blocks: [(&str, fn() -> TitleBlock); 3] = [("built-in", default_block), ("iso-7200", iso_7200_block), ("compact", compact_block)];
+    blocks.into_iter().find(|(_, block)| overridable(Some(&block()), name)).map(|(called, _)| called)
+}
+
 /// Each field of `block` names a key its source has: what a sheet holds its block to.
 pub fn check_block(block: &TitleBlock) -> Result<()> {
     for cell in &block.cells {
@@ -238,6 +266,8 @@ pub struct Values<'a> {
     pub component: Documented<'a>,
     /// The design's length unit (such as `"mm"` or `"in"`), read when `drawing.units` follows the model.
     pub model_units: Option<&'a str>,
+    /// The name of the file the drawing is in, without its extension: none until it is saved.
+    pub file_name: Option<&'a str>,
     /// A placed symbol's answers to its prompts, by key: none for anything else.
     pub answers: Option<&'a BTreeMap<String, String>>,
 }
@@ -307,6 +337,7 @@ impl Values<'_> {
                 "organization" | "author" | "project" => {
                     d.properties.text(key).or_else(|| self.component.component().and_then(|c| c.metadata.text(key))).map(str::to_string)
                 }
+                FILE_NAME => self.file_name.map(str::to_string),
                 "language" => Some(d.language.to_uppercase()),
                 "units" => match &d.units {
                     super::Units::Fixed { unit } => Some(unit.clone()),
@@ -317,7 +348,7 @@ impl Values<'_> {
             Source::Sheet => {
                 let sheet = d.sheets.get(self.sheet)?;
                 if key == "scale" {
-                    return d.sheet_scale(sheet.id).map(|s| s.to_string());
+                    return d.sheet_scale(sheet.id).map(|s| d.decimal_marker().written(&s.to_string()).into_owned());
                 }
                 if sheet.excluded.count {
                     return (key == "name").then(|| sheet.name.clone());
@@ -330,17 +361,20 @@ impl Values<'_> {
                     _ => None,
                 }
             }
+            // A date in the drawing's format (#22084), other fields as typed.
+            Source::Revision if key == "date" => self.newest()?.field(key).map(|text| date::shown(text, d.dates).into_owned()),
             Source::Revision => self.newest()?.field(key).map(str::to_string),
             Source::Component => {
                 let c = self.component.component()?;
                 match key {
                     "name" => Some(c.name.to_string()),
+                    TITLE => c.metadata.text(crate::metadata::DESCRIPTION).or(Some(c.name)).map(str::to_string),
                     // What its bodies are made of, else the material its properties name.
                     "material" => c.material.or_else(|| c.metadata.text(crate::metadata::MATERIAL)).map(str::to_string),
                     "mass" => c.mass.map(str::to_string),
                     "part_number" | "description" | "revision" => c.metadata.text(key).map(str::to_string),
                     _ if SHEET_METAL.contains(&key) => c.sheet_metal?.get(key).map(str::to_string),
-                    "finish" => c.metadata.finish().or_else(|| c.properties?.get(key).map(String::as_str)).map(str::to_string),
+                    "finish" => c.finish.or_else(|| c.own_finish()).map(str::to_string),
                     _ => {
                         let property = key.strip_prefix(PROPERTIES)?;
                         c.properties

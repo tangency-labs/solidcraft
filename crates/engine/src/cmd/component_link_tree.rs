@@ -30,8 +30,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size};
-use solidcraft_doc::{Document, LinkTree, Mat, Metadata, ModelState};
+use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size, SolvedSide};
+use solidcraft_doc::{BrowserEntry, BrowserGroup, Document, LinkFolder, LinkTree, MAX_GROUP_NESTING, Mat, Metadata, ModelState};
 
 use crate::{EngineError, Result, Session};
 
@@ -56,6 +57,64 @@ pub(super) struct SourceOccurrence {
     pub transform: Mat,
     /// How it counts in the design's bill of materials, in place of its component's type.
     pub bom_type: Option<solidcraft_doc::BomType>,
+}
+
+/// One of the folders the linked design keeps placements in.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SourceFolder {
+    pub id: ObjectId,
+    /// The component whose placements it holds (0: the design itself).
+    pub component: u64,
+    pub parent: Option<ObjectId>,
+    pub name: String,
+    /// The placements directly in it, in its order.
+    pub items: Vec<u64>,
+}
+
+/// Why one side of a linked design's joint could not be carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SideProblem {
+    NotFound,
+    SecondPlace,
+}
+
+/// Why a linked design's joint cannot be carried into a flexible occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UncarriedReason {
+    BothSidesMoveAsOne,
+    SideA(SideProblem),
+    SideB(SideProblem),
+    BothSides(SideProblem, SideProblem),
+}
+
+impl UncarriedReason {
+    fn description(self) -> &'static str {
+        match self {
+            Self::BothSidesMoveAsOne => "both sides are on what moves as one",
+            Self::SideA(SideProblem::NotFound) => "side a can't be found",
+            Self::SideB(SideProblem::NotFound) => "side b can't be found",
+            Self::BothSides(SideProblem::NotFound, SideProblem::NotFound) => "both sides can't be found",
+            Self::SideA(SideProblem::SecondPlace) => "side a is on a second place of what a flexible occurrence's joints move",
+            Self::SideB(SideProblem::SecondPlace) => "side b is on a second place of what a flexible occurrence's joints move",
+            Self::BothSides(SideProblem::SecondPlace, SideProblem::SecondPlace) => {
+                "both sides are on a second place of what a flexible occurrence's joints move"
+            }
+            Self::BothSides(SideProblem::NotFound, SideProblem::SecondPlace) => {
+                "side a can't be found; side b is on a second place of what a flexible occurrence's joints move"
+            }
+            Self::BothSides(SideProblem::SecondPlace, SideProblem::NotFound) => {
+                "side a is on a second place of what a flexible occurrence's joints move; side b can't be found"
+            }
+        }
+    }
+}
+
+/// A joint of the linked design that a flexible link cannot carry, with its exact reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UncarriedJoint {
+    pub id: u64,
+    pub name: String,
+    pub reason: UncarriedReason,
 }
 
 /// The structure of a linked design: the components it places, where, and which of them each
@@ -90,11 +149,13 @@ pub(super) struct SourceTree {
     /// The design's occurrences that are flexible in it, at any depth ([`Self::with_joints`]):
     /// a link's flexible occurrence has a copy of what is inside each of them.
     pub nested: Vec<u64>,
-    /// What of the design's joints a flexible link cannot carry, in words.
-    pub notes: Vec<String>,
+    /// The design's joints that a flexible link cannot carry, each with its id, name, and reason.
+    pub uncarried: Vec<UncarriedJoint>,
     /// The placements the design shows hidden, as paths of its own occurrence ids: a new link
     /// hides them here too (#29358).
     pub hidden: Vec<Vec<u64>>,
+    /// The folders of those placements, each after the folder that holds it (#43918).
+    pub folders: Vec<SourceFolder>,
 }
 
 /// How a link is to keep its linked design, as a command asks.
@@ -151,6 +212,13 @@ impl Keep {
 }
 
 impl SourceTree {
+    /// One warning for each joint that a flexible occurrence of linked component `top` can't have.
+    fn uncarried_warnings(&self, top_name: &str, top: u64) -> Vec<String> {
+        let line =
+            |j: &UncarriedJoint| format!("{top_name} (component {top}): joint {} (id {}) is not carried: {}", j.name, j.id, j.reason.description());
+        self.uncarried.iter().map(line).collect()
+    }
+
     /// The components `doc` places and their placements, found from the design down: a
     /// component nothing places is not part of what the design shows. `bodies` is left empty.
     pub(super) fn of(doc: &Document) -> SourceTree {
@@ -201,7 +269,50 @@ impl SourceTree {
             })
             .map(|p| (p.occurrence, p.through.clone(), p.inner, p.transform))
             .collect();
+        tree.folders = SourceTree::folders_of(doc, &components, &tree.occurrences);
         tree
+    }
+
+    /// The folders of `doc` that hold placements of the design or of a placed component, from
+    /// the top level down. A design file is not trusted: a folder whose holders loop, run too
+    /// deep or are missing is left out.
+    fn folders_of(doc: &Document, components: &BTreeSet<u64>, occurrences: &[SourceOccurrence]) -> Vec<SourceFolder> {
+        if components.is_empty() {
+            return Vec::new();
+        }
+        let mut inside: BTreeMap<(u64, Option<ObjectId>), Vec<&BrowserGroup>> = BTreeMap::new();
+        for g in &doc.browser_groups {
+            if g.folder == "components" && (g.component == 0 || components.contains(&g.component)) {
+                inside.entry((g.component, g.parent)).or_default().push(g);
+            }
+        }
+        if inside.is_empty() {
+            return Vec::new();
+        }
+        let placed_in: HashMap<u64, u64> = occurrences.iter().map(|o| (o.id, o.parent)).collect();
+        let mut queue: VecDeque<(&BrowserGroup, usize)> =
+            inside.iter().filter(|((_, parent), _)| parent.is_none()).flat_map(|(_, groups)| groups.iter().map(|g| (*g, 1))).collect();
+        let mut seen = BTreeSet::new();
+        let mut listed = HashSet::new();
+        let mut folders = Vec::new();
+        while let Some((g, level)) = queue.pop_front() {
+            if level > MAX_GROUP_NESTING || folders.len() >= MAX_KEPT_COMPONENTS || !seen.insert(g.id) {
+                continue;
+            }
+            folders.push(SourceFolder {
+                id: g.id,
+                component: g.component,
+                parent: g.parent,
+                name: g.name.chars().take(128).collect(),
+                items: g
+                    .item_keys()
+                    .filter_map(|key| key.parse().ok())
+                    .filter(|occurrence| placed_in.get(occurrence) == Some(&g.component) && listed.insert(*occurrence))
+                    .collect(),
+            });
+            queue.extend(inside.get(&(g.component, Some(g.id))).into_iter().flatten().map(|child| (*child, level + 1)));
+        }
+        folders
     }
 
     /// Whether the design has components to keep: without any, its bodies are the linked
@@ -225,28 +336,32 @@ impl SourceTree {
         let mut seen = BTreeSet::new();
         let joints: Vec<&Joint> = doc.assembly.joints.iter().take(solidcraft_doc::joints::MAX_JOINTS).filter(|j| seen.insert(j.id)).collect();
         let sides: Vec<&JointOrigin> = joints.iter().flat_map(|j| [&j.a, &j.b]).collect();
-        let solved = doc.sides_as_solved(st, &sides);
-        let mut left = 0usize;
+        let solved = doc.sides_as_solved_with_reason(st, &sides);
         for (k, j) in joints.iter().enumerate() {
-            let side = |at: usize| solved.get(at).cloned().flatten().filter(|o| known(o));
-            match (side(2 * k), side(2 * k + 1)) {
+            let side = |at: usize| match solved.get(at) {
+                Some(SolvedSide::Resolved(o)) if known(o) => Ok(o.clone()),
+                Some(SolvedSide::Elsewhere) => Err(SideProblem::SecondPlace),
+                _ => Err(SideProblem::NotFound),
+            };
+            let reason = match (side(2 * k), side(2 * k + 1)) {
                 // Both sides on what moves as one: nothing for the joint to move here.
-                (Some(a), Some(b)) if a.occurrence == b.occurrence && a.inside == b.inside => left += 1,
-                (Some(a), Some(b)) => {
+                (Ok(a), Ok(b)) if a.occurrence == b.occurrence && a.inside == b.inside => Some(UncarriedReason::BothSidesMoveAsOne),
+                (Ok(a), Ok(b)) => {
                     // A side read as a frame is no datum plane or axis any more, which is what
                     // `flip` counts from: it turns with that, so the joint does what it did.
                     let flip = j.flip != solidcraft_doc::joints::both_datums(&j.a.snap, &j.b.snap);
                     // What Capture Position saved in the linked design is that design's: here
                     // a joint has none until this design captures its own.
                     self.joints.push(Joint { a, b, flip, exprs: Default::default(), captured: None, ..(*j).clone() });
+                    None
                 }
-                _ => left += 1,
+                (Err(a), Ok(_)) => Some(UncarriedReason::SideA(a)),
+                (Ok(_), Err(b)) => Some(UncarriedReason::SideB(b)),
+                (Err(a), Err(b)) => Some(UncarriedReason::BothSides(a, b)),
+            };
+            if let Some(reason) = reason {
+                self.uncarried.push(UncarriedJoint { id: j.id, name: j.name.clone(), reason });
             }
-        }
-        if left > 0 {
-            self.notes.push(format!(
-                "{left} of the linked design's joints are not carried: a side can't be found, both sides are on what moves as one, or a side is on a second place of what a flexible occurrence's joints move"
-            ));
         }
         self.nested = doc.flexible_at_any_depth().into_iter().filter(|o| placed.contains(o)).collect();
         let carried: BTreeSet<u64> = self.joints.iter().map(|j| j.id).collect();
@@ -295,10 +410,41 @@ pub(super) struct SyncedDoc {
     pub needs_refresh: bool,
 }
 
-/// Rename component `id` as `component.rename` does: its placements still named after it
+/// Positions in the linking design while one link is updated. Components are only appended
+/// until the ones lost from the link are removed. Read the parents from the design itself:
+/// repairing one chain can put the next component back under the link.
+struct ComponentIndex {
+    first: HashMap<u64, usize>,
+}
+
+impl ComponentIndex {
+    fn of(d: &Document) -> Self {
+        let mut first = HashMap::with_capacity(d.components.len());
+        for (at, c) in d.components.iter().enumerate() {
+            first.entry(c.id).or_insert(at);
+        }
+        Self { first }
+    }
+
+    fn within(&self, d: &Document, id: u64, top: u64) -> bool {
+        solidcraft_doc::created_within(id, top, |c| self.first.get(&c).and_then(|at| d.components.get(*at)).map(|x| x.parent))
+    }
+
+    fn any(&self, d: &Document, id: u64, test: impl Fn(&solidcraft_doc::Component) -> bool) -> bool {
+        // A corrupt design can use an id twice. Changes are made on the first, but either
+        // component can say that a name or parent differs.
+        if self.first.len() != d.components.len() {
+            return d.components.iter().any(|x| x.id == id && test(x));
+        }
+        self.first.get(&id).and_then(|at| d.components.get(*at)).is_some_and(test)
+    }
+}
+
+/// Rename the component at `at` as `component.rename` does: its placements still named after it
 /// ("Old:2") follow, and a name another placement of this design has already is not taken twice.
-fn rename(d: &mut Document, id: u64, name: &str) {
-    let Some(c) = d.components.iter_mut().find(|c| c.id == id) else { return };
+fn rename(d: &mut Document, at: usize, name: &str) {
+    let Some(c) = d.components.get_mut(at) else { return };
+    let id = c.id;
     let old = std::mem::replace(&mut c.name, name.to_string());
     crate::cmd::component::rename_placements(d, id, &old, name);
 }
@@ -478,6 +624,58 @@ pub(super) fn admit(top_name: &str, source: &SourceTree) -> Result<()> {
     Ok(())
 }
 
+/// Kept measurements of parts in the occurrences `moved` inside linked component `top` take the
+/// way down to them as it is now, where there was one way before and there is one now.
+/// `moved_parents` has each one's place in the list, the component it was in and the one it is in.
+/// The list has the occurrences gained and still those that go: the ways before are through those
+/// that `was` there, the ways now through those `placed`. With several ways, or in a component with
+/// more placements than are looked through, where one more way can be out of sight, which of the
+/// placements was measured can't be told: the measurement keeps its way, which is no longer there,
+/// and is lost.
+pub(super) fn reroute_measurements(
+    d: &mut Document,
+    top: u64,
+    moved: &BTreeSet<u64>,
+    moved_parents: &[(usize, u64, u64)],
+    was: &BTreeSet<u64>,
+    placed: &BTreeSet<u64>,
+) {
+    if !d.measurements.iter().flat_map(|m| &m.items).any(|item| item.path.iter().any(|id| moved.contains(id))) {
+        return;
+    }
+    let ways = |d: &Document, without: &BTreeSet<u64>| {
+        let mut ways: BTreeMap<u64, Option<Vec<u64>>> = BTreeMap::new();
+        for (_, path, _) in d.all_placements_within(top)? {
+            if path.iter().any(|id| without.contains(id)) {
+                continue;
+            }
+            if let Some(id) = path.last().copied().filter(|id| moved.contains(id)) {
+                ways.entry(id).and_modify(|way| *way = None).or_insert(Some(path));
+            }
+        }
+        Some(ways)
+    };
+    let now = ways(d, &(was - placed));
+    let place = |d: &mut Document, old: bool| {
+        for &(at, before, after) in moved_parents {
+            if let Some(o) = d.occurrences.get_mut(at) {
+                o.parent = if old { before } else { after };
+            }
+        }
+    };
+    place(d, true);
+    let before = ways(d, &(placed - was));
+    place(d, false);
+    let (Some(before), Some(now)) = (before, now) else { return };
+    for item in d.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let Some(last) = item.path.iter().rposition(|id| moved.contains(id)) else { continue };
+        let Some((down, below)) = item.path.split_at_checked(last + 1) else { continue };
+        let Some((Some(Some(was)), Some(Some(is)))) = down.last().map(|id| (before.get(id), now.get(id))) else { continue };
+        let Some(above) = down.strip_suffix(was.as_slice()) else { continue };
+        item.path = above.iter().chain(is).chain(below).copied().collect();
+    }
+}
+
 /// The way from linked component `top` down to occurrence `inner`: the occurrences from the one
 /// placed in `top` to `inner`, each placed in the component of the one before. A component on
 /// the way is reached through the occurrence of it among `named`, when there is one, else
@@ -552,9 +750,12 @@ fn sync_doc_inner(
     let fail = |e: solidcraft_doc::DocError| EngineError::Other(format!("{top_name}: {e}"));
     fits_doc(d, top, source, keep)?;
     let kept = d.links.get(&top).and_then(|link| link.tree.clone()).unwrap_or_default();
+    let asked = keep.flexible_in(d, top);
+    // Said also when no joint can be carried any more, which leaves the occurrence rigid.
+    let uncarried = if asked.is_empty() { Vec::new() } else { source.uncarried_warnings(&top_name, top) };
     // An occurrence is flexible by the joints it has from the linked design: a design without
     // any that can be carried leaves every occurrence rigid.
-    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { keep.flexible_in(d, top) };
+    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { asked };
     let recorded: BTreeSet<u64> = kept.flexible.values().flat_map(|joints| joints.values().copied()).collect();
     // A design without components, linked by a link that keeps none (a part): nothing to make
     // or to remove, and only whether the link keeps structure can change.
@@ -565,6 +766,7 @@ fn sync_doc_inner(
         if changed && let Some(link) = d.links.get_mut(&top) {
             link.tree = tree;
         }
+        warnings.extend(uncarried);
         return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
     let mut changed = false;
@@ -641,9 +843,9 @@ fn sync_doc_inner(
 
     // What the record names is trusted only where it still is what the link made: a component
     // inside the linked one, an occurrence of such a component in it or in another such.
-    let ours =
-        |d: &Document, id: u64| id != top && !d.links.contains_key(&id) && d.components.iter().any(|c| c.id == id) && d.component_within(id, top);
-    let was: BTreeSet<u64> = kept.components.values().copied().filter(|id| ours(d, *id)).collect();
+    let mut positions = ComponentIndex::of(d);
+    let ours = |id: &u64| *id != top && !d.links.contains_key(id) && positions.first.contains_key(id) && positions.within(d, *id, top);
+    let was: BTreeSet<u64> = kept.components.values().copied().filter(ours).collect();
     let was_placed: BTreeSet<u64> = {
         let at: BTreeMap<u64, (u64, u64)> = d.occurrences.iter().map(|o| (o.id, (o.component, o.parent))).collect();
         kept.occurrences
@@ -662,7 +864,9 @@ fn sync_doc_inner(
             Some(id) => id,
             None => {
                 // Its occurrences are made below, where the design has them.
+                let at = d.components.len();
                 let id = d.add_component_unplaced(Some(&c.name), top).map_err(fail)?;
+                positions.first.entry(id).or_insert(at);
                 taken.insert(id);
                 changed = true;
                 id
@@ -672,7 +876,7 @@ fn sync_doc_inner(
     }
     let will_rename = source.components.iter().any(|c| {
         let name = c.name.trim();
-        !name.is_empty() && components.get(&c.id).is_some_and(|&id| d.components.iter().any(|x| x.id == id && x.name != name))
+        !name.is_empty() && components.get(&c.id).is_some_and(|&id| positions.any(d, id, |x| x.name != name))
     });
     let placed_before = state.filter(|_| will_rename).map(|st| d.body_frames_with_source(st));
     let mut parent_before: Vec<(u64, u64)> = Vec::new();
@@ -680,16 +884,24 @@ fn sync_doc_inner(
         let Some(&id) = components.get(&c.id) else { continue };
         let parent = components.get(&c.parent).copied().filter(|p| *p != id).unwrap_or(top);
         let name = c.name.trim();
-        if !name.is_empty() && d.components.iter().any(|x| x.id == id && x.name != name) {
-            rename(d, id, name);
+        let Some(&at) = positions.first.get(&id) else { continue };
+        if !name.is_empty() && positions.any(d, id, |x| x.name != name) {
+            rename(d, at, name);
             changed = true;
         }
-        if let Some(x) = d.components.iter_mut().find(|x| x.id == id) {
-            if x.metadata != c.metadata {
+        // Taking a mutable reference would copy the whole component list even on an unchanged link.
+        let Some(before) = d.components.get(at) else { continue };
+        let metadata_changed = before.metadata != c.metadata;
+        let properties_changed = before.properties != c.properties;
+        if !metadata_changed && !properties_changed && before.parent == parent {
+            continue;
+        }
+        if let Some(x) = d.components.get_mut(at) {
+            if metadata_changed {
                 x.metadata.clone_from(&c.metadata);
                 changed = true;
             }
-            if x.properties != c.properties {
+            if properties_changed {
                 x.properties.clone_from(&c.properties);
                 changed = true;
             }
@@ -702,8 +914,9 @@ fn sync_doc_inner(
     // Every one of them is inside the linked component, so it goes when that one is deleted: a
     // design whose own components do not lead back to it hangs them from the linked one.
     for id in components.values() {
-        if !d.component_within(*id, top)
-            && let Some(x) = d.components.iter_mut().find(|x| x.id == *id)
+        if !positions.within(d, *id, top)
+            && let Some(&at) = positions.first.get(id)
+            && let Some(x) = d.components.get_mut(at)
             && x.parent != top
         {
             if !parent_before.iter().any(|(cid, _)| *cid == *id) {
@@ -713,7 +926,7 @@ fn sync_doc_inner(
         }
     }
     if !changed {
-        changed = parent_before.iter().any(|(id, old_parent)| d.components.iter().any(|x| x.id == *id && x.parent != *old_parent));
+        changed = parent_before.iter().any(|(id, old_parent)| positions.any(d, *id, |x| x.parent != *old_parent));
     }
 
     // The occurrences, each where the design has it. One the design has moved into another of
@@ -801,6 +1014,7 @@ fn sync_doc_inner(
         occurrences.insert(o.id, id);
     }
 
+    reroute_measurements(d, top, &moved, &moved_parents, &was_placed, &placed);
     // A joint side or a joint origin of this design that reaches a part through an occurrence
     // the design has moved names the way down to it, and that is another way now. It is given
     // the way there is: through the occurrences it named where they still lead there, else
@@ -1118,9 +1332,7 @@ fn sync_doc_inner(
     if full {
         warnings.push(format!("{top_name}: this design has no room for all of the linked design's joints"));
     }
-    if !flexible.is_empty() {
-        warnings.extend(source.notes.iter().cloned());
-    }
+    warnings.extend(uncarried);
     // A joint the design no longer has, or of an occurrence that is rigid again, goes: one the
     // record names that is on an occurrence of the linked component, and no other.
     let dropped: BTreeSet<u64> = d.assembly.joints.iter().filter(|j| theirs(j) && !carried.contains(&j.id)).map(|j| j.id).collect();
@@ -1176,7 +1388,10 @@ fn sync_doc_inner(
         changed = true;
     }
     let carried_joints = joints.values().map(BTreeMap::len).max().unwrap_or(0);
+    let (folders, folders_changed) = sync_folders(d, top, &source.folders, &components, &occurrences, &kept).map_err(fail)?;
+    changed |= folders_changed;
     let tree = keep.structure().then(|| LinkTree {
+        folders: (!components.is_empty()).then_some(folders),
         components: components.clone(),
         suppressing: (!components.is_empty()).then(|| source.suppressing.clone()),
         occurrences,
@@ -1195,6 +1410,236 @@ fn sync_doc_inner(
         super::super::sketch_project::follow_placed_renames(d, st, &placed_before, None);
     }
     Ok(SyncedDoc { synced: Synced { changed, components: components.len(), joints: carried_joints }, gone_joints, needs_refresh: changed })
+}
+
+/// Put each folder of `moves` into the folder named with it (`None`: the top level), and return
+/// whether one that was there before the move ended up elsewhere. All leave their old places
+/// first, so a folder on its way elsewhere neither counts against the nesting limit nor stands
+/// in the way. One that still cannot go in, for what was made or moved here, goes back where it
+/// was, or stays at the top level if that place no longer takes it either.
+fn move_folders(d: &mut Document, live: &HashMap<ObjectId, usize>, moves: &[(ObjectId, Option<ObjectId>)]) -> bool {
+    fn put(d: &mut Document, live: &HashMap<ObjectId, usize>, group: ObjectId, parent: Option<ObjectId>) -> bool {
+        let fits = parent.is_none_or(|p| !d.group_within(p, group) && d.group_level(p) + d.group_height(group) <= MAX_GROUP_NESTING);
+        if fits && let Some(g) = live.get(&group).and_then(|at| d.browser_groups.get_mut(*at)) {
+            g.parent = parent;
+        }
+        fits
+    }
+    let from: Vec<Option<ObjectId>> =
+        moves.iter().map(|(group, _)| live.get(group).and_then(|at| d.browser_groups.get_mut(*at)).and_then(|g| g.parent.take())).collect();
+    let mut refused = Vec::new();
+    for (&(group, parent), &old) in moves.iter().zip(&from) {
+        if !put(d, live, group, parent) {
+            refused.push((group, old));
+        }
+    }
+    for (group, old) in refused {
+        put(d, live, group, old);
+    }
+    moves.iter().zip(&from).any(|((group, _), old)| d.browser_group(*group).is_some_and(|g| g.parent != *old))
+}
+
+/// Make the folders of placements below linked component `top` follow those of its linked
+/// design (#43918), and return the new record and whether a folder changed. `components` and
+/// `occurrences` map the design's ids to the ones here; `kept` is the record from the last read.
+/// Only what the design has changed since then is applied: a folder renamed or dissolved here,
+/// or a placement taken out of one, stays so, and a placement in a folder made here stays there.
+fn sync_folders(
+    d: &mut Document,
+    top: u64,
+    source: &[SourceFolder],
+    components: &BTreeMap<u64, u64>,
+    occurrences: &BTreeMap<u64, u64>,
+    kept: &LinkTree,
+) -> solidcraft_doc::Result<(Vec<LinkFolder>, bool)> {
+    let record = kept.folders.as_deref().unwrap_or_default();
+    if source.is_empty() && record.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let ours: BTreeSet<u64> = components.values().chain(kept.components.values()).copied().chain([top]).collect();
+    // The groups a record or a new folder may stand for. A design file is not trusted: a record
+    // that names any other group is not acted on.
+    let mut live: HashMap<ObjectId, usize> = d
+        .browser_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.folder == "components" && ours.contains(&g.component))
+        .map(|(at, g)| (g.id, at))
+        .collect();
+    let was: BTreeMap<ObjectId, &LinkFolder> = record.iter().map(|f| (f.source, f)).collect();
+    let mut claimed: HashSet<ObjectId> = record.iter().map(|f| f.group).collect();
+    let mut next: Vec<LinkFolder> = Vec::with_capacity(source.len());
+    let mut group_of: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
+    // The folders to put elsewhere, parents before what they hold, and where each is to go.
+    let mut moves: Vec<(ObjectId, Option<ObjectId>)> = Vec::new();
+    let mut changed = false;
+    for folder in source {
+        let component = if folder.component == 0 { Some(top) } else { components.get(&folder.component).copied() };
+        let Some(component) = component else { continue };
+        let parent = folder.parent.and_then(|p| group_of.get(&p).copied()).filter(|g| live.contains_key(g));
+        // A record whose group is in another component stands for another folder: after Relink
+        // Source, the new design may use the same id for one of its own.
+        let known =
+            was.get(&folder.id).filter(|f| live.get(&f.group).and_then(|at| d.browser_groups.get(*at)).is_none_or(|g| g.component == component));
+        let group = match known {
+            Some(before) => {
+                let group = before.group;
+                if let Some(g) = live.get(&group).and_then(|at| d.browser_groups.get_mut(*at)) {
+                    if before.name != folder.name && g.name != folder.name {
+                        g.name.clone_from(&folder.name);
+                        changed = true;
+                    }
+                    if before.parent != folder.parent {
+                        moves.push((group, parent));
+                    }
+                }
+                group
+            }
+            None => {
+                // A folder of the same name made here in the same place is taken for it.
+                let same = d
+                    .browser_groups
+                    .iter()
+                    .find(|g| {
+                        live.contains_key(&g.id)
+                            && !claimed.contains(&g.id)
+                            && g.component == component
+                            && g.parent == parent
+                            && g.name == folder.name
+                    })
+                    .map(|g| g.id);
+                match same {
+                    Some(id) => {
+                        claimed.insert(id);
+                        id
+                    }
+                    None => {
+                        let id = d.new_object_id()?;
+                        live.insert(id, d.browser_groups.len());
+                        claimed.insert(id);
+                        d.browser_groups.push(BrowserGroup {
+                            id,
+                            name: folder.name.clone(),
+                            component,
+                            folder: "components".into(),
+                            parent: None,
+                            items: Vec::new(),
+                        });
+                        if parent.is_some() {
+                            moves.push((id, parent));
+                        }
+                        changed = true;
+                        id
+                    }
+                }
+            }
+        };
+        group_of.insert(folder.id, group);
+        next.push(LinkFolder { source: folder.id, group, name: folder.name.clone(), parent: folder.parent, items: folder.items.clone() });
+    }
+    changed |= move_folders(d, &live, &moves);
+
+    // The placements the design has put into, taken out of or moved between folders.
+    let held_in = |folders: &[LinkFolder]| -> BTreeMap<u64, (ObjectId, ObjectId)> {
+        folders.iter().flat_map(|f| f.items.iter().map(|item| (*item, (f.source, f.group)))).collect()
+    };
+    let (before, now) = (held_in(record), held_in(&next));
+    let here = |design: &u64| occurrences.get(design).or_else(|| kept.occurrences.get(design)).map(u64::to_string);
+    // A placement made again, as when the design replaces its component, takes the place its old
+    // one had. One the design moved into another of its components leaves the folder it was in.
+    let remade: HashMap<String, String> = kept
+        .occurrences
+        .iter()
+        .filter_map(|(design, old)| Some((old, occurrences.get(design)?)))
+        .filter(|(old, new)| old != new)
+        .map(|(old, new)| (old.to_string(), new.to_string()))
+        .collect();
+    let parents: HashMap<String, u64> = {
+        let ids: HashSet<u64> = occurrences.values().copied().collect();
+        d.occurrences.iter().filter(|o| ids.contains(&o.id)).map(|o| (o.id.to_string(), o.parent)).collect()
+    };
+    for &at in live.values() {
+        let Some(g) = d.browser_groups.get_mut(at) else { continue };
+        let component = g.component;
+        g.items.retain_mut(|e| {
+            let BrowserEntry::Item(key) = e else { return true };
+            if let Some(new) = remade.get(key.as_str()) {
+                key.clone_from(new);
+                changed = true;
+            }
+            let stays = parents.get(key.as_str()).is_none_or(|parent| *parent == component);
+            changed |= !stays;
+            stays
+        });
+    }
+    let mut leaving: HashMap<ObjectId, HashSet<String>> = HashMap::new();
+    for (design, (folder, group)) in &before {
+        if now.get(design).is_none_or(|(to, _)| to != folder)
+            && let Some(key) = here(design)
+        {
+            leaving.entry(*group).or_default().insert(key);
+        }
+    }
+    for (group, keys) in &leaving {
+        if let Some(g) = live.get(group).and_then(|at| d.browser_groups.get_mut(*at)) {
+            let held = g.items.len();
+            g.items.retain(|e| e.as_item().is_none_or(|key| !keys.contains(key)));
+            changed |= g.items.len() != held;
+        }
+    }
+    let grouped: HashSet<&str> = live.values().filter_map(|at| d.browser_groups.get(*at)).flat_map(BrowserGroup::item_keys).collect();
+    let joining: Vec<(ObjectId, String)> = next
+        .iter()
+        .flat_map(|folder| folder.items.iter().map(move |design| (folder, design)))
+        .filter(|(folder, design)| before.get(design).is_none_or(|(from, _)| *from != folder.source))
+        .filter_map(|(folder, design)| Some((folder.group, here(design)?)))
+        // One the design lists but that was not made here has nothing to list.
+        .filter(|(_, key)| parents.contains_key(key))
+        .filter(|(_, key)| !grouped.contains(key.as_str()))
+        .collect();
+    for (group, key) in joining {
+        if let Some(g) = live.get(&group).and_then(|at| d.browser_groups.get_mut(*at)) {
+            g.items.push(BrowserEntry::Item(key));
+            changed = true;
+        }
+    }
+
+    // Folders the design has dissolved. What was put into one here moves up a level.
+    let still: HashSet<ObjectId> = next.iter().map(|f| f.group).collect();
+    let gone: HashMap<ObjectId, Option<ObjectId>> = record
+        .iter()
+        .filter(|f| !still.contains(&f.group))
+        .filter_map(|f| live.get(&f.group).and_then(|at| d.browser_groups.get(*at)).map(|g| (g.id, g.parent)))
+        .collect();
+    if !gone.is_empty() {
+        // The nearest folder above that stays.
+        let above = |mut parent: Option<ObjectId>| {
+            for _ in 0..MAX_GROUP_NESTING {
+                let Some(up) = parent.and_then(|p| gone.get(&p)) else { break };
+                parent = *up;
+            }
+            parent
+        };
+        let mut left: Vec<(ObjectId, BrowserEntry)> = Vec::new();
+        for g in &d.browser_groups {
+            if gone.contains_key(&g.id)
+                && let Some(up) = above(g.parent)
+            {
+                left.extend(g.items.iter().filter(|e| e.as_item().is_some()).map(|e| (up, e.clone())));
+            }
+        }
+        d.browser_groups.retain(|g| !gone.contains_key(&g.id));
+        for g in &mut d.browser_groups {
+            g.parent = above(g.parent);
+            g.items.retain(|e| !matches!(e, BrowserEntry::Group(id) if gone.contains_key(id)));
+            g.items.extend(left.iter().filter(|(up, _)| *up == g.id).map(|(_, e)| e.clone()));
+        }
+        for list in d.browser_order.values_mut() {
+            list.retain(|e| !matches!(e, BrowserEntry::Group(id) if gone.contains_key(id)));
+        }
+        changed = true;
+    }
+    Ok((next, changed))
 }
 
 /// Make the components and occurrences linked component `top` keeps those of `source`, its
@@ -1225,6 +1670,7 @@ pub(super) fn sync(
     source: &SourceTree,
     keep: Keep,
     as_it_was: Option<&ModelState>,
+    on_faces: Option<&super::faces::LinkFaces>,
     warnings: &mut Vec<String>,
 ) -> Result<Synced> {
     if is_noop_empty(&s.doc, top, source, keep) {
@@ -1234,9 +1680,17 @@ pub(super) fn sync(
     let state = s.model.state();
     let mut d: Document = (*s.doc).clone();
     let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
+    // What is attached to the linked bodies' faces stays on them where the link has started or
+    // stopped keeping components, which gave the bodies to other components.
+    if let (Some(on_faces), Some(made)) = (on_faces, s.model.result(feature)) {
+        on_faces.keep(&mut d, &made.state, top);
+    }
     if out.synced.changed {
         if out.needs_refresh {
-            let failing: BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+            // From before the bodies were replaced, when known: a feature that already fails on the
+            // new ones is said too.
+            let failing: BTreeSet<u64> = on_faces
+                .map_or_else(|| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect(), |on_faces| on_faces.failing.clone());
             s.set_doc(d);
             s.visibility.hidden_joints.retain(|h| !out.gone_joints.contains(h));
             s.refresh();

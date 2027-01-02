@@ -1,0 +1,1 @@
+blend: rounds and chamfers on both sides of a wall, picked together, fill the wall's corner first, so one refused for breaking through it builds (#14977)

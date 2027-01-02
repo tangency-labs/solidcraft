@@ -50,7 +50,7 @@ struct View {
 // Per placement: its triangles' entry and slot, its edges' entry and slot (NONE: not drawn).
 @group(0) @binding(4) var<storage, read_write> picks: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
-// The scene's palette (`Rg32Uint`, 2048 entries to a row): an entry's second word holds its
+// The scene's palette (`Rgba32Uint`, 2048 entries to a row): an entry's second word holds its
 // body's motion slot above its low byte.
 @group(0) @binding(6) var pal: texture_2d<u32>;
 // The motion table (`motions.rs`): three texels a slot, each row of the motion less the
@@ -66,7 +66,7 @@ fn motion_slot(at: u32) -> u32 {
     var s = scene[at + 15u];
     if s == 0u {
         let c = scene[at + 12u] & 0x7fffffffu;
-        s = textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).y >> 8u;
+        s = (textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).y >> 8u) & 0xffffu;
     }
     if s < view.motion.x || s >= view.motion.y {
         return 0u;

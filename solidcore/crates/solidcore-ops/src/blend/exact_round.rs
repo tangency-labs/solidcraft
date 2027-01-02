@@ -176,6 +176,59 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
     build(k, &input, &rounds, &round_of, &endings, &ending_at)
 }
 
+/// The dependency order of two unequal rounds consuming the planar wall between them.
+/// Each round alone must have square ends on the same caps and be clear of other faces.
+/// The kernel decides whether the smaller ball rolls on the larger cylinder; this layer
+/// only checks topology and chooses the two passes. No body is built to choose the order.
+fn rolling_order(rec: &r::Brep, picked: &[u32], radii: &[f64]) -> Option<[usize; 2]> {
+    let ([ea, eb], [ra, rb]) = (picked, radii) else {
+        return None;
+    };
+    let input = read(rec)?;
+    let (rounds, _) = picked_rounds(&input, picked, radii)?;
+    let [a, b] = rounds.as_slice() else {
+        return None;
+    };
+    let (sa, sb) = a.uses.iter().enumerate().find_map(|(sa, ua)| {
+        b.uses
+            .iter()
+            .position(|ub| ub.face == ua.face)
+            .map(|sb| (sa, sb))
+    })?;
+    let order = if a.round.smaller_rolls_on(&b.round, [sa, sb]) {
+        [0, 1]
+    } else if b.round.smaller_rolls_on(&a.round, [sb, sa]) {
+        [1, 0]
+    } else {
+        return None;
+    };
+    let mut caps = Vec::new();
+    for (&e, &radius) in [(ea, ra), (eb, rb)] {
+        let (mut one, round_of) = picked_rounds(&input, &[e], &[radius])?;
+        let (ends, at) = endings(&input, &mut one, &round_of, false)?;
+        round_ends(&input, &one, &ends)?;
+        if !clear(&input, &one, &ends, &at) {
+            return None;
+        }
+        let mut faces = ends
+            .iter()
+            .map(|end| match &end.end {
+                EndAt::Open { face, .. } => Some(*face),
+                EndAt::Corner { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if faces.len() != 2 {
+            return None;
+        }
+        faces.sort_unstable();
+        caps.push(faces);
+    }
+    let [a, b] = caps.as_slice() else {
+        return None;
+    };
+    (a == b).then_some(order)
+}
+
 /// The picked edges' rounds, and each input edge's place among them.
 fn picked_rounds(
     input: &Input<'_>,
@@ -367,7 +420,7 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
         .iter()
         .map(|f| {
             f.nurbs
-                .as_ref()
+                .as_deref()
                 .and_then(|n| solidcore_convert::surface(n).ok())
         })
         .collect();
@@ -381,7 +434,7 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
         .iter()
         .map(|e| {
             e.nurbs
-                .as_ref()
+                .as_deref()
                 .and_then(|n| solidcore_convert::curve(n).ok())
         })
         .collect();
@@ -955,7 +1008,7 @@ fn build(
             *arc_edge.get_mut(ri)?.get_mut(which)? = u32::try_from(edges.len()).ok()?;
             edges.push(r::Edge {
                 curve: rc(circle)?,
-                nurbs: Some(rc(form)?),
+                nurbs: Some(rc(form)?.into()),
                 interval: [0.0, 1.0],
                 vertices: [s0, s1],
                 tolerance: tol,
@@ -1084,7 +1137,7 @@ fn build(
                         with_arcs.push(OrientedEdge {
                             edge: a,
                             forward,
-                            pcurve: placeholder(),
+                            pcurve: placeholder().into(),
                         });
                     }
                     if !left.is_empty() {
@@ -1132,28 +1185,28 @@ fn build(
             OrientedEdge {
                 edge: a0,
                 forward: true,
-                pcurve: arc0,
+                pcurve: arc0.into(),
             },
             OrientedEdge {
                 edge: k_at1,
                 forward: true,
-                pcurve: l_at1,
+                pcurve: l_at1.into(),
             },
             OrientedEdge {
                 edge: a1,
                 forward: true,
-                pcurve: arc1,
+                pcurve: arc1.into(),
             },
             OrientedEdge {
                 edge: k_at0,
                 forward: false,
-                pcurve: l_at0,
+                pcurve: l_at0.into(),
             },
         ];
         let fi = u32::try_from(faces.len()).ok()?;
         faces.push(r::Face {
             surface: record_surface(rf.label).ok()?,
-            nurbs: Some(record_surface(rf.net).ok()?),
+            nurbs: Some(record_surface(rf.net).ok()?.into()),
             domain: rf.domain,
             loops: vec![Loop::Edges { edges: uses }],
         });
@@ -1245,7 +1298,7 @@ fn build(
             diagonal.push(u32::try_from(edges.len()).ok()?);
             edges.push(r::Edge {
                 curve: rc(circle)?,
-                nurbs: Some(rc(form)?),
+                nurbs: Some(rc(form)?.into()),
                 interval: [0.0, 1.0],
                 vertices: [c0, ci],
                 tolerance: made_tolerance,
@@ -1350,17 +1403,17 @@ fn corner_patches(
     }
     let mut uses = Vec::with_capacity(walk.len());
     for &(edge, forward) in &walk {
-        let form = solidcore_convert::curve(edges.get(edge as usize)?.nurbs.as_ref()?).ok()?;
+        let form = solidcore_convert::curve(edges.get(edge as usize)?.nurbs.as_deref()?).ok()?;
         uses.push(OrientedEdge {
             edge,
             forward,
-            pcurve: record_curve2(patch.pcurve(&form)?),
+            pcurve: record_curve2(patch.pcurve(&form)?).into(),
         });
     }
     let fi = u32::try_from(faces.len()).ok()?;
     faces.push(r::Face {
         surface: record_surface(patch.label.clone()).ok()?,
-        nurbs: Some(record_surface(patch.net.clone()).ok()?),
+        nurbs: Some(record_surface(patch.net.clone()).ok()?.into()),
         domain: patch.domain,
         loops: vec![Loop::Edges { edges: uses }],
     });
@@ -1416,7 +1469,7 @@ fn replane(
         for u in uses {
             let e = edges.get(u.edge as usize)?;
             let curve = solidcore_convert::curve(&e.curve).ok()?;
-            let form = match &e.nurbs {
+            let form = match e.nurbs.as_deref() {
                 Some(n) => Some(solidcore_convert::curve(n).ok()?),
                 None => None,
             };
@@ -1424,7 +1477,7 @@ fn replane(
             match plane_pcurve(plane, &curve, form.as_ref(), e.interval) {
                 Some((pcurve, points)) => {
                     if is_changed {
-                        u.pcurve = record_curve2(pcurve);
+                        u.pcurve = record_curve2(pcurve).into();
                     }
                     domain = grown(domain, &points);
                 }
@@ -1505,6 +1558,19 @@ pub(super) fn full_round_shorts_on(
     radii: &[f64],
 ) -> solidcore::Result<Option<Vec<usize>>> {
     Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| full_round_shorts(&rec, &at, radii)))
+}
+
+/// [`rolling_order`] on the body's actual geometry, leaving `b` untouched.
+///
+/// # Errors
+/// A cancellation or a failure copying the input for its record.
+pub(super) fn rolling_order_on(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    radii: &[f64],
+) -> solidcore::Result<Option<[usize; 2]>> {
+    Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| rolling_order(&rec, &at, radii)))
 }
 
 /// The rounds on the kernel's body `b`: the edges `picked` rounded with `radii` (one, or one per

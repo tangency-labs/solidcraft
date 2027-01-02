@@ -61,7 +61,7 @@ fn locks(_: &mut Session, p: &Value) -> Result<Value> {
     let folder = folder_arg(p)?;
     let prune = prune_arg(p)?;
     // The folder's network host and the caller's folder scope are judged before the disk is asked.
-    solidcraft_io::vfs::check_design_path(folder, None).map_err(|e| EngineError::Other(e.to_string()))?;
+    solidcraft_io::vfs::check_named_path(folder).map_err(|e| EngineError::Other(e.to_string()))?;
     let (found, truncated) = design_lock::lock_files_in(std::path::Path::new(folder)).map_err(|e| EngineError::Other(format!("{folder}: {e}")))?;
     let now = design_lock::now_secs();
     let mut pruned = 0;
@@ -88,7 +88,7 @@ fn locks(_: &mut Session, p: &Value) -> Result<Value> {
                 entry.reason = Some(reason.key().to_string());
                 if prune {
                     // The lock is judged again as it is removed: one refreshed since stays.
-                    let removed = solidcraft_io::vfs::check_design_path(&path, None)
+                    let removed = solidcraft_io::vfs::check_named_path(&path)
                         .map_err(|e| e.to_string())
                         .and_then(|()| design_lock::remove_stale(&file.file, now).map_err(|e| e.to_string()));
                     match removed {

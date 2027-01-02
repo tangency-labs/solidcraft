@@ -294,6 +294,24 @@ fn a_portable_update_that_stops_halfway_is_undone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A program that can't take its name back is named for the message, and its old copy stays.
+#[test]
+fn a_program_that_cannot_be_put_back_is_named_and_kept() {
+    let dir = scratch("not-put-back");
+    let (exe, old) = (dir.join("solidcraft.exe"), dir.join("solidcraft.exe.old"));
+    std::fs::write(&old, b"old app").unwrap();
+    // A folder with something in it can't be replaced by a file, nor deleted as one.
+    std::fs::create_dir(&exe).unwrap();
+    std::fs::write(exe.join("in use"), b"").unwrap();
+    assert_eq!(super::install::put_back(&exe, Some(&old)).as_deref(), Some("solidcraft.exe.old → solidcraft.exe"));
+    assert_eq!(super::install::put_back(&exe, None).as_deref(), Some("solidcraft.exe"));
+    assert_eq!(std::fs::read(&old).unwrap(), b"old app");
+    std::fs::remove_dir_all(&exe).unwrap();
+    assert_eq!(super::install::put_back(&exe, Some(&old)), None);
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old app");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same while the app runs, as it does when it updates itself: Windows lets the running file
 /// take its name back.
 #[cfg(windows)]
@@ -623,11 +641,12 @@ fn windows_installer_is_followed_by_the_new_version() {
     let args =
         vec!["/i".to_string(), r"C:\Users\a b\Temp\solidcraft-update\x.msi".to_string(), "/passive".to_string(), "REBOOT=ReallySuppress".to_string()];
     let result = Path::new(r"C:\Users\a b\Temp\solidcraft-update-result.txt");
-    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"), result);
+    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"), result, 4321);
     assert_eq!(program, PathBuf::from("powershell"));
     assert_eq!(
         out.last().unwrap(),
         &concat!(
+            "Wait-Process -Id 4321 -ErrorAction SilentlyContinue; ",
             r#"$p = Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait -PassThru; "#,
             r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\Program Files\SolidCraft\it''s.exe').LastWriteTimeUtc.Ticks); ",
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
@@ -646,7 +665,7 @@ fn windows_passive_update_always_suppresses_system_reboot() {
     assert_eq!(&args[0..3], ["/i", pkg.to_str().unwrap(), "/passive"]);
     assert!(args.iter().any(|arg| arg == "REBOOT=ReallySuppress"));
     assert_eq!(args.iter().filter(|arg| arg.starts_with("REBOOT=")).count(), 1);
-    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"), Path::new("r.txt"));
+    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"), Path::new("r.txt"), 1);
     assert!(command.last().unwrap().contains("'REBOOT=ReallySuppress'"), "suppression survives the PowerShell relaunch");
 }
 
@@ -656,7 +675,7 @@ fn windows_passive_update_always_suppresses_system_reboot() {
 #[test]
 fn the_windows_relaunch_keeps_the_installers_exit_code_for_the_next_start() {
     let args = vec!["/i".to_string(), "x.msi".to_string()];
-    let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"));
+    let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"), 1);
     let script = out.last().unwrap();
     let wait = script.find("-Wait -PassThru").expect("the installer's process is kept to read its exit code");
     let keep = script
@@ -863,7 +882,7 @@ mod feed {
     }
 
     /// Runs an update with `feed` answering at [`FEED`]; returns the result, the URLs asked and the URLs downloaded.
-    fn update(feed: Result<Vec<u8>, FetchError>, sums: String, tag: &str) -> (Result<Outcome, String>, Vec<String>, Vec<String>, PathBuf) {
+    fn update(feed: Result<Vec<u8>, FetchError>, sums: String, tag: &str) -> (Result<Outcome, Stopped>, Vec<String>, Vec<String>, PathBuf) {
         let dir = scratch(tag);
         let target = dir.join("SolidCraft.AppImage");
         std::fs::write(&target, b"old").unwrap();
@@ -932,7 +951,7 @@ mod feed {
         shown: &Release,
         get: impl Fn(&str) -> Result<Vec<u8>, FetchError> + Send + Sync + 'static,
         tag: &str,
-    ) -> (Result<Outcome, String>, Progress) {
+    ) -> (Result<Outcome, Stopped>, Progress) {
         let dir = scratch(tag);
         let target = dir.join("SolidCraft.AppImage");
         std::fs::write(&target, b"old").unwrap();
@@ -1010,7 +1029,7 @@ fn update_max_version_blocks_install_before_package_download() {
     let error =
         run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &network, &dir, &progress).unwrap_err();
     // Translation lookup can return the message key before a catalogue is installed.
-    assert_eq!(error, tr!("update.exceeds_approval").to_string());
+    assert_eq!(error.why, tr!("update.exceeds_approval").to_string());
     assert!(progress.selection().is_none(), "an unapproved release must never be selected");
     assert_eq!(std::fs::read(target).unwrap(), b"old version");
     std::fs::remove_dir_all(dir).unwrap();

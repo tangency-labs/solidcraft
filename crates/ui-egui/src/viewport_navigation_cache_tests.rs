@@ -614,6 +614,44 @@ fn orbit_skips_origin_occlusion_raycasts_and_recomputes_when_rested() {
     );
 }
 
+/// #39544: which annotations end behind the model is looked up for a view at rest, once, never while
+/// the view turns: turning a large model casts no rays for them.
+#[test]
+fn orbiting_looks_up_no_hidden_annotations_until_the_view_rests() {
+    use std::sync::atomic::Ordering;
+    let ctx = crate::fonts::test_context();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = s.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+    s.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 40, 15]}, "at": [40, 50]})).unwrap();
+    let mut app = SolveApp::new(s, crate::Services::default());
+    app.fit_view();
+    let lookups = |app: &SolveApp| app.viewport.leader_end_evals.load(Ordering::Relaxed);
+    frame(&mut app, &ctx);
+    let first = lookups(&app);
+    assert!(first >= 1, "looked up for the first view");
+    frame(&mut app, &ctx);
+    frame(&mut app, &ctx);
+    let still = lookups(&app);
+    frame(&mut app, &ctx);
+    assert_eq!(lookups(&app), still, "a still view keeps the answer");
+    let at = app.viewport.rect.unwrap().center();
+    let button = |pos, pressed| {
+        let modifiers = egui::Modifiers::NONE;
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers }]
+    };
+    frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    frame_events(&mut app, &ctx, button(at, true));
+    let (yaw, before) = (app.cam.yaw, lookups(&app));
+    for i in 1..=10 {
+        frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(at + vec2(i as f32 * 8.0, 0.0))]);
+    }
+    assert_ne!(app.cam.yaw, yaw, "the drag turned the view");
+    assert_eq!(lookups(&app), before, "none while it turned");
+    frame_events(&mut app, &ctx, button(at + vec2(80.0, 0.0), false));
+    assert_eq!(lookups(&app), before + 1, "once when it came to rest");
+}
+
 #[test]
 fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() {
     let mut s = solidcraft_engine_app::session();
@@ -634,8 +672,30 @@ fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() 
     assert!(origin_hidden_by_body(&app, &proj, None), "body in front of the origin hides it");
 }
 
+/// A body at 0% opacity isn't drawn, so the origin's dot shows through it in a view at rest (#39544).
 #[test]
-fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground_change() {
+fn the_origin_dot_follows_the_opacity_of_the_body_over_it() {
+    let ctx = crate::fonts::test_context();
+    let mut s = solidcraft_engine_app::session();
+    // The eye at (0, -80, 0) looks along +Y through the cover at the origin.
+    let cover = json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -30, -5], "operation": "new", "body_name": "Cover"});
+    s.execute("solid.box", &cover).unwrap();
+    let mut app = SolveApp::new(s, crate::Services::default());
+    app.cam.target = Vec3::ZERO;
+    app.cam.yaw = 0.0;
+    app.cam.pitch = 0.0;
+    app.cam.distance = 80.0;
+    let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+    let hidden = |app: &SolveApp| origin_hidden_for_frame(app, &proj, &ctx, false);
+    assert!(hidden(&app), "behind the cover");
+    for (percent, expected) in [(0, false), (100, true)] {
+        app.run("browser.opacity", json!({"percent": percent, "bodies": ["Cover"]})).unwrap();
+        assert_eq!(hidden(&app), expected, "the cover at {percent}%");
+    }
+}
+
+#[test]
+fn an_orbit_with_the_grid_builds_the_grid_alone_and_the_ground_flip_the_shadow() {
     let ctx = crate::fonts::test_context();
     let mut app = app();
     app.ui.show_grid = true;
@@ -647,9 +707,9 @@ fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground
     app.cam.distance = 120.0;
     frame(&mut app, &ctx);
     let first = app.viewport.sketch_slot.lock().unwrap().take();
-    assert!(first.is_some(), "initial frame publishes the grid and shadow scene");
+    assert!(first.is_some_and(|scene| !scene.shadow.is_empty() && scene.under.is_empty()), "the grid is a scene of its own");
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_some_and(|scene| !scene.under.is_empty()), "and is published too");
     let first_key = app.viewport.sketch_key;
-    // Horizontal yaw orbit with steady pitch and zoom keeps the snapped ground grid identical.
     for step in 1..=10 {
         app.cam.yaw += 0.15;
         frame(&mut app, &ctx);
@@ -658,12 +718,15 @@ fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground
             app.viewport.sketch_slot.lock().unwrap().take().is_none(),
             "step {step}: horizontal orbit must not rebuild or re-upload the sketch scene"
         );
+        assert!(app.viewport.grid_slot.lock().unwrap().take().is_some(), "step {step}: other parts of the grid come into the picture");
     }
-    // Zooming changes the grid extent/fade and rebuilds the sketch scene.
+    frame(&mut app, &ctx);
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_none(), "a view that holds still builds nothing");
+    // Zooming changes the grid's extent and fade, and nothing in the sketch scene.
     app.cam.distance = 40.0;
     frame(&mut app, &ctx);
-    assert_ne!(app.viewport.sketch_key, first_key, "zooming invalidates the grid key");
-    assert!(app.viewport.sketch_slot.lock().unwrap().take().is_some(), "zooming publishes the updated grid");
+    assert_eq!(app.viewport.sketch_key, first_key, "zooming leaves the shadow as it is");
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_some(), "zooming publishes the updated grid");
     // Flipping below the ground hides the ground shadow and rebuilds the sketch scene.
     let before_flip = app.viewport.sketch_key;
     app.cam.pitch = -0.6;
@@ -709,4 +772,323 @@ fn feature_names_cache_reuses_arc_across_frames_and_invalidates_on_edit() {
     app.session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new"})).unwrap();
     let after_edit = FeatureNames::cached(&app);
     assert!(!std::sync::Arc::ptr_eq(&first, &after_edit), "editing the document invalidates cached FeatureNames");
+}
+
+/// Each ellipse of the ground shadow by its points (its middle first), from the left.
+fn shadow_ellipses(app: &SolveApp) -> Vec<Vec<[f32; 3]>> {
+    let bytes = shadow_geometry(app, &crate::open_meshing::shown_world(app)).bytes;
+    let coordinate = |v: &[u8], i: usize| f32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap());
+    let points: Vec<[f32; 3]> =
+        bytes.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().map(|v| [coordinate(v, 0), coordinate(v, 1), coordinate(v, 2)]).collect();
+    let mut ellipses: Vec<_> = points.chunks(48 * 5 * 3).map(<[_]>::to_vec).collect();
+    ellipses.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+    ellipses
+}
+
+fn same_shadow(a: &[Vec<[f32; 3]>], b: &[Vec<[f32; 3]>]) -> bool {
+    a.len() == b.len() && a.iter().flatten().flatten().zip(b.iter().flatten().flatten()).all(|(a, b)| (a - b).abs() < 1e-3)
+}
+
+/// Two blocks 80 mm apart with Ellipse shadows, and Move/Copy open on the first.
+fn moving_a_block(gpu: bool) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    if gpu {
+        h.app.viewport.gpu = app().viewport.gpu;
+    }
+    h.app.ui.ground_shadow = true;
+    h.app.preferences.ground_shadow_style = crate::prefs::GroundShadowStyle::Ellipse;
+    for x in [0, 100] {
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+    }
+    h.app.start("solid.move");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    h.frames(3);
+    h
+}
+
+fn type_move(h: &mut crate::scenario::Harness, value: &str) {
+    let Some(crate::dialogs::Kind::Move { x, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Move/Copy is open") };
+    *x = value.into();
+    h.settle();
+}
+
+/// #40987: while Move/Copy shows a body moved, its shadow lies under it there and not where it
+/// was, exactly as OK leaves it; a copy has one at both places, the other body keeps its own, and
+/// Cancel puts the shadow back. Drawn moved on the GPU or built where it lands alike.
+#[test]
+fn the_ground_shadow_follows_a_move_preview() {
+    for (gpu, copy) in [false, true].into_iter().flat_map(|gpu| [false, true].map(|copy| (gpu, copy))) {
+        let mut h = moving_a_block(gpu);
+        let before = shadow_ellipses(&h.app);
+        assert_eq!(before.len(), 2);
+        if copy {
+            h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
+        }
+        for x in ["40 mm", "50 mm"] {
+            type_move(&mut h, x);
+            assert_eq!(h.app.preview.moving_layer().is_some(), gpu);
+            let shown = shadow_ellipses(&h.app);
+            let middles: Vec<f32> = shown.iter().map(|e| e[0][0].round()).collect();
+            let moved = if x == "40 mm" { 50.0 } else { 60.0 };
+            assert_eq!(middles, if copy { vec![10.0, moved, 110.0] } else { vec![moved, 110.0] }, "gpu {gpu}, {x}");
+            if gpu {
+                let bytes = shadow_geometry(&h.app, &crate::open_meshing::shown_world(&h.app)).bytes;
+                let slot = h.app.viewport.sketch_slot.lock().unwrap();
+                assert_eq!(slot.as_ref().map(|scene| &scene.shadow), Some(&*bytes), "the scene handed to the renderer has it: {x}");
+            }
+        }
+        let shown = shadow_ellipses(&h.app);
+        h.app.cam.yaw += 0.5;
+        h.frames(1);
+        let state = crate::open_meshing::shown_world(&h.app);
+        let kept = shadow_geometry(&h.app, &state).bytes;
+        h.app.cam.yaw += 0.5;
+        h.frames(1);
+        assert!(std::sync::Arc::ptr_eq(&kept, &shadow_geometry(&h.app, &state).bytes), "turning the view keeps the shadow");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && !h.app.preview.active);
+        assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed: gpu {gpu}, copy {copy}");
+
+        let mut h = moving_a_block(gpu);
+        type_move(&mut h, "50 mm");
+        assert!(!same_shadow(&before, &shadow_ellipses(&h.app)));
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(same_shadow(&before, &shadow_ellipses(&h.app)), "Cancel puts the shadow back");
+    }
+}
+
+/// A preview made from the evaluated design has its shadow under the bodies as it shows them too:
+/// a body a cut splits off, and one it takes away.
+#[test]
+fn the_ground_shadow_follows_a_preview_of_the_evaluated_design() {
+    let mut h = moving_a_block(false);
+    h.app.dialog = None;
+    h.settle();
+    let commands = [("solid.remove".to_string(), json!({"bodies": ["Body2"]}))];
+    let colors = crate::preview::Colors::from_tokens(&Tokens::get());
+    let built = crate::preview::compute_whole(&h.app.session, &commands, colors, &[]).unwrap();
+    assert_eq!((built.replaced, built.casts), (vec!["Body2".to_string()], Some(Vec::new())), "a deleted body casts nothing");
+    let commands = [("solid.box".to_string(), json!({"length": 5, "width": 20, "height": 10, "corner": [10, 0, 0], "operation": "cut"}))];
+    let built = crate::preview::compute_whole(&h.app.session, &commands, colors, &[]).unwrap();
+    assert!(built.replaced.contains(&"Body1".to_string()));
+    let casts = built.casts.unwrap();
+    let width: f64 = casts.iter().map(|b| b.size().x).sum();
+    assert!((width - 15.0).abs() < 1e-6, "the pieces left, without the slot: {casts:?}");
+}
+
+/// A joint's dialog shows the part where the joint puts it, and the shadow lies there too, as OK
+/// leaves it.
+#[test]
+fn the_ground_shadow_follows_a_joint_preview() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.ui.ground_shadow = true;
+    h.app.preferences.ground_shadow_style = crate::prefs::GroundShadowStyle::Ellipse;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.settle();
+    let middles = |app: &SolveApp| shadow_ellipses(app).iter().map(|e| e[0][0].round()).collect::<Vec<f32>>();
+    assert_eq!(middles(&h.app), [10.0, 70.0]);
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(70.0, 10.0, 0.0)] {
+        d.pick(&h.app.session, crate::dialogs::face_sel(&h.app.session, p).unwrap());
+    }
+    d.preview_enabled = true;
+    h.app.dialog = Some(d);
+    h.settle();
+    // (settling doesn't wait for the preview's worker, which a loaded machine can hold up)
+    h.frames_after_preview(4);
+    assert!(h.app.preview.active, "a joint preview is shown");
+    assert_eq!(middles(&h.app), [10.0], "B stands on A, and nothing is left where it was");
+    let shown = shadow_ellipses(&h.app);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none() && !h.app.preview.active);
+    assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed");
+}
+
+/// `placed` copies of one part and 64 bodies of their own, with 100 annotation planes of 20 frames each on one of
+/// them: what a supplier's file with repeated parts and thousands of callouts asks of the view. `web`: drawn as a
+/// browser without compute shaders draws it.
+fn supplier_file(placed: usize, web: bool) -> SolveApp {
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, -40, 0], "body_name": "Plate"})).unwrap();
+    session
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 8, "spacing1": 12, "dir2": [0, -1, 0], "count2": 8, "spacing2": 12}),
+        )
+        .unwrap();
+    session.execute("solid.cylinder", &json!({"radius": 3, "height": 12, "base": [0, 0, 0], "operation": "new", "body_name": "Bolt"})).unwrap();
+    session.execute("component.from_bodies", &json!({"bodies": ["Bolt"]})).unwrap();
+    session
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({"components": ["Bolt"], "dir1": [1, 0, 0], "count1": 40, "spacing1": 8, "dir2": [0, 1, 0], "count2": placed / 40, "spacing2": 8}),
+        )
+        .unwrap();
+    let plane = session.execute("annotation.plane.add", &json!({"on": {"plane": "XZ"}, "name": "View 0"})).unwrap()["plane"].as_u64().unwrap();
+    session
+        .execute(
+            "annotation.frame.add",
+            &json!({"plane": plane, "controls": {"face": [5, -35, 10]}, "at": [5, 20], "characteristic": "flatness", "tolerance_mm": 0.1}),
+        )
+        .unwrap();
+    let doc = std::sync::Arc::make_mut(&mut session.doc);
+    let first = doc.annotations.planes[0].clone();
+    let mut id = doc.next_id;
+    doc.annotations.planes = (0..100)
+        .map(|n| {
+            let mut plane = first.clone();
+            (plane.id, plane.name) = (id, format!("View {n}"));
+            plane.frames = (0..20)
+                .map(|k| {
+                    let mut frame = first.frames[0].clone();
+                    (frame.id, frame.at) = (id + 1 + k, [5.0 * k as f64, 20.0 + f64::from(n)]);
+                    frame
+                })
+                .collect();
+            id += 21;
+            plane
+        })
+        .collect();
+    doc.next_id = id;
+    session.refresh();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.home.open = false;
+    app.set_origin_shown(false);
+    app.ui.show_grid = false;
+    app.viewport.suspend_refinement = true;
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: !web, edges: !web });
+    app
+}
+
+/// What the view made and kept from `before` on, by name; a count that did not move is left out.
+fn work_since(app: &SolveApp, before: &serde_json::Value) -> std::collections::BTreeMap<String, u64> {
+    let now = crate::view_work::inspect(app);
+    let counts = now.as_object().unwrap().iter();
+    counts.map(|(name, n)| (name.clone(), n.as_u64().unwrap() - before[name].as_u64().unwrap())).filter(|(_, n)| *n > 0).collect()
+}
+
+fn counted(counts: &[(&str, u64)]) -> std::collections::BTreeMap<String, u64> {
+    counts.iter().map(|(name, n)| ((*name).to_owned(), *n)).collect()
+}
+
+/// #36651: in a file with 1,000 copies of a part and 2,000 callouts, hiding a kind of callout, one plane of them or
+/// one of the copies leaves everything else as it was made: counted, with no body meshed again, and the camera, the
+/// selection and what it measures stay. An edit of the shape makes anew what depends on it.
+#[test]
+fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_was() {
+    for web in [false, true] {
+        let ctx = crate::fonts::test_context();
+        let mut app = supplier_file(1000, web);
+        let pick = json!({"items": [{"type": "body", "name": "Plate"}]});
+        app.run("select.set", pick.clone()).unwrap();
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert_eq!(app.session.world_state().unwrap().bodies.len(), 1064);
+        let (camera, selection) = (app.cam, app.session.selection.clone());
+        let measured = app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap();
+        let drawn = |app: &SolveApp| crate::model_annotations::drawn_count(app);
+        assert_eq!(drawn(&app), 2000);
+        let world = app.session.world_state().unwrap();
+        let step = |app: &mut SolveApp, what: &str, command: &str, params: serde_json::Value| {
+            let before = crate::view_work::inspect(app);
+            let ((), kernel) = solidcraft_engine::kernel::profile::capture(|| {
+                app.run(command, params).unwrap();
+                frame(app, &ctx);
+                frame(app, &ctx);
+            });
+            assert_eq!(kernel.tessellate_ms, 0.0, "{what} (web: {web}) meshed a body again");
+            assert!(std::sync::Arc::ptr_eq(&world, &app.session.world_state().unwrap()), "{what} placed the bodies again");
+            // Undo lets go of what is picked, as after any edit.
+            if command == "edit.undo" {
+                app.run("select.set", pick.clone()).unwrap();
+            }
+            assert_eq!((app.cam, &app.session.selection), (camera, &selection), "{what}");
+            assert_eq!(app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap()["bodies"], measured["bodies"], "{what}");
+            let work = work_since(app, &before);
+            println!("web: {web}, {what}: {work:?}");
+            work
+        };
+        // A filter is read as the callouts are drawn: nothing is made for it, or for taking it back.
+        let kind = json!(["c0/annotations/frames"]);
+        let work = step(&mut app, "the filter", "browser.visibility", json!({"tree_folders": kind, "visible": false}));
+        assert_eq!((work, drawn(&app)), (counted(&[]), 0));
+        let work = step(&mut app, "the filter taken back", "browser.visibility", json!({"tree_folders": kind, "visible": true}));
+        assert_eq!((work, drawn(&app)), (counted(&[]), 2000));
+        // One plane of callouts: it is an edit of the design, which the model scene outlives.
+        let plane = app.session.doc.annotations.planes[7].id;
+        let work = step(&mut app, "one plane", "annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}}));
+        assert_eq!((work, drawn(&app)), (counted(&[("annotations_kept", 2000), ("scenes_kept", 1)]), 1980));
+        let work = step(&mut app, "one plane, undone", "edit.undo", json!({}));
+        assert_eq!((work, drawn(&app)), (counted(&[("annotations_kept", 2000), ("scenes_kept", 1)]), 2000));
+        // One callout of the 2,000 changed: those on its plane are found on the model again.
+        let one = app.session.doc.annotations.planes[7].frames[3].id;
+        let work = step(&mut app, "one callout", "annotation.frame.edit", json!({"frame": one, "set": {"tolerance_mm": 0.2}}));
+        assert_eq!(work, counted(&[("annotations_found", 20), ("annotations_kept", 1980), ("scenes_kept", 1)]));
+        // One copy of the part: the scene is put together again from what it had, and where the copies draw
+        // their edges for themselves, the block that copy was in is written again.
+        let path = app.session.occurrence_children(&[]).unwrap()[500].path.clone();
+        let hide = |visible: bool| json!({"paths": [path], "visible": visible});
+        let work = step(&mut app, "one copy", "browser.visibility", hide(false));
+        let bodies = work["bodies_built"] + work["bodies_kept"];
+        assert_eq!(bodies, 1063, "{work:?}");
+        assert!(work["bodies_built"] < 64, "only the block the copy was in: {work:?}");
+        assert_eq!((work["scenes_built"], work["parts_kept"], work.get("parts_built")), (1, 2, None), "{work:?}");
+        assert!(!work.contains_key("annotations_found"), "{work:?}");
+        let work = step(&mut app, "one copy, shown", "browser.visibility", hide(true));
+        assert!(work["bodies_built"] <= 64 && !work.contains_key("parts_built"), "{work:?}");
+        // What is measured is the exact body, whether it is shown or not.
+        for visible in [false, true] {
+            app.run("browser.visibility", json!({"items": ["Plate"], "visible": visible})).unwrap();
+            frame(&mut app, &ctx);
+            assert_eq!(app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap()["bodies"], measured["bodies"]);
+        }
+        // An edit of the shape: the callouts are found again, and the bodies that changed are made.
+        let before = crate::view_work::inspect(&app);
+        app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-20, 0, 0], "body_name": "New"})).unwrap();
+        frame(&mut app, &ctx);
+        let work = work_since(&app, &before);
+        assert_eq!((work["annotations_found"], work.get("annotations_kept")), (2000, None), "{work:?}");
+        assert!(work["features_evaluated"] >= 1 && work["scenes_built"] == 1 && work["bodies_built"] <= 64, "{work:?}");
+    }
+}
+
+/// #36651: the first view of a large file makes everything once; hiding and showing parts over and over afterwards
+/// makes only the blocks they are in and keeps no more than one scene's.
+#[test]
+fn a_warm_view_makes_little_and_keeps_only_what_it_shows() {
+    for web in [false, true] {
+        let ctx = crate::fonts::test_context();
+        let mut app = supplier_file(1000, web);
+        let before = crate::view_work::inspect(&app);
+        frame(&mut app, &ctx);
+        let cold = work_since(&app, &before);
+        println!("web: {web}, first view of 1,064 bodies and 2,000 callouts: {cold:?}");
+        assert_eq!((cold["bodies_built"], cold["annotations_found"], cold["parts_built"]), (1064, 2000, 2), "{cold:?}");
+        let held = |app: &SolveApp| {
+            let blocks = app.viewport.blocks.lock().unwrap();
+            let bytes: usize = blocks.values().map(|b| b.bytes.vertices.len() + b.bytes.lines.len()).sum();
+            (blocks.len(), app.viewport.instanced_tris.lock().unwrap().len(), bytes)
+        };
+        let full = held(&app);
+        let paths: Vec<Vec<u64>> = app.session.occurrence_children(&[]).unwrap().iter().map(|o| o.path.clone()).collect();
+        let before = crate::view_work::inspect(&app);
+        for path in paths.iter().step_by(50) {
+            for visible in [false, true] {
+                app.run("browser.visibility", json!({"paths": [path], "visible": visible})).unwrap();
+                frame(&mut app, &ctx);
+                assert!(held(&app).0 <= full.0 + 1 && held(&app).2 <= full.2, "{:?} of {full:?}", held(&app));
+            }
+        }
+        assert_eq!(held(&app), full, "nothing is left over from the 40 changes");
+        let warm = work_since(&app, &before);
+        println!("web: {web}, 40 changes: {warm:?}; blocks, shared parts and bytes held: {full:?}");
+        assert_eq!((warm["scenes_built"], warm.get("parts_built")), (40, None), "{warm:?}");
+        assert!(warm["bodies_built"] <= 40 * 64, "{warm:?}");
+        assert!(warm["bodies_built"] * 10 < warm["bodies_kept"], "{warm:?}");
+    }
 }

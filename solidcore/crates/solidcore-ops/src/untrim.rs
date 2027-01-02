@@ -8,6 +8,9 @@
 //! off the face inside it, which is deleted). The new face and the rebuilt edges carry the
 //! attributes of the face and edges they stand for.
 //!
+//! A hole can be the last opening of its shell. The space inside is then a region of its own, as
+//! empty as it was ([`part_enclosed_space`]): the sheet closes, and stays a sheet.
+//!
 //! The face and the holes are record indices ([`Order`]): a hole is named by any record edge of
 //! its loop. Which face or hole a pick means is the application's. Ops sequences the kernel's
 //! calls and compares what they return; it computes nothing.
@@ -20,11 +23,13 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::topology::brep::p1::regions;
 use solidcore::topology::brep::p2::{copy_source_ref, CopyNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, delete_face, new_brep, with_kernel_callbacks, DeleteFaceOptions,
 };
 use solidcore::topology::brep::p5::{make_edge_in_face, EdgeInFace};
+use solidcore::topology::brep::p6::test_closure_split_region;
 use solidcore::topology::brep::p7::copy_faces_from;
 use solidcore::topology::brep::p9::make_vertex_loop;
 use solidcore::topology::brep::sheet::{closed_whole, face_on};
@@ -259,6 +264,39 @@ fn rebuild_hole(
     done
 }
 
+/// Where taking holes out of `f` left its shell with no open edge, the space the shell now
+/// encloses made a region of its own (the kernel's [`test_closure_split_region`], as a stitch's
+/// last glue makes it): a closed shell stands between two regions. Both keep what their space
+/// was before, void or material, so a sheet that closes stays a sheet, with nothing inside
+/// (tangency-labs/solidcraft#41746). A shell still open is left as it is.
+fn part_enclosed_space(k: &mut Kernel, b: &mut Brep, f: FaceId) -> solidcore::Result<()> {
+    let ([Some(beside), Some(across)], (Some(side), _)) =
+        (face_p2::face_side_regions(b, f)?, face_p2::faceuses(b, f)?)
+    else {
+        return Ok(());
+    };
+    if beside != across {
+        return Ok(());
+    }
+    let mut was = Vec::new();
+    for r in regions(b, None)? {
+        was.push((r, b.region(r)?.is_void()));
+    }
+    let void = b.region(beside)?.is_void();
+    let split = with_kernel_callbacks(k, b, |k, b, env| {
+        test_closure_split_region(k, b, &mut Marks::default(), env, true, side)
+    })?;
+    if split.1.is_none() {
+        return Ok(());
+    }
+    // the split takes the space inside for a solid's
+    for r in regions(b, None)? {
+        let kept = was.iter().find(|(old, _)| *old == r).map_or(void, |w| w.1);
+        b.region_mut(r)?.set_is_void(kept);
+    }
+    Ok(())
+}
+
 /// Record face `face` of `body` (an index into `order`) restored towards its surface: the holes
 /// `holes` names taken away and its outer boundary as `outer` says ([`Outer`]: kept, back on
 /// its surface's parameter box, a free-form surface's own, an analytic one's the box of the
@@ -412,6 +450,10 @@ pub fn untrim_face(
                 }
             }
             w.refresh_cached_topology();
+            if let Err(e) = part_enclosed_space(k, &mut w, f) {
+                return Ok(Err(status(e)));
+            }
+            w.refresh_cached_topology();
             return Ok(Ok(w));
         }
         // the outer boundary: the surface's parameter box (a free-form surface's own, an
@@ -461,11 +503,7 @@ pub fn untrim_face(
             r.set_tolerance(w.tolerance());
             Some(r)
         };
-        let made = face_on(k, r.as_mut().unwrap_or(&mut w), copy, &bx);
-        let mut nf = match made {
-            Ok(nf) => nf,
-            Err(e) => return Ok(Err(status(e))),
-        };
+        let mut nf = face_on(k, r.as_mut().unwrap_or(&mut w), copy, &bx)?;
         for hole in &kept {
             let done = match r.as_mut() {
                 Some(r) => rebuild_hole(k, Some(&w), r, &mut nf, hole)?,

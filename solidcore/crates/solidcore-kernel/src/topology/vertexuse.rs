@@ -61,6 +61,9 @@
 //!   periods back to the guess's side (the seam wrap of `face::p1`, WR-491), so a face
 //!   that ends on its seam keeps its vertices, and the trims moved onto them
 //!   (`sm_FixUVTrimCurves`), in its domain.
+//! - **Not upstream: [`lies_on_its_face`].** Whether vertex use `vu`'s vertex lies within half
+//!   its tolerance of its face, as a body's check measures it (`SmBrep::Test` 1 and 3,
+//!   "Vertex/Face gap across Edgeuse"), for a reader choosing between two surfaces for a face.
 //! - **`IsKindOf(SmFilletVertex_TYPE)`** in `HasVertexFaceGap` is always false for a
 //!   vertex use (`SmFilletVertex` derives from `SmVertex`) and is dropped.
 //! - **Notify.** The vertex use part (clearing the cached gaps) is applied to the
@@ -92,7 +95,7 @@
 //!   part of this unit.
 
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::AttributeStore;
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
@@ -154,16 +157,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// Ignores an ordinary upstream status; unported dependencies, cancellation and
-/// unavailable face trims propagate.
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// Ignores the status of a topology call upstream ignores, letting
@@ -648,12 +641,13 @@ pub fn calc_vertex_face_gap(
     let v = vertex(b, vu)?;
     let siblings = vertexuses_of_face(b, v, face)?;
 
-    // when asked - clear cache
+    // when asked - clear cache (not upstream: one that is clear is not written, #36542)
     if cache {
-        b.vertexuse_mut(vu)?.vertex_face_gap.reset();
         // keep equivalent vertexuses synchronized
-        for &x in &siblings {
-            b.vertexuse_mut(x)?.vertex_face_gap.reset();
+        for &x in core::iter::once(&vu).chain(&siblings) {
+            if b.vertexuse(x)?.vertex_face_gap != VertexFaceGap::new() {
+                b.vertex_face_gap_mut(x)?.reset();
+            }
         }
     }
 
@@ -668,7 +662,7 @@ pub fn calc_vertex_face_gap(
     }
     if cache {
         let g = set_vertex_face_gap(k, b, vu, uv)?;
-        b.vertexuse_mut(vu)?.vertex_face_gap = g;
+        b.store_vertex_face_gap(vu, g)?;
     }
 
     // all done
@@ -728,6 +722,22 @@ pub fn vertex_face_gap(
 
     // all done
     Ok(Some(b.vertexuse(vu)?.vertex_face_gap))
+}
+
+/// Not upstream: whether vertex use `vu`'s vertex lies within half its tolerance of the use's
+/// face, the vertex/face gap of [`vertex_face_gap`] calculated afresh, as a body's check measures
+/// it (`SmBrep::Test` 1 and 3, "Vertex/Face gap across Edgeuse"). `true` for a use without a
+/// vertex/face gap or without a vertex.
+///
+/// # Errors
+///
+/// Those of [`vertex_face_gap`] and [`vertex::tolerance`].
+pub fn lies_on_its_face(k: &Kernel, b: &mut Brep, vu: VertexuseId) -> Result<bool> {
+    let Some(v) = vertex(b, vu)? else {
+        return Ok(true);
+    };
+    let tolerance = vertex::tolerance(b, v)?;
+    Ok(vertex_face_gap(k, b, vu, true)?.is_none_or(|gap| gap.gap_3d <= tolerance / 2.0))
 }
 
 /// `InitVertexFaceGap`: resets the cached vertex/face gap.
@@ -2635,7 +2645,7 @@ mod tests {
         for b in &bodies {
             let before = surfaces(b);
             for vu in b.vertexuses().ids() {
-                let mut copy = b.clone_sharing_surface_caches();
+                let mut copy = b.clone_for_query();
                 let on_copy = compute_uv_sector(&k, &mut copy, vu, false);
                 match compute_uv_sector_read_only(&k, b, vu) {
                     Ok(Some(read)) => {

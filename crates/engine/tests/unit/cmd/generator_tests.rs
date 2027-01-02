@@ -53,6 +53,7 @@ fn the_inserted_part_stays_parametric_and_stays_within_its_limits() {
     assert!(close(volume(&mut s), 7.0 * 3.2 * 60.0 + 3.0 * 8.0), "{}", volume(&mut s));
     // Out of the declared range: refused, naming the rule, and nothing changes.
     let e = s.execute("component.set_link_parameters", &json!({"component": component, "parameters": {"length": "120 mm"}})).unwrap_err().to_string();
+    assert!(e.starts_with("invalid parameters for `component.set_link_parameters`: "), "{e}");
     assert!(e.contains("Length range"), "{e}");
     assert!(close(volume(&mut s), 7.0 * 3.2 * 60.0 + 3.0 * 8.0));
     // A name the design does not have is refused too.
@@ -361,4 +362,58 @@ fn insert_without_generator_picks_installed_package_by_code_prefix() {
     let explicit = run(&mut s, "generator.insert", json!({"generator": "hiwin-mgn", "code": "MGN12R120"}));
     assert_eq!(explicit["generator"], "hiwin-mgn");
     assert_eq!(body_count(&mut s), 5);
+}
+
+/// The four commands that take a package folder, each on `folder`.
+fn on_folder(folder: &str) -> [(&'static str, serde_json::Value); 4] {
+    [
+        ("generator.parse", json!({"generator": folder, "code": "TN-M4-40"})),
+        ("generator.code", json!({"generator": folder, "parameters": {"size": "M4", "length": 40}})),
+        ("generator.check", json!({"generator": folder})),
+        ("generator.insert", json!({"generator": folder, "code": "TN-M4-40"})),
+    ]
+}
+
+#[test]
+fn a_package_folder_outside_the_allowed_folders_is_refused() {
+    use solidcraft_io::vfs::{PathScope, long_names, scoped};
+    let full = |dir: &tempfile::TempDir| long_names(dir.path());
+    let (allowed, outside, installed) = (nut_package(None), nut_package(None), tempfile::tempdir().unwrap());
+    let listed = full(&installed).join("metric-t-nut");
+    std::fs::create_dir(&listed).unwrap();
+    for f in ["tnut.sc", "generator.toml"] {
+        std::fs::copy(outside.path().join(f), listed.join(f)).unwrap();
+    }
+    let mut s = crate::session();
+    s.generators_dir = Some(full(&installed));
+    let limited = |s: &mut Session, id: &str, p: &serde_json::Value| scoped(Some(PathScope::new([full(&allowed)])), || s.execute(id, p));
+
+    let (inside, other) = (full(&allowed).to_string_lossy().into_owned(), full(&outside).to_string_lossy().into_owned());
+    let up_and_over = format!("{inside}/../{}", outside.path().file_name().unwrap().to_string_lossy());
+    for folder in [other.clone(), format!("{other}/generator.toml"), up_and_over, format!("{other}/missing")] {
+        for (id, p) in on_folder(&folder) {
+            let e = limited(&mut s, id, &p).unwrap_err().to_string();
+            assert!(e.contains("outside the folders this agent may use"), "{id} {folder}: {e}");
+        }
+    }
+    assert_eq!(body_count(&mut s), 0, "nothing is inserted");
+
+    // In an allowed folder each works, and an installed package is found by its id or its listed folder.
+    for (id, p) in on_folder(&inside) {
+        limited(&mut s, id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    for generator in ["metric-t-nut".to_string(), listed.to_string_lossy().into_owned()] {
+        let r = limited(&mut s, "generator.code", &json!({"generator": generator, "parameters": {"size": "M4", "length": 40}})).unwrap();
+        assert_eq!(r["code"], "TN-M4-40", "{generator}: {r}");
+    }
+}
+
+#[test]
+fn a_person_uses_a_package_in_any_folder() {
+    let dir = nut_package(None);
+    let mut s = crate::session();
+    for (id, p) in on_folder(&path(&dir)) {
+        run(&mut s, id, p);
+    }
+    assert!(body_count(&mut s) > 0, "the part is inserted");
 }

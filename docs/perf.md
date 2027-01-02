@@ -49,6 +49,47 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## STEP import: a part away from the origin is planned once, not three times (2026-12-25, #2814)
+
+An import checks that every face of a part has triangles (`step.mesh_check`). For a part whose first
+instance sits at the origin that check already planned the body at display tolerance and kept the
+plan for the display. An assembly places nearly every part elsewhere. Such a part was planned at the
+coarse tolerance, the plan was thrown away, and the display planned it again: twice in the window,
+which asks for the plan before the mesh, and three times in `bench-open`, which asks for the mesh
+first. A part placed more than once lost its kept plan as well, because the display its copies share
+started empty.
+
+Now the check plans the body where its first instance puts it, at display tolerance, and keeps the
+plan, and the shared display starts from the plans its body keeps.
+`a_part_moved_by_its_assembly_is_planned_once_however_often_it_is_placed` counts the plans (one per
+part at import, none for the display, in either order; without the change the display made three
+more) and compares the meshes with freshly planned ones, to the bit.
+
+`solidcraft-cli bench-open FILE --display normal --profile` with `SOLIDCRAFT_NO_MODEL_CACHE=1`, main
+(5b14efd7fd) and the change alternating, Linux container with 4 threads of an Intel Xeon at 2.30 GHz,
+`ci` build, medians (range). Both files are generated, every part away from the origin: 190 parts
+(150 drilled blocks, 40 covers with a spline top), three times each; and two blocks with 400 holes,
+twice each.
+
+| | 190 parts, 570 bodies, before | after | 400 holes, before | after |
+|---|---:|---:|---:|---:|
+| Runs | 5 | 5 | 3 | 3 |
+| `mesh_plan`, summed over threads | 7.8 s (7.3–9.5) | 2.3 s (2.0–2.4) | | |
+| Reading (`parse`) | 5.87 s (5.79–6.00) | 6.40 s (6.12–7.45) | 0.81 s (0.81–0.83) | 0.97 s (0.94–0.99) |
+| Meshes and display plans | 2.13 s (2.08–2.73) | 0.40 s (0.35–0.46) | 0.68 s (0.67–0.68) | 0.09 s (0.07–0.09) |
+| Until all is shown | 8.03 s (7.96–8.81) | 6.82 s (6.58–7.99) | 1.50 s (1.50–1.53) | 1.08 s (1.03–1.09) |
+| CPU time | 28.9 s | 27.6 s | 3.9 s | 2.9 s |
+| Peak memory | 663 MB (612–664) | 623 MB (621–626) | 321 MB | 302 MB |
+| Triangles, meshes and plans | 1,400,988 each | the same | 548,028 each | the same |
+
+The whole run of the first file goes only from 8.15 s to 7.81 s: the checks, which used to run beside
+the display's planning, now end after it (the window doesn't wait for them). The check itself plans
+finer than before, so an import nobody draws pays for a plan it does not use: `solidcraft-cli eval`
+takes 2.33 s instead of 2.15 s on the file with 400 holes and the same on one with spline faces.
+
+No model changed: `solidcraft-cli eval` of four generated files gives the same bodies, measurements
+and messages with both builds.
+
 ## STEP import: solids are read on up to 32 threads, not at most eight (2026-12-17)
 
 An import reads and orients its solids on worker threads (`step_in::parallel`). `workers()` gave
@@ -151,6 +192,88 @@ shared 4-core machine, `ci` build:
 The healed records, exported STEP text, volumes, areas and import remarks are identical before and
 after, for these and for the 91 STEP files in the repository. What is left of the repair is the
 certification of each loose edge and vertex it tightens.
+
+## STEP import: one large solid's read, check and heal share its work out (2026-12-16)
+
+A file with one large solid imports on one thread for most of its time: the solid is read twice
+(at the tolerance the file states, then at the finer one its smallest feature needs), SMLib checks
+it, and the tolerance heal and then the cusp heal each edit a copy, check it and prove it. Each
+of these is a function of its inputs, so the import now works parts of them out on other threads
+and takes them in the order it always did. Every part worked out ahead is taken only where it
+started from exactly what the import would have given it, and otherwise is made again in order;
+and the check and the heal no longer work out the same answer twice:
+
+- **Trim images.** The certificate that a trim's image on its surface clears a radius or a speed
+  bound is kept in the kernel's certificates, keyed by the trim's and the surface's data, the
+  range and the bound, with the polls its work made; asked again, it is given with as many polls,
+  so a stop that counts them stops where the work would have. The next pieces of a queue are
+  enclosed on the kernel's workers.
+- **The read.** The read at the finer tolerance starts as soon as the read at the stated one has
+  joined its vertices (that settles the shortest edge, which sets the finer tolerance). It is taken
+  only at that very tolerance (`first_and_fine_ahead`). Each read makes its faces' pcurves on up
+  to 8 copies of the record, a face after every earlier face it shares an edge with
+  (`solidcore_step::assembly::ahead`). A face is taken only where it started from the very
+  tolerances, bit for bit, that the faces before it leave; a face an earlier face reached through
+  a vertex alone is made again in order.
+- **The heal's plans.** A squeeze pass certifies its candidates' neighbours, and the vertex-close
+  pass plans its re-ends, on the kernel's workers (`crate::beside`). Each answer is given only
+  while the B-rep is unwritten since (`write_stamps`), with the work it counted.
+- **The heals beside the checks.** The tolerance heal of the import's one solid runs beside
+  SMLib's check of it. The cusp heal of the healed body runs beside SMLib's check of that body.
+  Each heal's own check of the body, and the proof of its result, run beside its edit
+  (`solidcore_ops::heal::Join`), only in the heals run ahead for the import's one solid; every
+  other heal runs them in turn on its own thread, as before. The proof is worked out ahead only
+  where the check fails the body. Work that the answer beside it shows nobody needs (the solid
+  passes the check, the healed body passes, the edit healed nothing) is stopped through a
+  cancel token of its own and dropped. Work ahead of a body that was written to in the meantime is
+  dropped too. A heal with a fuel limit works nothing out ahead: that work would spend a tank of
+  its own.
+
+Nothing is worked out on the kernel's workers where the stop counts its polls (they would count
+in another order), with one core, or on one of those workers. The read and the heals beside the
+checks share their work out only for a file's one solid: the solids of a file of several already
+share the workers. The import's answer is the same at any number of threads.
+
+Tests:
+
+- `a_trim_image_answer_kept_is_given_again_with_the_polls_of_its_work` covers the trim images.
+- `a_solid_read_with_work_made_ahead_is_the_solid_read_in_order`,
+  `a_face_whose_making_ahead_panics_is_made_again_in_order`,
+  `faces_made_ahead_give_the_record_made_face_by_face` and
+  `a_face_whose_numbers_moved_after_it_was_made_ahead_is_made_again_in_order` cover the read,
+  `faces_at_one_edge_wait_in_a_chain` which faces wait for which, and
+  `only_a_files_one_solid_under_an_uncounted_stop_is_read_with_work_ahead` when it is shared out.
+- `squeezes_worked_out_ahead_heal_as_without_workers` and
+  `neighbours_worked_out_ahead_are_dropped_after_a_write` cover the heal's plans.
+- `a_heal_whose_check_is_worked_out_beside_it_answers_as_without` and
+  `work_ahead_that_the_edit_does_not_need_is_stopped_and_dropped` (which counts the work done
+  after the stop) cover the heals beside the checks; `only_a_heal_run_ahead_starts_a_thread_beside_its_edit`
+  counts their threads, and `a_body_the_check_passes_has_no_proof_worked_out_ahead` their proofs.
+- `a_heal_with_a_fuel_limit_has_nothing_worked_out_ahead` and
+  `work_ahead_is_dropped_where_the_body_was_written_to_meanwhile` cover the heals that work nothing
+  out ahead or drop it, `an_unneeded_heal_ahead_makes_no_form` one that is not needed any more, and
+  `a_heal_inside_a_kernel_call_is_refused_with_work_beside_it_too` one called from inside another
+  kernel call.
+- `a_panic_beside_is_caught_and_the_callers_work_is_done` covers a panic in the work beside, and
+  `settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own` the settings it runs under.
+
+Cold `solidcraft-cli run` imports of one file each (`SOLIDCRAFT_NO_MODEL_CACHE=1`, `profiling`
+build, then `inspect.measure`), before and after alternating, 3 runs each, on macOS, Apple M2 Max
+(12 cores), 64 GB. Before is #33062 with main merged in, which this change starts from:
+
+| File | Faces | Before | After | Heal before → after | Peak memory before → after |
+|---|---:|---:|---:|---:|---:|
+| A private single-solid part (its tolerance heal is kept) | | 46.9–47.7 s | 14.0–14.3 s | 23.7–24.1 s → 3.3–3.4 s | 1,063–1,068 → 1,296–1,325 MB |
+| A generated ring of 32 × 32 spline faces that fails the check (its heal is kept) | 1,024 | 37.4–37.9 s | 8.3–8.8 s | 12.1–12.2 s → 0.20–0.21 s | 420–431 → 543–548 MB |
+| The same ring, well formed (the check passes, nothing is healed) | 1,024 | 2.04–2.08 s | 1.68–1.71 s | | 184–187 → 237–246 MB |
+
+The CPU time of the private part's import fell too (61.4–61.8 → 52.7–53.6 s): the heal does less
+work over all. That of the rings grew by 14–22%, the work ahead that was stopped. The peak memory
+is that of the work held together: the two reads of the solid, each with up to 8 copies of its
+record (4 copies make the failing ring's import about a fifth slower), and the heal's copies
+beside the check's.
+
+Every run gives the same repairs, the same measurements and the same exported STEP as before.
 
 ## STEP import: the trim-curve check stops halving at rounding (2026-12-15)
 
@@ -1273,6 +1396,56 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## A long design: what keeps its commands fast and its memory small (2026-12-23, #27041)
+
+A command used to pay for every feature and every body its design already had, and each state and
+each undo step kept most of them again: the time and the memory of a session grew with the square
+of its commands. Eight measures end that. Each but S4, which has its own type, stands in the code
+under a marker (`git grep "Speed #27041"`), and a test fails when it is lost:
+
+| | Measure | Where | Without it | Test (`crates/doc`) |
+|---|---|---|---|---|
+| S1 | An evaluation goes on where the last one ended | `eval.rs`, `Tail` | every command walks every feature | `speed_27041_a_command_at_the_end_costs_what_it_adds` |
+| S2 | The states share their records of the features, in blocks of 32 | `shared_map.rs` | every state holds every record before it | `memory_27041_a_session_holds_each_body_once` |
+| S3 | The states share the bodies a feature left alone, also in a design opened again and after a rename | `eval.rs`, `BodyList`; `shared_list.rs`, `Together` | every state and undo step copies every body | the same, `memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more`, `memory_27041_a_rename_holds_the_body_and_the_sketch_once` |
+| S4 | The copies of a design share its features until a command changes one | `features.rs`, `Features` | every copy of a design copies every feature | `copies_of_a_design_share_their_features_until_one_changes_them` |
+| S5 | What the states hold is read along the timeline, by what two neighbours do not share | `eval_release.rs`, `apart` | every evaluation looks at every body of every state | `speed_27041_an_early_edit_costs_each_feature_a_few_reads` |
+| S6 | What a feature asks of all the bodies lies in rows, brought from state to state | `eval_along.rs` | every feature evaluated reads every body before it | the same |
+| S7 | The undo steps are measured along the timeline too | `state_steps.rs`; `eval.rs`, `StepEvaluationLedger` | every command reads every body of every undo step | `speed_27041_undo_and_redo_cost_each_feature_a_few_reads` |
+| S8 | A resumed evaluation caches a whole model once per 32 features | `eval.rs`, `RESUMED_CHECKPOINT` | every command caches a copy of the model | `features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` |
+
+The guards (`speed_27041_*`, `memory_27041_*`) count and do not time, so they give one answer on
+every machine. Each builds its designs at 16, 32 and 64 parts, of boxes moved, of components, of
+parameters and of extruded sketches, and allows a command a few reads for each feature, never one
+for each feature and body. A small design hides such a loss: at 800 parts it is the difference
+below.
+
+`solidcraft-cli run` of the scripts that `scripts/dev/long-design-cases.py` writes, `profiling`
+builds of `main` (684b27326a) and of this change run alternately, medians of three runs, on a Ryzen
+9 9950X3D2 (Windows). They were taken on 2026-12-23, with S4 and S7 in an earlier form: a command then
+copied only the features it changed, and now the whole list once. Time of the whole script and the
+most memory the process held:
+
+| Script | Time, `main` | Time, 2026-12-23 | Memory, `main` | Memory, 2026-12-23 |
+|---|---:|---:|---:|---:|
+| `boxes_moves_800` | 8.5 s | 3.9 s | 1990 MB | 462 MB |
+| `components_800` | 3.0 s | 1.8 s | 786 MB | 235 MB |
+| `edits_800` | 22.3 s | 3.5 s | 955 MB | 334 MB |
+| `params_800` | 17.7 s | 6.6 s | 683 MB | 332 MB |
+| `undo_redo_800` | 12.7 s | 5.9 s | 1599 MB | 422 MB |
+
+When a long design is slow again, or its memory grows:
+
+1. Run the guards: `cargo test -p solidcraft-doc --lib -- 27041
+   features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` (one line; the second name is
+   the guard of S8). A failure names the measure that was lost, and its marker says what it does.
+2. If they pass, the loss is in something they do not count. Write the scripts
+   (`python3 scripts/dev/long-design-cases.py target/long-design 400 800 1600`) and run each kind at
+   its three sizes (`solidcraft-cli run target/long-design/edits_800.json --quiet --timings`). The
+   kind whose time or memory grows four times when the design doubles shows the part that is lost.
+3. Bisect on that script between a build that was fast and the slow one, then profile it
+   ("Where the time goes", above). Add the count that would have caught it to the guards.
+
 ## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
 
 A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
@@ -2126,3 +2299,32 @@ Max, `profiling` builds, display on; a busy machine, load average 119 to 153). F
 | 30 views: a move, median | 40 to 47 ms | 33 ms |
 
 Screenshots of the drawn sheet from both builds are the same pixel for pixel.
+
+## What a filter or a hidden part leaves alone, counted (2026-12-30, #36651)
+
+`ui.inspect` gives `view_work`: how many scenes, bodies, shared parts and annotations the view made,
+and how many it kept. They count work, not time, so a test can compare them on any machine.
+
+The workload of `filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_was` and
+`a_warm_view_makes_little_and_keeps_only_what_it_shows` (`viewport_navigation_cache_tests.rs`) is 1,000
+copies of a bolt, 64 plates and 2,000 feature control frames on 100 annotation planes. Each runs
+twice: as the desktop draws, and as a browser without compute shaders does. No step meshes a body or
+evaluates a feature. "Before" is what the code did; it had no counters.
+
+| | Before | Now |
+|---|---|---|
+| first view | | 1,064 bodies, 2 shared parts and 2,000 annotations made |
+| filter the frames | the scene put together again | nothing made |
+| hide one of the 100 planes, undo it | the design evaluated again, 2,000 annotations worked out, the scene put together | 2,000 annotations kept, the scene kept |
+| edit one frame | the same | the 20 of its plane worked out, 1,980 kept, the scene kept |
+| hide one of the 1,000 bolts | the scene put together from kept blocks | the same: the bolt's block written again (64 bodies at most), over 990 bodies and both shared parts kept |
+| hide and show 20 bolts, one by one | | at most a tenth of the bodies made that are kept, no shared part made, no more held than after the first view |
+
+What changed:
+- An edit of only notes and annotations is known as one (`Document::differs_only_in_callouts`): the
+  model and the placed world stay, and the view moves its scene to the edited design
+  (`follow_callout_edit`).
+- Annotations are kept by plane (`PlaneWork`). One is worked out again when it, its standard or the
+  model changed.
+- The annotation filter is no part of the scene's key: annotations are drawn over the scene.
+- The pictures of render shots are kept while something is picked or annotations are filtered.

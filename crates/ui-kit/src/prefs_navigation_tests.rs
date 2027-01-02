@@ -188,3 +188,54 @@ fn the_legend_shows_catias_tap_until_the_middle_button_is_the_users_own() {
     s.nav_button_map.insert("middle".into(), "orbit".into());
     assert_eq!(zooms(&s), 0);
 }
+
+/// Long key names (German, say) stay whole in the mouse mapping: the figure moves above the
+/// legend, and the key column takes the room its caps need.
+#[test]
+fn long_key_names_in_the_mouse_mapping_are_drawn_whole() {
+    let ctx = crate::test_support::context();
+    let long = "Ziehen mit der mittleren Maustaste";
+    let rows = [(vec!["Umschalt".to_string(), "Ctrl/Cmd".to_string(), long.to_string()], "Ansicht zoomen".to_string())];
+    let mut draw = |ui: &mut egui::Ui| {
+        ui.set_width(560.0);
+        crate::settings_mouse_mapping(ui, &rows, |_| {});
+    };
+    crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+    let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+    let (cap, clip) = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.job.text == long => Some((text.galley.rect.translate(text.pos.to_vec2()), s.clip_rect)),
+            _ => None,
+        })
+        .expect("the key cap is drawn");
+    assert!(clip.expand(1.0).contains_rect(cap), "the key cap is cut: {cap:?} in {clip:?}");
+}
+
+/// Where the figure still fits beside the legend, the legend has room for both columns: at no
+/// width is the longest action name cut to make room for the key names.
+#[test]
+fn the_mouse_mapping_cuts_no_action_name_at_any_width() {
+    let ctx = crate::test_support::context();
+    let action = "Zoomen zum Mauszeiger hin";
+    let rows = [(vec!["Umschalt".to_string(), "Ziehen mit der mittleren Maustaste".to_string()], action.to_string())];
+    // Narrower than 528 the legend itself has no room for both columns, figure or not.
+    for width in (528..900).step_by(2) {
+        let mut draw = |ui: &mut egui::Ui| {
+            ui.set_width(width as f32);
+            crate::settings_mouse_mapping(ui, &rows, |_| {});
+        };
+        crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+        let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+        let elided = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.job.text == action => Some(text.galley.elided),
+                _ => None,
+            })
+            .expect("the action is drawn");
+        assert!(!elided, "the action name is cut at width {width}");
+    }
+}

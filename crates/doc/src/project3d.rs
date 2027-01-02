@@ -1,6 +1,8 @@
 //! 3D sketch curves from the model: curves projected onto faces (on their display meshes), the
 //! sides an intersection curve is taken on (bodies, faces and other sketches' curves), and spun profiles.
 
+use std::collections::BTreeMap;
+
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
@@ -50,7 +52,7 @@ pub(crate) fn picked_face<'a>(among: &[&'a crate::ModelBody], at: Vec3) -> crate
     if hits.is_empty() {
         for &b in among {
             let near = match nearest_in_one_pass(b, at) {
-                None => nearest_exact_face(b, at)?,
+                None => nearest_exact_face(b, at, f64::INFINITY)?,
                 near => near,
             };
             hits.extend(near.map(|(distance, face)| (0, distance, b, face)));
@@ -69,7 +71,7 @@ fn faces_near(b: &crate::ModelBody, at: Vec3, reach: f64) -> crate::Result<Vec<(
     if nearest_in_one_pass(b, at).is_some_and(|(distance, _)| distance > reach) {
         return Ok(Vec::new());
     }
-    Ok(exact_face_distances(b, at)?.into_iter().filter(|(_, distance)| *distance <= reach).collect())
+    Ok(exact_face_distances(b, at, f64::INFINITY)?.into_iter().filter(|(_, distance)| *distance <= reach).collect())
 }
 
 /// The face of `b` nearest `at` and its distance, all faces measured in one pass, where a call for
@@ -262,41 +264,81 @@ fn join_meeting(edges: Vec<crate::kernel::MeetingEdge>, tol: f64) -> Vec<Joined>
 }
 
 /// The curves `left`, from the last to the first, each with the others whose ends meet its own
-/// (within `tol`) joined to it.
-fn join_ends(mut left: Vec<Joined>, tol: f64) -> Vec<Joined> {
-    let flip = |(mut p, c): Joined| {
-        p.reverse();
-        (p, c.iter().rev().map(reversed).collect::<Vec<_>>())
+/// (within `tol`) joined to it: an end of [`smooth_ends`] to its partner alone, any other to the
+/// first that is free.
+fn join_ends(left: Vec<Joined>, tol: f64) -> Vec<Joined> {
+    let partner = smooth_ends(&left, tol);
+    let meets = |a: (Vec3, usize), b: (Vec3, usize)| match (partner.get(&a.1), partner.get(&b.1)) {
+        (None, None) => a.0.dist(b.0) < tol,
+        (of_a, _) => of_a == Some(&b.1),
     };
+    // Each with the numbers of its start and end in `smooth_ends`.
+    let mut left: Vec<_> = left.into_iter().enumerate().map(|(i, w)| (w, [2 * i, 2 * i + 1])).collect();
+    let flip = |((mut p, c), [s, e]): (Joined, [usize; 2])| {
+        p.reverse();
+        ((p, c.iter().rev().map(reversed).collect::<Vec<_>>()), [e, s])
+    };
+    let ends = |((p, _), [s, e]): &(Joined, [usize; 2])| Some(((*p.first()?, *s), (*p.last()?, *e)));
     let mut out = Vec::new();
     while let Some(mut cur) = left.pop() {
-        while let (Some(cs), Some(ce)) = (cur.0.first().copied(), cur.0.last().copied()) {
-            if cur.0.len() > 2 && cs.dist(ce) < tol {
+        while let Some((cs, ce)) = ends(&cur) {
+            if cur.0.0.len() > 2 && meets(cs, ce) {
                 break;
             }
-            let ends = |w: &Joined| w.0.first().copied().zip(w.0.last().copied());
-            let Some(i) = left.iter().position(|w| ends(w).is_some_and(|(s, e)| [s, e].iter().any(|q| q.dist(ce) < tol || q.dist(cs) < tol))) else {
+            let Some(i) = left.iter().position(|w| ends(w).is_some_and(|(s, e)| [s, e].iter().any(|q| meets(*q, ce) || meets(*q, cs)))) else {
                 break;
             };
             let next = left.swap_remove(i);
             let Some((s, e)) = ends(&next) else { break };
             // Append after the end or prepend before the start, turning `next` to run on.
-            let (mut head, tail) = if s.dist(ce) < tol {
+            let (mut head, tail) = if meets(s, ce) {
                 (cur, next)
-            } else if e.dist(ce) < tol {
+            } else if meets(e, ce) {
                 (cur, flip(next))
-            } else if e.dist(cs) < tol {
+            } else if meets(e, cs) {
                 (next, cur)
             } else {
                 (flip(next), cur)
             };
-            head.0.extend(tail.0.into_iter().skip(1));
-            head.1.extend(tail.1);
-            cur = head;
+            head.0.0.extend(tail.0.0.into_iter().skip(1));
+            head.0.1.extend(tail.0.1);
+            cur = (head.0, [head.1[0], tail.1[1]]);
         }
-        out.push(cur);
+        out.push(cur.0);
     }
     out
+}
+
+/// Where more than two ends of `curves` meet (within `tol`), the pairs that run on smoothly into each
+/// other, each end to its partner, so curves that cross at the ends of their pieces stay whole. The
+/// start of curve `i` is end `2 i`, its end is `2 i + 1`.
+fn smooth_ends(curves: &[Joined], tol: f64) -> BTreeMap<usize, usize> {
+    // (a piece shorter than `tol` has no direction, and would make a branch of any joint)
+    let long = |(p, _): &Joined| p.len() > 2 || p.first().zip(p.last()).is_some_and(|(s, e)| s.dist(*e) >= tol);
+    let ends = || curves.iter().enumerate().filter(|(_, w)| long(w)).flat_map(|(i, w)| [(2 * i, w.0.first(), w), (2 * i + 1, w.0.last(), w)]);
+    let straightest = |(a, p, w): (usize, Option<&Vec3>, &Joined)| {
+        let met: Vec<_> = ends().filter(|(b, q, _)| *b != a && p.zip(*q).is_some_and(|(p, q)| p.dist(*q) < tol)).collect();
+        if met.len() < 2 {
+            return None;
+        }
+        let on = -way_out(w, a % 2 == 1)?;
+        // (two unit directions this close differ by the angle between them)
+        let turns = met.into_iter().filter_map(|(b, _, w)| Some((b, way_out(w, b % 2 == 1)?.dist(on))));
+        let (b, turn) = turns.min_by(|x, y| x.1.total_cmp(&y.1))?;
+        (turn < solidcraft_geom::TANGENT_CHAIN).then_some((a, b))
+    };
+    let next: BTreeMap<usize, usize> = ends().filter_map(straightest).collect();
+    next.iter().filter(|(a, b)| next.get(*b) == Some(*a)).map(|(a, b)| (*a, *b)).collect()
+}
+
+/// The unit direction a curve leaves by past its last point, or past its first.
+fn way_out((_, pieces): &Joined, last: bool) -> Option<Vec3> {
+    use crate::kernel::curves::{CurveAt, CurveOrder, curve_at};
+    let piece = if last { pieces.last() } else { pieces.first() }?;
+    let [t0, t1] = piece.interval;
+    let at = if last { curve_at(&piece.curve, t1, CurveOrder::JetBelow) } else { curve_at(&piece.curve, t0, CurveOrder::Jet) };
+    let Ok(Some(CurveAt::Jet { tangent, .. })) = at else { return None };
+    Some(if last { tangent } else { -tangent })
 }
 
 /// `w` run the other way: the same points, its parameter reversed (record curves have no
@@ -544,43 +586,36 @@ pub(crate) fn onto_face(m: &Mesh, f: u32, pts: &[Vec3], dir: Vec3) -> Vec<Vec<Ve
     out
 }
 
-/// Outline of a body spun about the axis `origin + t·dir`: the largest distance from the axis
-/// at each station along it, laid into the sketch plane on the side of the axis the plane's
-/// in-plane perpendicular points to.
-pub(crate) fn spun_outline(m: &Mesh, origin: Vec3, dir: Vec3, plane: &Plane) -> Vec<Vec2> {
-    let Some(d) = dir.normalized() else { return Vec::new() };
-    let Some(u) = plane.normal().cross(d).normalized() else { return Vec::new() };
-    let ax = |p: Vec3| (p - origin).dot(d);
-    let rad = |p: Vec3| {
-        let v = p - origin;
-        (v - d * v.dot(d)).len()
-    };
-    let (t0, t1) = m.positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(ax(*p)), b.max(ax(*p))));
-    if !(t0.is_finite() && t1 > t0) {
-        return Vec::new();
-    }
-    let n = 240;
+/// Fit the body's outer radii about `origin + t·dir` into sketch curves.
+pub(crate) fn spun_outline(body: &crate::ModelBody, origin: Vec3, dir: Vec3, plane: &Plane) -> crate::Result<Vec<solidcraft_sketch::LinkGeom>> {
+    use cad_geom::axis_geom::{spun_in_plane, spun_mesh_samples};
+
+    const INTERVALS: u16 = 240;
     let mut out = Vec::new();
-    for i in 0..=n {
-        let t = t0 + (t1 - t0) * i as f64 / n as f64;
-        let mut r = f64::NEG_INFINITY;
-        for tri in &m.triangles {
-            let Some(p) = m.tri(tri) else { continue };
-            for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
-                let (ha, hb) = (ax(a) - t, ax(b) - t);
-                if ha.abs() < 1e-12 {
-                    r = r.max(rad(a));
-                }
-                if (ha > 0.0) != (hb > 0.0) && (ha - hb).abs() > 1e-15 {
-                    r = r.max(rad(a.lerp(b, ha / (ha - hb))));
-                }
+    let Some(runs) = crate::kernel::axes::spun_profile(&body.body, origin, dir, plane, INTERVALS)? else {
+        if let Some(place) = spun_in_plane(plane, origin, dir) {
+            let mesh = body.mesh();
+            let stop = crate::kernel::stop_token();
+            let samples = spun_mesh_samples(&mesh, origin, dir, INTERVALS, || stop.as_ref().is_some_and(|token| token.is_cancelled()))
+                .ok_or_else(|| crate::kernel::KernelError::Stopped("Spun Profile: cancelled".into()))?;
+            let points: Vec<_> = samples.into_iter().map(place).collect();
+            let tolerance = mesh.bounds().diagonal().max(1e-9) * 2e-3;
+            crate::project::fit_chain(&points, Some(tolerance), &mut out);
+        }
+        return Ok(out);
+    };
+    if !runs.is_empty() {
+        // Keep the sketch fitting tolerance, scaled by the body's own size.
+        let tolerance = body.body.exact_bounds()?.diagonal().max(1e-9) * 2e-3;
+        for points in runs {
+            if body.body.is_mesh() {
+                crate::project::fit_chain(&points, Some(tolerance), &mut out);
+            } else {
+                crate::project::fit_spun_chain(&points, tolerance, &mut out);
             }
         }
-        if r.is_finite() {
-            out.push(plane.to_local(origin + d * t + u * r));
-        }
     }
-    out
+    Ok(out)
 }
 
 /// An isoparametric curve of face `f` through `p`: the face cut by a plane through `p`. For
@@ -709,16 +744,56 @@ fn link_polyline(g: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use cad_values::Vec3;
-    use solidcraft_kernel::api::record::brep::Curve;
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+
+    use super::WireCurve;
+    use crate::kernel::MeetingEdge;
+
+    #[test]
+    fn spun_outline_uses_the_display_mesh_for_a_large_tilted_wheel() {
+        use crate::kernel::profiles::{ProfileCurve, extrude_curves};
+        use cad_values::Plane;
+        use std::f64::consts::TAU;
+
+        for (teeth, tilt, use_mesh) in [(200_u16, 0.0, false), (60, 20.0, false), (200, 20.0, true)] {
+            let pitch = TAU / f64::from(teeth);
+            let points: Vec<_> = (0..teeth)
+                .flat_map(|tooth| {
+                    [(-0.4, 20.0), (0.0, 23.0), (0.25, 23.0), (0.45, 20.0)].map(|(offset, r)| {
+                        let angle = (f64::from(tooth) + offset) * pitch;
+                        let (sin, cos) = cad_geom::det::sin_cos(angle);
+                        [r * cos, r * sin, 0.0]
+                    })
+                })
+                .collect();
+            let sides: Vec<_> = points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| ProfileCurve::Line { start, end }).collect();
+            let wheel = extrude_curves(&sides, [0.0, 0.0, 1.0], 15.0, true).unwrap();
+            let angle = f64::to_radians(tilt);
+            let (sin, cos) = cad_geom::det::sin_cos(angle);
+            let axis = Vec3::new(sin, 0.0, cos);
+            let body = crate::ModelBody::new("Wheel".into(), wheel, 1);
+            assert_eq!(body.body.face_count(), usize::from(teeth) * 4 + 2);
+            assert!(body.cached_mesh().is_none());
+            let outline = super::spun_outline(&body, Vec3::ZERO, axis, &Plane::XZ).unwrap();
+            assert!(!outline.is_empty());
+            assert_eq!(body.cached_mesh().is_some(), use_mesh, "{teeth} teeth at {tilt} degrees");
+        }
+    }
 
     /// A straight meeting edge from `a` to `b` in z = 0.
-    fn edge(a: [f64; 2], b: [f64; 2], on_own_edge: bool) -> crate::kernel::MeetingEdge {
-        crate::kernel::MeetingEdge {
+    fn edge(a: [f64; 2], b: [f64; 2], on_own_edge: bool) -> MeetingEdge {
+        MeetingEdge {
             curve: Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] },
             interval: [0.0, 1.0],
             points: vec![Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)],
             on_own_edge,
         }
+    }
+
+    /// The curves `edges` join to: each its two ends and how many pieces it has.
+    fn joined(edges: Vec<MeetingEdge>) -> Vec<([f64; 2], [f64; 2], usize)> {
+        let ends = |(p, pieces): super::Joined| ([p[0].x, p[0].y], [p[p.len() - 1].x, p[p.len() - 1].y], pieces.len());
+        super::join_meeting(edges, 1e-6).into_iter().map(ends).collect()
     }
 
     /// A link's curves keep their ids by place (#37151), so edges along the first side's own edges
@@ -730,17 +805,8 @@ mod tests {
     fn edges_along_the_first_sides_own_leave_the_other_curves_in_place() {
         // Curves are taken from the last edge to the first.
         let sides = || vec![edge([50.0, 0.0], [50.0, 40.0], false), edge([30.0, 0.0], [30.0, 40.0], false), edge([10.0, 0.0], [10.0, 40.0], false)];
-        let curves = |edges| {
-            super::join_meeting(edges, 1e-6)
-                .into_iter()
-                .map(|(p, pieces)| {
-                    let (s, e) = (p[0], p[p.len() - 1]);
-                    ([s.x, s.y], [e.x, e.y], pieces.len())
-                })
-                .collect::<Vec<_>>()
-        };
         let alone = [([10.0, 0.0], [10.0, 40.0], 1), ([30.0, 0.0], [30.0, 40.0], 1), ([50.0, 0.0], [50.0, 40.0], 1)];
-        assert_eq!(curves(sides()), alone);
+        assert_eq!(joined(sides()), alone);
         let mut edges = sides();
         edges.extend([
             edge([10.0, 0.0], [30.0, 0.0], true),
@@ -748,9 +814,132 @@ mod tests {
             edge([60.0, 9.0], [70.0, 9.0], true),
             edge([80.0, 9.0], [70.0, 9.0], true),
         ]);
-        let all = curves(edges);
+        let all = joined(edges);
         assert_eq!(all[..3], alone);
         assert_eq!(all[3..], [([80.0, 9.0], [60.0, 9.0], 2), ([10.0, 40.0], [30.0, 40.0], 1), ([10.0, 0.0], [30.0, 0.0], 1)]);
+    }
+
+    /// Where no piece runs on smoothly, the first in the list is joined, though the second turns off
+    /// less: a link's curves keep their shape and place.
+    #[test]
+    fn at_a_corner_of_three_curves_the_first_is_joined() {
+        let edges = vec![edge([0.0, 0.0], [0.0, 1.0], false), edge([0.0, 0.0], [1.0, -1.0], false), edge([-1.0, 0.0], [0.0, 0.0], false)];
+        assert_eq!(joined(edges), [([-1.0, 0.0], [0.0, 1.0], 2), ([0.0, 0.0], [1.0, -1.0], 1)]);
+    }
+
+    /// A piece shorter than the tolerance makes no branch of the joint it lies at.
+    #[test]
+    fn a_piece_shorter_than_the_tolerance_is_joined() {
+        let edges = vec![edge([-1.0, 0.0], [0.0, 0.0], false), edge([0.0, 0.0], [1.0, 0.0], false), edge([0.0, 0.0], [1e-7, 0.0], false)];
+        assert_eq!(joined(edges), [([1.0, 0.0], [-1.0, 0.0], 3)]);
+    }
+
+    /// A curve that crosses itself is one curve: along the level line, round corners at (1, 0) and
+    /// (0, 1), and down the upright line.
+    #[test]
+    fn a_curve_that_crosses_itself_is_one_curve() {
+        let line = |a, b| edge(a, b, false);
+        let edges = vec![
+            line([0.0, 0.0], [1.0, 0.0]),
+            line([-1.0, 0.0], [0.0, 0.0]),
+            line([0.0, -1.0], [0.0, 0.0]),
+            line([0.0, 0.0], [0.0, 1.0]),
+            line([1.0, 0.0], [0.0, 1.0]),
+        ];
+        assert_eq!(joined(edges), [([-1.0, 0.0], [0.0, -1.0], 5)]);
+        // The same with corners at (2, 0) and (0, 2) and a joint in the upright line.
+        let edges = vec![
+            line([2.0, 0.0], [0.0, 2.0]),
+            line([-1.0, 0.0], [0.0, 0.0]),
+            line([0.0, 0.0], [0.0, -1.0]),
+            line([0.0, 1.0], [0.0, 0.0]),
+            line([0.0, 0.0], [2.0, 0.0]),
+            line([0.0, 2.0], [0.0, 1.0]),
+        ];
+        assert_eq!(joined(edges), [([-1.0, 0.0], [0.0, -1.0], 6)]);
+    }
+
+    /// Two curves of known course through (10, 0, 0), cut there and at places in between, their pieces
+    /// in any order and direction, come out whole and as two: ellipses, lines, and triangles with
+    /// their corners elsewhere, crossing at any angle from 0.05°, or a line that ends on the other.
+    #[test]
+    fn curves_that_cross_come_out_whole() {
+        use crate::kernel::curves::{CurveAt, CurveOrder, curve_at};
+        use cad_geom::det::DetMath;
+        use std::f64::consts::PI;
+
+        let mut state = 40_198u64;
+        let mut unit = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (cases, mut mixed) = (480, 0);
+        for case in 0..cases {
+            let first = PI * unit();
+            let turn = [0.1 + 2.9 * unit(), 0.001 + 0.034 * unit()][case % 2];
+            let (mut edges, mut courses) = (Vec::new(), Vec::new());
+            for (angle, kind, apex) in [(first, case / 2 % 3, 15.0), (first + turn, case / 6 % 4, 16.0)] {
+                let (s, c) = angle.det_sin_cos();
+                let at = |along: f64| [10.0, along * c, along * s];
+                let line = |start, end| Curve::Line { start, end };
+                // Each curve of the course, with the parameters it is cut at.
+                let course = match kind {
+                    0 => {
+                        let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, c, s] };
+                        vec![(Curve::Ellipse { frame, radii: [10.0, 4.0 + 10.0 * unit()] }, vec![0.0, PI, 2.0 * PI])]
+                    }
+                    1 => vec![(line(at(-1.0), at(1.0)), vec![0.0, 0.5, 1.0])],
+                    2 => {
+                        let tip = [apex, 0.0, 0.0];
+                        vec![
+                            (line(at(-1.0), at(1.0)), vec![0.0, 0.5, 1.0]),
+                            (line(at(1.0), tip), vec![0.0, 1.0]),
+                            (line(tip, at(-1.0)), vec![0.0, 1.0]),
+                        ]
+                    }
+                    _ => vec![(line(at(0.0), at(1.0)), vec![0.0, 1.0])],
+                };
+                let mut middles = Vec::new();
+                for (curve, cuts) in course {
+                    let point = |t| match curve_at(&curve, t, CurveOrder::Point) {
+                        Ok(Some(CurveAt::Point(p))) => p,
+                        _ => panic!("no point at {t}"),
+                    };
+                    for w in cuts.windows(2) {
+                        let between = w[0] + (w[1] - w[0]) * (0.1 + 0.8 * unit());
+                        let parts = if unit() < 0.5 { vec![[w[0], w[1]]] } else { vec![[w[0], between], [between, w[1]]] };
+                        for [t0, t1] in parts {
+                            let middle = point((t0 + t1) / 2.0);
+                            middles.push(middle);
+                            let mut points = vec![point(t0), middle, point(t1)];
+                            let mut piece = WireCurve { curve: curve.clone(), interval: [t0, t1] };
+                            if unit() < 0.5 {
+                                points.reverse();
+                                piece = super::reversed(&piece);
+                            }
+                            let place = (unit() * (edges.len() + 1) as f64) as usize;
+                            edges.insert(place, MeetingEdge { curve: piece.curve, interval: piece.interval, points, on_own_edge: false });
+                        }
+                    }
+                }
+                courses.push(middles);
+            }
+            let curves = super::join_meeting(edges, 1e-6);
+            let whole = |middles: &Vec<Vec3>| curves.iter().any(|(p, c)| c.len() == middles.len() && middles.iter().all(|m| p.contains(m)));
+            if curves.len() != 2 || !courses.iter().all(whole) {
+                mixed += 1;
+            }
+        }
+        assert_eq!(mixed, 0, "of {cases}");
+    }
+
+    /// A loop that does not branch starts where it always did, at the start of its last piece, though
+    /// that piece has a corner with the first and another runs on smoothly from its other end.
+    #[test]
+    fn a_loop_with_corners_keeps_its_start() {
+        let line = |a, b| edge(a, b, false);
+        let edges = vec![line([2.0, 0.0], [0.0, 2.0]), line([0.0, 0.0], [1.0, 0.0]), line([0.0, 2.0], [0.0, 0.0]), line([1.0, 0.0], [2.0, 0.0])];
+        assert_eq!(joined(edges), [([1.0, 0.0], [1.0, 0.0], 4)]);
     }
 
     /// A piece the kernel refuses to take joints out of comes back as it was, not as an error:
