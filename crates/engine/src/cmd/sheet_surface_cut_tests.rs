@@ -3833,6 +3833,65 @@ fn a_hole_along_the_sheet_into_a_bend_or_a_pocket_beside_a_slot_is_refused() {
     }
 }
 
+/// A hole along the sheet all in the air of a slot across a bend takes nothing and says so, folded
+/// and flat; one that runs on into the metal is drilled there, its counterbore in the air or not.
+#[test]
+fn a_hole_along_the_sheet_all_in_the_air_of_a_slot_removes_no_material() {
+    let mut s = flanged_with_slots(&SLOT);
+    // From the middle of the slot, whose wall is 5 away.
+    let in_air = |depth: f64| {
+        let mut hole = hole_from([40.0, 7.5, 1.25], [1, 0, 0], Some(depth));
+        hole["from_position"] = json!(true);
+        hole
+    };
+    for state in ["folded", "flat"] {
+        if state == "flat" {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let before = exact_volume(&s);
+        for depth in [1.0, 5.0] {
+            let reply = run(&mut s, "solid.hole", in_air(depth));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert!(said.contains("the hole removes no material"), "{state}, {depth} deep: {reply}");
+            assert!((exact_volume(&s) - before).abs() < 1e-9 * before, "{state}, {depth} deep: the sheet changed");
+            assert!(s.model.state().surface_sheets[0].bores.is_empty(), "{state}, {depth} deep: a bore was left");
+        }
+    }
+    // On through the slot's wall, 3 into the metal: with a counterbore 1 deep it is two drills, the
+    // counterbore's in the air, and with one 6 deep that takes 1 of the metal.
+    let (plain, ring) = (PI / 4.0 * 3.0, PI / 4.0 * (2.0 * 2.0 - 1.0));
+    for (counterbore, want, bores) in [(None, plain, 1), (Some(1.0), plain, 1), (Some(6.0), plain + ring, 2)] {
+        let mut s = flanged_with_slots(&SLOT);
+        let before = exact_volume(&s);
+        let mut hole = in_air(8.0);
+        if let Some(depth) = counterbore {
+            hole["type"] = json!("counterbore");
+            hole["cb_diameter"] = json!(2);
+            hole["cb_depth"] = json!(depth);
+        }
+        run(&mut s, "solid.hole", hole);
+        let what = format!("from the air into the metal, counterbore {counterbore:?}");
+        lost(&s, before, want, &what);
+        assert_eq!(s.model.state().surface_sheets[0].bores.len(), bores, "{what}");
+    }
+}
+
+/// A bore runs a hundredth of the sheet's thickness past a wall it ends at. Across a slot narrower
+/// than that, which leaves the flange in two parts, it stops short of the other part.
+#[test]
+fn a_hole_ending_at_a_very_narrow_slot_leaves_the_part_across_it_whole() {
+    // 0.01 wide, and the hair is 0.025.
+    let slots = [(40.0, 40.01, -40.0)];
+    bored_beside_slots(
+        &slots,
+        &[
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(39.99), 39.99),
+            ([0.0, 1.25, 10.0], [1, 0, 0], Some(40.0), 40.0),
+            ([0.0, 1.25, 10.0], [1, 0, 0], Some(50.0), 49.99),
+        ],
+    );
+}
+
 /// The hole stays as it was drilled when the sheet is bent, unfolded and folded again: a flange on
 /// the rim across the plate, and one put on the very rim the hole slants out of, its bend outside
 /// it, which keeps all its metal. π 4 · 18 less than the same sheet with no hole.
