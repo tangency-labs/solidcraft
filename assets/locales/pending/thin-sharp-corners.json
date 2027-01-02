@@ -1,0 +1,170 @@
+{
+  "en": {
+    "ui.extrude_sharp_corners": "Sharp Corners",
+    "ui.extrude_sharp_corners_tip": "Where the curves meet at less than about 29°, the outer sides of the wall run on until they meet in a point. When this is off, the corner is cut off flat."
+  },
+  "ar": {
+    "ui.extrude_sharp_corners": "أركان حادة",
+    "ui.extrude_sharp_corners_tip": "عندما تلتقي المنحنيات بزاوية أقل من نحو 29°، يمتد جانبا الجدار الخارجيان حتى يلتقيا في نقطة. عند إيقاف هذا الخيار يُقطع الركن بشكل مستوٍ."
+  },
+  "bg": {
+    "ui.extrude_sharp_corners": "Остри ъгли",
+    "ui.extrude_sharp_corners_tip": "Където кривите се срещат под ъгъл, по-малък от около 29°, външните страни на стената продължават, докато се срещнат в точка. Когато е изключено, ъгълът се отрязва плоско."
+  },
+  "bs": {
+    "ui.extrude_sharp_corners": "Oštri uglovi",
+    "ui.extrude_sharp_corners_tip": "Gdje se krive susreću pod uglom manjim od oko 29°, vanjske strane zida nastavljaju se dok se ne sastanu u tački. Kada je isključeno, ugao se ravno odsijeca."
+  },
+  "ca": {
+    "ui.extrude_sharp_corners": "Cantonades vives",
+    "ui.extrude_sharp_corners_tip": "On les corbes es troben amb un angle inferior a uns 29°, els costats exteriors de la paret continuen fins que es troben en un punt. Si està desactivat, la cantonada es talla plana."
+  },
+  "cs": {
+    "ui.extrude_sharp_corners": "Ostré rohy",
+    "ui.extrude_sharp_corners_tip": "Kde se křivky setkávají pod úhlem menším než asi 29°, pokračují vnější strany stěny, dokud se nesetkají v bodě. Je-li volba vypnutá, roh se rovně seřízne."
+  },
+  "da": {
+    "ui.extrude_sharp_corners": "Skarpe hjørner",
+    "ui.extrude_sharp_corners_tip": "Hvor kurverne mødes i en vinkel under ca. 29°, fortsætter væggens ydersider, til de mødes i et punkt. Når dette er slået fra, skæres hjørnet fladt af."
+  },
+  "de": {
+    "ui.extrude_sharp_corners": "Spitze Ecken",
+    "ui.extrude_sharp_corners_tip": "Wo sich die Kurven unter weniger als etwa 29° treffen, laufen die Außenseiten der Wand weiter, bis sie sich in einem Punkt treffen. Ist dies aus, wird die Ecke flach abgeschnitten."
+  },
+  "el": {
+    "ui.extrude_sharp_corners": "Αιχμηρές γωνίες",
+    "ui.extrude_sharp_corners_tip": "Όπου οι καμπύλες συναντώνται σε γωνία μικρότερη από περίπου 29°, οι εξωτερικές πλευρές του τοιχώματος συνεχίζουν μέχρι να συναντηθούν σε ένα σημείο. Όταν είναι ανενεργό, η γωνία κόβεται επίπεδα."
+  },
+  "es": {
+    "ui.extrude_sharp_corners": "Esquinas vivas",
+    "ui.extrude_sharp_corners_tip": "Donde las curvas se encuentran con un ángulo menor de unos 29°, los lados exteriores de la pared continúan hasta encontrarse en un punto. Si está desactivado, la esquina se corta plana."
+  },
+  "eu": {
+    "ui.extrude_sharp_corners": "Ertz zorrotzak",
+    "ui.extrude_sharp_corners_tip": "Kurbak 29° inguru baino angelu txikiagoan elkartzen diren lekuan, hormaren kanpoko aldeek puntu batean elkartu arte jarraitzen dute. Desaktibatuta dagoenean, izkina lau mozten da."
+  },
+  "fa": {
+    "ui.extrude_sharp_corners": "گوشه‌های تیز",
+    "ui.extrude_sharp_corners_tip": "جایی که منحنی‌ها با زاویهٔ کمتر از حدود ۲۹ درجه به هم می‌رسند، دو سمت بیرونی دیواره ادامه می‌یابند تا در یک نقطه به هم برسند. اگر خاموش باشد، گوشه به‌صورت تخت بریده می‌شود."
+  },
+  "fi": {
+    "ui.extrude_sharp_corners": "Terävät kulmat",
+    "ui.extrude_sharp_corners_tip": "Kun käyrät kohtaavat alle noin 29°:n kulmassa, seinämän ulkosivut jatkuvat, kunnes ne kohtaavat pisteessä. Kun tämä on pois päältä, kulma leikataan tasaiseksi."
+  },
+  "fr": {
+    "ui.extrude_sharp_corners": "Angles vifs",
+    "ui.extrude_sharp_corners_tip": "Là où les courbes se rencontrent à moins d’environ 29°, les côtés extérieurs de la paroi se prolongent jusqu’à se rejoindre en un point. Si l’option est désactivée, l’angle est coupé à plat."
+  },
+  "gl": {
+    "ui.extrude_sharp_corners": "Esquinas vivas",
+    "ui.extrude_sharp_corners_tip": "Onde as curvas se atopan cun ángulo menor duns 29°, os lados exteriores da parede continúan ata se atoparen nun punto. Se está desactivado, a esquina córtase plana."
+  },
+  "he": {
+    "ui.extrude_sharp_corners": "פינות חדות",
+    "ui.extrude_sharp_corners_tip": "במקום שבו העקומות נפגשות בזווית קטנה מכ-29°, הצדדים החיצוניים של הדופן ממשיכים עד שהם נפגשים בנקודה. כשהאפשרות כבויה, הפינה נחתכת בקו ישר."
+  },
+  "hi": {
+    "ui.extrude_sharp_corners": "नुकीले कोने",
+    "ui.extrude_sharp_corners_tip": "जहाँ वक्र लगभग 29° से कम कोण पर मिलते हैं, वहाँ दीवार की बाहरी भुजाएँ एक बिंदु पर मिलने तक आगे बढ़ती हैं। बंद होने पर कोना सपाट काट दिया जाता है।"
+  },
+  "hr": {
+    "ui.extrude_sharp_corners": "Oštri kutovi",
+    "ui.extrude_sharp_corners_tip": "Gdje se krivulje sastaju pod kutom manjim od oko 29°, vanjske strane stijenke nastavljaju se dok se ne sastanu u točki. Kad je isključeno, kut se ravno odreže."
+  },
+  "hu": {
+    "ui.extrude_sharp_corners": "Éles sarkok",
+    "ui.extrude_sharp_corners_tip": "Ahol a görbék körülbelül 29°-nál kisebb szögben találkoznak, a fal külső oldalai addig folytatódnak, amíg egy pontban össze nem érnek. Kikapcsolva a sarok laposan le van vágva."
+  },
+  "id": {
+    "ui.extrude_sharp_corners": "Sudut Tajam",
+    "ui.extrude_sharp_corners_tip": "Jika kurva bertemu pada sudut kurang dari sekitar 29°, sisi luar dinding diteruskan sampai bertemu di satu titik. Jika dimatikan, sudutnya dipotong rata."
+  },
+  "it": {
+    "ui.extrude_sharp_corners": "Spigoli vivi",
+    "ui.extrude_sharp_corners_tip": "Dove le curve si incontrano con un angolo inferiore a circa 29°, i lati esterni della parete proseguono finché si incontrano in un punto. Se disattivato, lo spigolo viene tagliato piatto."
+  },
+  "ja": {
+    "ui.extrude_sharp_corners": "鋭い角",
+    "ui.extrude_sharp_corners_tip": "曲線が約 29° 未満の角度で交わる所で、壁の外側の面を 1 点で交わるまで延ばします。オフの場合、角は平らに切り落とされます。"
+  },
+  "ka": {
+    "ui.extrude_sharp_corners": "მახვილი კუთხეები",
+    "ui.extrude_sharp_corners_tip": "სადაც მრუდები დაახლოებით 29°-ზე ნაკლები კუთხით ხვდება ერთმანეთს, კედლის გარე მხარეები გრძელდება, სანამ ერთ წერტილში არ შეხვდება. გამორთვისას კუთხე ბრტყლად იჭრება."
+  },
+  "ko": {
+    "ui.extrude_sharp_corners": "날카로운 모서리",
+    "ui.extrude_sharp_corners_tip": "곡선이 약 29° 미만의 각도로 만나는 곳에서 벽의 바깥쪽 면을 한 점에서 만날 때까지 연장합니다. 끄면 모서리가 평평하게 잘립니다."
+  },
+  "lo": {
+    "ui.extrude_sharp_corners": "ມຸມແຫຼມ",
+    "ui.extrude_sharp_corners_tip": "ບ່ອນທີ່ເສັ້ນໂຄ້ງພົບກັນໃນມຸມນ້ອຍກວ່າປະມານ 29°, ດ້ານນອກຂອງຝາຈະຕໍ່ໄປຈົນກວ່າຈະພົບກັນຢູ່ຈຸດດຽວ. ເມື່ອປິດ, ມຸມຈະຖືກຕັດໃຫ້ຮາບພຽງ."
+  },
+  "lv": {
+    "ui.extrude_sharp_corners": "Asi stūri",
+    "ui.extrude_sharp_corners_tip": "Kur līknes satiekas leņķī, kas mazāks par aptuveni 29°, sienas ārējās malas turpinās, līdz satiekas vienā punktā. Ja tas ir izslēgts, stūris tiek plakani nogriezts."
+  },
+  "ms": {
+    "ui.extrude_sharp_corners": "Sudut Tajam",
+    "ui.extrude_sharp_corners_tip": "Apabila lengkung bertemu pada sudut kurang daripada kira-kira 29°, sisi luar dinding diteruskan sehingga bertemu pada satu titik. Apabila dimatikan, sudut itu dipotong rata."
+  },
+  "nb": {
+    "ui.extrude_sharp_corners": "Skarpe hjørner",
+    "ui.extrude_sharp_corners_tip": "Der kurvene møtes i en vinkel under omtrent 29°, fortsetter veggens yttersider til de møtes i et punkt. Når dette er av, kuttes hjørnet flatt."
+  },
+  "nl": {
+    "ui.extrude_sharp_corners": "Scherpe hoeken",
+    "ui.extrude_sharp_corners_tip": "Waar de curven elkaar onder een hoek van minder dan ongeveer 29° raken, lopen de buitenzijden van de wand door tot ze in één punt samenkomen. Als dit uit staat, wordt de hoek vlak afgesneden."
+  },
+  "pl": {
+    "ui.extrude_sharp_corners": "Ostre narożniki",
+    "ui.extrude_sharp_corners_tip": "Tam, gdzie krzywe spotykają się pod kątem mniejszym niż około 29°, zewnętrzne boki ścianki biegną dalej, aż zetkną się w jednym punkcie. Gdy opcja jest wyłączona, narożnik jest ścięty na płasko."
+  },
+  "pt-BR": {
+    "ui.extrude_sharp_corners": "Cantos vivos",
+    "ui.extrude_sharp_corners_tip": "Onde as curvas se encontram com um ângulo menor que cerca de 29°, os lados externos da parede continuam até se encontrarem em um ponto. Quando desativado, o canto é cortado plano."
+  },
+  "pt-PT": {
+    "ui.extrude_sharp_corners": "Cantos vivos",
+    "ui.extrude_sharp_corners_tip": "Onde as curvas se encontram com um ângulo inferior a cerca de 29°, os lados exteriores da parede continuam até se encontrarem num ponto. Quando desativado, o canto é cortado a direito."
+  },
+  "ro": {
+    "ui.extrude_sharp_corners": "Colțuri ascuțite",
+    "ui.extrude_sharp_corners_tip": "Unde curbele se întâlnesc la un unghi mai mic de aproximativ 29°, laturile exterioare ale peretelui continuă până se întâlnesc într-un punct. Când este dezactivat, colțul este tăiat plat."
+  },
+  "ru": {
+    "ui.extrude_sharp_corners": "Острые углы",
+    "ui.extrude_sharp_corners_tip": "Там, где кривые сходятся под углом меньше примерно 29°, наружные стороны стенки продолжаются до встречи в одной точке. Если выключено, угол срезается плоско."
+  },
+  "sk": {
+    "ui.extrude_sharp_corners": "Ostré rohy",
+    "ui.extrude_sharp_corners_tip": "Kde sa krivky stretávajú pod uhlom menším ako približne 29°, vonkajšie strany steny pokračujú, kým sa nestretnú v bode. Ak je voľba vypnutá, roh sa rovno odreže."
+  },
+  "sr": {
+    "ui.extrude_sharp_corners": "Оштри углови",
+    "ui.extrude_sharp_corners_tip": "Где се криве сусрећу под углом мањим од око 29°, спољне стране зида настављају се док се не сретну у тачки. Када је искључено, угао се равно одсеца."
+  },
+  "sv": {
+    "ui.extrude_sharp_corners": "Skarpa hörn",
+    "ui.extrude_sharp_corners_tip": "Där kurvorna möts i en vinkel under cirka 29° fortsätter väggens yttersidor tills de möts i en punkt. När detta är av skärs hörnet av plant."
+  },
+  "tr": {
+    "ui.extrude_sharp_corners": "Keskin Köşeler",
+    "ui.extrude_sharp_corners_tip": "Eğrilerin yaklaşık 29°'den küçük bir açıyla birleştiği yerde duvarın dış kenarları bir noktada buluşana kadar uzatılır. Kapalıyken köşe düz kesilir."
+  },
+  "uk": {
+    "ui.extrude_sharp_corners": "Гострі кути",
+    "ui.extrude_sharp_corners_tip": "Там, де криві сходяться під кутом менше приблизно 29°, зовнішні сторони стінки продовжуються, доки не зустрінуться в одній точці. Якщо вимкнено, кут зрізається плоско."
+  },
+  "vi": {
+    "ui.extrude_sharp_corners": "Góc nhọn",
+    "ui.extrude_sharp_corners_tip": "Tại nơi các đường cong gặp nhau ở góc nhỏ hơn khoảng 29°, hai mặt ngoài của thành được kéo dài cho đến khi gặp nhau tại một điểm. Khi tắt, góc bị cắt phẳng."
+  },
+  "zh": {
+    "ui.extrude_sharp_corners": "尖角",
+    "ui.extrude_sharp_corners_tip": "当曲线相交的角度小于约 29° 时，壁的外侧面会一直延伸到相交于一点。关闭时，该角会被平切。"
+  },
+  "zh-TW": {
+    "ui.extrude_sharp_corners": "尖角",
+    "ui.extrude_sharp_corners_tip": "當曲線相交的角度小於約 29° 時，壁的外側面會一直延伸到相交於一點。關閉時，該角會被平切。"
+  }
+}

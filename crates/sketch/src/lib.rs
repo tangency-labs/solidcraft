@@ -372,6 +372,7 @@ pub use text::text_size;
 pub use text::{MAX_BOX_WIDTH, MAX_TEXT_CHARS, clean_text};
 pub use thin::ClosableWall;
 pub use thin::MAX_THIN_SEGMENTS;
+pub use thin::WallCorners;
 pub use thin::closable_walls;
 pub use thin::offset_owners;
 pub use thin::offset_owners_along;

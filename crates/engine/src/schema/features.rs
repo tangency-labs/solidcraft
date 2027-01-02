@@ -333,6 +333,10 @@ pub struct ExtrudeParams {
     /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// With `thin`. True: the wall's outer sides run on to a point where the curves meet at less
+    /// than about 29° (down to about 2°). Default false: such a corner is cut off flat.
+    #[serde(default)]
+    pub sharp_corners: Option<bool>,
     /// With `thin`: the ends at which the space inside a closed wall is closed by a plate as
     /// thick as the wall. Default: none.
     #[serde(default)]
