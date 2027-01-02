@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size, SolvedSide};
-use solidcraft_doc::{BrowserEntry, BrowserGroup, Document, LinkFolder, LinkTree, MAX_GROUP_NESTING, Mat, Metadata, ModelState};
+use solidcraft_doc::{BrowserEntry, BrowserGroup, Document, LinkFolder, LinkTree, MAX_GROUP_NESTING, Mat, Metadata, ModelState, PhysicalOverride};
 
 use crate::{EngineError, Result, Session};
 
@@ -45,6 +45,8 @@ pub(super) struct SourceComponent {
     pub parent: u64,
     pub metadata: Metadata,
     pub properties: BTreeMap<String, String>,
+    /// What robot exports use in place of the mass of its bodies.
+    pub physical_override: Option<PhysicalOverride>,
 }
 
 /// One of the linked design's placements.
@@ -245,6 +247,8 @@ impl SourceTree {
                         parent: c.parent,
                         metadata: c.metadata.clone(),
                         properties: c.properties.clone(),
+                        // A design file is not trusted: numbers no command takes are no override.
+                        physical_override: c.physical_override.filter(PhysicalOverride::is_sane),
                     });
                     queue.push_back(c.id);
                 }
@@ -704,6 +708,10 @@ fn way_down(top: u64, at: &HashMap<u64, (u64, u64)>, first: &HashMap<u64, u64>, 
 /// Mutate `d` in place so linked component `top` keeps the structure of `source` (see [`sync`]),
 /// without refreshing `Session`. Batch callers such as `component.update_links` call this across
 /// all structured links on one cloned `Document`, then commit and refresh once.
+///
+/// Without `take_overrides` the components the link already keeps stay with the mass override they
+/// have, and a link with no record of it stays so, for Update Links to read: opening a design has
+/// no undo step, so it must not change what the design weighs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_doc(
     d: &mut Document,
@@ -713,9 +721,10 @@ pub(super) fn sync_doc(
     source: &SourceTree,
     keep: Keep,
     as_it_was: Option<&ModelState>,
+    take_overrides: bool,
     warnings: &mut Vec<String>,
 ) -> Result<SyncedDoc> {
-    sync_doc_inner(d, Some(state), top, feature, source, keep, as_it_was, &[], warnings)
+    sync_doc_inner(d, Some(state), top, feature, source, keep, as_it_was, take_overrides, &[], warnings)
 }
 
 /// Sync a structured link's component tree, occurrences, and body assignments onto `d` before
@@ -731,7 +740,7 @@ pub(super) fn sync_doc_before_eval(
     removed: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<SyncedDoc> {
-    sync_doc_inner(d, None, top, feature, source, keep, None, removed, warnings)
+    sync_doc_inner(d, None, top, feature, source, keep, None, false, removed, warnings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,6 +752,7 @@ fn sync_doc_inner(
     source: &SourceTree,
     keep: Keep,
     as_it_was: Option<&ModelState>,
+    take_overrides: bool,
     removed: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<SyncedDoc> {
@@ -858,6 +868,7 @@ fn sync_doc_inner(
     // The components: the ones kept, and new ones for those the design has gained.
     let mut components: BTreeMap<u64, u64> = BTreeMap::new();
     let mut taken: BTreeSet<u64> = BTreeSet::new();
+    let mut made: BTreeSet<u64> = BTreeSet::new();
     for c in &source.components {
         let here = kept.components.get(&c.id).copied().filter(|id| was.contains(id) && taken.insert(*id));
         let id = match here {
@@ -868,6 +879,7 @@ fn sync_doc_inner(
                 let id = d.add_component_unplaced(Some(&c.name), top).map_err(fail)?;
                 positions.first.entry(id).or_insert(at);
                 taken.insert(id);
+                made.insert(id);
                 changed = true;
                 id
             }
@@ -911,6 +923,7 @@ fn sync_doc_inner(
             }
         }
     }
+    let (overrides, overrides_set_here) = inherit_overrides(d, source, &components, &made, &positions, &kept, take_overrides, &mut changed, warnings);
     // Every one of them is inside the linked component, so it goes when that one is deleted: a
     // design whose own components do not lead back to it hangs them from the linked one.
     for id in components.values() {
@@ -1398,6 +1411,8 @@ fn sync_doc_inner(
         flexible: joints,
         fixed,
         nested,
+        overrides,
+        overrides_set_here,
     });
     if let Some(link) = d.links.get_mut(&top)
         && link.tree != tree
@@ -1410,6 +1425,72 @@ fn sync_doc_inner(
         super::super::sketch_project::follow_placed_renames(d, st, &placed_before, None);
     }
     Ok(SyncedDoc { synced: Synced { changed, components: components.len(), joints: carried_joints }, gone_joints, needs_refresh: changed })
+}
+
+/// Gives each component kept for one of `source`'s the mass override it has there, unless
+/// `component.physical_override` set it in this design (the rule `inherit_mass` has for a body's
+/// mass), and passes a change on to the opposite-hand parts made of it. `components` has the
+/// component here by the linked design's id, `made` the ones this update has just made, and `kept`
+/// the record of the last update. Returns [`LinkTree::overrides`] and
+/// [`LinkTree::overrides_set_here`] for the new record.
+#[allow(clippy::too_many_arguments)]
+fn inherit_overrides(
+    d: &mut Document,
+    source: &SourceTree,
+    components: &BTreeMap<u64, u64>,
+    made: &BTreeSet<u64>,
+    positions: &ComponentIndex,
+    kept: &LinkTree,
+    take: bool,
+    changed: &mut bool,
+    warnings: &mut Vec<String>,
+) -> (Option<BTreeMap<u64, PhysicalOverride>>, BTreeSet<u64>) {
+    let mut given: BTreeMap<u64, PhysicalOverride> = BTreeMap::new();
+    let mut set_here: BTreeSet<u64> = BTreeSet::new();
+    // A link with no record yet stays without one until an update takes them all.
+    let recorded = take || kept.overrides.is_some();
+    for c in &source.components {
+        let Some((&id, &at)) = components.get(&c.id).and_then(|id| Some((id, positions.first.get(id)?))) else { continue };
+        let Some(here) = d.components.get(at).map(|x| x.physical_override) else { continue };
+        let new = made.contains(&id);
+        let was = kept.overrides.as_ref().and_then(|given| given.get(&c.id)).copied().filter(|_| !new);
+        let mut own = !new && kept.overrides_set_here.contains(&c.id);
+        // A component this update made comes whole, also when a design is opened.
+        let now = if take || (new && recorded) { c.physical_override } else { was };
+        if take {
+            // An earlier version kept no record of a choice made here: an override that differs from
+            // what the link last took was set by hand, whatever the linked design says now.
+            own |= here != was;
+        }
+        if own {
+            set_here.insert(c.id);
+        }
+        if let Some(now) = now {
+            given.insert(c.id, now);
+        }
+        if own || here == now || !(take || (new && recorded)) {
+            continue;
+        }
+        if let Some(x) = d.components.get_mut(at) {
+            x.physical_override = now;
+        }
+        *changed = true;
+        for part in d.opposite_hands_follow_override(id, here) {
+            warnings.push(crate::cmd::component::mirror::no_mirrored_override(d, part));
+        }
+    }
+    ((recorded && !components.is_empty()).then_some(given), set_here)
+}
+
+/// Record that `component.physical_override` set `component` in this design, on the link that keeps
+/// it for its linked design's own: Update Links then keeps the choice, also one that is what the
+/// linked design says today. Nothing for any other component.
+pub(in crate::cmd) fn keep_override_set_here(d: &mut Document, component: u64) {
+    for tree in d.links.values_mut().filter_map(|link| link.tree.as_mut()) {
+        if let Some((&source, _)) = tree.components.iter().find(|(_, here)| **here == component) {
+            tree.overrides_set_here.insert(source);
+        }
+    }
 }
 
 /// Put each folder of `moves` into the folder named with it (`None`: the top level), and return
@@ -1679,7 +1760,7 @@ pub(super) fn sync(
     let top_name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     let state = s.model.state();
     let mut d: Document = (*s.doc).clone();
-    let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
+    let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, true, warnings)?;
     // What is attached to the linked bodies' faces, or reads the bodies by name, stays on them where
     // the link has started or stopped keeping components, which gave the bodies to other components.
     if let (Some(on_faces), Some(made)) = (on_faces, s.model.result(feature)) {

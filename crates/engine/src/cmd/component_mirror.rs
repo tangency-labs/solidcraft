@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::occurrence_mirror::{self, OccurrenceMirror};
-use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
+use solidcraft_doc::{BodyName, Document, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
@@ -145,7 +145,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         };
         let given = |id: u64| s.doc.components.iter().any(|c| c.id == id && c.physical_override.is_some());
         if given(src.component) && !given(component) {
-            warnings.push(no_mirrored_override(s, component));
+            warnings.push(no_mirrored_override(&s.doc, component));
         }
         let occurrence = match kind {
             MirrorAs::Instance => s.doc_mut().add_occurrence(component, src.parent, solidcraft_doc::IDENTITY)?,
@@ -220,8 +220,8 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
 
 /// Why opposite-hand part `component` has no mass override though its source has one
 /// ([`occurrence_mirror::mirrored_override`]).
-pub(super) fn no_mirrored_override(s: &Session, component: u64) -> String {
-    let part = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.as_str()).unwrap_or_default();
+pub(in crate::cmd) fn no_mirrored_override(doc: &Document, component: u64) -> String {
+    let part = doc.components.iter().find(|c| c.id == component).map(|c| c.name.as_str()).unwrap_or_default();
     format!(
         "{part} has no mass override: mirrored, its centre of mass would be more than {} mm from its origin, the most a design holds",
         solidcraft_doc::format::MAX_REAL

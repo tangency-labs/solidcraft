@@ -5776,7 +5776,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
         },
     );
     let mut warnings = Vec::new();
-    super::tree::sync_doc(&mut host_doc, &ModelState::default(), 100, 200, &source, super::tree::Keep::STRUCTURE, None, &mut warnings).unwrap();
+    super::tree::sync_doc(&mut host_doc, &ModelState::default(), 100, 200, &source, super::tree::Keep::STRUCTURE, None, true, &mut warnings).unwrap();
     assert_eq!(
         warnings,
         vec![
@@ -5792,8 +5792,14 @@ fn an_unchanged_link_shares_its_components_and_a_moved_part_keeps_both_placement
     use super::tree::{Keep, SourceComponent, SourceOccurrence, SourceTree, sync_doc};
     use solidcraft_doc::{Component, DesignLink, Document, IDENTITY, LinkTree, ModelState};
 
-    let part =
-        |id, parent, name: &str| SourceComponent { id, parent, name: name.into(), metadata: Default::default(), properties: Default::default() };
+    let part = |id, parent, name: &str| SourceComponent {
+        id,
+        parent,
+        name: name.into(),
+        metadata: Default::default(),
+        properties: Default::default(),
+        physical_override: None,
+    };
     let place = |id, component, parent| SourceOccurrence { id, component, parent, transform: IDENTITY, bom_type: None };
     let mut source = SourceTree {
         components: vec![part(1, 0, "Rail"), part(2, 1, "Pin")],
@@ -5804,7 +5810,7 @@ fn an_unchanged_link_shares_its_components_and_a_moved_part_keeps_both_placement
         Document { components: vec![Component { id: 100, name: "Unit".into(), ..Component::default() }].into(), next_id: 300, ..Document::default() };
     host.links.insert(100, DesignLink { path: "unit.sc".into(), feature: 200, tree: Some(LinkTree::default()), ..DesignLink::default() });
     let update = |d: &mut Document, source: &SourceTree| {
-        sync_doc(d, &ModelState::default(), 100, 200, source, Keep::STRUCTURE, None, &mut Vec::new()).unwrap().synced.changed
+        sync_doc(d, &ModelState::default(), 100, 200, source, Keep::STRUCTURE, None, true, &mut Vec::new()).unwrap().synced.changed
     };
     assert!(update(&mut host, &source));
     let before = host.components.clone();
