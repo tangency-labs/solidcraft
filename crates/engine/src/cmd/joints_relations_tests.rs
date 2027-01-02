@@ -1550,6 +1550,34 @@ fn an_axis_from_an_edge_is_found_on_its_own_part() {
     assert!(up.z.abs() > 1.0 - 1e-9, "the block's upright edge stays upright: {up:?}");
 }
 
+/// An axis along an edge is looked for on the bodies once: solving the joints again finds it kept,
+/// and a part whose shape changed has its edge looked for again.
+#[test]
+fn an_axis_from_an_edge_is_kept_while_its_part_is_the_same() {
+    let mut s = plate_and_block_at_one_origin();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "component.create", json!({"name": "Post"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 20, "height": 20, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let edge = json!({"occurrence": "Post", "axis": {"type": "geo", "geo": {"type": "edge", "at": [20, 0, 10]}}});
+    let r = constrain(&mut s, "concentric", json!({"occurrence": "Plate", "axis": "Z"}), edge, json!({}));
+    assert!(clean(&r), "{r}");
+    let side = s.doc.assembly.joints[0].b.clone();
+    let axis = |s: &Session| solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &side).unwrap()[3];
+    let first = axis(&s);
+    let looked = s.model.state().origin_resolutions();
+    assert!(looked > 0, "the edge was looked for");
+    for _ in 0..3 {
+        assert_eq!(axis(&s), first);
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence": "Block", "translate": [0, 0, 7], "capture": true}));
+    assert_eq!(axis(&s), first);
+    assert_eq!(s.model.state().origin_resolutions(), looked, "looked for again on the same body");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "20.01 mm"}));
+    assert!((axis(&s)[0] - 20.01).abs() < 1e-9, "the axis follows its edge: {:?}", axis(&s));
+    assert!(s.model.state().origin_resolutions() > looked);
+}
+
 /// A rule that fixes no facing keeps the way the part faces between two datums (an axis or a plane
 /// on each side) too, whether the block stands upright or upside down, and `flip` turns it over.
 #[test]

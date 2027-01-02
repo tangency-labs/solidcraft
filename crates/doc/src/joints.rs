@@ -2243,11 +2243,7 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         AxisRef::Target(AxisTarget::Geo { geo }) => {
             // An edge or a face is picked in the part's own coordinates, where a body of another
             // part can have one at the same place: it is looked for on the part's own bodies first.
-            let own = matches!(geo, crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. }).then(|| {
-                let mut own = ModelState::default();
-                own.bodies = component_bodies(doc, st, comp).into_iter().cloned().collect();
-                own
-            });
+            let own = on_a_body(geo).then(|| only_bodies(component_bodies(doc, st, comp)));
             let on_own = |own: &&ModelState| {
                 let ctx = crate::construct::Ctx { doc, vals: params.values(), st: own, depth: 0, component: comp };
                 crate::construct::line(&ctx, geo).is_ok()
@@ -2271,6 +2267,18 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
             })
         }
     }
+}
+
+/// Whether `geo` is an edge or a face of a body.
+fn on_a_body(geo: &crate::construct::GeoRef) -> bool {
+    matches!(geo, crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. })
+}
+
+/// A model of `bodies` and nothing else, to look for geometry on them alone.
+fn only_bodies<'a>(bodies: impl IntoIterator<Item = &'a crate::ModelBody>) -> ModelState {
+    let mut only = ModelState::default();
+    only.bodies = bodies.into_iter().cloned().collect();
+    only
 }
 
 /// Resolve a joint origin to a frame in its component's coordinates (its `occurrence`'s: an
@@ -2436,6 +2444,24 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
             }
         }
         return Ok(made);
+    }
+    // An axis along an edge or of a round face is kept the same way where the component's own bodies have
+    // it ([`axis_ref`] looks there first). One found on another component's body only depends on the whole
+    // model: it is looked for again.
+    if let Snap::Axis { axis, x: None | Some(XRef::Dir(_)), .. } = &o.snap
+        && let AxisRef::Target(AxisTarget::Geo { geo }) = axis.as_ref()
+        && on_a_body(geo)
+        && let Some((key, bodies)) = origin_key(doc, o, bodies_for)
+    {
+        if let Some(Ok(found)) = st.origin_frames.get(&key, &bodies) {
+            return Ok(found);
+        }
+        st.origin_frames.note_resolved();
+        let own = only_bodies(bodies_for(component_of(doc, o.part())?));
+        if let Ok(made) = resolve_snap(doc, &own, o, side, params, false) {
+            st.origin_frames.put(key, Ok(made), bodies);
+            return Ok(made);
+        }
     }
     resolve_snap(doc, st, o, side, params, false)
 }
