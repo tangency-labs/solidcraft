@@ -8257,6 +8257,291 @@ fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     assert!(close(driven_value(&sk, &k), 3.0));
 }
 
+/// The circle `mid` of radius 35 and its offsets: what `offsets` asks for of each, in turn.
+fn circle_with_offsets(offsets: &[(&str, Value, Value)]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "wall", "expression": "5 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 35, "id": "mid"}));
+    for (curve, distance, more) in offsets {
+        let mut offset = json!({"curves": [curve], "distance": distance});
+        offset.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "sketch.offset", offset);
+    }
+    s
+}
+
+/// The sketch is solved with no freedom left, and its circles have the radii `want`.
+#[track_caller]
+fn has_radii(s: &Session, want: &[f64], when: &str) {
+    let radius = |c: &Curve| if let CurveKind::Circle { r, .. } = c.kind { Some(r) } else { None };
+    let mut now: Vec<f64> = sketch(s).curves.iter().filter_map(radius).collect();
+    now.sort_by(f64::total_cmp);
+    let mut want = want.to_vec();
+    want.sort_by(f64::total_cmp);
+    assert!(now.len() == want.len() && now.iter().zip(&want).all(|(a, b)| close(*a, *b)), "{when}: {now:?}, not {want:?}");
+    let state = s.model.state();
+    let report = &state.sketch(s.active_sketch.unwrap()).unwrap().report;
+    assert!(report.keeps_orientation() && report.dof == 0, "{when}: {report:?}");
+}
+
+/// A circle has several offsets, and one of them has a size. A new distance moves the circle, and
+/// the offsets without a size follow it, however they were made (#46120). They stayed beside the
+/// place the circle had before.
+#[test]
+fn the_other_offsets_follow_a_new_distance_beside_a_sized_one() {
+    type Case = (&'static str, Vec<(&'static str, Value, Value)>, &'static str, &'static str, fn(f64) -> Vec<f64>);
+    let wall = || json!("wall");
+    let (inside, outside) = (json!({"side": [0, 0]}), json!({"side": [90, 0]}));
+    let both = || vec![("mid", wall(), json!({"symmetric": true}))];
+    let cases: [Case; 8] = [
+        ("the inner one sized", both(), "c1", "30 mm", |d| vec![30.0, 30.0 + d, 30.0 + 2.0 * d]),
+        ("the outer one sized", both(), "c2", "40 mm", |d| vec![40.0 - 2.0 * d, 40.0 - d, 40.0]),
+        ("a size by the same parameter", both(), "c1", "6 * wall", |d| vec![6.0 * d, 7.0 * d, 8.0 * d]),
+        ("two distances", vec![("mid", wall(), json!({"side": [0, 0], "distance2": "wall / 2"}))], "c1", "30 mm", |d| {
+            vec![30.0, 30.0 + d, 30.0 + 1.5 * d]
+        }),
+        ("one after the other", vec![("mid", wall(), inside.clone()), ("mid", wall(), outside.clone())], "c1", "30 mm", |d| {
+            vec![30.0, 30.0 + d, 30.0 + 2.0 * d]
+        }),
+        ("the sized one last", vec![("mid", wall(), outside.clone()), ("mid", wall(), inside.clone())], "c2", "30 mm", |d| {
+            vec![30.0, 30.0 + d, 30.0 + 2.0 * d]
+        }),
+        (
+            "offsets of both",
+            vec![
+                ("mid", wall(), inside.clone()),
+                ("c1", json!("4 mm"), inside.clone()),
+                ("mid", wall(), outside.clone()),
+                ("c3", json!("4 mm"), outside.clone()),
+            ],
+            "c1",
+            "30 mm",
+            |d| vec![26.0, 30.0, 30.0 + d, 30.0 + 2.0 * d, 34.0 + 2.0 * d],
+        ),
+        ("two on each side", vec![("mid", wall(), json!({"symmetric": true, "instances": 2}))], "c1", "30 mm", |d| {
+            vec![30.0 - d, 30.0, 30.0 + d, 30.0 + 2.0 * d, 30.0 + 3.0 * d]
+        }),
+    ];
+    for (name, offsets, sized, size, want) in cases {
+        let mut s = circle_with_offsets(&offsets);
+        run(&mut s, "sketch.dimension", json!({"entities": [sized], "type": "radius", "value": size}));
+        has_radii(&s, &want(5.0), name);
+        for d in [8.0, 3.0, 5.5] {
+            run(&mut s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+            has_radii(&s, &want(d), &format!("{name}, {d} mm"));
+        }
+        run(&mut s, "timeline.compute_all", json!({}));
+        has_radii(&s, &want(5.5), &format!("{name}, built anew"));
+    }
+
+    // The distance typed in the sketch, with no parameter of the design's.
+    let mut s = circle_with_offsets(&[("mid", json!(5), json!({"symmetric": true, "param": "gap"}))]);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": 30}));
+    for d in [8.0, 3.0] {
+        run(&mut s, "parameters.change", json!({"name": "gap", "expression": d}));
+        has_radii(&s, &[30.0, 30.0 + d, 30.0 + 2.0 * d], &format!("typed {d}"));
+    }
+}
+
+/// Two edits that already moved both sides before #46120: a new size on one side, and a new distance
+/// with the size on the circle between them.
+#[test]
+fn a_new_size_moves_the_offsets_on_both_sides() {
+    let sized = |id: &str, size: f64| {
+        let mut s = circle_with_offsets(&[("mid", json!("wall"), json!({"symmetric": true}))]);
+        let made = run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "radius", "value": size}));
+        (s, made["param"].as_str().unwrap().to_string())
+    };
+    let (mut s, size) = sized("c1", 30.0);
+    for r in [33.0, 20.0] {
+        run(&mut s, "parameters.change", json!({"name": size, "expression": format!("{r} mm")}));
+        has_radii(&s, &[r, r + 5.0, r + 10.0], &format!("{r} mm inside"));
+    }
+    let (mut s, _) = sized("mid", 35.0);
+    for d in [8.0, 3.0] {
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+        has_radii(&s, &[35.0 - d, 35.0, 35.0 + d], &format!("{d} mm beside the circle"));
+    }
+}
+
+/// A distance that leaves no room for the other side is refused, as any offset too large for its
+/// circle is (#46120). With the outer circle of radius 40 held, 21 mm puts the middle one at 19.
+#[test]
+fn a_distance_without_room_on_the_other_side_of_a_sized_offset_is_refused() {
+    let mut s = circle_with_offsets(&[("mid", json!("wall"), json!({"symmetric": true}))]);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "type": "radius", "value": 40}));
+    let before = s.doc.to_json();
+    let e = s.execute("parameters.change", &json!({"name": "wall", "expression": "21 mm"})).unwrap_err().to_string();
+    assert!(e.contains("the offset collapses a circle") && e.contains("the values were not changed"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "parameters.change", json!({"name": "wall", "expression": "19 mm"}));
+    has_radii(&s, &[2.0, 21.0, 40.0], "19 mm");
+}
+
+/// The ring and the frame of #46120, 10 mm high, drawn from the middle of their walls. The wall is
+/// twice the distance, the ring's hole keeps its radius of 30 and the frame its length of 60.
+#[test]
+fn a_wall_drawn_from_its_middle_gets_its_new_thickness() {
+    let check = |s: &mut Session, want: fn(f64) -> f64| {
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 10}));
+        for d in [5.0, 8.0, 3.0, 5.0, 3.0] {
+            run(s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+            let volume = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - want(d)).abs() < 1e-3, "{d} mm: {volume}, not {}", want(d));
+        }
+    };
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "wall", "expression": "5 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        s
+    };
+    let mut ring = start();
+    run(&mut ring, "sketch.circle.center", json!({"center": [0, 0], "radius": 35, "construction": true, "id": "mid"}));
+    run(&mut ring, "sketch.offset", json!({"curves": ["mid"], "distance": "wall", "symmetric": true}));
+    run(&mut ring, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": "30 mm"}));
+    check(&mut ring, |d| 10.0 * std::f64::consts::PI * ((30.0 + 2.0 * d) * (30.0 + 2.0 * d) - 900.0));
+
+    let mut frame = start();
+    run(&mut frame, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 30], "construction": true}));
+    run(&mut frame, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "wall", "symmetric": true}));
+    run(&mut frame, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut frame, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "30 mm"}));
+    run(&mut frame, "sketch.dimension", json!({"entities": ["l9"], "type": "length", "value": "60 mm"}));
+    check(&mut frame, |d| 10.0 * (60.0 * (30.0 + 2.0 * d) - (60.0 - 4.0 * d) * (30.0 - 2.0 * d)));
+}
+
+/// A frame drawn from the middle of its wall, 50 long and 30 high there, with a corner of its inner or
+/// its outer side on the origin and no size on either (#46120). That corner has the solver place its
+/// side too (#45177), and the other side stayed beside the place the middle had before.
+#[test]
+fn a_frame_with_a_corner_on_the_origin_follows_a_new_distance() {
+    for (held, steps) in [("l5", [0.0, -1.0, -2.0]), ("l9", [2.0, 1.0, 0.0])] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "wall", "expression": "5 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [55, 35], "construction": true}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "wall", "symmetric": true}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 50}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": 30}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{held}.start"), "b": "origin"}));
+        for d in [8.0, 3.0, 5.5] {
+            run(&mut s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+            let sk = sketch(&s);
+            for (side, step) in ["l5", "l1", "l9"].into_iter().zip(steps) {
+                let corner = sk.point(sk.resolve_point(&format!("{side}.start")).unwrap()).unwrap();
+                assert!(
+                    (corner.x - step * d).abs() < 1e-6 && (corner.y - step * d).abs() < 1e-6,
+                    "{held} on the origin, {d} mm: {side} starts at {corner:?}, not {}",
+                    step * d
+                );
+            }
+        }
+    }
+}
+
+/// A quarter arc offset both ways with its ends closed, its inner side of radius 30 (#46120). The
+/// half circles at the ends have the distance as their radius.
+#[test]
+fn both_sides_of_an_arc_follow_a_new_distance_when_one_has_a_size() {
+    for ends in ["line", "arc"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [35, 0], "end": [0, 35], "construction": true}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "a1.center"}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"points": ["a1.center", "a1.start"]}));
+        run(&mut s, "sketch.constraint.vertical", json!({"points": ["a1.center", "a1.end"]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": 5, "symmetric": true, "ends": ends, "param": "wall"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a2"], "type": "radius", "value": 30}));
+        for d in [5.0, 8.0, 3.0] {
+            run(&mut s, "parameters.change", json!({"name": "wall", "expression": d}));
+            let quarter = ((30.0 + 2.0 * d) * (30.0 + 2.0 * d) - 900.0) / 4.0;
+            let want = std::f64::consts::PI * (quarter + if ends == "arc" { d * d } else { 0.0 });
+            let area: f64 = profiles(&s).iter().sum();
+            assert!((area - want).abs() < 1e-4, "{ends} ends, {d} mm: {area}, not {want}");
+        }
+    }
+}
+
+/// A line of its own touches the circle and has an offset 4 mm outside (#46120). A new distance of the
+/// circle's offset moves the circle, the circle moves the line, and the line's offset follows too. It
+/// stayed where it was, 1 mm beside the line at 8 mm.
+#[test]
+fn the_offset_of_a_line_that_touches_the_circle_follows_a_new_distance() {
+    let mut s = circle_with_offsets(&[("mid", json!("wall"), json!({"side": [0, 0]}))]);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": 30}));
+    run(&mut s, "sketch.line", json!({"points": [[35, -10], [35, 10]], "infer": false, "ids": ["side"]}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "side"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "mid", "b": "side"}));
+    run(&mut s, "sketch.offset", json!({"curves": ["side"], "distance": 4, "side": [60, 0]}));
+    for d in [5.0, 8.0, 3.0] {
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+        let sk = sketch(&s);
+        for (line, want) in [("side", 30.0 + d), ("l1", 34.0 + d)] {
+            let x = sk.point(sk.resolve_point(&format!("{line}.start")).unwrap()).unwrap().x;
+            assert!((x - want).abs() < 1e-6, "{line} at {d} mm: {x}, not {want}");
+        }
+    }
+}
+
+/// An outline of two lines and a spline, offset outward, with a second offset of its two lines
+/// inward, whose lower side is 35 long (#46120). At a distance `d` the corner of the lines is at
+/// `35 + d`, and the outline's right side at `35 + 2 d`. The spline's offset changes its points with
+/// the distance, and such a sketch stays stored as it was: Compute All left the outline behind too.
+#[test]
+fn an_outline_with_a_spline_follows_a_new_distance_beside_a_sized_offset() {
+    for distances in [&[3.0][..], &[8.0, 3.0]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30]], "ids": ["a", "b"]}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "a"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "b"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[40, 30], [30, 45], [5, 40], [0, 0]]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "a.start"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "b.end", "b": "s1.start"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "a.start", "b": "s1.end"}));
+        let inward = json!({"curves": ["a", "b"], "distance": 5, "side": [20, 10], "chain": false, "param": "wall"});
+        let inner = ids(&run(&mut s, "sketch.offset", inward)["curves"]);
+        let outer = ids(&run(&mut s, "sketch.offset", json!({"curves": ["a"], "distance": "wall", "side": [20, -20]}))["curves"]);
+        run(&mut s, "sketch.dimension", json!({"entities": [inner[0]], "type": "length", "value": 35}));
+        let outer: Vec<String> = outer.into_iter().filter(|id| id.starts_with('l')).collect();
+        assert_eq!((inner.len(), outer.len()), (2, 2), "{inner:?} {outer:?}");
+        let holds = |s: &Session, d: f64, when: &str| {
+            let sk = sketch(s);
+            let start = |id: &str| sk.point(sk.resolve_point(&format!("{id}.start")).unwrap()).unwrap();
+            let found = [start("b").x, start(&inner[1]).x, start(&outer[1]).x, start(&outer[0]).y];
+            let want = [35.0 + d, 35.0, 35.0 + 2.0 * d, -d];
+            assert!(found.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{d} mm, {when}: {found:?}, not {want:?}");
+        };
+        for &d in distances {
+            run(&mut s, "parameters.change", json!({"name": "wall", "expression": d}));
+            holds(&s, d, "changed");
+            run(&mut s, "timeline.compute_all", json!({}));
+            holds(&s, d, "built anew");
+        }
+    }
+}
+
+/// `offset-beside-a-sized-one-0.79.0.sc`, saved by SolidCraft 0.79.0, is a plate with that outline,
+/// drawn with a distance of 5 mm and then set to 3: its right side is at 43, where the corner at 38
+/// and the distance make 41 (#46120). It opens as saved and the note says so. Undo shows it as it is
+/// built now, and so does Compute All.
+#[test]
+fn a_plate_0_79_0_saved_with_its_outline_left_behind_is_solved_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-beside-a-sized-one-0.79.0.sc");
+    let right = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["max"][0].as_f64().unwrap();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((right(&mut s) - 43.0).abs() < 1e-5, "shown as saved: {}", right(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently"), "{said}");
+    assert!((right(&mut s) - 43.0).abs() < 1e-5, "kept as saved: {}", right(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((right(&mut s) - 41.0).abs() < 1e-5, "rebuilt: {}", right(&mut s));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!((right(&mut s) - 41.0).abs() < 1e-5, "built anew: {}", right(&mut s));
+}
+
 #[test]
 fn a_splines_offset_keeps_its_distance_driving() {
     let mut s = new_sketch();

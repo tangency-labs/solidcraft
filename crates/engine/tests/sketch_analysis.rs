@@ -210,3 +210,36 @@ fn document_analysis_levels_survive_parameter_application_and_offset_retries() {
         compare_document_levels(doc, id, false);
     }
 }
+
+/// A new distance is solved a second time only where one offset of the circle has a size and
+/// another follows (#46120). Every other sketch with offsets takes the solves it took.
+#[test]
+fn only_a_new_distance_beside_a_sized_offset_is_solved_again() {
+    // The solves for `wall` at `distance` of a circle drawn with offsets at 5 mm, `sized` or not.
+    let solves = |both: bool, sized: bool, distance: &str| {
+        let mut s = crate::session();
+        s.execute("parameters.add", &json!({"name": "wall", "expression": "5 mm"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let id = s.active_sketch.unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 35, "id": "mid"})).unwrap();
+        let sides = if both { json!({"symmetric": true}) } else { json!({"side": [0, 0]}) };
+        let mut offset = json!({"curves": ["mid"], "distance": "wall"});
+        offset.as_object_mut().unwrap().extend(sides.as_object().unwrap().clone());
+        s.execute("sketch.offset", &offset).unwrap();
+        if sized {
+            s.execute("sketch.dimension", &json!({"entities": ["c1"], "type": "radius", "value": 30})).unwrap();
+        }
+        let doc = Arc::make_mut(&mut s.doc);
+        doc.change_param("wall", distance, None, None).unwrap();
+        let (input, values) = (doc.sketch(id).unwrap(), doc.param_values().0);
+        let mut solved = input.clone();
+        let (report, profile) = capture(|| doc.solve_sketch(&values, &mut solved, &input.driving_values(), Some(input)).unwrap());
+        assert!(report.ok());
+        profile.counters.solve_calls
+    };
+    let usual = solves(true, false, "5 mm");
+    for (both, sized, distance) in [(true, false, "8 mm"), (true, true, "5 mm"), (false, true, "5 mm"), (false, true, "8 mm")] {
+        assert_eq!(solves(both, sized, distance), usual, "both sides: {both}, a size: {sized}, {distance}");
+    }
+    assert_eq!(solves(true, true, "8 mm"), 2 * usual);
+}
