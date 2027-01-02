@@ -13,6 +13,7 @@ pub mod apps;
 pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
+mod bodies_apart;
 pub mod browser_ahead;
 pub mod browser_find;
 pub mod capture;

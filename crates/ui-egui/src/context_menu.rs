@@ -399,6 +399,8 @@ pub struct MenuState {
     pub(crate) joint_move_warning: Option<crate::joint_handles::Blocked>,
     /// Extract to File's full check for the open component menu.
     pub(crate) extract_trial: ExtractTrial,
+    /// The answers of the quick check, for the menu's next frames.
+    extract_refusals: std::sync::Mutex<ExtractRefusals>,
     /// Identical copies Extract to File found, waiting to be linked too.
     pub link_copies: Option<crate::linked_source::Copies>,
     /// The Properties window: title and measurements.
@@ -2637,6 +2639,20 @@ fn open_body_design_items(app: &SolveApp, bodies: &[String]) -> Vec<Item> {
     world.body(name).map(|body| open_design_items(app, app.session.doc.model_body_component(body))).unwrap_or_default()
 }
 
+/// The Move/Copy entry of a placement's menu without the rest of the menu, which costs more than
+/// starting the command does.
+pub(crate) fn move_occurrence_item(app: &SolveApp, path: &[u64]) -> Option<Item> {
+    let placement = app.session.occurrence_placement(path).ok()?;
+    let movable = !placement.grounded && app.session.held_by_rigid_group(placement.occurrence).is_none();
+    let on = movable || crate::browser::selected_occurrence_paths(app, path).len() > 1;
+    Some(act("ui.moveOccurrence", "Move/Copy", "move").with(move_params(path)).on(on))
+}
+
+/// What Move/Copy of the placement at `path` runs with.
+fn move_params(path: &[u64]) -> Value {
+    json!({"occurrence": path.last(), "path": path})
+}
+
 /// The menu of the placement at `path`: its component's menu, with the rows aimed at this
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
@@ -2692,10 +2708,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
                 item.params = Some(params);
             }
         }
-        "ui.moveOccurrence" => {
-            item.params = Some(json!({"occurrence": placement.occurrence, "path": path}));
-            item.enabled = movable || selected_paths.len() > 1;
-        }
+        "ui.moveOccurrence" => (item.params, item.enabled) = (Some(move_params(path)), movable || selected_paths.len() > 1),
         "ui.properties" => item.params = Some(json!({"occurrence": placement.occurrence, "path": path})),
         "ui.turnUpAxis" => item.enabled = movable,
         "occurrence.move" => {
@@ -3029,7 +3042,7 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
         }
     }
     if id == 0 {
-        own.push(act("ui.splitPartFiles", "Split into Part Files", "export").off_because(crate::linked_source::split_refusal(app)));
+        own.push(act("ui.splitPartFiles", "Split into Part Files", "export").off_because(split_refusal(app)));
     }
     own.push(Item::sep());
     own.push(
@@ -4941,7 +4954,7 @@ pub(crate) fn refresh_extract_trial(app: &mut SolveApp, ctx: &egui::Context) {
         && app.menu.extract_trial.asked != Some((now.0, now.1, id))
     {
         // The cheap check's reason needs no trial.
-        let job = if app.session.extract_refusal(id).is_none() { try_extract_beside(&app.session, id) } else { None };
+        let job = if quick_extract_refusal(app, id).is_none() { try_extract_beside(&app.session, id) } else { None };
         app.menu.extract_trial = ExtractTrial { asked: Some((now.0, now.1, id)), job, why: None };
     }
     let trial = &mut app.menu.extract_trial;
@@ -4977,11 +4990,88 @@ fn try_extract_beside(_session: &solidcraft_engine::Session, _id: u64) -> Option
     None
 }
 
+/// What the quick check said, kept while nothing it reads changes: an open menu is built again in
+/// every frame, and the check goes over the whole timeline of a component whose bodies were built
+/// outside it.
+#[derive(Default)]
+struct ExtractRefusals {
+    of: Option<RefusalsOf>,
+    components: std::collections::BTreeMap<u64, Option<String>>,
+    split: Option<Option<String>>,
+}
+
+/// What the kept answers are of.
+#[derive(PartialEq, Eq)]
+struct RefusalsOf {
+    session: u64,
+    /// Counts every change of the design, the model, the moves not captured, the file and the view.
+    revision: u64,
+    /// Counts the changes to the document, also those made in place.
+    doc_revision: u64,
+    doc: usize,
+    uncaptured: bool,
+    /// The model, and how many features fail in it: a check beside the window may find one later.
+    model: usize,
+    failing: usize,
+    /// Splitting needs the design's file, and says so in the user's language.
+    saved: bool,
+    language: String,
+}
+
+impl ExtractRefusals {
+    /// The answers for the design as it is.
+    fn now(app: &SolveApp) -> std::sync::MutexGuard<'_, Self> {
+        let s = &app.session;
+        let of = Some(RefusalsOf {
+            session: s.uid,
+            revision: s.revision,
+            doc_revision: s.doc_revision(),
+            doc: std::sync::Arc::as_ptr(&s.doc) as usize,
+            uncaptured: !s.uncaptured_moves().is_empty(),
+            model: std::sync::Arc::as_ptr(&s.model.state()) as usize,
+            failing: s.model.results.iter().filter(|r| r.error.is_some()).count(),
+            saved: s.path.is_some(),
+            language: app.preferences.language.clone(),
+        });
+        let mut kept = app.menu.extract_refusals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if kept.of != of {
+            *kept = Self { of, ..Self::default() };
+        }
+        kept
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the quick check, or the one for splitting, ran.
+    pub(crate) static EXTRACT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`solidcraft_engine::Session::extract_refusal`], asked once for the design as it is.
+fn quick_extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
+    let ask = || {
+        #[cfg(test)]
+        EXTRACT_CHECKS.with(|n| n.set(n.get() + 1));
+        app.session.extract_refusal(id)
+    };
+    ExtractRefusals::now(app).components.entry(id).or_insert_with(ask).clone()
+}
+
+/// [`crate::linked_source::split_refusal`], asked once for the design as it is.
+fn split_refusal(app: &SolveApp) -> Option<String> {
+    let ask = || {
+        #[cfg(test)]
+        EXTRACT_CHECKS.with(|n| n.set(n.get() + 1));
+        crate::linked_source::split_refusal(app)
+    };
+    ExtractRefusals::now(app).split.get_or_insert_with(ask).clone()
+}
+
 /// Why Extract to File and Save as Part File are off for component `id`, or `None`: the cheap
 /// check, then the full one once it has answered for the design as it is.
 fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
     let trial = &app.menu.extract_trial;
-    app.session.extract_refusal(id).or_else(|| trial.why.clone().filter(|_| trial.asked == Some((app.session.uid, app.session.revision, id))))
+    quick_extract_refusal(app, id).or_else(|| trial.why.clone().filter(|_| trial.asked == Some((app.session.uid, app.session.revision, id))))
 }
 
 /// Every entry of a target's menu, its rows first and then what their flyouts hold, level by

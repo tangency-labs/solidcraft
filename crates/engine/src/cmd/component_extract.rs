@@ -17,7 +17,7 @@
 //! subcomponents) is refused.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use cad_values::Vec3;
@@ -31,6 +31,7 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
+use crate::bodies_apart::BodiesApart;
 use crate::cmd::markups;
 use crate::cmd::measured_body::Timeline;
 use crate::cmd::measurements;
@@ -1067,25 +1068,34 @@ fn shareable(s: &Session, c: u64) -> bool {
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
 /// built, changed, moved to another component or used up.
 pub(in crate::cmd) fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+    touched_among(before.bodies.iter(), after.bodies.iter(), |b| doc.model_body_component(b))
+}
+
+/// [`touched`] of the bodies given, each in the component `home` says.
+fn touched_among<'a>(
+    before: impl Iterator<Item = &'a ModelBody>,
+    after: impl Iterator<Item = &'a ModelBody>,
+    home: impl Fn(&ModelBody) -> u64,
+) -> BTreeSet<String> {
     // Each state's bodies by name, the first of a name kept, as `ModelState::body` finds it: a
     // search along the state for every body made each call cost the square of the bodies.
-    fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
-        let mut named = std::collections::HashMap::new();
-        for b in &state.bodies {
-            named.entry(b.name.as_str()).or_insert(b);
-        }
-        named
+    let mut was: HashMap<&str, &ModelBody> = HashMap::new();
+    for b in before {
+        #[cfg(test)]
+        tests::BODIES_INDEXED.with(|n| n.set(n.get() + 1));
+        was.entry(b.name.as_str()).or_insert(b);
     }
-    #[cfg(test)]
-    tests::BODIES_INDEXED.with(|n| n.set(n.get() + before.bodies.len() + after.bodies.len()));
-    let (was, now) = (by_name(before), by_name(after));
-    let mut out: BTreeSet<String> = before.bodies.iter().filter(|b| !now.contains_key(b.name.as_str())).map(|b| b.name.clone()).collect();
-    for b in &after.bodies {
-        let same = was.get(b.name.as_str()).is_some_and(|old| old.body.same(&b.body) && doc.model_body_component(old) == doc.model_body_component(b));
-        if !same {
+    let mut lost: BTreeSet<&str> = was.keys().copied().collect();
+    let mut out = BTreeSet::new();
+    for b in after {
+        #[cfg(test)]
+        tests::BODIES_INDEXED.with(|n| n.set(n.get() + 1));
+        lost.remove(b.name.as_str());
+        if !was.get(b.name.as_str()).is_some_and(|old| old.body.same(&b.body) && home(old) == home(b)) {
             out.insert(b.name.clone());
         }
     }
+    out.extend(lost.into_iter().map(str::to_string));
     out
 }
 
@@ -1102,10 +1112,15 @@ fn history_from_outside(
 ) -> Result<BTreeSet<u64>> {
     let empty = ModelState::default();
     let mut steps: Vec<(&solidcraft_doc::Feature, BTreeSet<String>)> = Vec::new();
+    // The component of each feature, which a body no one moved is in.
+    let homes: HashMap<u64, u64> = s.doc.features.iter().map(|f| (f.id, f.component)).collect();
+    let home = |b: &ModelBody| s.doc.model_body_component_with(b, |id| homes.get(&id).copied());
+    let mut apart = BodiesApart::default();
     let mut before: &ModelState = &empty;
     for f in &s.doc.features {
         let Some(r) = s.model.result(f.id) else { continue };
-        steps.push((f, touched(&s.doc, before, &r.state)));
+        let (was, now) = apart.step(before, &r.state);
+        steps.push((f, touched_among(was.into_iter(), now.into_iter(), home)));
         before = &r.state;
     }
     let state = s.model.state();
@@ -7773,6 +7788,113 @@ mod tests {
         // Every part can go, as before.
         for c in s.doc.components.iter().filter(|c| c.id != 0) {
             assert_eq!(s.extract_refusal(c.id), None, "{}", c.name);
+        }
+    }
+
+    /// Checks that the bodies found along `states` are those [`touched`] finds from one to the next,
+    /// and returns how many it found.
+    fn same_along(doc: &Document, states: &[&ModelState], what: &str) -> usize {
+        let empty = ModelState::default();
+        let mut apart = BodiesApart::default();
+        let mut before = &empty;
+        let mut found = 0;
+        for (k, after) in states.iter().enumerate() {
+            let (was, now) = apart.step(before, after);
+            let t = touched_among(was.into_iter(), now.into_iter(), |b| doc.model_body_component(b));
+            assert_eq!(t, touched(doc, before, after), "{what}, state {k}");
+            found += t.len();
+            before = after;
+        }
+        found
+    }
+
+    /// Checking one component reads the bodies each feature made or moved, not every body of the
+    /// design for every feature: a right-click on it held the window for seconds (#46639).
+    #[test]
+    fn a_check_reads_only_the_bodies_each_feature_changed() {
+        for n in [20, 60] {
+            let s = parts_from_bodies(n);
+            let c = s.doc.components.iter().map(|c| c.id).max().unwrap();
+            BODIES_INDEXED.with(|read| read.set(0));
+            assert_eq!(s.extract_refusal(c), None);
+            let read = BODIES_INDEXED.with(std::cell::Cell::get);
+            assert!((n..=8 * n).contains(&read), "{read} bodies read for {n} parts");
+        }
+    }
+
+    /// The bodies found along the timeline are those the comparison of every body finds: in designs
+    /// that make, join, cut, move, rename, remove and suppress, after undo, in a design opened from
+    /// its file (whose states may share nothing), and where two bodies have one name.
+    #[test]
+    fn bodies_touched_along_the_timeline_are_those_of_a_full_comparison() {
+        for seed in 1..=12_u64 {
+            let mut dice = seed;
+            let mut roll = |n: usize| {
+                dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (dice >> 33) as usize % n
+            };
+            let mut s = Session::default();
+            for name in ["A", "B"] {
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "component.create", json!({"name": name}));
+            }
+            let mut ran = 0;
+            for k in 0..30 {
+                let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+                let pick = |at: usize| names.get(at % names.len().max(1)).cloned().unwrap_or_default();
+                let (one, other, choice) = (pick(roll(97)), pick(roll(89)), roll(12));
+                let component = [0, 1, 2].map(|i| s.doc.components.get(i).map_or(0, |c| c.id))[roll(3)];
+                let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+                let feature = features.get(roll(83) % features.len().max(1)).copied().unwrap_or_default();
+                let at = [roll(6) * 7, roll(6) * 7, 0];
+                let (id, p) = match choice {
+                    0..=3 => (
+                        "solid.box",
+                        json!({"length": 10, "width": 10, "height": 10, "corner": at, "operation": "new", "body_name": format!("B{k}")}),
+                    ),
+                    4 => ("solid.combine", json!({"target": one, "tools": [other], "operation": "join"})),
+                    5 => ("solid.combine", json!({"target": one, "tools": [other], "operation": "cut", "keep_tools": true})),
+                    6 => ("component.move_bodies", json!({"bodies": [one], "component": component})),
+                    7 => ("body.rename", json!({"body": one, "name": format!("N{k}")})),
+                    8 => ("solid.move", json!({"bodies": [one], "translate": [3, 0, 0]})),
+                    9 => ("timeline.suppress", json!({"feature": feature, "suppressed": true})),
+                    10 => ("edit.undo", json!({})),
+                    _ => ("component.activate", json!({"component": component})),
+                };
+                // Some are refused, as a join of a body with itself.
+                ran += usize::from(s.execute(id, &p).is_ok());
+                let states: Vec<&ModelState> = s.model.results.iter().map(|r| &*r.state).collect();
+                same_along(&s.doc, &states, &format!("seed {seed}, command {k} {id}"));
+            }
+            assert!(ran >= 15, "seed {seed}: {ran} commands ran");
+            // States that share nothing.
+            let apart: Vec<ModelState> = s
+                .model
+                .results
+                .iter()
+                .map(|r| {
+                    let mut st = (*r.state).clone();
+                    st.bodies = st.bodies.to_vec().into_iter().collect();
+                    st
+                })
+                .collect();
+            assert!(same_along(&s.doc, &apart.iter().collect::<Vec<_>>(), "nothing shared") > 0);
+        }
+
+        // Two bodies of one name, among the shared ones, coming and going.
+        let s = parts_from_bodies(8);
+        let states: Vec<&ModelState> = s.model.results.iter().map(|r| &*r.state).collect();
+        let last = *states.last().unwrap();
+        for (named, by) in [(1, 0), (0, 7), (6, 3)] {
+            let mut twice = last.clone();
+            twice.bodies.get_mut(named).unwrap().name = format!("B{by}");
+            let mut fewer = twice.clone();
+            fewer.bodies.remove(by);
+            let mut more = twice.clone();
+            more.bodies.push(states[0].bodies[0].clone());
+            let mut along = states.clone();
+            along.extend([&twice, &twice, &fewer, &twice, &more, &twice, last, &fewer, last]);
+            assert!(same_along(&s.doc, &along, &format!("body {named} named as {by}")) > 0);
         }
     }
 
