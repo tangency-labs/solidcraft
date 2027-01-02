@@ -38,6 +38,7 @@ pub struct HdrDecodeTask {
     pixels: Vec<[f32; 3]>,
     x: usize,
     work: u64,
+    reversed: bool,
 }
 impl HdrDecodeTask {
     pub fn new(source: HdrSource) -> Result<Self> {
@@ -48,7 +49,14 @@ impl HdrDecodeTask {
         if pixels.capacity() != count {
             return Err(HdrError::new(HdrErrorCode::LimitExceeded, "HDR decoded capacity exceeds admission"));
         }
-        Ok(Self { rows: Some(Rows::new(source)?), pixels, x: 0, work: 0 })
+        Ok(Self { rows: Some(Rows::new(source)?), pixels, x: 0, work: 0, reversed: false })
+    }
+
+    /// Gives each row's pixels from its last to its first: how an environment is decoded so
+    /// that it is seen as from inside (see [`super::environment::EnvironmentSource::mirrored`]).
+    pub(super) fn reversed_rows(mut self, reversed: bool) -> Self {
+        self.reversed = reversed;
+        self
     }
 
     /// Each unit consumes one RLE packet (at most 128 bytes) or one RGB pixel.
@@ -71,7 +79,8 @@ impl HdrDecodeTask {
                 .filter(|n| *n <= MAX_HDR_PIXELS * 6 + 4096)
                 .ok_or_else(|| HdrError::new(HdrErrorCode::LimitExceeded, "HDR decode work budget exceeded"))?;
             if rows.ready() {
-                self.pixels.push(rows.linear(self.x)?);
+                let column = if self.reversed { rows.info().width as usize - 1 - self.x } else { self.x };
+                self.pixels.push(rows.linear(column)?);
                 self.x += 1;
                 if self.x == rows.info().width as usize {
                     rows.next_row()?;

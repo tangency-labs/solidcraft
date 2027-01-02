@@ -139,6 +139,7 @@ fn candidate(s: &Session, input: &PresetParams, command: &str) -> Result<Candida
                 rotation_rad: super::library::hdr_rotation(0.35, command)?,
                 intensity: source["intensity"].as_f64().ok_or_else(|| bad(command, "native composition intensity missing"))?,
                 samples: hdr_samples,
+                mirrored: true,
             });
             "cpu-raytrace"
         }
@@ -149,6 +150,7 @@ fn candidate(s: &Session, input: &PresetParams, command: &str) -> Result<Candida
                 rotation_rad: super::library::hdr_rotation(0.35, command)?,
                 intensity: source["intensity"].as_f64().ok_or_else(|| bad(command, "native composition intensity missing"))?,
                 assume_linear_srgb: false,
+                mirrored: true,
             });
             options.lighting = Some(lighting);
             "gpu-path"

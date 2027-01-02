@@ -392,7 +392,7 @@ fn capture_environment_cached(
     resources: &solidcraft_doc::render_resources::HdrResources,
     command: &str,
 ) -> Result<solidcraft_render::lighting::environment::EnvironmentResource> {
-    if let super::environment::Input::Hdr { path, expected_sha256: None, rotation_rad, intensity, assume_linear_srgb } = source
+    if let super::environment::Input::Hdr { path, expected_sha256: None, rotation_rad, intensity, assume_linear_srgb, mirrored } = source
         && !path.is_empty()
         && path.len() <= 4096
         && !path.chars().any(char::is_control)
@@ -403,7 +403,7 @@ fn capture_environment_cached(
             capture_cache_counters().hdr_file_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let env = solidcraft_render::lighting::environment::EnvironmentSource::from_hdr(cached, *rotation_rad, *intensity, *assume_linear_srgb)
                 .map_err(|e| bad(command, e.to_string()))?;
-            return Ok(Arc::new(env));
+            return Ok(Arc::new(env.mirrored(*mirrored)));
         }
         #[cfg(test)]
         capture_cache_counters().hdr_file_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -447,10 +447,11 @@ struct EnvironmentRequest {
     rotation_radians: f64,
     intensity: f64,
     samples: u32,
+    mirrored: bool,
 }
 impl Default for EnvironmentRequest {
     fn default() -> Self {
-        Self { path: String::new(), resource: None, expected_sha256: None, rotation_radians: 0.0, intensity: 1.0, samples: 16 }
+        Self { path: String::new(), resource: None, expected_sha256: None, rotation_radians: 0.0, intensity: 1.0, samples: 16, mirrored: false }
     }
 }
 
@@ -894,7 +895,8 @@ fn prepare_setup(
         let resource = s.doc.render.resources.required(&hdr.resource).map_err(|e| bad(command, e.to_string()))?;
         Some(
             solidcraft_render::lighting::environment_input::EnvironmentInput::new(resource.source(), hdr.rotation_rad, hdr.intensity, hdr.samples)
-                .map_err(|e| bad(command, e.to_string()))?,
+                .map_err(|e| bad(command, e.to_string()))?
+                .mirrored(hdr.mirrored),
         )
     } else if let Some(environment) = &input.environment {
         if input.integrator != Integrator::Raytrace {
@@ -946,7 +948,8 @@ fn prepare_setup(
                 environment.intensity,
                 environment.samples,
             )
-            .map_err(|e| bad(command, e.to_string()))?,
+            .map_err(|e| bad(command, e.to_string()))?
+            .mirrored(environment.mirrored),
         )
     } else {
         None
@@ -1451,7 +1454,8 @@ fn prepare_progressive(
                 hdr.intensity,
                 hdr.assume_linear_srgb,
             )
-            .map_err(|e| bad(command, e.to_string()))?,
+            .map_err(|e| bad(command, e.to_string()))?
+            .mirrored(hdr.mirrored),
         ))
     } else {
         input.environment.as_ref().map(|source| capture_environment_cached(source, &s.doc.render.resources, command)).transpose()?

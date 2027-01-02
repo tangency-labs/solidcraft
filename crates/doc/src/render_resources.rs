@@ -539,6 +539,10 @@ pub struct CpuHdrEnvironment {
     pub rotation_rad: f64,
     pub intensity: f64,
     pub samples: u32,
+    /// The picture read left for right, as releases before #46404 did; a setup saved without
+    /// this field keeps that reading. See `format/pending/hdr-environment-side.rs`.
+    #[serde(default = "legacy_mirrored", skip_serializing_if = "is_legacy_mirrored")]
+    pub mirrored: bool,
 }
 
 impl CpuHdrEnvironment {
@@ -568,6 +572,10 @@ pub struct GpuHdrEnvironment {
     pub rotation_rad: f64,
     pub intensity: f64,
     pub assume_linear_srgb: bool,
+    /// The picture read left for right, as releases before #46404 did; a setup saved without
+    /// this field keeps that reading. See `format/pending/hdr-environment-side.rs`.
+    #[serde(default = "legacy_mirrored", skip_serializing_if = "is_legacy_mirrored")]
+    pub mirrored: bool,
 }
 
 impl GpuHdrEnvironment {
@@ -585,6 +593,13 @@ impl GpuHdrEnvironment {
             _ => Err(invalid("saved GPU HDR requires sRGB/D65 primaries or an explicit assumption for an undeclared source")),
         }
     }
+}
+
+fn legacy_mirrored() -> bool {
+    true
+}
+fn is_legacy_mirrored(mirrored: &bool) -> bool {
+    *mirrored
 }
 
 fn validate_controls(rotation: f64, intensity: f64, maximum: f64) -> Result<()> {

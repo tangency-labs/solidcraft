@@ -54,7 +54,7 @@ Roughness and metallic maps are decoded as **linear data**. Their scalar channel
 
 The authoring normal convention is OpenGL +Y with +V toward the image top. `flip_v: true` reverses the image lookup row while preserving the world-space +V normal basis. Legacy external maps keep `flip_v: false`. Planar frames use world millimetres and preserve the authored repeat scale; the UI exposes their origin and U/V vectors.
 
-The authored HDR longitude is `phi = 2*pi*(u - 0.5)`, while the existing renderer uses `phi = 2*pi*u`. The built-in adapter therefore adds an explicit pi-radian native rotation. The apply reply reports the author's rotation, the native rotation and the offset. Original encoded bytes and hashes do not change. The stored setup contains the native angle, so cold reopening does not need a special decoder or the original source path.
+The authored HDR longitude is `phi = 2*pi*(u - 0.5)`, while the existing renderer uses `phi = 2*pi*u`. The maps are authored with columns toward +Y, so the built-in adapter reads them `mirrored` (as `docs/render-environment.md` has it) and adds an explicit pi-radian native rotation. The apply reply reports the author's rotation, the native rotation and the offset. Original encoded bytes and hashes do not change. The stored setup contains the native angle, so cold reopening does not need a special decoder or the original source path.
 
 ## Shared texture storage and finite admission
 

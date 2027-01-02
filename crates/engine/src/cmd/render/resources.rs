@@ -82,6 +82,7 @@ pub(super) fn capture_settings(s: &mut Session, params: &Value) -> Result<Value>
                 rotation_rad: input.rotation_rad,
                 intensity: input.intensity,
                 samples: input.samples.unwrap_or(16),
+                mirrored: false,
             });
         }
         Some(RenderJob::GpuPath { options, .. }) => {
@@ -90,6 +91,7 @@ pub(super) fn capture_settings(s: &mut Session, params: &Value) -> Result<Value>
                 rotation_rad: input.rotation_rad,
                 intensity: input.intensity,
                 assume_linear_srgb: input.assume_linear_srgb.unwrap_or(false),
+                mirrored: false,
             });
         }
         _ => return Err(bad(command, "HDR capture requires a typed rendering method")),

@@ -1752,7 +1752,7 @@ fn cpu_path_real_hdr_source_counts_match_independent_per_ordinal_mis_and_texel_l
             for pixel in texels {
                 bytes.extend_from_slice(&pixel);
             }
-            let input = EnvironmentInput::new(HdrSource::new(bytes).unwrap(), 0.0, 1.0, source_count).unwrap();
+            let input = EnvironmentInput::new(HdrSource::new(bytes).unwrap(), 0.0, 1.0, source_count).unwrap().mirrored(true); // as the reference reads columns
             let (actual, _) =
                 path_mean(ImageTask::new_with_environment(original.scene, request, CancelToken::default(), options, Some(input)).unwrap());
             for (actual, expected) in actual.into_iter().zip([expected.x, expected.y, expected.z]) {
@@ -5057,6 +5057,7 @@ fn cpu_subsurface_real_nonconstant_hdr_matches_independent_walk_escape_texels_an
             bytes.extend_from_slice(&pixel);
         }
         let hdr = crate::lighting::environment_input::EnvironmentInput::new(crate::lighting::HdrSource::new(bytes).unwrap(), 0.0, 1.0, 16).unwrap();
+        let hdr = hdr.mirrored(true); // as the reference reads columns
         ImageTask::new_with_environment(base.scene.clone(), request, CancelToken::default(), options, Some(hdr)).unwrap()
     };
     let expected = independent_single_box_subsurface(&build(64), &environment);
@@ -5701,6 +5702,7 @@ fn cpu_volume_nonconstant_hdr_nee_and_escape_match_independent_texels_and_source
         }
         let input =
             crate::lighting::environment_input::EnvironmentInput::new(crate::lighting::HdrSource::new(bytes).unwrap(), 0.0, 1.0, count).unwrap();
+        let input = input.mirrored(true); // as the reference reads columns
         ImageTask::new_with_environment(base.scene.clone(), request, CancelToken::default(), options, Some(input)).unwrap()
     };
     for depth in [1, 2] {

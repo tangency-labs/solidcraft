@@ -196,12 +196,14 @@ impl JsonSchema for RenderRequest {
             "environment",
             section(
                 "Without `progressive`: a CPU HDR environment, with `integrator: raytrace`: `{path, \
-            expected_sha256?, rotation_radians?, intensity?, samples?}` for a file or `{resource, rotation_radians?, intensity?, \
-            samples?}` for an HDR saved in the design. With `progressive: true`: a GPU environment, by `kind`: \
+            expected_sha256?, rotation_radians?, intensity?, samples?, mirrored?}` for a file or `{resource, rotation_radians?, intensity?, \
+            samples?, mirrored?}` for an HDR saved in the design. With `progressive: true`: a GPU environment, by `kind`: \
             `{kind: builtin_hdr, id, rotation_rad?, intensity?}`, `{kind: hdr, path, expected_sha256?, rotation_rad?, \
-            intensity?, assume_linear_srgb?}`, `{kind: embedded_hdr, resource, rotation_rad?, intensity?, assume_linear_srgb?}` \
+            intensity?, assume_linear_srgb?, mirrored?}`, `{kind: embedded_hdr, resource, rotation_rad?, intensity?, assume_linear_srgb?, mirrored?}` \
             or `{kind: sky, gradient?, rotation_rad?, intensity?}`. An HDR's `resource` and `expected_sha256` are its SHA-256, \
-            64 lowercase hex digits. Default: none.",
+            64 lowercase hex digits. An HDR's columns go clockwise seen from above, from +X, as seen from inside it; \
+            `mirrored: true` reads them towards +Y, as earlier releases did (default false; the built-in maps always do). \
+            Default: none.",
             ),
         );
         put(
@@ -298,6 +300,7 @@ impl JsonSchema for RenderRequest {
                         "rotation_radians": {"type": "number"},
                         "intensity": {"type": "number"},
                         "samples": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                        "mirrored": {"type": "boolean"},
                     },
                     "additionalProperties": false,
                 },
@@ -325,8 +328,8 @@ impl JsonSchema for RenderRequest {
         let gpu_environments = json!([
             {"type": "null"},
             gpu_environment("builtin_hdr", &["id"], json!({"id": {"type": "string"}})),
-            gpu_environment("hdr", &["path"], json!({"path": {"type": "string"}, "expected_sha256": digest_or_null, "assume_linear_srgb": linear})),
-            gpu_environment("embedded_hdr", &["resource"], json!({"resource": digest, "assume_linear_srgb": linear})),
+            gpu_environment("hdr", &["path"], json!({"path": {"type": "string"}, "expected_sha256": digest_or_null, "assume_linear_srgb": linear, "mirrored": {"type": "boolean"}})),
+            gpu_environment("embedded_hdr", &["resource"], json!({"resource": digest, "assume_linear_srgb": linear, "mirrored": {"type": "boolean"}})),
             gpu_environment(
                 "sky",
                 &[],

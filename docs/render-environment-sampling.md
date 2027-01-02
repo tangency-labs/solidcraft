@@ -24,6 +24,10 @@ before rotation. Positive rotation turns the environment about +Z toward +Y;
 lookup subtracts that rotation. There is no extra orientation inherited from an
 external application's conventions.
 
+Here `u` counts across the picture as decoded for lookup. Unless the input is
+`mirrored`, each row is decoded from its last pixel to its first, so the file's
+columns run clockwise seen from above, as for someone inside the picture.
+
 The first proposal samples uniform z in (-1,1) and phi in (0,2*pi). Since
 `dOmega=dphi*dz`, its PDF is `1/(4*pi)` per steradian everywhere. The PDF remains
 normalized for black maps, without a division by total image brightness. Constant

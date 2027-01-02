@@ -150,7 +150,9 @@ pub(crate) fn environment(app: &SolveApp) -> (String, String) {
     }
     let fixed = || (tr!(app, "render.tree_fixed_studio").to_string(), view.draft.environment_rotation, view.draft.environment_intensity);
     let source = |input: &hdr::Input| match input {
-        hdr::Input::EmbeddedResource { resource } => format!("{} {resource}", tr!(app, "render.tree_hdr")),
+        hdr::Input::EmbeddedResource { resource } | hdr::Input::MirroredResource { resource } => {
+            format!("{} {resource}", tr!(app, "render.tree_hdr"))
+        }
         hdr::Input::FileCaptured { path, .. } | hdr::Input::FilePending { path } => {
             std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| tr!(app, "render.tree_hdr").into())
         }

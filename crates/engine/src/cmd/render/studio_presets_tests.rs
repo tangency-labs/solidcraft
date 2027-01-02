@@ -338,6 +338,7 @@ fn cpu_native_studios_preserve_full_job_and_exact_hdr_rig_authority_for_all_twen
             rotation_rad: 0.35 + std::f64::consts::PI,
             intensity: entry["intensity"].as_f64().unwrap(),
             samples: 64,
+            mirrored: true,
         });
         expected.area_lights = Some(vec![]);
         if entry["rig"] == "RIG-002" {
@@ -436,6 +437,7 @@ fn cpu_native_studio_cold_capture_matches_typed_source_every_prefix_and_raw_mast
             let input = hdr.map(|hdr| {
                 EnvironmentInput::new(s.doc.render.resources.required(&hdr.resource).unwrap().source(), hdr.rotation_rad, hdr.intensity, hdr.samples)
                     .unwrap()
+                    .mirrored(hdr.mirrored)
             });
             let mut task = ImageTask::new_with_environment(scene.clone(), request, CancelToken::default(), runtime.clone(), input).unwrap();
             let mut prefixes = Vec::new();

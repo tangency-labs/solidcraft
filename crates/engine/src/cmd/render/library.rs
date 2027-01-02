@@ -595,11 +595,23 @@ pub(super) fn apply_environment(s: &mut Session, params: &Value) -> Result<Value
         Some(RenderJob::CpuRaytrace { options, .. }) => {
             options.environment = None;
             options.sky = None;
-            options.hdr = Some(CpuHdrEnvironment { resource: digest, rotation_rad: rotation, intensity: input.intensity, samples: input.samples });
+            options.hdr = Some(CpuHdrEnvironment {
+                resource: digest,
+                rotation_rad: rotation,
+                intensity: input.intensity,
+                samples: input.samples,
+                mirrored: true,
+            });
         }
         Some(RenderJob::GpuPath { options, .. }) => {
             options.environment = None;
-            options.hdr = Some(GpuHdrEnvironment { resource: digest, rotation_rad: rotation, intensity: input.intensity, assume_linear_srgb: false });
+            options.hdr = Some(GpuHdrEnvironment {
+                resource: digest,
+                rotation_rad: rotation,
+                intensity: input.intensity,
+                assume_linear_srgb: false,
+                mirrored: true,
+            });
         }
         _ => return Err(bad(command, "typed rendering method disappeared")),
     }
