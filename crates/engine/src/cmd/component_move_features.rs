@@ -4,15 +4,18 @@
 //! the geometry stays where it is in the world. Picks, planes and directions are re-expressed in
 //! the frame that owns them: the feature's or the edited body's. Bodies follow the feature that made them. The move
 //! is made on a scratch copy and the whole timeline is evaluated; the result is adopted only when
-//! no feature, moved or left behind, gained an error and every body is where it was in the world.
-//! Otherwise nothing changes.
+//! no feature, moved or left behind, gained an error and every body, and every plane on a face, is
+//! where it was in the world. Otherwise nothing changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, is_identity, mat_inverse, mat_mul};
+use solidcraft_doc::construct::ConstructGeom;
+use solidcraft_doc::{Document, FaceAnchor, Feature, FeatureKind, Mat, ModelBody, PlaneRef, is_identity, mat_inverse, mat_mul};
 use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::{CopiedProfile, Turned, explicit_planes, external_plane_placement, keep_axes_with_profiles};
+use super::super::component_link::attached_planes;
+use super::super::sketch::face::{anchor, anchor_mut, same_place};
 use super::*;
 use crate::params::name_or_id_values;
 
@@ -236,8 +239,24 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     pin_split_mirrors(s, doc, &moved_bodies, dest);
-    // Attached sketches and embossed faces carry the placement of the body they sit on and of
-    // the component they were authored in: those that moved are rewritten, nothing else changes.
+    // What is on a face carries the placement of the body it sits on and of the component it was
+    // authored in: those that moved are rewritten, nothing else changes. `authored` is the
+    // component a feature that moves leaves.
+    let carry_face = |plane: &mut PlaneRef, authored: Option<u64>| -> Result<()> {
+        let Some(anchor) = anchor_mut(plane) else { return Ok(()) };
+        let moved = |from: u64| mat_mul(&to_dest, &s.doc.component_transform(from));
+        let placed = |path: &[u64], from: u64| carried_path(&s.doc, path, from, dest).unwrap_or_else(|| dest_path.clone());
+        let source = moved_bodies.contains(&anchor.target.body).then_some(anchor.component);
+        anchor.reframe_placement(&authored.map_or(solidcraft_doc::IDENTITY, moved), &source.map_or(solidcraft_doc::IDENTITY, moved))?;
+        if let Some(from) = authored {
+            anchor.author_path = placed(&anchor.author_path, from);
+        }
+        if let Some(from) = source {
+            anchor.path = placed(&anchor.path, from);
+            anchor.component = dest;
+        }
+        Ok(())
+    };
     // A copied body picked at a placement of the component it leaves is picked at the target's
     // placement in the same frame now: the part of the path down to the component that holds
     // both stays (which copy of a subassembly placed twice), the part below it is the target's.
@@ -256,6 +275,10 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for f in &mut doc.features {
         let authored_here = moving.contains(&f.id);
+        let authored = s.doc.feature(f.id).filter(|_| authored_here).map(|old| old.component);
+        for plane in planes_on_faces(&mut f.kind) {
+            carry_face(plane, authored)?;
+        }
         let rewrite = |body: &str, path: &mut Vec<u64>, author_path: &mut Vec<u64>| {
             if moved_bodies.contains(body) {
                 *path = dest_path.clone();
@@ -291,22 +314,6 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                     solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
                 }
                 solidcraft_doc::reframe_plane_placements(plane, &author_delta, delta)?;
-                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
-                    let moved_body = moved_bodies.contains(&anchor.target.body);
-                    let author_delta = if authored_here {
-                        let old = s.doc.feature(f.id).ok_or_else(|| bad(cmd, "attached sketch no longer exists"))?;
-                        mat_mul(&to_dest, &s.doc.component_transform(old.component))
-                    } else {
-                        solidcraft_doc::IDENTITY
-                    };
-                    let source_delta =
-                        if moved_body { mat_mul(&to_dest, &s.doc.component_transform(anchor.component)) } else { solidcraft_doc::IDENTITY };
-                    anchor.reframe_placement(&author_delta, &source_delta)?;
-                    rewrite(&anchor.target.body, &mut anchor.path, &mut anchor.author_path);
-                    if moved_body {
-                        anchor.component = dest;
-                    }
-                }
             }
             // A body pattern or mirror copies each body where the placement it was picked at
             // shows it. A moved body is shown by the target component's placement now (the move
@@ -357,6 +364,11 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             _ => {}
         }
     }
+    // A picture on a face, and the plane a part is mirrored across, are no features and stay in their
+    // component, on the same face.
+    for plane in doc.canvases.iter_mut().map(|c| &mut c.plane).chain(doc.assembly.mirrors.iter_mut().map(|m| &mut m.plane)) {
+        carry_face(plane, None)?;
+    }
     // A kept measurement of a body whose maker moves goes with it (#39287): the point picked, which
     // is where the maker put it, and the component and placement it was picked in.
     let placed_name = |path: &[u64]| {
@@ -395,9 +407,25 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(name) = displaced_body(s, &scratch, &before_errors) {
         return Err(bad(cmd, shift_refusal(s, &name, &moving)));
     }
+    if let Some(name) = displaced_plane(s, &scratch, &before_errors) {
+        return Err(bad(cmd, format!("moving would shift the plane {name}")));
+    }
+    keep_pictures(s, &mut scratch);
     s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
+}
+
+/// The planes of a feature that can be on a face of a body, or measured from one: those of
+/// [`attached_planes`] and the mirror planes of a surface's edges.
+fn planes_on_faces(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
+    let sides: Vec<_> = match kind {
+        FeatureKind::Patch { continuity, .. } => continuity.edges.iter_mut().filter_map(|edge| edge.mirror.as_mut()).collect(),
+        FeatureKind::SurfaceNetwork { u, v, .. } => u.iter_mut().chain(v).filter_map(|curve| curve.mirror.as_mut()).collect(),
+        FeatureKind::SurfaceMatch { mirror, .. } => mirror.iter_mut().collect(),
+        _ => return attached_planes(kind),
+    };
+    sides.into_iter().filter_map(|side| side.plane.as_mut()).collect()
 }
 
 /// The frame `body`'s geometry is in, in the world: its component's, then its offset.
@@ -476,6 +504,57 @@ fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool
     };
     let kept = solidcraft_kernel::map_on_threads(&compared, 16, stays);
     compared.iter().zip(kept).find(|(_, kept)| *kept == Some(false)).map(|(b, _)| b.name.clone())
+}
+
+/// The first construction plane on a face that `after` has elsewhere in the world than `before`, its
+/// origin and axes included: what is drawn on it would shift with it. A plane that already had an
+/// error (`errors`) is not compared.
+fn displaced_plane(before: &Session, after: &Session, errors: &BTreeMap<u64, bool>) -> Option<String> {
+    let place = |s: &Session, id: u64| -> Option<Mat> {
+        let frame = s.doc.component_transform(s.doc.feature(id)?.component);
+        let state = s.model.state();
+        let ConstructGeom::Plane(plane) = state.construct.iter().find(|c| c.feature == id)?.geom.placed(&frame) else { return None };
+        let row = |v: Vec3, w: f64| [v.x, v.y, v.z, w];
+        // The normal follows from the two directions.
+        Some([row(plane.x, 0.0), row(plane.y, 0.0), [0.0; 4], row(plane.origin, 1.0)])
+    };
+    let on_face = |f: &&Feature| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if anchor(plane).is_some());
+    let mut compared = before.doc.features.iter().filter(on_face).filter(|f| !errors.get(&f.id).copied().unwrap_or(false));
+    let shifted = |f: &&Feature| place(before, f.id).zip(place(after, f.id)).is_some_and(|(was, is)| !same_place(&was, &is));
+    compared.find(shifted).map(|f| f.name.clone())
+}
+
+/// Keeps each picture whose face `after` has in another component where `before` has it. Its place is
+/// measured from the face's own frame, which on some faces starts where the component's origin falls
+/// on them, so that frame lies elsewhere on the face now. A picture whose face was or is not found
+/// stays as it is.
+fn keep_pictures(before: &Session, after: &mut Session) {
+    let (was, now) = (before.model.state(), after.model.state());
+    let places: Vec<_> = before
+        .doc
+        .canvases
+        .iter()
+        .zip(&after.doc.canvases)
+        .map(|(old, new)| {
+            let (old_anchor, new_anchor) = (anchor(&old.plane)?, anchor(&new.plane)?);
+            if old_anchor == new_anchor {
+                return None;
+            }
+            let place = before.doc.resolve_face_anchor(old_anchor, old.component, &was).ok()?;
+            let start = FaceAnchor { coordinates: [0.0, 0.0], x_axis: [1.0, 0.0], ..new_anchor.clone() };
+            let frame = after.doc.resolve_face_anchor(&start, new.component, &now).ok()?;
+            let (at, along) = (frame.to_local(place.origin), frame.dir_to_local(place.x));
+            Some(([at.x, at.y], [along.x, along.y]))
+        })
+        .collect();
+    if places.iter().all(Option::is_none) {
+        return;
+    }
+    for (canvas, place) in after.doc_mut().canvases.iter_mut().zip(places) {
+        if let (Some(anchor), Some((coordinates, x_axis))) = (anchor_mut(&mut canvas.plane), place) {
+            (anchor.coordinates, anchor.x_axis) = (coordinates, x_axis);
+        }
+    }
 }
 
 /// Why the move of `moving` is refused when it would shift body `name`, with what to move too: the
