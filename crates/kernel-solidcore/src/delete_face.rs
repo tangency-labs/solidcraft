@@ -967,8 +967,9 @@ fn with_its_surfaces_kept(body: &Body, faces: &[usize], healed: &Body) -> Option
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
 /// selection heals. The plain pick always runs first and its result is the answer, but for
 /// [`with_its_surfaces_kept`] and for the walls of a boss or a pocket picked with its top or floor
-/// ([`whole_feature`]), so no other selection that heals on its own changes; if no rule heals, the
-/// plain refusal stands. A larger
+/// ([`whole_feature`]), so no other selection that heals on its own changes. Where the plain pick is
+/// refused, the walls of one or of several bosses and pockets are tried first, and then the rules; if
+/// none heals, the plain refusal stands. A larger
 /// selection heals only by the heals main had: where only the cone run on or the flat cap closes
 /// it, it does not count, so a pick never grows into a result those alone make.
 /// A cone that the plain heal ran on past a hole's floor is trimmed there as in [`delete_faces`].
@@ -977,14 +978,22 @@ fn with_its_surfaces_kept(body: &Body, faces: &[usize], healed: &Body) -> Option
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces_plain(body, faces) {
         Ok(healed) => {
-            if let Some(whole) = whole_feature_or_none(body, faces)? {
+            if let Some(whole) = whole_feature_or_none(body, faces, true)? {
                 return Ok(whole);
             }
             let body = with_its_surfaces_kept(body, faces, &healed).unwrap_or(healed);
             return Ok(Grown { body, added: Vec::new(), growth: None });
         }
-        Err(e) if ends_in_the_gap(&e) => return whole_feature_or_none(body, faces)?.ok_or(e),
-        Err(e) => e,
+        // Before the rules: with several bosses picked, a rule can take the chamfers of one along and
+        // leave those of the others to run on to each other.
+        Err(e) => {
+            let in_the_gap = ends_in_the_gap(&e);
+            match whole_feature_or_none(body, faces, in_the_gap)? {
+                Some(whole) => return Ok(whole),
+                None if in_the_gap => return Err(e),
+                None => e,
+            }
+        }
     };
     let Ok(rec) = crate::native::shared_brep_record(body) else { return Err(refused) };
     let del: BTreeSet<usize> = faces.iter().copied().collect();
@@ -997,7 +1006,11 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let emptied = || emptied_rounds(body, &rec, &del, Gaps::Apart);
     // (flat faces alone: rounds that leave several gaps are no pick of what lies between them)
     let between = || {
-        if all_flat(&rec, &del) { guard("delete face", || wider(body, &rec, &del, false)).ok().flatten().into_iter().collect() } else { Vec::new() }
+        if all_flat(&rec, &del) {
+            guard("delete face", || wider(body, &rec, &del, false, false)).ok().flatten().into_iter().collect()
+        } else {
+            Vec::new()
+        }
     };
     let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
     let lump = || fallen_lump(body, &rec, &del).into_iter().collect();
@@ -1067,14 +1080,14 @@ fn all_flat(rec: &Brep, del: &BTreeSet<usize>) -> bool {
 /// and its top or floor, and the chamfers between those stay ([`Parts::between`]). Each part closes
 /// on its own there ([`beside_gaps`]), and the chamfers ran on to each other over the boss and down
 /// to the plate under it: a roof where the boss was. `None` for any other pick, or where no larger
-/// one heals ([`wider`]).
-fn whole_feature(body: &Body, faces: &[usize]) -> Result<Option<Grown>> {
+/// one heals ([`wider`], which has `lone_walls`).
+fn whole_feature(body: &Body, faces: &[usize], lone_walls: bool) -> Result<Option<Grown>> {
     let rec = crate::native::shared_brep_record(body)?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
     if del.len() < 2 || !all_flat(&rec, &del) {
         return Ok(None);
     }
-    let Some(added) = wider(body, &rec, &del, true)? else { return Ok(None) };
+    let Some(added) = wider(body, &rec, &del, true, lone_walls)? else { return Ok(None) };
     Ok(Some(Grown { body: heal_with_more(body, &del, &added)?, added, growth: Some(Growth::Lump) }))
 }
 
@@ -1083,8 +1096,10 @@ fn whole_feature(body: &Body, faces: &[usize]) -> Result<Option<Grown>> {
 /// may always go along; a wall, a top or a floor that wasn't picked only where the whole pick is on
 /// one boss or pocket ([`Parts::on_feature`]), for of two, one would go whole and the other not. With
 /// `ringed` only those grow that faces lie between ([`Parts::between`]), else each that doesn't
-/// heal as picked. `None` where none grows, or one that should can't.
-fn wider(body: &Body, rec: &Brep, del: &BTreeSet<usize>, ringed: bool) -> Result<Option<Vec<usize>>> {
+/// heal as picked. `None` where none grows, or one that should can't. With `lone_walls` one of which
+/// only the walls are picked may stay as picked, and the others still grow: for a pick that heals, or
+/// ends in the gap, as it is. Where it is refused, the rules have a better answer for those walls.
+fn wider(body: &Body, rec: &Brep, del: &BTreeSet<usize>, ringed: bool, lone_walls: bool) -> Result<Option<Vec<usize>>> {
     let features = features(rec, del);
     let mut all = BTreeSet::new();
     for feature in &features {
@@ -1104,8 +1119,8 @@ fn wider(body: &Body, rec: &Brep, del: &BTreeSet<usize>, ringed: bool) -> Result
         }
         match grown {
             Some(added) => all.extend(added),
-            // (walls alone: what stays between them may run on)
-            None if ringed && parts.ring(feature).is_empty() => {}
+            // (what stays between them may run on)
+            None if lone_walls && parts.ring(feature).is_empty() => {}
             None => return Ok(None),
         }
     }
@@ -1180,8 +1195,8 @@ fn faces_at(rec: &Brep) -> HashMap<u32, Vec<usize>> {
 }
 
 /// [`whole_feature`], `None` where looking for it fails; a stop is passed on.
-fn whole_feature_or_none(body: &Body, faces: &[usize]) -> Result<Option<Grown>> {
-    match guard("delete face", || whole_feature(body, faces)) {
+fn whole_feature_or_none(body: &Body, faces: &[usize], lone_walls: bool) -> Result<Option<Grown>> {
+    match guard("delete face", || whole_feature(body, faces, lone_walls)) {
         Err(e) if !stopped() => {
             log::debug!("delete_faces: looking for what lies between the picked faces failed: {e}");
             Ok(None)
@@ -1308,12 +1323,15 @@ impl<'a> Parts<'a> {
         self.rim(set).filter(|&(e, f, _)| self.turn(e) == Some(!top) && self.strip_from(e, f)).map(|(_, f, _)| f).collect()
     }
 
-    /// Whether face `f` is a chamfer: a strip smaller than the faces it lies between. The floor
-    /// between two chamfers of a slot is a strip too, and larger than they are.
+    /// Whether face `f` is a chamfer: a strip between a picked wall and another picked face, or one
+    /// smaller than the faces it lies between. The floor between two chamfers of a slot is a strip
+    /// too, and larger than they are.
     fn chamfer(&self, f: usize) -> bool {
         let area = |f: usize| self.body.face_area(f).ok().flatten();
         let larger = |e: usize| self.over(e, f).is_some_and(|g| area(g).zip(area(f)).is_some_and(|(g, f)| g > f));
-        self.edges(f).any(|e| larger(e) && self.strips(e, f).any(larger))
+        let wall = |e: usize| self.over(e, f).is_some_and(|g| self.walls.contains(&g));
+        let picked = |e: usize| self.over(e, f).is_some_and(|g| self.del.contains(&g));
+        self.edges(f).any(|e| (wall(e) && self.strips(e, f).any(picked)) || (larger(e) && self.strips(e, f).any(larger)))
     }
 
     /// Whether face `f` is a strip from its edge `e` to one across it: it leans against the faces

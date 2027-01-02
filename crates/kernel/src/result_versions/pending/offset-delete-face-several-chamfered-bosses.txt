@@ -1,0 +1,1 @@
+offset: Delete Face with the walls and tops of several chamfered bosses or pockets picked at once removes each of them whole, where it took the chamfers of one along and left those of the others as a larger roof (#46681)
