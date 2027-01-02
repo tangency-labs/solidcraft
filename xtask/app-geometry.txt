@@ -1629,8 +1629,6 @@ crates/render/src/job/image.rs:admit_picture triangles=2
 crates/render/src/job/image.rs:admit_raster triangles=1
 crates/render/src/job/image.rs:admit_source_with_limits triangles=2
 crates/render/src/job/image.rs:corners triangles=1
-crates/render/src/job/image.rs:projected_pixel_tests triangles=1
-crates/render/src/job/image.rs:raster_pixel components=1,normalized=1
 crates/render/src/job/led_strip.rs:LedStripOptions::rectangle dot=2
 crates/render/src/job/lighting.rs:AreaLight::area cross=1
 crates/render/src/job/lighting.rs:AreaLight::validate dot=1

@@ -7831,6 +7831,7 @@ dependencies = [
 name = "solidcraft-render"
 version = "0.80.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "flate2",
  "image",

@@ -282,7 +282,7 @@ mod tests {
     use crate::render::*;
     use serde_json::json;
     use solidcraft_geom::Vec3Geom;
-    use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
     use solidcraft_viewport::{Camera, UpAxis};
 
     /// A part placed twice is two product meshes moved from one shared mesh; a body of the root
@@ -355,6 +355,60 @@ mod tests {
         assert_eq!(extract_where(&s, |_| true).unwrap().meshes.len(), 2, "every body, the hidden one too");
         assert!(Arc::ptr_eq(&doc, &s.doc));
         assert_eq!(s.evaluations, 0);
+    }
+
+    /// Two see-through plates of an assembly, placed through each other, seen from above: on each side
+    /// of the line where they cross the plate that is higher there is in front, whichever component
+    /// came first. A plate is two layers of opacity 0.5, so the higher one counts 0.75 and the lower
+    /// one 0.75 · 0.25.
+    #[test]
+    fn plates_placed_through_each_other_are_drawn_in_depth_order_on_both_sides() {
+        use crate::render::job::{BodyRole, OrthoFrame, PicturePoll, PictureRequest, PictureTask, PixelWindow, Projection, Supersample};
+        use solidcraft_geom::pixel_grid::PixelGrid;
+        let plate = |s: &mut Session, name: &str, colour: &str, angle: &str| {
+            let part = s.execute("component.create", &json!({"name":name,"grounded":false})).unwrap();
+            s.execute("solid.box", &json!({"length":20,"width":20,"height":1,"center":[0,0,0],"body_name":name})).unwrap();
+            s.execute("appearance.assign", &json!({"bodies":[name],"color":colour,"opacity":0.5})).unwrap();
+            s.execute("component.activate", &json!({"component":0})).unwrap();
+            let turn = json!({"occurrence":part["occurrence"],"origin":[0,0,0],"axis":[0,1,0],"angle":angle});
+            s.execute("occurrence.move", &turn).unwrap();
+        };
+        let draw = |plates: [[&str; 3]; 2]| {
+            let mut s = Session::default();
+            for [name, colour, angle] in plates {
+                plate(&mut s, name, colour, angle);
+            }
+            let scene = extract(&s).unwrap();
+            assert_eq!(scene.meshes.len(), 2);
+            let frame = OrthoFrame { basis: Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y }, scale: 1.0, shift: Vec2::ZERO };
+            let grid = PixelGrid { x0: -10.0, y0: -10.0, width: 20, height: 20, pitch: 1.0 };
+            let request = PictureRequest {
+                projection: Projection::Ortho { frame, grid },
+                tiles: vec![PixelWindow { x0: 0, y0: 0, x1: 20, y1: 20 }],
+                supersample: Supersample::One,
+                roles: vec![BodyRole::Unlit; 2],
+                background: Some([0; 3]),
+            };
+            let mut task = PictureTask::new(scene, request, Default::default()).unwrap();
+            loop {
+                match task.step(4096).unwrap() {
+                    PicturePoll::Tile(_, rows) => return rows,
+                    PicturePoll::Pending(_) => {}
+                    PicturePoll::Complete => panic!("a picture without its tile"),
+                }
+            }
+        };
+        // Turned about +Y, a plate is higher where x is negative.
+        let (red, blue) = (["Red", "#ff0000", "30 deg"], ["Blue", "#0000ff", "-30 deg"]);
+        let rows = draw([red, blue]);
+        assert_eq!(draw([blue, red]), rows);
+        let code = solidcraft_color::srgb::encode8;
+        let (front, behind) = (code(0.75), code(0.75 * 0.25));
+        for (x, want) in [(4, [front, 0, behind, 255]), (15, [behind, 0, front, 255])] {
+            let pixel = &rows[(10 * 20 + x) * 4..][..4];
+            // Four blends, each rounded to 8 bits.
+            assert!(pixel.iter().zip(want).all(|(&got, want)| got.abs_diff(want) <= 3), "column {x}: {pixel:?}, not {want:?}");
+        }
     }
 
     #[test]

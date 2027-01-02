@@ -65,7 +65,7 @@ than reserving another format independently.
 
 The GPU product **viewport** and bounded CPU product raster **PNG** executor
 remain available. The raster [fixed studio consumer](render-opaque-pbr.md) provides
-direct lighting, opt-in opaque PBR and approximate sorted transparency; it does
+direct lighting, opt-in opaque PBR and transparency blended in depth order; it does
 not add HDRI, cast shadows, transmission or indirect bounces. Those raster limits
 do not describe the separate CPU raytrace and GPU path consumers. See the
 [CPU progressive contract](render-cpu-progressive.md) and [HDR resources](render-hdr-resources.md)
