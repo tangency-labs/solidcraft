@@ -47,7 +47,9 @@ first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
 CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
 compiles what depends on them and runs web-offline-test. A kernel change also runs the engine tests
-of its kind of operation (fillets, booleans and so on), unless it changes only `solidcore/`. The merge
+of its kind of operation (fillets, booleans and so on), and a few files run a test of another package
+that depends on them (`NAMED_TESTS` in `scripts/ci/affected.py`), unless the change is only in `solidcore/`.
+A run that passed counts for 72 hours from the landing of the `main` it was tested with. The merge
 batch adds the tests of what depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
