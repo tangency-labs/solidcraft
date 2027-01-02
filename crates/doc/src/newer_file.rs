@@ -70,6 +70,9 @@ const ASSEMBLY_LISTS: [(&str, &str); 10] = [
 /// assembly with more in the lists that don't read is left out whole.
 const MAX_ASSEMBLY_TRIES: usize = 10_000;
 
+/// How much of the name of a record of the assembly the notice says.
+const MAX_NAME_CHARS: usize = 60;
+
 /// A feature as a newer build wrote it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -405,7 +408,7 @@ fn read_assembly_around(top: &mut Map<String, Value>, file: &mut NewerFile, piec
     }
     // What names a record left out goes with it: links and studies name joints, and a trace a joint or a study.
     let gone = |out: &[(&str, Value, String)], of: &str| -> BTreeMap<u64, String> {
-        out.iter().filter(|(list, ..)| *list == of).filter_map(|(_, record, _)| Some((id_of(record)?, name_of(record).to_owned()))).collect()
+        out.iter().filter(|(list, ..)| *list == of).filter_map(|(_, record, _)| Some((id_of(record)?, name_of(record)))).collect()
     };
     let joints = gone(&out, "joints");
     for (list, noun) in ASSEMBLY_LISTS {
@@ -439,14 +442,20 @@ fn id_of(record: &Value) -> Option<u64> {
     record.get("id").and_then(Value::as_u64)
 }
 
-fn name_of(record: &Value) -> &str {
-    record.get("name").and_then(Value::as_str).unwrap_or("unnamed")
+/// A record's name as the notice says it, a long one cut: it is said again for each link, study and
+/// trace that uses the record.
+fn name_of(record: &Value) -> String {
+    let name = record.get("name").and_then(Value::as_str).unwrap_or("unnamed");
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
 }
 
 /// A record of the assembly as the notice names it: some kinds have no name.
 fn named(noun: &str, record: &Value) -> String {
     match record.get("name").and_then(Value::as_str) {
-        Some(name) => format!("{noun} `{name}`"),
+        Some(_) => format!("{noun} `{}`", name_of(record)),
         None => format!("a {noun}"),
     }
 }

@@ -484,6 +484,24 @@ fn saved_assembly(v: &Value) -> [Vec<String>; 3] {
 }
 
 #[test]
+fn a_long_name_of_a_joint_left_out_is_cut_in_the_notice_and_kept_in_the_file() {
+    let mut file = with_unknown_joint();
+    let long = "Hängelager".repeat(10_000);
+    file["assembly"]["joints"][1]["name"] = json!(long);
+    file["assembly"]["studies"][1]["name"] = json!(long);
+    let link = file["assembly"]["links"][1].clone();
+    file["assembly"]["links"].as_array_mut().unwrap().extend(vec![link; 200]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    let cut = format!("{}…", "Hängelager".repeat(6));
+    assert!(said.iter().any(|what| what.starts_with(&format!("joint `{cut}` ("))), "{}", said.len());
+    assert!(said.contains(&format!("motion study `{cut}` (it uses joint `{cut}`)")));
+    assert_eq!(said.iter().filter(|what| **what == format!("a motion link (it uses joint `{cut}`)")).count(), 201);
+    assert!(said.iter().map(String::len).sum::<usize>() < 100_000);
+    assert_eq!(saved_assembly(&saved(&opened)), saved_assembly(&file), "whole in the file");
+}
+
+#[test]
 fn a_joint_that_doesnt_read_leaves_the_others_and_is_kept_through_an_edit() {
     let file = with_unknown_joint();
     let mut opened = Document::from_json(&file.to_string()).unwrap();
