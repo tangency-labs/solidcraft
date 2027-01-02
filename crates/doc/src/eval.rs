@@ -5682,14 +5682,13 @@ impl ModelState {
     fn added_bytes(&self, before: &ModelState) -> usize {
         // Its sketches are looked up by address, not searched, and its bodies compared only where
         // the two states do not share them ([`shapes_not_in`]): every feature's result is charged.
+        let mut fresh = shapes_not_in(&self.bodies, &before.bodies);
         // The uncut stock of fitted ends is no visible body. Where a state keeps some, a body of one
         // can be the other's stock, so all of both are compared.
-        let fresh = if self.keeps_stock() || before.keeps_stock() {
+        if self.keeps_stock() || before.keeps_stock() {
             let solids = ShapeIndex::new(before.retained_bodies());
-            self.retained_bodies().filter(|b| !solids.contains(&b.body)).collect()
-        } else {
-            shapes_not_in(&self.bodies, &before.bodies)
-        };
+            fresh = self.retained_bodies().filter(|b| !solids.contains(&b.body)).collect();
+        }
         let bodies: usize = fresh.into_iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
@@ -9609,10 +9608,7 @@ pub(crate) fn heal_digest(heal: bool) -> u64 {
 /// share is told by its pointer, so between the states before and after a feature this costs the
 /// bodies it made or changed and, for each, a look at the others' records.
 fn shapes_not_in<'a>(these: &'a BodySlice, others: &'a BodySlice) -> Vec<&'a ModelBody> {
-    // A transfer can replace the body in its slot and keep its shape. Only a mismatch
-    // needs a search in the other slots, since a body can move within the list.
-    let mut left: Vec<&ModelBody> =
-        these.apart_from(others).filter(|(i, b)| others.get(*i).is_none_or(|old| !old.body.same_shape(&b.body))).map(|(_, b)| b).collect();
+    let mut left: Vec<&ModelBody> = these.apart_from(others).map(|(_, b)| b).collect();
     // A few are compared with each body; an index of them all pays only for many.
     let index = (left.len() > 8).then(|| ShapeIndex::new(others));
     left.retain(|b| match &index {

@@ -11437,7 +11437,7 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
 }
 
 #[test]
-fn new_shapes_preserves_order_and_checks_other_slots_before_charging() {
+fn shapes_not_in_preserves_order_and_checks_other_slots_before_charging() {
     let make = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
     let before = ModelState { bodies: vec![make("A", 1.0), make("B", 2.0), make("C", 3.0)].into(), ..ModelState::default() };
     let a = &before.bodies[0];
