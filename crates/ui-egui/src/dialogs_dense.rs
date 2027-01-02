@@ -117,6 +117,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         }),
         Kind::Part(_) => Some("parts.insert"),
         Kind::PartSize(_) => Some("parts.resize"),
+        Kind::CheckBody(_) => Some("inspect.check_body"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export_urdf_options"),
         Kind::SdfExport(_) => Some("file.export_sdf"),
@@ -977,7 +978,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         Kind::Material { .. } => {
@@ -985,7 +986,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             if let Kind::Material { index, editor } = &mut d.kind {
                 crate::material_editor::rows(app, ui, index, editor);
             }
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         _ => {}
@@ -1005,7 +1006,15 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     if let Kind::Sheet(sheet) = &mut d.kind {
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
-    error_rows(app, ctx, d, ui);
+    note_rows(app, d, ui);
+    // The least wall to leave round a hole, checked on every rebuild; empty for none. Below the
+    // notes too: the Hole window scrolls to a new one, and a row more above it would push the sizes
+    // and the presets out of view.
+    if let Kind::Hole { opts, .. } = &mut d.kind {
+        let mut host =
+            super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names.facing(&app.cam), app.issue_report.draft.is_none());
+        enter |= render(&mut host, [Field::expr("min_wall", "ui.hole_min_wall", &mut opts.min_wall, tr!("None"))]) | host.enter;
+    }
     enter
 }
 
@@ -1188,6 +1197,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
+        Kind::CheckBody(k) => {
+            enter |= crate::dialogs_check_body::rows(app, host, k, &d.inputs);
+            d.edit_source_bodies = crate::dialogs_check_body::shown_for_its_row(app, k);
+        }
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
@@ -1825,7 +1838,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
             }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
-            // finished hole.
+            // finished hole. A wall thinner than the least one asked for is said here too, before OK.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
                 render(host, [Field::hint("hole_past_body", note)]);
             }
@@ -5519,6 +5532,31 @@ mod tests {
         copy.execute("solid.fillet", &p).unwrap();
         let st = crate::open_meshing::session_world(&copy);
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "a 3 mm setback on 2 mm rounds builds");
+    }
+
+    /// The Setback field says that its value is too small, and the message under the form does not say it
+    /// again. In a low window the form scrolls to the field and what it says (#39149).
+    #[test]
+    fn a_low_window_shows_the_setback_warning() {
+        let mut h = fillet_harness();
+        set_edges(&mut h, 3);
+        choose(&mut h, "ui.corners", "Curvature (G2)");
+        if let Some(Dialog { kind: Kind::Fillet { radius, setback, .. }, .. }) = h.app.dialog.as_mut() {
+            *radius = "2 mm".into();
+            *setback = Some("1.5 mm".into());
+        }
+        h.call("ui.resize", json!({"width":1280,"height":480}));
+        h.frames(4);
+        let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+        let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
+        h.app.dialog.as_mut().unwrap().error = Some(refused);
+        h.frames(30);
+        let rect = |name: &str| scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        let (body, notice) = (rect("dialog:body:viewport"), rect("dialog:notice"));
+        assert!(body.bottom() <= notice.top() + 0.5, "{notice:?} under {body:?}");
+        for name in ["dialog:widget:ui.fillet_setback", "dialog:caption:ui.fillet_setback"] {
+            assert!(body.expand(0.5).contains_rect(rect(name)), "{name} at {:?} in {body:?}", rect(name));
+        }
     }
 
     /// The fillet's continuity choices are the shared continuity picker: the round's Continuity and

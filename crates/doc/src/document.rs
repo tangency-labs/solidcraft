@@ -1610,6 +1610,22 @@ impl FlangeEdge {
     }
 }
 
+/// Where an edge flange's set-back is measured from on an edge part of which an earlier flange
+/// stands on. With either of the last two, the flange takes the free part of the edge it was
+/// picked on and never starts inside the other flange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum SetbackFrom {
+    /// As the edge was read before this was saved (#46502): from the end of the whole edge where
+    /// the earlier flange leaves it one line, from that of the free part where it parts it.
+    #[default]
+    AsSaved,
+    /// The end of the whole edge, past the earlier flange.
+    WholeEdge,
+    /// The end of the free part the flange is on.
+    FreePart,
+}
+
 /// One segment of an edge flange's edge: a stretch of the edge as fractions of the stretch the
 /// sheet still has (`from`, `to`, 0…1), with its own angle, height and side where given (the
 /// edge's, then the feature's, where left out). See `eval_more::segment_runs`.
@@ -2454,6 +2470,12 @@ pub enum FeatureKind {
         /// (every hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// The least material the hole is to leave beside it, under it and between its own holes
+        /// (#12378), measured on every rebuild: the feature warns when there is less. It never
+        /// changes the hole. None: nothing is measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Least wall")]
+        min_wall: Option<Expr>,
         /// A print allowance on the hole's diameter (#36051), a length expression, negative to drill
         /// it smaller: the hole is drilled at the size it has without it (its `diameter`, the ISO
         /// 273 size of a bolt given as a text parameter, or its thread's drill) plus the allowance,
@@ -4091,6 +4113,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
+        /// For each of `edges`, by place, where its start's and its end's set-back are measured
+        /// from when an earlier flange stands on part of the same edge (#46502). Empty, or twice
+        /// `as_saved`: the edge is read as designs saved before had it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setback_from: Vec<[SetbackFrom; 2]>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -8415,6 +8442,13 @@ pub struct Feature {
     /// that makes no body of its own since the start) the bodies are counted as they come out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub names_by_pick: bool,
+    /// The face each piece of this Unstitch of a whole body was made from, by its name, with the name the
+    /// piece got (`piece_faces`, #46046): a piece has the name of its face, whatever comes and goes before.
+    /// Pieces that are not there now stay in the list, so they have their names when they are back. The
+    /// session keeps it from the first edit on, in the order the pieces are made; `body_names` stays what
+    /// it was, the names of the pieces there are. Empty (saved before then): the pieces are counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces_by_face: Vec<crate::PieceOfFace>,
     /// The grids a Pattern or Mirror of features laid its copies out in, in the order they added
     /// places (#39109). A copy's number, which names its faces and edges (`F2:side@F4.3`), is
     /// the one its place got first, so a pick on it stays there when a count changes. Each grid
@@ -8597,9 +8631,11 @@ impl Feature {
     }
 
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
-    /// and of the pieces a join split off. An empty one stands for a body with no name stored.
+    /// and of the pieces a join split off, and of the pieces of an Unstitch whose face is gone for now.
+    /// An empty one stands for a body with no name stored.
     pub fn stored_body_names(&self) -> impl Iterator<Item = &String> {
-        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names)
+        let pieces = self.pieces_by_face.iter().map(|(_, body)| body);
+        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names).chain(pieces)
     }
 
     /// Record an explicit rename; an empty name clears the request.
@@ -9134,12 +9170,40 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+    /// The linked design's folders of placements, each with the folder kept for it here
+    /// ([`LinkFolder`]). An empty list records that it had none. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<LinkFolder>>,
+}
+
+/// A folder of placements in the linked design, as it was at the last read, and the browser
+/// group kept for it here. Update Links applies only what the design has changed since, so
+/// what was changed here stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkFolder {
+    /// The group's id in the linked design.
+    pub source: ObjectId,
+    /// The group here.
+    pub group: ObjectId,
+    /// Its name in the linked design.
+    pub name: String,
+    /// The group that holds it in the linked design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ObjectId>,
+    /// The placements directly in it, in its order, by their ids in the linked design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<u64>,
 }
 
 impl LinkTree {
     /// Update Links must read the source to learn which of these parts were switched off.
     pub fn missing_suppressions(&self) -> bool {
         !self.components.is_empty() && self.suppressing.is_none()
+    }
+
+    /// Update Links must read the source to learn which folders it keeps its parts in.
+    pub fn missing_folders(&self) -> bool {
+        !self.components.is_empty() && self.folders.is_none()
     }
 }
 
@@ -9776,6 +9840,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// The notes and annotations on the model, and [`Document::next_id`], which a new one takes its id from.
+    Callouts,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -10548,6 +10614,11 @@ impl Document {
                 self.reserved_body_names.insert(old.to_string());
             }
         }
+        for (_, body) in self.features.iter_mut().flat_map(|f| &mut f.pieces_by_face) {
+            if let Some((_, new)) = pairs.iter().find(|(old, _)| old == body) {
+                *body = (*new).to_string();
+            }
+        }
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
@@ -11063,8 +11134,8 @@ impl Document {
         (leave(DesignPart::Drawings) || same_drawings())
             && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
             && (leave(DesignPart::Appearances) || (*appearances == other.appearances && *identification == other.identification))
-            && (leave(DesignPart::Browser)
-                || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && (leave(DesignPart::Browser) || (*browser_groups == other.browser_groups && *browser_order == other.browser_order))
+            && (leave(DesignPart::Browser) || leave(DesignPart::Callouts) || *next_id == other.next_id)
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
             && *placed_after == other.placed_after
@@ -11076,8 +11147,7 @@ impl Document {
             && *saved_sections == other.saved_sections
             && *measurements == other.measurements
             && *plane_extents == other.plane_extents
-            && *notes == other.notes
-            && *annotations == other.annotations
+            && (leave(DesignPart::Callouts) || (*notes == other.notes && *annotations == other.annotations))
             && *welds == other.welds
             && *beads_rebuilt == other.beads_rebuilt
             && *weld_standard == other.weld_standard
@@ -11206,6 +11276,24 @@ impl Document {
             return false;
         }
         self.same_apart_from(previous, &[DesignPart::Appearances])
+    }
+
+    /// Only what is written on the model changed (a note, an annotation plane, a frame or a datum
+    /// added, edited, hidden or removed): evaluation never reads it, so the model and its placed
+    /// world stay valid. The sketches of the annotation planes are not among it: a plane whose
+    /// sketch changed, or one added or removed with a sketch, answers no. The same whole-Document
+    /// proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_callouts(&self, previous: &Document) -> bool {
+        if self.notes == previous.notes && self.annotations == previous.annotations {
+            return false;
+        }
+        let same_sketch = |a: &Document, b: &Document| {
+            a.annotations.planes.iter().all(|p| match b.annotations.plane(p.id) {
+                Some(other) => p.sketch == other.sketch,
+                None => p.sketch == solidcraft_sketch::Sketch::new(),
+            })
+        };
+        same_sketch(self, previous) && same_sketch(previous, self) && self.same_apart_from(previous, &[DesignPart::Callouts])
     }
 
     /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
@@ -12434,6 +12522,7 @@ impl Document {
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             names_by_pick: false,
+            pieces_by_face: Vec::new(),
             copy_places: Vec::new(),
             inactive_pattern_pieces: None,
             made_component: None,

@@ -6089,12 +6089,34 @@ impl Body {
     ///
     /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
     pub fn face_area(&self, face_index: usize) -> Result<Option<f64>> {
+        self.face_area_by(face_index, |measure| measure())
+    }
+
+    /// [`Body::face_area`] for work whose answer nobody takes once it is told to stop, such as a
+    /// measurement: one face can take very long to integrate, and this ends inside it (#46269).
+    /// [`Body::face_area`] runs to its end, for callers that read a missing area as an answer.
+    /// What a kernel holding the body measures runs to its end here too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::face_area`], and [`KernelError::Stopped`] for work told to stop: not kept, so the
+    /// next call measures again.
+    pub fn face_area_until_stopped(&self, face_index: usize) -> Result<Option<f64>> {
+        self.face_area_by(face_index, |measure| crate::watch::under_stop(measure))
+    }
+
+    /// Face `face_index`'s area, read back or measured with solidcore's integral run by `run`.
+    fn face_area_by(
+        &self,
+        face_index: usize,
+        run: impl FnOnce(&dyn Fn() -> solidcore_ops::Result<f64>) -> solidcore_ops::Result<f64>,
+    ) -> Result<Option<f64>> {
         if let Some(area) = self.kept_face_area(face_index) {
             return Ok(Some(area));
         }
         let area = match self.held_area_of(face_index) {
             Some(given) => given,
-            None => self.own_face_area(face_index)?,
+            None => self.own_face_area(face_index, run)?,
         };
         if let Some(a) = area
             && let Ok(mut kept) = self.faces_measured.areas.lock()
@@ -6129,15 +6151,20 @@ impl Body {
 
     /// solidcore's area of face `face_index` on its own form of the body (the record's, for a
     /// body another kernel holds): `None` for a mesh body or an index out of range.
-    fn own_face_area(&self, face_index: usize) -> Result<Option<f64>> {
+    fn own_face_area(
+        &self,
+        face_index: usize,
+        run: impl FnOnce(&dyn Fn() -> solidcore_ops::Result<f64>) -> solidcore_ops::Result<f64>,
+    ) -> Result<Option<f64>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        guard("face area", || match body.face_area(order, face_index, FACE_AREA_ACCURACY) {
+        guard("face area", || match run(&|| body.face_area(order, face_index, FACE_AREA_ACCURACY)) {
             Ok(a) => Ok(Some(a)),
             Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("face area", e)),
             Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
         })
     }

@@ -6,7 +6,7 @@ use crate::symbol_standard::{IDENTIFICATION_GAP, STANDARDS};
 const STYLE: Style = Style { height_mm: 10.0, width_mm: 1.0 };
 
 fn side(kind: Kind, size: Option<Size>) -> WeldSide {
-    WeldSide { kind, size, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
+    WeldSide { kind, size, groove_depth_mm: None, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
 }
 
 fn row(side: WeldSide, length_mm: Option<f64>, count: Option<u16>, pitch_mm: f64, staggered: bool) -> WeldSide {

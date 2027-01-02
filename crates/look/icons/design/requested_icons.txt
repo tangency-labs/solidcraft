@@ -54,6 +54,7 @@ center_of_mass	false
 centerline	false
 chain	false
 chamfer	false
+check_body	false
 checkpoint	false
 chevron	false
 chevron_right	false

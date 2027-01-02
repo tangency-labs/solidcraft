@@ -5587,6 +5587,30 @@ fn a_chamfer_by_an_angle_on_a_cones_flat_keeps_the_cone_however_it_is_turned() {
     }
 }
 
+/// #46379: a shaft of radius 17.192, 22.548 high, with a flat leaning 5.45 degrees. One long edge of the
+/// flat is chamfered 0.1439, then the other 0.4797 at 88 degrees. The chamfer's second side is over ten
+/// times the distance at one end, and the most a strip may hold, worked out from the distance alone, was
+/// 21.3 mm³: the right chamfer was thrown away for one with a single setting, which takes 37.04.
+///
+/// Worked out without the kernel, from sections square to the edge, both sizes in the faces' tangent
+/// planes, the distance on the shaft: 22.6 mm³.
+#[test]
+fn a_steep_chamfer_by_an_angle_on_a_shafts_leaning_flat_has_its_size() {
+    let mut s = Session::default();
+    let edge = |side: f64| json!([-1.201_19, side * 17.149_985, 10.1466]);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 17.192, "height": 22.548, "operation": "new", "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-1.201_19, 0, 10.1466], "axis": [0.995_484_76, 0, -0.094_923_21], "radius": 515.76, "height": 515.76, "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [edge(-1.0)], "body": "P", "distance": 0.1439}));
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [edge(1.0)], "body": "P", "distance": 0.4797, "angle": 88}));
+    let off = before - volume(&mut s);
+    assert!((off / 22.6 - 1.0).abs() < 0.03, "{off} off of {before}: {made}");
+}
+
 /// The same with two distances, 2.0995 and 1.2122, on two cones 40 high turned by 155 degrees: 41.8 mm³ of
 /// 9,562 and 40.4 of 6,753 were left, in 0.79.0 too.
 ///
@@ -5653,5 +5677,43 @@ fn a_chamfer_on_a_tapered_shafts_flat_never_keeps_only_the_strip() {
             Ok(made) => assert!((left / right - 1.0).abs() < 0.015, "{sizes:?}: {left} left of {before}: {made}"),
             Err(e) => assert_eq!(left, before, "{sizes:?}: {e}"),
         }
+    }
+}
+
+/// #43460: exact CLI command sequence for a boss's foot beside a slot whose fillet is wider than
+/// the flat strip. Previously added `12.6411 mm³` (carry-on ridge) when the boss's circle seam lay
+/// just beside the foot, versus `10.0040 mm³` with the seam at 270°. Both now add `10.004048 mm³`.
+#[test]
+fn boss_foot_beside_slot_keeps_exact_volume_with_seam_near_foot() {
+    let want_added = 10.004_048;
+    for (label, x_dir, y_dir) in [
+        ("seam near foot", [0.999_995_672_895_338_4, -0.002_941_800_570_947_003_7, 0.0], [0.002_941_800_570_947_003_7, 0.999_995_672_895_338_4, 0.0]),
+        ("seam at 270 deg", [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-19.821, -12.513, 0], "length": 38.965_877_911_211_18, "width": 12.513, "height": 14.443, "operation": "new", "body_name": "P"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [3.956_877_911_211_176_3, -3.253, -1], "length": 11.188, "width": 8, "height": 16.443, "operation": "cut", "targets": ["P"]}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.024, 0.0], "x_dir": x_dir, "y_dir": y_dir}, "name": "KB"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.359}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "KB", "distance": 14.443, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["B"], "operation": "join"}));
+        let before = volume(&mut s);
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[2.358_877_911_211_176, 0.0, 7.2215]], "body": "P", "radius": 4.154}));
+        assert!(reply["warning"].is_null(), "{label}: {reply}");
+        let added = volume(&mut s) - before;
+        assert!((added - want_added).abs() < 1e-4, "{label}: added {added:.6} != {want_added:.6}");
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
     }
 }
