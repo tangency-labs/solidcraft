@@ -1721,7 +1721,7 @@ struct Bent {
 ///
 /// At a sharp corner both sides end at one place of its edge, as high as the higher one. So the skin round it has one tip, as round an
 /// upright edge. A lower side comes down from there to its own height, with no crease at either end: over as much of its length as
-/// the bead is high at the corner, or two fifths of a short side. With blended toes only the wall toe does, all along the side. (W244: with
+/// the bead is high at the corner, or less on a short side ([`Place::along_side`]). With blended toes only the wall toe does, all along the side. (W244: with
 /// each side at its own height the skin has to climb the edge and to come to rest there at both ends, which the kernel takes for a cusp.)
 /// `None` where that does not close, or a corner's toe, further out than the strips' for its throat,
 /// runs off the floor: the bead is then laid in strips, and the user told.
@@ -1733,12 +1733,8 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
     // edge that leans. Round an upright one the strips are that skin)
     let sharp = ask.run_out.is_none();
     if sharp {
-        let leans = |c: &Corner| {
-            let edge = vsub(c.low, c.root);
-            dot(edge, edge) > dot(edge, foot.m) * dot(edge, foot.m) * (1.0 + 1e-12)
-        };
         let corners = || plan.corners.iter().flatten();
-        let flat = ask.bow == 0.0 && (foot.runs.iter().any(|run| run.bend.is_some()) || !corners().any(leans));
+        let flat = ask.bow == 0.0 && (foot.runs.iter().any(|run| run.bend.is_some()) || !corners().any(|c| c.leans(foot.m)));
         if flat || carried(foot, plan, ask) || !corners().all(Corner::is_round) {
             return None;
         }
@@ -1844,13 +1840,8 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
             let way = run.along[0];
             // (from a corner that the next side is higher at down to its own height, and up again at its other end)
             let (own, out, _) = on_wall(run.normals[0])?;
-            let over = 0.4 * dot(vsub(to.root, from.root), way);
-            let ease = |place: &Place, way: P3| {
-                let high = dot(vsub(place.tip, place.root), m);
-                (sharp && high > own.top() + 1e-9).then(|| place.eased(way, high.min(over), out, &own))
-            };
-            let places = [Some(from), ease(&from, way), ease(&to, vscale(way, -1.0)), Some(to)];
-            for pair in places.into_iter().flatten().collect::<Vec<Place>>().windows(2) {
+            let places = if sharp { from.along_side(&to, way, out, &own)? } else { vec![from, to] };
+            for pair in places.windows(2) {
                 let high = |place: &Place| between(place.root, place.tip, 0.98);
                 on_walls.extend([0.02, 0.5, 0.98].map(|t| Vec3::from(between(high(&pair[0]), high(&pair[1]), t))));
                 lay(&pair[0], &pair[1], Way::Side(way))?;

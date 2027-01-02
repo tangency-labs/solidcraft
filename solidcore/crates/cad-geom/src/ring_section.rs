@@ -581,9 +581,15 @@ pub struct Toes {
     sharp: bool,
 }
 
+/// The least weight of an arched face's middle where the toes do not run out: an arc of 160 degrees. As an arc comes
+/// to a half circle the place where its two tangents meet runs off without end, and past that one the weight is
+/// negative. The kernel's check takes the patch up to 170 degrees and refuses it from 174 on.
+const LEAST_WEIGHT: f64 = 0.17;
+
 impl Toes {
     /// The section on a wall that rises along the unit `up`, `legs` up it and out on the floor, that
-    /// [`section`] has nodes on. `None` for toes that do not fit.
+    /// [`section`] has nodes on. `None` for toes that do not fit, and where they do not run out for an arc near a half
+    /// circle (a high face over the short line between the toes in a narrow corner).
     #[must_use]
     pub fn new(up: P2, legs: P2, shape: &Shape) -> Option<Self> {
         let [high, wide] = legs;
@@ -606,6 +612,9 @@ impl Toes {
                 ]
             };
             let half = 0.5 * cross2(goes, comes).det_atan2(dot2(goes, comes));
+            if sharp && half.det_cos() < LEAST_WEIGHT {
+                return None;
+            }
             let arm = 0.5 * length2(sub2(wall.leaves, floor.leaves)) / half.det_cos();
             (Some(add2(floor.leaves, scaled2(goes, arm))), half.det_cos())
         };
@@ -728,14 +737,36 @@ impl Place {
         }
     }
 
-    /// The place on the same side `way` along it with the side's own section `toes`, `out` over the floor. At this place, a corner's, its
-    /// wall toe ends higher, for the other side does: between the two it comes down, over `by` of the floor and of the
-    /// wall at the least (the corner's edge can lean along the side, and a point higher up it lies further on).
+    /// The places a side goes through from `self` on along the unit `way` to `to`, `out` over the floor, with its own
+    /// section `toes`. At either end, a corner's, its wall toe can end higher, for the other side does: from there it
+    /// comes down to its own height over as much of its length as the bead is high at the corner. On a short side it
+    /// is two fifths of the room there is, so that a piece of the side as it is stays between them. `None` where there
+    /// is no room: the corner's edge can lean along the side, and a point higher up it then lies further on, or back.
     #[must_use]
-    pub fn eased(&self, way: P3, by: f64, out: P3, toes: &Toes) -> Self {
-        let on = (self.heights[1] - toes.top()) * dot(self.edge, way);
-        let root = add(self.root, scaled(way, by + on.max(0.0)));
-        Self::new(root, out, self.edge, toes, toes.top())
+    pub fn along_side(&self, to: &Self, way: P3, out: P3, toes: &Toes) -> Option<Vec<Self>> {
+        let ends = [(self, way), (to, scaled(way, -1.0))];
+        // (how far further on a higher toe lies at each end, than the side's own on the same line up the wall)
+        let slips = ends.map(|(end, way)| (end.heights[1] - toes.top()) * dot(end.edge, way));
+        let long = |p: P3, q: P3| dot(sub(q, p), way);
+        let on_floor =
+            long(self.root, to.root) - slips.iter().map(|slip| slip.max(0.0)).sum::<f64>();
+        let on_wall = long(self.tip, to.tip) + slips.iter().map(|slip| slip.min(0.0)).sum::<f64>();
+        let room = on_floor.min(on_wall);
+        let eased = |(end, way): (&Self, P3), slip: f64| {
+            (end.heights[1] > toes.top() + 1e-9).then(|| {
+                let over = end.heights[1].min(0.4 * room) + slip.max(0.0);
+                let root = add(end.root, scaled(way, over));
+                Self::new(root, out, end.edge, toes, toes.top())
+            })
+        };
+        let ([start, end], [first, last]) = (ends, slips);
+        let places = [
+            Some(*self),
+            eased(start, first),
+            eased(end, last),
+            Some(*to),
+        ];
+        (room > 0.0).then(|| places.into_iter().flatten().collect())
     }
 
     /// At the sharp corner `root` between two sides that lean alike and go `outs` over the floor of unit
@@ -1380,6 +1411,13 @@ impl Corner {
         corner(seams, Some(round))
     }
 
+    /// Whether its edge leans on the floor of unit normal `up`.
+    #[must_use]
+    pub fn leans(&self, up: P3) -> bool {
+        let edge = sub(self.low, self.root);
+        dot(edge, edge) > dot(edge, up) * dot(edge, up) * (1.0 + 1e-12)
+    }
+
     /// Whether the skin goes round the corner, rather than up to a ridge.
     #[must_use]
     pub fn is_round(&self) -> bool {
@@ -1978,26 +2016,40 @@ mod tests {
                     );
                 }
             }
-            // the lower side: the first one goes back from the corner, the second one on from it
-            for (k, way) in [(0, scaled(ways[0], -1.0)), (1, ways[1])] {
-                let place = places[k].eased(way, 4.0, outs[k], &own[k]);
-                let (root, tip) = (
-                    dot(place.root, way),
-                    dot(sub(place.tip, places[k].tip), way),
-                );
-                assert!(root.min(tip) > 4.0 - 1e-12 && root.min(tip) < 4.0 + 1e-12);
-                assert!((place.tip[2] - own[k].top()).abs() < 1e-12);
+            // each side from the corner to a place 20 along it, or from there: the lower one goes through one place more
+            for k in [0, 1] {
+                let way = ways[k];
+                let lower = own[k].top() < top - 1e-9;
+                let off = if k == 0 { -20.0 } else { 20.0 };
+                let end = Place::new(scaled(way, off), outs[k], edge, &own[k], own[k].top());
                 let (from, to) = if k == 0 {
-                    (place, places[0])
+                    (end, places[0])
                 } else {
-                    (places[1], place)
+                    (places[1], end)
+                };
+                let side = from.along_side(&to, way, outs[k], &own[k]).unwrap();
+                assert_eq!(side.len(), if lower { 3 } else { 2 }, "{cos}, {bow}, {k}");
+                let place = side[1];
+                if lower {
+                    let on = |p: P3, q: P3| dot(sub(p, q), way).abs();
+                    let (root, tip) = (on(place.root, [0.0; 3]), on(place.tip, places[k].tip));
+                    assert!(
+                        (root.min(tip) - top).abs() < 1e-12,
+                        "{cos}, {bow}, {k}: {root} {tip}"
+                    );
+                    assert!((place.tip[2] - own[k].top()).abs() < 1e-12);
+                }
+                // (the piece at the corner)
+                let (from, to) = if k == 0 {
+                    (side[side.len() - 2], to)
+                } else {
+                    (from, place)
                 };
                 let (faces, throat) = skin_between(&from, &to, Way::Side(ways[k]), UP).unwrap();
                 assert!((throat - 3.0).abs() < 1e-9, "{cos}, {bow}, {k}: {throat}");
                 let [_, skin, wall] = &faces[..] else {
                     panic!("{} faces", faces.len())
                 };
-                let lower = own[k].top() < top - 1e-9;
                 assert_eq!(
                     skin.rows.is_some(),
                     lower || bow != 0.0,
@@ -2018,6 +2070,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// W244: a side 10 long between two corners whose edge leans 1 in 1 along it, its own toe 1 high, its ends 5.5 and 2.3 high. The one end's
+    /// toe lies 4.5 further on, so on the floor 10 - 4.5 are left. On the wall it is 12.3 - 5.5 from tip to tip, less the 1.3 that the other
+    /// end's own toe lies back: 5.5 too. Each comes down over two fifths of that, and no place lies behind the one before, on
+    /// the floor or on the wall. On a side of 4 there is no room.
+    #[test]
+    fn a_short_side_comes_down_from_both_its_corners_w244() {
+        let (up, way, out) = ([0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+        let shape = Shape {
+            bow: 0.0,
+            run_out: None,
+            tip: true,
+        };
+        let own = Toes::new(up, [1.0, 2.0], &shape).unwrap();
+        let end = |x: f64, top: f64| {
+            let toes = Toes::raised(up, [1.0, 2.0], top, &shape).unwrap();
+            Place::new([x, 0.0, 0.0], out, [1.0, 0.0, 1.0], &toes, top)
+        };
+        let side = |long: f64| end(0.0, 5.5).along_side(&end(long, 2.3), way, out, &own);
+        let places = side(10.0).unwrap();
+        let x = |k: usize| [places[k].root[0], places[k].tip[0]];
+        assert_eq!(places.len(), 4);
+        assert!((x(1)[0] - 4.5 - 0.4 * 5.5).abs() < 1e-12, "{:?}", x(1));
+        assert!((x(2)[0] - 10.0 + 0.4 * 5.5).abs() < 1e-12, "{:?}", x(2));
+        for k in 0..3 {
+            let on = [0, 1].map(|n| x(k + 1)[n] - x(k)[n]);
+            assert!(on[0].min(on[1]) > 1.0, "{k}: {on:?}");
+            assert!(skin_between(&places[k], &places[k + 1], Way::Side(way), UP).is_some());
+        }
+        assert!(side(4.0).is_none());
+    }
+
+    /// W244: a face 1 high over the 1.608 between the toes of a throat of 3 in a corner of 30 degrees is more than half a circle, and one
+    /// 0.7 high an arc of 164 degrees: neither is a section whose toes do not run out. One 0.65 high is, an arc of 156.
+    #[test]
+    fn a_face_near_a_half_circle_is_no_arc_of_one_piece_w244() {
+        let (sin, cos) = 30.0_f64.to_radians().det_sin_cos();
+        let toes = |bow: f64| {
+            let shape = Shape {
+                bow,
+                run_out: None,
+                tip: true,
+            };
+            Toes::new(
+                [cos, sin],
+                [3.0 / 15.0_f64.to_radians().det_cos(); 2],
+                &shape,
+            )
+        };
+        assert!(toes(1.0).is_none() && toes(0.7).is_none());
+        assert!((toes(0.65).unwrap().weights[1] - 77.9_f64.to_radians().det_cos()).abs() < 2e-3);
     }
 
     /// One leg on the flat, the next over a rounded edge: the mitred ridge lies on both flat skins,
