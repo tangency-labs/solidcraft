@@ -854,7 +854,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a surface loft along a centerline".into()));
             }
             // Open sections all drawn in 3D sketches, as the loft takes connectors on them
-            // (#34055): both ends g0, no rails. Closed ones are refused below, as they take none.
+            // (#34055): both ends g0, no rails. Closed ones are refused below, as this has no outlines
+            // and handles for them yet, though the loft takes their connectors.
             if !sections.is_empty()
                 && sections.iter().all(|s| super::surface::section_in_space(st, s) && s.profiles.is_none())
                 && rails.is_empty()
@@ -862,7 +863,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             {
                 let mut shown = Vec::with_capacity(sections.len());
                 for sec in sections {
-                    let (path, curves) = super::surface::space_section_path(doc, st, component, sec)?;
+                    let (path, curves) = super::surface::space_section_path(doc, st, component, sec, *omit_construction)?;
                     shown.push(SpaceShown { path, curves });
                 }
                 if !shown.iter().any(|s| kernel::space_loft_section_closed(&kernel::SpaceLoftSection::Space(s.path.clone()))) {

@@ -11,6 +11,7 @@
 //! |-----------------------------------------|----------|
 //! | [`match_open_space_loft_sections`]      | (none)   |
 //! | [`space_section_point_nearest`]         | (none)   |
+//! | [`space_section_point_meant`]           | (none)   |
 //! | [`space_paired_points`]                 | (none)   |
 //!
 //! **A piece's parameter.** A [`SectionPoint`]'s fraction is of the piece's own parameter: a
@@ -523,6 +524,48 @@ pub fn space_section_point_nearest(
         }
     }
     Ok(best.map(|(piece, fraction, gap)| (SectionPoint { piece, fraction }, gap)))
+}
+
+/// Where on `section` a connector's point `point` lies: at `meant`, the place it was put at, if
+/// the section passes through `point` there; else at the nearest place on the pieces `own` (those
+/// of the curve it was put on). A section can pass through one point twice, so the nearest place
+/// alone would not tell which was meant. Within a millionth of the whole section's length, and at
+/// least `join` (how far the section's pieces may have been moved to meet), `point` is on the
+/// section; `None` where it is farther, or there are no such pieces.
+///
+/// # Errors
+/// As [`space_section_point_nearest`], where `meant` is not the place.
+pub fn space_section_point_meant(
+    section: &SpaceSection,
+    own: std::ops::Range<usize>,
+    meant: Option<SectionPoint>,
+    point: cad_values::Vec3,
+    join: f64,
+) -> Result<Option<SectionPoint>> {
+    let length: f64 = section.spans.iter().filter_map(PathSpan::length).sum();
+    let near = (1e-6 * length).max(join);
+    let there = meant.and_then(|m| {
+        let span = section.spans.get(m.piece)?;
+        let at = space_curve_point(std::slice::from_ref(span), m.fraction)?;
+        (v3(at).distance(v3(point)) <= near).then_some(m)
+    });
+    if there.is_some() {
+        return Ok(there);
+    }
+    let first = own.start;
+    let Some(spans) = section.spans.get(own) else {
+        return Ok(None);
+    };
+    let own_section = SpaceSection {
+        spans: spans.to_vec(),
+    };
+    let found = space_section_point_nearest(&own_section, point)?;
+    Ok(found
+        .filter(|(_, gap)| *gap <= near)
+        .map(|(p, _)| SectionPoint {
+            piece: first + p.piece,
+            fraction: p.fraction,
+        }))
 }
 
 /// The fraction (0 to 1) of a curve drawn as the spans `spans`, end to end, nearest the point
@@ -1122,6 +1165,49 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The lines (0,0,0) to (10,0,0) to (10,10,0) to (5,10,0) to (5,-10,0) pass through (5,0,0)
+    /// twice: half along piece 0, and half along piece 3. The one meant is kept. Where the place
+    /// meant is another point, the nearest one on the pieces asked is it; a point farther off than
+    /// `join` (the section is 45 long, a millionth of that is less) is on none.
+    #[test]
+    fn a_point_a_section_passes_twice_is_the_one_meant() {
+        let s = polyline(&[
+            v(0., 0., 0.),
+            v(10., 0., 0.),
+            v(10., 10., 0.),
+            v(5., 10., 0.),
+            v(5., -10., 0.),
+        ]);
+        let at = v(5., 0., 0.);
+        let find = |own, meant, p| space_section_point_meant(&s, own, meant, p, 1e-3).unwrap();
+        for piece in [0, 3] {
+            assert_eq!(
+                find(0..4, Some(point(piece, 0.5)), at),
+                Some(point(piece, 0.5))
+            );
+        }
+        // Nothing meant, or the corner (10,0,0): the first of the nearest places, on the pieces asked.
+        for (own, meant, piece) in [
+            (0..4, None, 0),
+            (0..4, Some(point(1, 0.)), 0),
+            (1..4, Some(point(1, 0.)), 3),
+            (0..4, Some(point(9, 0.5)), 0),
+        ] {
+            let p = find(own, meant, at).unwrap();
+            assert!(
+                p.piece == piece && (p.fraction - 0.5).abs() < 1e-12,
+                "{p:?}"
+            );
+        }
+        // Within `join` of the place meant, and past it.
+        let off = |z| find(0..1, Some(point(0, 0.5)), v(5., 0., z));
+        assert_eq!(off(0.9e-3), Some(point(0, 0.5)));
+        assert_eq!(off(1.1e-3), None);
+        // No piece there, and a point that is not finite.
+        assert_eq!(find(4..6, None, at), None);
+        assert!(space_section_point_meant(&s, 0..4, None, v(f64::NAN, 0., 0.), 1e-3).is_err());
     }
 
     /// A curve drawn as two lines, (0,0,0) to (10,0,0) to (10,10,0), takes half the fraction

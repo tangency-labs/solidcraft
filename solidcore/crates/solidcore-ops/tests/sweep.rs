@@ -36,8 +36,9 @@ use solidcore_ops::sweep::{
     SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
-    screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
+    loft_end_frames, loft_leaving, loft_matched_with_ends, loft_sheet_with_ends, loft_with_ends,
+    screw_sweep_faces_with, screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions,
+    ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -4082,6 +4083,63 @@ fn a_strengthened_loft_can_flare_past_the_cap_plane_outside_the_cap() {
     let body = loft_with_ends(&sections, true, [LoftEnd::Free, square_end(weight)], false).unwrap();
     let want = PI * (76000.0 / 3.0 + 260.0 / 3.0 * weight * 1700.0_f64.sqrt());
     assert!(rel(body.volume(1e-8).unwrap(), want) < 1e-6);
+}
+
+/// Two circles of radius 10, 20 apart, the second started a quarter round: every point runs to the
+/// one a quarter on, its straight way L = √(200 + 400). Square to the first circle at that speed, its
+/// way across is w = u² at the height L u + (20 - L) u², and the circle there has the radius
+/// 10 √(w² + (1 - w)²), so V = 100 π ∫ (1 - 2w + 2w²) z' du = 100 π (40/3 + L/15). Not said to be
+/// matched, the second circle is started where the first is: the cylinder, 2000 π.
+#[test]
+fn a_matched_loft_with_a_square_end_keeps_where_its_circles_start() {
+    rig_fixes();
+    let sections = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 10.0)],
+        vec![circle([0.0, 0.0, 20.0], Z, [0.0, 1.0, 0.0], 10.0)],
+    ];
+    let ends = [square_end(1.0), LoftEnd::Free];
+    let kept = loft_matched_with_ends(&sections, true, ends, false).unwrap();
+    let want = 100.0 * PI * (40.0 / 3.0 + 600.0_f64.sqrt() / 15.0);
+    assert!(rel(kept.volume(1e-8).unwrap(), want) < 1e-6);
+    let plain = loft_with_ends(&sections, true, ends, false).unwrap();
+    assert!(rel(plain.volume(1e-8).unwrap(), 2000.0 * PI) < 1e-6);
+}
+
+/// The circles of [`a_matched_loft_with_a_square_end_keeps_where_its_circles_start`] at the height
+/// h: L = √(200 + h²), and z = L u + (h - L) u² passes h at u = h / (L - h) < 1 where L > 2h, which
+/// is h < √(200/3) = 8.165. The circle there is smaller than the cap, so the wall runs through it.
+#[test]
+fn a_matched_loft_is_refused_when_its_wall_passes_through_its_cap() {
+    rig_fixes();
+    let make = |h: f64| {
+        let sections = [
+            vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 10.0)],
+            vec![circle([0.0, 0.0, h], Z, [0.0, 1.0, 0.0], 10.0)],
+        ];
+        loft_matched_with_ends(&sections, true, [square_end(1.0), LoftEnd::Free], false)
+    };
+    let h = 8.3_f64;
+    let want = 100.0 * PI * (2.0 * h / 3.0 + (200.0 + h * h).sqrt() / 15.0);
+    assert!(rel(make(h).unwrap().volume(1e-8).unwrap(), want) < 1e-6);
+    for h in [8.0, 7.0, 5.0, 2.0] {
+        let error = make(h).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Refused {
+                    operation: "loft",
+                    ..
+                }
+            ),
+            "{h}: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("pass through a cap or themselves"),
+            "{h}: {error}"
+        );
+    }
 }
 
 #[test]

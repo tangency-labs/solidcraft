@@ -2475,6 +2475,30 @@ pub fn space_loft_section_point(
         .map_err(argument_or_status)
 }
 
+/// Where on a loft section in space a connector's point `point` lies: at `meant` if the section
+/// passes through it there, else at the nearest place on the pieces `own`; `None` where it is
+/// farther off than a millionth of the section's length and than `join` (the kernel's
+/// `sweep::loft_sections::open::space_section_point_meant`).
+///
+/// # Errors
+/// As [`space_loft_section_point`].
+pub fn space_loft_section_point_meant(
+    section: &LoftSpaceSection,
+    own: std::ops::Range<usize>,
+    meant: Option<LoftSectionPoint>,
+    point: [f64; 3],
+    join: f64,
+) -> Result<Option<LoftSectionPoint>> {
+    solidcore::sweep::loft_sections::open::space_section_point_meant(
+        section,
+        own,
+        meant,
+        point.into(),
+        join,
+    )
+    .map_err(argument_or_status)
+}
+
 /// The point at `fraction` (0 to 1) of a curve drawn as the spans `spans`, each span taking the
 /// same part of the fraction at its own parameter, as a connector's point on a drawn curve is
 /// placed. `None` for no spans, a fraction that is not a number, or a span that does not
@@ -3744,6 +3768,42 @@ pub fn loft_with_ends(
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> Result<Body> {
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::default()
+    };
+    ended_loft(sections, cap, ends, starts, false)
+}
+
+/// [`loft_with_ends`] through sections matched and started alike
+/// ([`match_loft_section_runs`]), each keeping its start as given, as [`loft_leaving`] keeps
+/// it: curve `i` of every section bounds wall `i`. [`loft_with_ends`] starts a full circle where
+/// the circle before it starts, and a section whose plane turns from the one before at the start
+/// nearest that one's, which undoes a pairing the caller chose.
+///
+/// The farther apart across the paired points lie, the faster the walls leave, so that they can run
+/// past the other end and back through its cap: such a solid is refused, whatever its strengths.
+///
+/// # Errors
+/// As [`loft_with_ends`]; [`Error::Refused`] where the walls pass through a cap or themselves.
+pub fn loft_matched_with_ends(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
+) -> Result<Body> {
+    ended_loft(sections, cap, ends, matched(homogeneous_spacing), true)
+}
+
+/// The loft of [`loft_with_ends`] and [`loft_matched_with_ends`], its sections started as
+/// `starts` says; `paired` as [`finish_strengthened_loft`] takes it.
+fn ended_loft(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    starts: SkinStarts,
+    paired: bool,
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
     }
@@ -3757,8 +3817,8 @@ pub fn loft_with_ends(
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
-            Ok(Ok(b)) => finish_strengthened_loft(k, b, cap, ends),
+        match skin_ended(k, &counts, &made.refs(), cap, ends, starts) {
+            Ok(Ok(b)) => finish_strengthened_loft(k, b, cap, ends, paired),
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
@@ -3796,17 +3856,20 @@ fn has_volume(k: &Kernel, b: &mut Brep) -> solidcore::Result<bool> {
 /// Shared edges are not crossings, but an adjacent wall can cross the interior of its cap.
 /// The queries return positive witnesses, not a certificate that every pair is disjoint, so a
 /// closed result that measures no volume is refused too. A cancellation is never a refusal.
+/// Sections `paired` by the caller's choice ([`loft_matched_with_ends`]) are checked at unit
+/// strengths too.
 pub(crate) fn finish_strengthened_loft(
     k: &mut Kernel,
     b: Brep,
     cap: bool,
     ends: [LoftEnd; 2],
+    paired: bool,
 ) -> solidcore::Result<Out<Brep>> {
     use solidcore::topology::brep::validation::crossing::first_loft_crossing;
 
     let expect = if cap { Expect::SOLID } else { Expect::FACES };
     let changed = ends.map(strengthened_end);
-    if !cap || changed == [false; 2] {
+    if !cap || (changed == [false; 2] && !paired) {
         return finish_closed(k, b, expect);
     }
     if first_loft_crossing(k, &b)?.is_none() {
@@ -3821,7 +3884,8 @@ pub(crate) fn finish_strengthened_loft(
     let reason = match changed {
         [true, true] => "the strengths at the first section and last section make the loft's walls pass through a cap or themselves: lower the strengths, or move the sections farther apart",
         [true, false] => "the strength at the first section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
-        _ => "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+        [false, true] => "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+        [false, false] => "the loft's walls pass through a cap or themselves, as they leave square to a section and the points they join lie far apart across: move the sections farther apart, join points that lie closer, or set the ends to a lower continuity",
     };
     Ok(Err(Error::Refused {
         operation: "loft",
@@ -3847,23 +3911,27 @@ pub fn skin_with_ends(
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::default()
+    };
+    skin_ended(k, counts, curves, cap, ends, starts)
+}
+
+/// [`skin_with_ends`], its sections started as `starts` says.
+fn skin_ended(
+    k: &mut Kernel,
+    counts: &[usize],
+    curves: &[Option<&KCurve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    starts: SkinStarts,
+) -> solidcore::Result<std::result::Result<Brep, Error>> {
     let kernel_ends = match square_ends(ends) {
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_loft_primitive(
-        k,
-        counts,
-        curves,
-        3,
-        cap,
-        kernel_ends,
-        SkinStarts {
-            homogeneous_spacing,
-            ..SkinStarts::default()
-        },
-    )
-    .map(|r| Ok(r.brep))
+    create_loft_primitive(k, counts, curves, 3, cap, kernel_ends, starts).map(|r| Ok(r.brep))
 }
 
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the

@@ -209,32 +209,10 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn loft_sheet_square_ends(
-    sections: &[(Plane, Vec<Seg2>)],
-    joins: &[Vec<bool>],
-    faced: bool,
-    continuity: [crate::Continuity; 2],
-    crown: [f64; 2],
-    homogeneous_spacing: bool,
-    control_point_ends: bool,
-    steady: bool,
-) -> Result<Body> {
-    let shape = LoftShape { continuity, homogeneous_spacing, control_point_ends, steady_halves: steady, ..LoftShape::default() };
+pub fn loft_sheet_square_ends(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], faced: bool, crown: [f64; 2], shape: &LoftShape) -> Result<Body> {
     lofted(
-        |k| k.loft_sheet_square_ends(sections, joins, faced, crown, &shape),
-        || {
-            solidcraft_kernel_solidcore::loft_sheet_square_ends(
-                sections,
-                joins,
-                faced,
-                continuity,
-                crown,
-                homogeneous_spacing,
-                control_point_ends,
-                steady,
-            )
-        },
+        |k| k.loft_sheet_square_ends(sections, joins, faced, crown, shape),
+        || solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, crown, shape),
     )
 }
 
@@ -1353,6 +1331,7 @@ mod tests {
         };
         let strip = |x: f64| vec![stations(x, 0.0, 1.0), stations(x, 10.0, -1.0)];
         let (g0, g1) = ([Continuity::G0; 2], [Continuity::G1; 2]);
+        let square = LoftShape { continuity: g1, steady_halves: true, ..LoftShape::default() };
         let scale = RailFit::Scale;
         let three = [space(0.0), space(10.0), space(20.0)];
         let long =
@@ -1372,7 +1351,7 @@ mod tests {
                 "loft_sheet_square_ends",
                 200.0,
                 2,
-                loft_sheet_square_ends(&corners, &[vec![false; 2], vec![false; 2]], true, g1, [0.0; 2], false, false, true).expect("square ends"),
+                loft_sheet_square_ends(&corners, &[vec![false; 2], vec![false; 2]], true, [0.0; 2], &square).expect("square ends"),
             ),
             ("loft_sheet_planar_g1", 400.0, 4, loft_sheet_planar_g1(&chains, 0, 0.0, true).expect("a tangent end")),
             (

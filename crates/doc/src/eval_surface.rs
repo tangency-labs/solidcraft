@@ -1807,14 +1807,17 @@ pub(super) fn eval(
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
-            // Connectors and end angles (#16528) go where the plain loft does: planar sketch
-            // sections, both ends g0.
+            // End angles (#16528) go where the plain loft does: planar sketch sections, both ends g0.
+            // Connectors also go with an end above g0 (#33518).
             let leaving = crate::LoftEndLeave::any_set(leave);
             // Connectors on sections drawn in 3D sketches (#34055) pair as on planar ones: both
             // ends g0, no rails and no end angles there yet.
             let space_connected = !planar && sketch_only && !leaving && rails.is_empty() && *continuity == [G0, G0];
             if !connectors.is_empty() || leaving {
                 if !planar && !space_connected {
+                    if sketch_only && !leaving {
+                        return Err(space_connectors_refused(!rails.is_empty(), *continuity != [G0, G0]));
+                    }
                     return Err(DocError::Invalid(
                         "not supported yet: connectors, end angles or strengths on a surface loft through 3D sketch curves or a body's edges".into(),
                     ));
@@ -1825,8 +1828,20 @@ pub(super) fn eval(
                         "an end angle or strength needs both ends of the surface loft at g0, and the {which} end is above it: set it to g0, or set both ends back to angle 0 and strength 1"
                     )));
                 }
-                if !connectors.is_empty() && *continuity != [G0, G0] {
-                    return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
+                // The ends square to their sections (below) take connectors; sampled ones and a
+                // loft along rails have no match to pin.
+                if !connectors.is_empty() && *continuity != [G0, G0] && centerline.is_none() {
+                    if !rails.is_empty() {
+                        return Err(DocError::Invalid(
+                            "not supported yet: loft connectors on a surface loft along guide rails whose ends are above g0".into(),
+                        ));
+                    }
+                    if *sampled_ends {
+                        return Err(DocError::Invalid(
+                            "a surface loft whose ends above g0 are sampled (`sampled_ends`) takes no connectors: remove them, or set `sampled_ends` to false"
+                                .into(),
+                        ));
+                    }
                 }
                 if leaving && !rails.is_empty() {
                     return Err(DocError::Invalid(
@@ -1892,16 +1907,16 @@ pub(super) fn eval(
                     sketches.push(ss);
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
-                    let body = kernel::loft_sheet_square_ends(
-                        &secs,
-                        &joins,
-                        *faced,
-                        *continuity,
-                        *crown,
+                    let shaped: Vec<super::loft_shape::ShapeSection> =
+                        sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
+                    let shape = kernel::LoftShape {
+                        continuity: *continuity,
                         homogeneous_spacing,
-                        !*measured_ends,
-                        *steady_halves,
-                    )?;
+                        control_point_ends: !*measured_ends,
+                        steady_halves: *steady_halves,
+                        ..super::loft_shape::kernel_shape(connectors, leave, &shaped)?
+                    };
+                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *crown, &shape)?;
                     let body = planar_loft_kept_between(body, keep_between, &secs)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced = crate::lineage::SectionRoles {
@@ -1911,6 +1926,12 @@ pub(super) fn eval(
                     push_sheet(st, f, traced);
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
+                }
+                if !connectors.is_empty() {
+                    return Err(DocError::Invalid(
+                        "not supported yet: loft connectors on a surface loft with an end above g0 and a section that is one straight line: remove the connectors, or set both ends to g0"
+                            .into(),
+                    ));
                 }
             }
             // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,
@@ -5137,11 +5158,7 @@ pub(super) fn same_sheet_section(
     }
     match (section_in_space(st, a), section_in_space(st, b)) {
         (true, true) => {
-            let path = |sec: &SheetSection, omit| {
-                let curves = section_curve_ids(loft_section_sketch(doc, st, sec).ok()?, &sec.curves, omit).ok()?;
-                let built = SheetSection { curves, ..sec.clone() };
-                space_section_path(doc, st, component, &built).ok().map(|(path, _)| path)
-            };
+            let path = |sec: &SheetSection, omit| space_section_path(doc, st, component, sec, omit).ok().map(|(path, _)| path);
             path(a, omit_a).is_some_and(|p| path(b, omit_b) == Some(p))
         }
         (false, false) => {
@@ -5574,26 +5591,44 @@ fn space_loft_section(
 /// A loft section drawn in a 3D sketch as the loft through 3D sketch curves takes it, in the
 /// frame of `component`: the path of its curves end to end, and for each piece of the path the
 /// curve it is and whether the path runs against that curve's drawn direction (the one a
-/// connector's point on it is stored in).
+/// connector's point on it is stored in). With `omit_construction` its construction curves are
+/// left out, as the loft leaves them out, so both number the same pieces.
 ///
 /// # Errors
-/// A section that is not one chain of curves meeting end to end, or names a curve its sketch
-/// does not have.
+/// A section that is not one chain of curves meeting end to end, names a curve its sketch
+/// does not have, or has only construction curves where those are left out.
 pub(super) fn space_section_path(
     doc: &Document,
     st: &ModelState,
     component: u64,
     sec: &SheetSection,
+    omit_construction: bool,
 ) -> Result<(kernel::PointPath, Vec<(String, bool)>)> {
     if sec.profiles.is_some() {
         return Err(loft_section_chain_error());
     }
     let raw = loft_section_sketch(doc, st, sec)?;
     let mapped = path_in_frame(doc, raw, component)?;
+    let ids = section_curve_ids(raw, &sec.curves, omit_construction)?;
     let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
-    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
-    let curves = from.into_iter().filter_map(|(c, reversed)| Some((sec.curves.get(c)?.clone(), reversed))).collect();
+    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &ids), nowhere)?.ok_or_else(loft_section_chain_error)?;
+    let curves = from.into_iter().filter_map(|(c, reversed)| Some((ids.get(c)?.clone(), reversed))).collect();
     Ok((path, curves))
+}
+
+/// Why a surface loft takes no connectors on sections drawn in 3D sketches: its guide `rails`, an
+/// end `above_g0`, or both, with what makes it one that builds. Closed sections there take neither
+/// without connectors, so only open ones are told to go without.
+fn space_connectors_refused(rails: bool, above_g0: bool) -> DocError {
+    let (with, instead) = match (rails, above_g0) {
+        (true, true) => (
+            "along guide rails and with an end above g0",
+            "set both ends to g0, and remove the rails or, where the sections are open, the connectors",
+        ),
+        (true, false) => ("along guide rails", "remove the rails or, where the sections are open, the connectors"),
+        _ => ("with an end above g0", "set both ends to g0 or, where the sections are open, remove the connectors"),
+    };
+    DocError::Invalid(format!("not supported yet: connectors on a surface loft through 3D sketch curves {with}: {instead}"))
 }
 
 /// Each of a surface loft's `connectors` as a point on every section (#34055), in space and as the
@@ -5631,7 +5666,9 @@ fn space_connector_points(
             }
             let id = &point.curve;
             let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
-            if !sec.curves.iter().any(|k| k == id) {
+            // A planar section can name no curves (the sketch's one profile, or `profiles`): where
+            // the point is on it is asked below, as a planar loft asks.
+            if !sec.curves.is_empty() && !sec.curves.iter().any(|k| k == id) {
                 return Err(lost());
             }
             let raw = loft_section_sketch(doc, st, sec)?;
@@ -5650,7 +5687,7 @@ fn space_connector_points(
                 } else {
                     on_plane(mapped.as_ref())?
                 };
-                let (_, curves) = space_section_path(doc, st, f.component, sec)?;
+                let (_, curves) = space_section_path(doc, st, f.component, sec, omit_construction)?;
                 let piece = curves.iter().position(|(k, _)| k == id).ok_or_else(lost)?;
                 let against = curves.get(piece).is_some_and(|(_, against)| *against);
                 kernel::SpaceLoftPoint { at, piece, fraction: if against { 1.0 - point.at } else { point.at } }

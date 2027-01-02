@@ -1776,8 +1776,9 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// [`HeldKernel::loft_sheet_shaped`] without rails, whose ends meet the straight extrusion of
     /// their section square to its plane, each with the continuity `shape` gives it (one at least
     /// is above G0). `crown` (-0.9 to 3) says how fast each end leaves: 0 at the speed of the
-    /// straight way to the next section. Of `shape` only `continuity`, `homogeneous_spacing`,
-    /// `control_point_ends` and `steady_halves` count here: the rest is as by default.
+    /// straight way to the next section. Of `shape`, `connectors`, `continuity`,
+    /// `homogeneous_spacing`, `control_point_ends` and `steady_halves` count here: the rest is as by
+    /// default.
     /// An error where this kernel can't build the loft asked for, `None` as
     /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
     /// error or `None`.

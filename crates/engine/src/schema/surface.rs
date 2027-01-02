@@ -1153,7 +1153,7 @@ fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
         "additionalProperties": false
     });
     json_schema!({
-        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0; a surface loft without rails also takes them on open sections drawn in 3D sketches (not yet on closed ones, or on a body's edges).",
+        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, whatever the ends' continuity, not with a centerline or three or more guide rails. Above g0 a surface loft takes them without rails, not with `sampled_ends` and not where a section is one straight line; a solid loft can refuse them where one of two rails passes a corner of the sections between them. A surface loft without rails, both ends g0, also takes them on sections drawn in 3D sketches, open or closed (not yet on a body's edges).",
         "type": ["array", "null"],
         "maxItems": crate::cmd::MAX_LOFT_CONNECTORS,
         "items": {"type": "array", "items": point, "minItems": 2, "maxItems": 50}
@@ -1492,7 +1492,8 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
-    /// Pair points along the walls. Omit for sections with holes, an apex or a centerline.
+    /// Pair points along the walls. Omit for sections with holes, an apex, a centerline or three or
+    /// more guide rails.
     #[serde(default, deserialize_with = "loft_connectors", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_connectors_schema")]
     pub connectors: Option<Value>,
@@ -1506,7 +1507,7 @@ pub struct SolidLoftParams {
     pub keep_circle_starts: Option<bool>,
     /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
     /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
-    /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.
+    /// Use g0 with an apex, a centerline or a change to an end's angle.
     #[serde(default, deserialize_with = "loft_continuity", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_continuity_schema")]
     pub continuity: Option<Value>,

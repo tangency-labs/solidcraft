@@ -965,9 +965,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         crown: [f64; 2],
         shape: &solidcraft_kernel_api::op_values::LoftShape,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        let (spacing, ends, steady) = (shape.homogeneous_spacing, shape.control_point_ends, shape.steady_halves);
-        let make = || crate::loft_sheet_square_ends(sections, joins, faced, shape.continuity, crown, spacing, ends, steady);
-        Self::held(crate::held_kernel::bypassed(make))
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_square_ends(sections, joins, faced, crown, shape)))
     }
 
     fn loft_sheet_planar_g1(

@@ -3993,7 +3993,7 @@ mod imp {
     /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
     /// keeps every section's start, as with `leaves`; without, `options` say what becomes of the
     /// start of a section whose plane turns from the one before. With `ends` not both free
-    /// (#20545; `leaves` then at their default and no connectors), solidcore's skin square to the
+    /// (#20545; `leaves` then at their default), solidcore's skin square to the
     /// end sections' planes, cubic across them, or quartic for an end fixing three derivatives
     /// (`solidcore_ops::sweep::loft_with_ends`).
     /// `options` say how the sections are spaced and, in the plain skin, whether each full circle
@@ -4179,15 +4179,17 @@ mod imp {
         options: solidcore_ops::sweep::LoftOptions,
     ) -> std::result::Result<Body, LoftFailed> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made =
-                crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, options.homogeneous_spacing)).map_err(|e| {
-                    let cross = solidcore_ops::sweep::is_walls_cross(&e);
-                    let said = match e {
-                        solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                        e => crate::loft_shape::ends_refused(e, ends, first != 0),
-                    };
-                    LoftFailed::of(cross, said)
-                })?;
+            // Started as connectors pair them, the sections keep their starts; otherwise a full
+            // circle starts where the one before it does.
+            let skin = if connected { solidcore_ops::sweep::loft_matched_with_ends } else { solidcore_ops::sweep::loft_with_ends };
+            let made = crate::watch::under_stop(|| skin(curves, true, ends, options.homogeneous_spacing)).map_err(|e| {
+                let cross = solidcore_ops::sweep::is_walls_cross(&e);
+                let said = match e {
+                    solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
+                    e => crate::loft_shape::ends_refused(e, ends, first != 0),
+                };
+                LoftFailed::of(cross, said)
+            })?;
             let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
             return Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?);
         }
@@ -4336,6 +4338,14 @@ mod imp {
         homogeneous_spacing: bool,
     ) -> Result<Body> {
         if !all.contacts.is_empty() {
+            // This skin starts full circles and turned sections by its own rule, so connectors
+            // would be lost there without a word.
+            if connected && ends != PLAIN_ENDS.1 {
+                return Err(KernelError::Invalid(
+                    "not supported yet: loft connectors on a loft whose ends are above g0, along two guide rails of which one passes a corner of the sections between them: remove the connectors, or set both ends to g0"
+                        .into(),
+                ));
+            }
             let rows: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
             let how = RailLoft { cap: true, ends, homogeneous_spacing, ..RailLoft::relative(1e-4) };
             let (skin, columns) =
