@@ -4560,7 +4560,7 @@ fn a_saved_knot_s_direction_follows_a_swapped_face() {
     let FeatureKind::SurfaceInsertKnot { face, made_on, .. } = app.session.doc.feature(id).unwrap().kind.clone() else { panic!("an Insert Knot") };
     // Back to the face the knot was put in.
     app.session.execute("edit.undo", &json!({})).unwrap();
-    let swapped = |made_on: &_| crate::dialogs_knots::swapped(&app.session, "Sheet", None, face.0, made_on);
+    let swapped = |made_on: &_| crate::face_knots::swapped(&app.session, "Sheet", None, face.0, made_on);
     assert!(!swapped(&made_on));
     // As it was made on the same face with U and V the other way round: the net, its sense and the
     // way the two run.
@@ -4603,13 +4603,13 @@ fn insert_knot_dialog_reads_its_position_from_the_click() {
     }
 
     set(&mut d, 0, "half", 1);
-    assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::dialogs_knots::NO_POSITION);
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::face_knots::NO_POSITION);
     set(&mut d, 0, "", 1);
     d.inputs[0].items.clear();
     assert_eq!(apply_commands(&app, &d).unwrap_err(), "select the face for the new knot first");
     app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"})).unwrap();
     d.inputs[0].items = vec![crate::dialogs::face_sel(&app.session, Vec3::new(102.0, 2.0, 5.0)).unwrap()];
-    assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::dialogs_knots::NO_KNOTS);
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::face_knots::NO_KNOTS);
 }
 
 /// Edit Feature of an Insert Knot shows the saved position as a typed one: OK on the unchanged
@@ -4722,7 +4722,7 @@ fn remove_knots_dialog_sends_all_or_the_chosen_knots() {
     assert_eq!(apply_commands(&app, &d).unwrap_err(), "select the face to take knots out of first");
     app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"})).unwrap();
     d.inputs[0].items = vec![crate::dialogs::face_sel(&app.session, Vec3::new(102.0, 2.0, 5.0)).unwrap()];
-    assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::dialogs_knots::NO_KNOTS);
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::face_knots::NO_KNOTS);
 }
 
 /// The tolerance a new Remove Knots starts with is a real size, as Rebuild Surface's: about as much

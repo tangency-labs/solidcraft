@@ -6,7 +6,8 @@ use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route, Visit};
 use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, Numeric, PickOutcome};
 
-use crate::dialogs_knots::{CONTINUITY, DIRECTIONS, TIMES};
+use crate::dialogs_knots::{CONTINUITY, TIMES};
+use crate::face_knots::DIRECTIONS;
 
 /// What the picked face may be written as.
 const FACE: [&str; 5] = ["face[]", "face.x", "face.y", "face.z", "face.name"];

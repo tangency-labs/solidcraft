@@ -1,0 +1,58 @@
+{
+  "en": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "select a spline face, or use Convert to NURBS on this one first: it has no knots yet",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any",
+    "select a position first: type a number, such as 0.5": "select a position first: type a number, such as 0.5",
+    "ui.knot_none_yet": "From {first} to {last}. No knots in between yet.",
+    "ui.knot_already": "From {first} to {last}. Knots already there: {knots}"
+  },
+  "de": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "eine Spline-Fläche auswählen oder zuerst In NURBS umwandeln auf diese anwenden: Sie hat noch keine Knoten",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "eine andere Fläche auswählen: Diese Übergangs- oder Sweep-Fläche hat keine Knoten, und In NURBS umwandeln kann ihr keine geben",
+    "select a position first: type a number, such as 0.5": "zuerst eine Position angeben: eine Zahl eingeben, zum Beispiel 0.5",
+    "ui.knot_none_yet": "Von {first} bis {last}. Dazwischen noch keine Knoten.",
+    "ui.knot_already": "Von {first} bis {last}. Schon vorhandene Knoten: {knots}"
+  },
+  "ar": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "حدد وجه سبلاين، أو استخدم تحويل إلى NURBS على هذا الوجه أولًا: ليست فيه عقد بعد",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "حدد وجهًا آخر: وجه المزج أو الكنس هذا ليست فيه عقد، ولا يستطيع تحويل إلى NURBS إضافتها",
+    "select a position first: type a number, such as 0.5": "حدد موضعًا أولًا: اكتب رقمًا، مثل 0.5",
+    "ui.knot_none_yet": "من {first} إلى {last}. لا توجد عقد بينهما بعد.",
+    "ui.knot_already": "من {first} إلى {last}. العقد الموجودة: {knots}"
+  },
+  "he": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "יש לבחור פאת ספליין, או להפעיל תחילה המרה ל-NURBS על פאה זו: עדיין אין לה קשרים",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "יש לבחור פאה אחרת: לפאת מעבר או סחיפה זו אין קשרים, והמרה ל-NURBS לא יכולה להוסיף לה",
+    "select a position first: type a number, such as 0.5": "יש לבחור תחילה מיקום: הקלד מספר, למשל 0.5",
+    "ui.knot_none_yet": "מ-{first} עד {last}. עדיין אין קשרים ביניהם.",
+    "ui.knot_already": "מ-{first} עד {last}. קשרים קיימים: {knots}"
+  },
+  "ja": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "スプライン面を選択するか、先にこの面でNURBSに変換を使ってください。まだノットがありません",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "別の面を選択してください。このブレンド面またはスイープ面にはノットがなく、NURBSに変換でも追加できません",
+    "select a position first: type a number, such as 0.5": "先に位置を指定してください。0.5 のような数値を入力します",
+    "ui.knot_none_yet": "{first} から {last} まで。間にはまだノットがありません。",
+    "ui.knot_already": "{first} から {last} まで。既存のノット: {knots}"
+  },
+  "ko": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "스플라인 면을 선택하거나 먼저 이 면에 NURBS로 변환을 사용하세요. 아직 노트가 없습니다",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "다른 면을 선택하세요. 이 블렌드 또는 스윕 면에는 노트가 없으며 NURBS로 변환으로도 만들 수 없습니다",
+    "select a position first: type a number, such as 0.5": "먼저 위치를 정하세요. 0.5 같은 숫자를 입력하세요",
+    "ui.knot_none_yet": "{first}부터 {last}까지. 사이에 아직 노트가 없습니다.",
+    "ui.knot_already": "{first}부터 {last}까지. 이미 있는 노트: {knots}"
+  },
+  "vi": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "hãy chọn một mặt spline, hoặc dùng Chuyển sang NURBS cho mặt này trước: mặt này chưa có nút",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "hãy chọn mặt khác: mặt chuyển tiếp hoặc mặt quét này không có nút, và Chuyển sang NURBS cũng không thêm được",
+    "select a position first: type a number, such as 0.5": "hãy chọn vị trí trước: nhập một số, ví dụ 0.5",
+    "ui.knot_none_yet": "Từ {first} đến {last}. Chưa có nút nào ở giữa.",
+    "ui.knot_already": "Từ {first} đến {last}. Các nút đã có: {knots}"
+  },
+  "zh": {
+    "select a spline face, or use Convert to NURBS on this one first: it has no knots yet": "请选择样条面，或先对此面使用转换为 NURBS：它还没有节点",
+    "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any": "请选择其他面：此过渡面或扫掠面没有节点，转换为 NURBS 也无法为其添加",
+    "select a position first: type a number, such as 0.5": "请先指定位置：输入一个数字，例如 0.5",
+    "ui.knot_none_yet": "从 {first} 到 {last}。中间还没有节点。",
+    "ui.knot_already": "从 {first} 到 {last}。已有节点：{knots}"
+  }
+}

@@ -11,29 +11,21 @@
 //! A field changes its own value and nothing else, and Add Knot adds a card and nothing else. A
 //! saved knot that is not on the face any more keeps its card, says so, and is sent as saved.
 //!
-//! The face's knots, and where the click is on them, are read from its control net
-//! (`kernel::nets::face_net`) and kept until the design or the face changes.
+//! [`crate::face_knots`] reads the face's knots and where the click is on them, and draws them.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use cad_geom::det::DetMath as _;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{KnotDirection, NetKnot, NetMadeOn};
-use solidcraft_engine::kernel::nets::{FaceNet, MAX_NET_POINTS, NetRefused, face_net};
-use solidcraft_engine::kernel::query::Query;
-use solidcraft_engine::{Sel, Session};
+use solidcraft_engine::Session;
+use solidcraft_engine::doc::{KnotDirection, NetKnot};
+use solidcraft_engine::kernel::nets::NetRefused;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs_surface::{Surf, Vec3};
+use crate::dialogs_surface::Surf;
+use crate::face_knots::{DIRECTIONS, FaceKnots, NO_FORM, NO_KNOTS, NO_POSITION, clicked, knots_line, read, shown};
 use crate::selection::{SelInput, items};
 use crate::tool_form::{Accessory, Field, Numeric};
-
-/// The two directions of a face's net: as the windows show them, and the commands' words.
-pub(crate) const DIRECTIONS: [(&str, &str); 2] = [("U", "u"), ("V", "v")];
 
 /// Remove Knots' Continuity: each choice's label and the command's word for it.
 pub(crate) const CONTINUITY: [(&str, &str); 2] = [("ui.knot_keep", "keep"), ("ui.continuity_position", "g0")];
@@ -45,18 +37,6 @@ pub(crate) const TOLERANCE: &str = "0.05";
 /// How many times a knot can be put in or taken out at once, as the commands take it.
 pub(crate) const TIMES: std::ops::RangeInclusive<u32> = 1..=16;
 
-/// How many of a face's knots the window's line of them names, and how many the view draws, each
-/// way.
-const NAMED: usize = 8;
-const DRAWN: usize = 200;
-
-/// How many straight pieces a knot's line is drawn with.
-const PIECES: usize = 48;
-
-/// What to do when the picked face is flat, so it has no knots at all. It and the next three start
-/// as the other hints on what is left to pick do, so the window shows them as such.
-pub(crate) const NO_KNOTS: &str = "select a spline face, or use Convert to NURBS on this one first: it has no knots yet";
-
 /// What to do for a cylinder, cone, sphere, ring or other turned face: its exact spline form is a
 /// weighted one ([`WEIGHTED`]).
 pub(crate) const ROUND: &str = "select a spline face, or use Convert to NURBS and then Rebuild Surface on this round one first";
@@ -64,12 +44,6 @@ pub(crate) const ROUND: &str = "select a spline face, or use Convert to NURBS an
 /// What to do for a spline face with weights, as Convert to NURBS makes of a round one: the knot
 /// tools take none, and Rebuild Surface gives one without.
 pub(crate) const WEIGHTED: &str = "select another face, or use Rebuild Surface on this one first: the knots of an exactly round face can't be edited";
-
-/// What to do for a blend or a sweep, which Convert to NURBS does not take either.
-pub(crate) const NO_FORM: &str = "select another face: this blend or sweep has no knots, and Convert to NURBS can't give it any";
-
-/// What to do when Position holds no number.
-pub(crate) const NO_POSITION: &str = "select a position first: type a number, such as 0.5";
 
 /// What to do when Chosen knots lists none.
 pub(crate) const NO_CHOICE: &str = "select a knot to take out first";
@@ -93,34 +67,6 @@ impl From<&NetKnot> for Chosen {
     }
 }
 
-/// The knots of a picked face.
-#[derive(Debug)]
-pub(crate) struct FaceKnots {
-    /// The first and last value along U and V.
-    pub ends: [[f64; 2]; 2],
-    /// The knots between them along U and V, each once: its value and how many times it is there.
-    pub inside: [Vec<(f64, u32)>; 2],
-    /// Where the pick is, along U and V.
-    pub at: Option<[f64; 2]>,
-    /// The net, as a saved knot edit keeps it.
-    net: FaceNet,
-}
-
-/// The picked face the knots were last read for: the session and its revision, and the pick.
-type Key = (u64, u64, Sel);
-
-/// The knots of a picked face, or why it has none to read.
-type Read = Result<Rc<FaceKnots>, NetRefused>;
-
-/// The points of a face's knot lines, by direction and value.
-type Lines = std::collections::HashMap<(usize, u64), Rc<Vec<Vec3>>>;
-
-thread_local! {
-    /// The knots last read, and the lines last drawn on that face by direction and value.
-    static READ: RefCell<Option<(Key, Read)>> = const { RefCell::new(None) };
-    static LINES: RefCell<Option<(Key, Lines)>> = const { RefCell::new(None) };
-}
-
 /// Why the knot tools can't read a face, as what to do about it.
 fn unread(why: &NetRefused) -> String {
     match why {
@@ -131,76 +77,11 @@ fn unread(why: &NetRefused) -> String {
     }
 }
 
-/// `value` as the window writes it: at most six decimals, none that are zero.
-pub(crate) fn shown(value: f64) -> String {
-    let text = format!("{value:.6}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text == "-0" { "0".into() } else { text.into() }
-}
-
-/// The knots of the face `sel` picks: `None` while no face of a body is picked.
-pub(crate) fn read(s: &Session, sel: Option<&Sel>) -> Option<Read> {
-    let sel = sel?;
-    let Sel::Face { body, index, point } = sel else { return None };
-    let key = (s.uid, s.revision, sel.clone());
-    let kept = READ.with_borrow(|read| read.as_ref().filter(|(k, _)| *k == key).map(|(_, knots)| knots.clone()));
-    if kept.is_some() {
-        return kept;
-    }
-    let state = crate::open_meshing::session_world(s);
-    let b = state.body(body)?;
-    let knots = face_net(&b.body, *index, MAX_NET_POINTS).map(|net| {
-        let along = |k: usize| net.knots.get(k).zip(net.domain.get(k)).map_or_else(Vec::new, |(knots, ends)| between(knots, *ends));
-        let near = solidcraft_engine::doc::appearance::pick_tolerance(b);
-        Rc::new(FaceKnots { ends: net.domain, inside: [along(0), along(1)], at: Query::of(&b.body).face_uv(*index, *point, near), net })
-    });
-    READ.set(Some((key, knots.clone())));
-    Some(knots)
-}
-
-/// The knots of the vector `knots` between the ends of the face, each once with how many times it
-/// is there. Knots closer than rounding are one.
-fn between(knots: &[f64], [first, last]: [f64; 2]) -> Vec<(f64, u32)> {
-    let slack = (last - first) * 1e-9;
-    let mut out: Vec<(f64, u32)> = Vec::new();
-    for &k in knots.iter().filter(|k| **k > first + slack && **k < last - slack) {
-        match out.last_mut() {
-            Some((value, times)) if k - *value <= slack => *times += 1,
-            _ => out.push((k, 1)),
-        }
-    }
-    out
-}
-
-/// `at` as a short number between `ends`: to about a thousandth of the way from one to the other,
-/// so a click gives a value that can be read and typed.
-pub(crate) fn rounded(at: f64, [first, last]: [f64; 2]) -> f64 {
-    let span = last - first;
-    if !(span > 0.0) || !span.is_finite() {
-        return at;
-    }
-    let decimals = (3.0 - span.det_log10().floor()).clamp(0.0, 15.0) as usize;
-    let near = |x: f64| format!("{x:.decimals$}").parse::<f64>().unwrap_or(x);
-    let value = near(at);
-    if value > first && value < last {
-        return value;
-    }
-    // A click on the face's edge: a knot goes strictly inside.
-    let step = span / 1000.0;
-    if at - first < last - at { first + step } else { last - step }
-}
-
-/// Where the picked face was clicked along `direction` (0: U, 1: V), as a short number.
-fn clicked(knots: &FaceKnots, direction: usize) -> Option<f64> {
-    Some(rounded(*knots.at?.get(direction)?, *knots.ends.get(direction)?))
-}
-
 /// The new knot's value: the number typed in Position, or where the face was clicked while it is
 /// empty.
 pub(crate) fn position(s: &Session, inputs: &[SelInput], direction: usize, typed: &str) -> Result<f64, String> {
-    let typed = typed.trim();
-    if !typed.is_empty() {
-        return typed.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| NO_POSITION.into());
+    if let Some(number) = crate::face_knots::typed(typed) {
+        return number;
     }
     match read(s, items(inputs, 0).first()) {
         Some(Err(why)) => Err(unread(&why)),
@@ -261,7 +142,7 @@ impl FaceKnots {
 
     /// The part of the face's whole length along `direction` that `a` and `b` are apart.
     fn apart(&self, direction: usize, a: f64, b: f64) -> f64 {
-        self.ends.get(direction).map_or(f64::INFINITY, |[first, last]| (a - b).abs() / (last - first))
+        self.ends(direction).map_or(f64::INFINITY, |[first, last]| (a - b).abs() / (last - first))
     }
 
     /// Whether the card `k` is the knot `value` along `direction`, to rounding.
@@ -398,23 +279,6 @@ fn chosen_rows(host: &mut impl ToolBody, knots: Option<&FaceKnots>, listed: &mut
     enter
 }
 
-/// Where the face's knots along `direction` run from and to, and those already on it.
-fn knots_line(knots: &FaceKnots, direction: usize) -> Option<String> {
-    let ([first, last], inside) = (knots.ends.get(direction)?, knots.inside.get(direction)?);
-    let ends = [("first", shown(*first)), ("last", shown(*last))];
-    let mut args: Vec<(&str, &str)> = ends.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    if inside.is_empty() {
-        return Some(solidcraft_ui_text::format("ui.knot_none_yet", &args));
-    }
-    let mut named: Vec<String> = inside.iter().take(NAMED).map(|(value, _)| shown(*value)).collect();
-    if inside.len() > NAMED {
-        named.push("…".into());
-    }
-    let named = named.join("; ");
-    args.push(("knots", &named));
-    Some(solidcraft_ui_text::format("ui.knot_already", &args))
-}
-
 /// The rows of a knot tool's window. Whether Enter was pressed in one.
 pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) -> bool {
     let face = read(&app.session, items(inputs, 0).first());
@@ -471,41 +335,6 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, input
     }
 }
 
-/// The line of the knot `value` along `direction` on the face `sel` picks.
-fn line(s: &Session, sel: &Sel, knots: &FaceKnots, direction: usize, value: f64) -> Option<Rc<Vec<Vec3>>> {
-    let Sel::Face { body, index, .. } = sel else { return None };
-    let [first, last] = *knots.ends.get(direction)?;
-    let across = *knots.ends.get(1 - direction.min(1))?;
-    if !(value > first && value < last) {
-        return None;
-    }
-    let (key, at) = ((s.uid, s.revision, sel.clone()), (direction, value.to_bits()));
-    let kept = LINES.with_borrow(|lines| lines.as_ref().filter(|(k, _)| *k == key).and_then(|(_, lines)| lines.get(&at).cloned()));
-    if kept.is_some() {
-        return kept;
-    }
-    let state = crate::open_meshing::session_world(s);
-    let query = Query::of(&state.body(body)?.body);
-    let points: Vec<Vec3> = (0..=PIECES)
-        .filter_map(|i| {
-            let t = i as f64 / PIECES as f64;
-            let other = across[0] * (1.0 - t) + across[1] * t;
-            query.face_point(*index, if direction == 0 { [value, other] } else { [other, value] })
-        })
-        .collect();
-    let points = Rc::new(points);
-    LINES.with_borrow_mut(|lines| {
-        // The new knot's line moves as its position is typed: the lines gone by are not kept for good.
-        if !matches!(lines, Some((k, held)) if *k == key && held.len() < 4 * DRAWN) {
-            *lines = Some((key, Lines::new()));
-        }
-        if let Some((_, held)) = lines {
-            held.insert(at, points.clone());
-        }
-    });
-    Some(points)
-}
-
 /// While a knot tool's window is open, the picked face's knots as lines on it, and the knot the
 /// window is about highlighted.
 pub(crate) fn draw_lines(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
@@ -520,20 +349,9 @@ pub(crate) fn draw_lines(app: &SolveApp, painter: &egui::Painter, proj: &crate::
     }
     let t = Tokens::get();
     let draw = |direction: usize, value: f64, stroke: egui::Stroke| {
-        let Some(line) = line(s, sel, &knots, direction, value) else { return };
-        for w in line.windows(2) {
-            if let [a, b] = w
-                && let (Some(a), Some(b)) = (proj.to_screen(*a), proj.to_screen(*b))
-            {
-                painter.line_segment([a, b], stroke);
-            }
-        }
+        crate::face_knots::draw(s, (painter, proj), (sel, &*knots), (direction, value), stroke);
     };
-    for (direction, inside) in knots.inside.iter().enumerate() {
-        for (value, _) in inside.iter().take(DRAWN) {
-            draw(direction, *value, egui::Stroke::new(1.5, t.construction_geom));
-        }
-    }
+    crate::face_knots::draw_all(s, (painter, proj), sel, &knots);
     match k {
         Surf::InsertKnot { direction, position: typed, .. } => {
             if let Ok(value) = position(s, &d.inputs, *direction, typed) {
@@ -613,53 +431,11 @@ pub(crate) fn status(app: &SolveApp, k: &Surf, feature: u64) -> Option<String> {
     Some(solidcraft_ui_text::format(id, &[("before", &points(&report, BEFORE)?), ("after", &points(&report, AFTER)?), ("distance", &distance)]))
 }
 
-/// Whether the saved face `name` on `body`, picked at `at`, has its U and V swapped since the knot
-/// edit was made: an edit before the feature can hand the face on so, and the saved knots go with
-/// it, as the feature's evaluation takes them.
-pub(crate) fn swapped(s: &Session, body: &str, name: Option<&String>, at: Vec3, made_on: &NetMadeOn) -> bool {
-    use solidcraft_engine::doc::{appearance, naming};
-    // The model's own body: the directions are saved in its frame, not where the part is placed.
-    let st = s.model.state();
-    let Some(b) = st.body(body) else { return false };
-    let found = match name.filter(|n| !n.is_empty()) {
-        Some(name) => naming::sole_face_pick_on_body(&st, body, name, at),
-        None => appearance::one_face_at(b, at).ok().map(|face| (face, at)),
-    };
-    let Some((face, at)) = found else { return false };
-    face_net(&b.body, face, usize::MAX).is_ok_and(|net| made_on.is_swapped_on(&NetMadeOn::of(b, face, at, &net)))
-}
-
 #[cfg(test)]
 mod tests {
+    use solidcraft_engine::kernel::nets::FaceNet;
+
     use super::*;
-
-    /// A click gives a short number about a thousandth of the face apart, always strictly between
-    /// the ends.
-    #[test]
-    fn a_clicked_position_is_short_and_inside() {
-        for (at, ends, expected) in [
-            (1.234_567, [0.0, 4.0], 1.235),
-            (0.333_333_3, [0.0, 1.0], 0.333),
-            (12.345_678, [0.0, 60.0], 12.35),
-            (4321.9, [0.0, 9000.0], 4322.0),
-            (-0.25, [-1.0, 1.0], -0.25),
-        ] {
-            assert_eq!(rounded(at, ends), expected, "{at} in {ends:?}");
-        }
-        for at in [0.0, 1e-9, 4.0, 4.0 - 1e-9] {
-            let value = rounded(at, [0.0, 4.0]);
-            assert!(value > 0.0 && value < 4.0, "{at}: {value}");
-        }
-    }
-
-    /// The ends are not knots to work with, a repeated knot is one with its count, and rounding
-    /// does not make two of one.
-    #[test]
-    fn the_knots_between_the_ends_are_listed_once() {
-        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0 + 1e-12, 3.0, 4.0, 4.0, 4.0, 4.0];
-        assert_eq!(between(&knots, [0.0, 4.0]), vec![(1.0, 1), (2.0, 2), (3.0, 1)]);
-        assert_eq!(between(&[0.0, 0.0, 1.0, 1.0], [0.0, 1.0]), vec![]);
-    }
 
     /// A face whose U runs from 0 to 3 with knots at 1 and 2 (three times), and whose V has none,
     /// clicked at U 1.9.
@@ -679,7 +455,7 @@ mod tests {
             ties: Vec::new(),
             editable: Ok(()),
         };
-        FaceKnots { ends: net.domain, inside: [vec![(1.0, 1), (2.0, 3)], Vec::new()], at: Some([1.9, 20.0]), net }
+        FaceKnots { inside: [vec![(1.0, 1), (2.0, 3)], Vec::new()], at: Some([1.9, 20.0]), net }
     }
 
     /// A trimmed face and one with weights are not taken, so nothing is offered of them; each kind of
@@ -731,12 +507,5 @@ mod tests {
         assert_ne!(gone.label, "U 0.7", "it says the face has no such knot");
         // Nothing picked to compare with: the saved knot as it is.
         assert_eq!(card(0, &[knot(0.7, 1)], None).unwrap().label, "U 0.7");
-    }
-
-    #[test]
-    fn a_value_is_written_without_trailing_zeros() {
-        for (value, text) in [(0.5, "0.5"), (4.0, "4"), (1.0 / 3.0, "0.333333"), (-0.000_000_01, "0"), (100.0, "100")] {
-            assert_eq!(shown(value), text);
-        }
     }
 }

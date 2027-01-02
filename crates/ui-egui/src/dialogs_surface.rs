@@ -104,7 +104,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
         } => json!({"order": order.as_str()});
-        // `direction`: an index into [`crate::dialogs_knots::DIRECTIONS`]; `position`: the new knot's
+        // `direction`: an index into [`crate::face_knots::DIRECTIONS`]; `position`: the new knot's
         // value as typed, empty for where the face was clicked ([`crate::dialogs_knots`] draws the
         // rows, and [`commands`] sends the value); `show_advanced`: open Advanced, which holds
         // Times, once when the window is next drawn (the knot goes in more than once).
@@ -114,7 +114,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             position: String = String::new() => value.to_string(),
             times: u32 = 1 => *times,
             show_advanced: bool = false => *times != 1,
-        } => json!({"direction": crate::dialogs_knots::DIRECTIONS.get(*direction).map_or("u", |(_, word)| *word), "times": times});
+        } => json!({"direction": crate::face_knots::DIRECTIONS.get(*direction).map_or("u", |(_, word)| *word), "times": times});
         // `which`: 0 every knot the tolerance allows, 1 the `knots` listed. `hover`: the listed knot
         // under the pointer, highlighted in the view, never sent. Drawn by
         // [`crate::dialogs_knots`] too.
@@ -2995,7 +2995,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let sel = saved_single_face(s, body.as_ref(), name, face.0)?;
             let mut k = Surf::simple_restore(kind)?;
             if let Surf::InsertKnot { direction, .. } = &mut k
-                && crate::dialogs_knots::swapped(s, body.as_ref(), name, face.0, made_on)
+                && crate::face_knots::swapped(s, body.as_ref(), name, face.0, made_on)
             {
                 *direction = 1 - *direction;
             }
@@ -3006,7 +3006,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let sel = saved_single_face(s, body.as_ref(), name, face.0)?;
             let mut k = Surf::simple_restore(kind)?;
             if let (Surf::RemoveKnots { knots, .. }, Some(made_on)) = (&mut k, made_on)
-                && crate::dialogs_knots::swapped(s, body.as_ref(), name, face.0, made_on)
+                && crate::face_knots::swapped(s, body.as_ref(), name, face.0, made_on)
             {
                 for knot in knots {
                     knot.direction = 1 - knot.direction;

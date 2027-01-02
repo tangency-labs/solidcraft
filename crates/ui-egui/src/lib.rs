@@ -147,6 +147,7 @@ mod end_plate_geom;
 mod environment;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_held_tests;
+mod face_knots;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
