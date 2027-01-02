@@ -911,6 +911,76 @@ fn a_line_joined_to_a_3d_curves_end_stays_there_when_the_range_is_edited() {
     }
 }
 
+/// Where construction point `feature` is in the evaluated design.
+fn construction_point(s: &Session, feature: u64) -> Vec3 {
+    match s.model.state().construct.iter().find(|c| c.feature == feature).map(|c| &c.geom) {
+        Some(solidcraft_doc::construct::ConstructGeom::Point(p)) => *p,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A construction point on the end of a helix, and a 10 x 10 mm post extruded up to it, follow the
+/// end when the range is edited, longer or shorter (#46406): the end is the formulas' at that `t`,
+/// (10 cos t, 10 sin t, t), so the post's volume is 100 t. One undo puts all of it back.
+#[test]
+fn what_is_built_on_a_3d_curves_end_stays_there_when_the_range_is_edited() {
+    let at = |t: f64| {
+        let (sin, cos) = t.det_sin_cos();
+        Vec3::new(10.0 * cos, 10.0 * sin, t)
+    };
+    for range_end in [24.0f64, 3.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let helix = json!({"x": "10*cos(t*1 rad)", "y": "10*sin(t*1 rad)", "z": "t", "start": 0, "end": 12});
+        let made = run(&mut s, "sketch.equation_curve", helix);
+        let (id, points) = (made["curve"].as_str().unwrap().to_string(), made["points"].as_u64().unwrap());
+        run(&mut s, "sketch.finish", json!({}));
+        let pick = json!({"point": {"sketch": "S", "point": format!("{id}:{}", points - 1)}, "name": "End"});
+        let end = run(&mut s, "construct.point.vertex", pick)["feature"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"construct_point": "End"}, "body_name": "Post"}));
+        near(volume(&mut s), 1200.0, 1e-9);
+        let edited = run(&mut s, "sketch.equation_curve.edit", json!({"sketch": "S", "curve": id, "end": range_end}));
+        assert_ne!(edited["points"].as_u64(), Some(points), "another number of points");
+        no_trouble(&s);
+        let now = construction_point(&s, end);
+        assert!(now.dist(at(range_end)) < 1e-9, "t to {range_end}: {now:?}");
+        near(volume(&mut s), 100.0 * range_end, 1e-9);
+        run(&mut s, "edit.undo", json!({}));
+        no_trouble(&s);
+        let back = construction_point(&s, end);
+        assert!(back.dist(at(12.0)) < 1e-9, "undone from {range_end}: {back:?}");
+        near(volume(&mut s), 1200.0, 1e-9);
+    }
+}
+
+/// The end of a closed 3D curve is its start: a construction point there stays at the start when an
+/// edit opens the curve, as a line joined there does, and the new end is free (#46406).
+#[test]
+fn a_point_on_a_closed_3d_curves_end_stays_at_its_start_when_it_opens() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let ring = json!({"x": "10*cos(t)", "y": "10*sin(t)", "z": "2*sin(t)", "start": 0, "end": 360});
+    let made = run(&mut s, "sketch.equation_curve", ring);
+    assert_eq!(made["closed"], true, "{made}");
+    let id = made["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    // The reply counts a closed curve's first point once; the curve has it again as its last.
+    let last = wire_points(&s, &id).len() - 1;
+    let pick = json!({"point": {"sketch": "S", "point": format!("{id}:{last}")}, "name": "Seam"});
+    let seam = run(&mut s, "construct.point.vertex", pick)["feature"].as_u64().unwrap();
+    let opened = run(&mut s, "sketch.equation_curve.edit", json!({"sketch": "S", "curve": id, "end": 180}));
+    assert_eq!(opened["closed"], false, "{opened}");
+    no_trouble(&s);
+    let (start, at) = (Vec3::new(10.0, 0.0, 0.0), construction_point(&s, seam));
+    assert!(at.dist(start) < 1e-9, "{at:?}");
+    assert!(wire_points(&s, &id).last().unwrap().dist(Vec3::new(-10.0, 0.0, 0.0)) < 1e-9);
+}
+
 #[test]
 fn a_curve_with_z_needs_the_3d_sketch_option() {
     let mut s = Session::default();

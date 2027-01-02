@@ -728,6 +728,24 @@ impl crate::Document {
         self.features.iter().any(|f| serde_json::to_value(f).is_ok_and(|v| walk(&v, None, curve, &draws)))
     }
 
+    /// Keep what the design has on the end of 3D equation curve `curve` of sketch `sketch` there, when
+    /// an edit of its formulas gave it the fit points `now` in place of `was` (#46406): a pick and a
+    /// weld's place name the end by its index, and another number of points puts that index somewhere
+    /// else. A closed curve's end is its start, so what is on it stays at the start when the curve
+    /// opens, as the constraints in the sketch do ([`Sketch::replace_equation_wire`], #45626).
+    pub fn follow_equation_curve_end(&mut self, sketch: u64, curve: &str, was: &[Vec3], now: &[Vec3]) {
+        let closed = |fit: &[Vec3]| fit.len() > 2 && fit.first() == fit.last();
+        let (Some(old), Some(last)) = (was.len().checked_sub(1), now.len().checked_sub(1)) else { return };
+        let new = if closed(was) && !closed(now) { 0 } else { last };
+        if old == new {
+            return;
+        }
+        self.rename_3d_curve_points(&|of, point| {
+            let (wire, index) = point.rsplit_once(':')?;
+            (of == sketch && wire == curve && index.parse() == Ok(old)).then(|| format!("{curve}:{new}"))
+        });
+    }
+
     /// Place the points of the sketch's equation curves where their formulas put them now (in
     /// place), with the number of points each has; a 3D curve those points no longer keep within
     /// its tolerance is fitted again. Their points are fixed, a plane curve's and a 3D curve's
