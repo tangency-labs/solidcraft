@@ -255,9 +255,7 @@ pub(crate) fn start(app: &mut SolveApp) {
     // Move opens the Move/Copy panel, on a jointed part too: the panel keeps it on its joint and
     // offers the handles (its Joint Handles button).
     if let Some(path) = selected_path(app)
-        && let Some(item) = crate::context_menu::items(app, &crate::context_menu::Target::Occurrence { path })
-            .into_iter()
-            .find(|i| i.id == "ui.moveOccurrence" && i.enabled)
+        && let Some(item) = crate::context_menu::move_occurrence_item(app, &path).filter(|i| i.enabled)
     {
         let picks = app.session.selection.clone();
         crate::context_menu::run_item(app, &item, Pos2::ZERO);

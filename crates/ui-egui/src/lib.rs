@@ -4515,8 +4515,7 @@ impl SolveApp {
         if id == "solid.move"
             && let [solidcraft_engine::Sel::Occurrence { path }] = self.session.selection.as_slice()
         {
-            let target = context_menu::Target::Occurrence { path: path.clone() };
-            if let Some(item) = context_menu::items(self, &target).into_iter().find(|item| item.id == "ui.moveOccurrence") {
+            if let Some(item) = context_menu::move_occurrence_item(self, path) {
                 context_menu::run_item(self, &item, egui::Pos2::ZERO);
             }
             return;
