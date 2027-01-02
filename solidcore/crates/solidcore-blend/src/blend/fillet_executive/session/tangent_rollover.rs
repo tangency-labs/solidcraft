@@ -222,6 +222,9 @@ pub(super) struct Inputs {
     /// closes ([`crate::blend::ride_to_point`], #16948): its pipe runs past the faces' normals,
     /// as a ride's between two crossings does.
     pub(super) rides: bool,
+    /// Whether the round is asked to roll over a far edge that runs at an angle to its own
+    /// ([`FilletSession::over_a_turned_edge`]).
+    pub(super) turned: bool,
 }
 
 impl FilletSession<'_> {
@@ -679,6 +682,23 @@ impl FilletSession<'_> {
                     rolled
                 }
             };
+            if (lone || apart != Apart::No) && rollovers.iter().all(Option::is_none) {
+                let others: Vec<VertexId> = ends
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .flat_map(|(_, own)| own.iter().copied())
+                    .collect();
+                if let Some(over) =
+                    self.over_a_turned_edge(k, id, inputs, &others, &mut tangency)?
+                {
+                    // proposed from the sections, as the next pair
+                    self.objects.solver_mut(id)?.base_mut().rollover_proof =
+                        RolloverProof::AfterTrace;
+                    rollovers = over;
+                }
+            }
             if apart == Apart::No && rollovers.iter().all(Option::is_none) && ids.len() >= 3 {
                 if let Some(pair) = ignored(crossed_contacts(
                     k,
@@ -705,6 +725,78 @@ impl FilletSession<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The sides of a round `id` that roll over a smooth far edge that runs at an angle to the
+    /// round's straight edge ([`turned_far_edge`]): a strip whose two sides are a little out of
+    /// parallel, its far side already rounded (SolidCraft #45784). The closed form reads far edges
+    /// that run along the round's edge only, so the ball's sections say it
+    /// ([`rails_wholly_past`], probed on a copy). `None` where there is no such edge, or no side
+    /// rolls over one: the round is then decided as without it. The round is lone or apart from
+    /// the others ([`Self::round_apart`]). That reads the closed forms, which do not say that
+    /// another round rolls over a turned edge, so `None` too where a face it would roll onto has a
+    /// vertex of `others`, the other rounds' edges.
+    ///
+    /// # Errors
+    /// Those of [`turned_far_edge`], [`rails_wholly_past`] and [`face_vertices`].
+    fn over_a_turned_edge(
+        &mut self,
+        k: &Kernel,
+        id: FilletSolverId,
+        inputs: &Inputs,
+        others: &[VertexId],
+        tangency: &mut Tangency,
+    ) -> Result<Option<[Option<Rollover>; 2]>> {
+        if self.executive.classify_only
+            || inputs.not_circular
+            || !turned_far_edge(k, &*self.objects.target, inputs, tangency)?
+        {
+            return Ok(None);
+        }
+        let mut copy = self.objects.target.clone_standing_for_self()?;
+        let may_pass_walls = self.objects.past_walls != PastWalls::Withheld;
+        let solver = self
+            .objects
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| {
+                defect(
+                    "a rolling round's solver is not held by the session: it was read at the same \
+                     id at the start of the step",
+                    SM_ERR,
+                )
+            })?;
+        let inputs = &Inputs {
+            turned: true,
+            ..*inputs
+        };
+        let (rolled, past_a_wall) = rails_wholly_past(
+            k,
+            &mut copy,
+            solver,
+            inputs,
+            &[],
+            &mut false,
+            LookFor::Any,
+            may_pass_walls,
+            [None, None],
+            may_pass_walls,
+            tangency,
+        )?;
+        if !over_a_turned(k, &*self.objects.target, inputs, &rolled)? {
+            return Ok(None);
+        }
+        for rollover in rolled.iter().flatten() {
+            let beyond = face_vertices(&*self.objects.target, rollover.face)?;
+            if beyond.iter().any(|v| others.contains(v)) {
+                return Ok(None);
+            }
+        }
+        if past_a_wall {
+            self.objects.past_walls = PastWalls::Taken;
+        }
+        Ok(Some(rolled))
     }
 
     /// Both sides of a round `id` whose closed form `closed` rolls one side over a smooth far
@@ -967,6 +1059,7 @@ impl FilletSession<'_> {
             chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
             seam_split: self.executive.seam_split,
             rides: self.objects.point_rides.iter().any(|r| r.edge == edge),
+            turned: false,
         }))
     }
 
@@ -1879,6 +1972,7 @@ fn rolled_end_unbuilt(
             chamfer: inputs.chamfer,
             seam_split: inputs.seam_split,
             rides: inputs.rides,
+            turned: inputs.turned,
         };
         let off = ignored(sides_wholly_off(
             k,
@@ -2445,6 +2539,141 @@ fn adds_past_crease(
         return Ok(false);
     }
     Ok(own_edge_concave(k, target, inputs)? && convex_far_edge(k, target, rollover.edge)?)
+}
+
+/// Whether the far edge `e` runs at an angle to the round's straight edge `own`, or is curved.
+/// `false` where `own` is curved, and for an edge without a curve.
+///
+/// # Errors
+/// Those of the curve lookups and evaluations.
+fn runs_at_an_angle(k: &Kernel, target: &Brep, own: EdgeId, e: EdgeId) -> Result<bool> {
+    let mut along = [Vec3::default(); 2];
+    for (along, e) in along.iter_mut().zip([own, e]) {
+        let Some(curve) = edge::evaluation_curve(target, e)? else {
+            return Ok(false);
+        };
+        let ivl = edge::interval(target, e)?;
+        *along = curve.evaluate_point(k, ivl.max())? - curve.evaluate_point(k, ivl.min())?;
+    }
+    if edge_is_curved(k, target, own)? {
+        return Ok(false);
+    }
+    if edge_is_curved(k, target, e)? {
+        return Ok(true);
+    }
+    let [Ok(own), Ok(far)] = along.map(Vec3::unitize) else {
+        return Ok(false);
+    };
+    Ok(own.cross(far).length() > SAME_AXIS)
+}
+
+/// Whether the far edge with the vertices `ends` runs beside the whole of the round's edge, whose
+/// vertices are `own`: at each of these the far edge passes the plane square to the round's edge,
+/// or a straight one of the face's `edges` joins the two edges. One face then ends both faces
+/// beside the round there (three edges meet at the vertex) and closes the round; past a cut
+/// through the strip alone nothing would. A far edge beside a part of the round's edge leaves the
+/// rest of the round another way to go.
+///
+/// # Errors
+/// Those of the vertex and curve lookups.
+fn beside_the_whole_edge(
+    k: &Kernel,
+    target: &Brep,
+    edges: &[EdgeId],
+    own: &[Option<VertexId>],
+    ends: &[Option<VertexId>],
+) -> Result<bool> {
+    let (&[Some(from), Some(to)], &[Some(a), Some(b)]) = (own, ends) else {
+        return Ok(false);
+    };
+    let start = crate::topology::vertex::point(target, from)?;
+    let Ok(along) = (crate::topology::vertex::point(target, to)? - start).unitize() else {
+        return Ok(false);
+    };
+    let at = |v: VertexId| -> Result<f64> {
+        Ok((crate::topology::vertex::point(target, v)? - start).dot(along))
+    };
+    let (a, b) = (at(a)?, at(b)?);
+    let tol = target.tolerance();
+    for v in [from, to] {
+        let t = at(v)?;
+        if a.min(b) - tol <= t && t <= a.max(b) + tol {
+            continue;
+        }
+        let mut joined = false;
+        for &e in edges {
+            let side = edge::vertices(target, e, None)?;
+            joined |= side.contains(&Some(v))
+                && side.iter().any(|s| ends.contains(s))
+                && !edge_is_curved(k, target, e)?;
+        }
+        if !joined || crate::topology::vertex::edges(target, v, None)?.len() != 3 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a face beside the round has a smooth far edge that runs at an angle to the round's
+/// edge ([`runs_at_an_angle`]), beside the whole of it ([`beside_the_whole_edge`]). One that meets
+/// the round's edge at an end is none: it is the side of the face there. The tangency tests build
+/// edge uses' UV trims, which a round that does not roll leaves as they were: asked on the pass's
+/// copy.
+///
+/// # Errors
+/// Those of the topology queries, of [`runs_at_an_angle`], of [`beside_the_whole_edge`] and of the
+/// tangency tests ([`SolidError::Unported`] and a cancellation).
+fn turned_far_edge(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    tangency: &mut Tangency,
+) -> Result<bool> {
+    let own = edge::vertices(target, inputs.edge, None)?;
+    let mut turned = Vec::new();
+    for face in inputs.faces {
+        let edges = face_p4::edges(target, face, None, false, None)?;
+        for &e in &edges {
+            let ends = edge::vertices(target, e, None)?;
+            if e != inputs.edge
+                && !ends.iter().any(|v| own.contains(v))
+                && runs_at_an_angle(k, target, inputs.edge, e)?
+                && beside_the_whole_edge(k, target, &edges, &own, &ends)?
+            {
+                turned.push(e);
+            }
+        }
+    }
+    if turned.is_empty() {
+        return Ok(false);
+    }
+    let copy = tangency.concavity_copy(k, target)?;
+    for e in turned {
+        let test = test_manifold_tangent_rollover(k, copy, e, inputs.tangency);
+        if let Some((true, _)) = ignored(test)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `rollovers` rolls a side over a smooth edge that runs at an angle to the round's own
+/// ([`runs_at_an_angle`]).
+///
+/// # Errors
+/// Those of [`runs_at_an_angle`].
+fn over_a_turned(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<bool> {
+    for rollover in rollovers.iter().flatten().filter(|r| !r.onto_edge) {
+        if runs_at_an_angle(k, target, inputs.edge, rollover.edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The most connected split pieces of a single analytic support walked when looking for a sharp
@@ -3774,6 +4003,9 @@ fn carried_rolled(
         let surface = surface.clone_for_evaluation()?;
         roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover, None)?;
     }
+    // over an edge that runs at an angle to the round's, the sections stand askew to the face
+    // beyond: its contact at an end lies just past that face, as at the end of a curved edge below
+    let turned = inputs.turned && over_a_turned(k, target, inputs, &rollovers)?;
     // a rolled side's contact is on the face beyond, past its domain only on an edge's pipe; an
     // unrolled side's as the probe read it. A piece of an edge split at a tangent seam
     // (`inputs.seam_split`) reads a rolled side's contact past the face beyond's box: an end's
@@ -3782,7 +4014,7 @@ fn carried_rolled(
     let mut past_domain = sides.onto;
     for (past, rollover) in past_domain.iter_mut().zip(&rollovers) {
         if let Some(r) = rollover {
-            *past = r.onto_edge || inputs.seam_split;
+            *past = r.onto_edge || inputs.seam_split || turned;
         }
     }
     let past_domain = read_past(solver, inputs, past_domain)?;
@@ -3854,7 +4086,7 @@ fn carried_rolled(
     // an end's contact may stand just past the face beyond where the round's edge bends (#17221):
     // the section stands across the edge there, and the end face that trims the rail need not (a
     // slot cut through a round post beside its middle)
-    let beside_at_ends = inputs.seam_split || edge_is_curved(k, target, inputs.edge)?;
+    let beside_at_ends = inputs.seam_split || turned || edge_is_curved(k, target, inputs.edge)?;
     let mut jumps_sharp_all = [true; 2];
     let mut checked_jump = [false; 2];
     for (index, section) in rolled.iter().enumerate() {

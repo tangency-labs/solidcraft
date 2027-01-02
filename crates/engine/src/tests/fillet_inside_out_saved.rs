@@ -279,3 +279,27 @@ fn a_foot_round_0_71_0_ended_in_a_ledge_rolls_over_the_front_round() {
     assert_eq!(refusal(&s, "Foot"), None);
     assert!((volume(&mut s) - 6697.1370).abs() < 1e-3, "built again: {}", volume(&mut s));
 }
+
+/// #45784: `fillet-under-a-narrow-overhang-0.79.0.sc`, saved by SolidCraft 0.79.0, is a wall 30 high with a
+/// block on it that overhangs it by 6 at one end and 6.3 at the other, 24 further on. The block's lower
+/// edge has a radius of 4 (Rim), and the edge where the wall meets the underside one of 4 (Foot). The ball
+/// of Foot reaches past the flat left between them and rolls on over Rim. 0.79.0 let it run on level
+/// instead, up to a step: 48365.4050 mm³.
+///
+/// By hand, with the ball of Foot against the wall and the round of Rim at every station and the volume that
+/// none of them reaches integrated over the overhang: 48355.9867 (the kernel case
+/// `foot-round-over-a-slanted-rim-round-1` writes it out).
+///
+/// The design opens as saved, the note says it came out differently, and Undo shows the right round.
+#[test]
+fn a_round_under_an_overhang_0_79_0_ended_in_a_step_rolls_over_the_slanted_rim() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-under-a-narrow-overhang-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 48365.4050).abs() < 1e-3, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(refusal(&s, "Foot"), None);
+    assert!((volume(&mut s) - 48355.9867).abs() < 1e-3, "built again: {}", volume(&mut s));
+}
