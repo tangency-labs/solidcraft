@@ -1,0 +1,92 @@
+{
+  "en": {
+    "render.penumbra.awaiting_render": "Ready for Render or Check",
+    "render.penumbra.click_to_prepare": "Penumbra will initialize when you click Render or Check.",
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.inline_denoise_unavailable": "Inline denoising is not available in Penumbra.",
+    "render.penumbra.clear_denoise": "Clear unsupported denoising settings",
+    "render.penumbra.clear_denoise_required": "This request contains denoising settings Penumbra cannot render. Clear them explicitly in Sampling.",
+    "render.penumbra.preset_denoise_off": "Penumbra inline presets retain size, samples and depth, with denoising off.",
+    "render.penumbra.samples_unavailable": "This sample budget exceeds Penumbra’s current limit of 512 spp. Reduce samples explicitly to render."
+  },
+  "es": {
+    "render.penumbra.awaiting_render": "Listo para renderizar o comprobar",
+    "render.penumbra.click_to_prepare": "Penumbra se inicializará al pulsar Renderizar o Comprobar.",
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.inline_denoise_unavailable": "Penumbra no admite la reducción de ruido integrada.",
+    "render.penumbra.clear_denoise": "Eliminar ajustes de reducción de ruido no compatibles",
+    "render.penumbra.clear_denoise_required": "Esta solicitud contiene ajustes de reducción de ruido no compatibles con Penumbra. Elimínalos explícitamente en Muestreo.",
+    "render.penumbra.preset_denoise_off": "Los preajustes de Penumbra conservan tamaño, muestras y profundidad, sin reducción de ruido.",
+    "render.penumbra.samples_unavailable": "Este presupuesto supera el límite actual de 512 muestras de Penumbra. Reduce explícitamente las muestras para renderizar."
+  },
+  "ar": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "جاهز للتصيير أو الفحص",
+    "render.penumbra.click_to_prepare": "تبدأ تهيئة Penumbra عند الضغط على «تصيير» أو «فحص».",
+    "render.penumbra.inline_denoise_unavailable": "لا يدعم Penumbra إزالة التشويش المدمجة.",
+    "render.penumbra.clear_denoise": "مسح إعدادات إزالة التشويش غير المدعومة",
+    "render.penumbra.clear_denoise_required": "يحتوي الطلب على إعدادات لإزالة التشويش لا يدعمها Penumbra. امسحها يدويًا في «أخذ العينات».",
+    "render.penumbra.preset_denoise_off": "تحافظ الإعدادات المسبقة المدمجة في Penumbra على الحجم وعدد العينات والعمق مع إيقاف إزالة التشويش.",
+    "render.penumbra.samples_unavailable": "يتجاوز عدد العينات حدّ Penumbra الحالي البالغ 512 عينة لكل بكسل. قلّل العدد يدويًا لبدء التصيير."
+  },
+  "he": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "מוכן לרינדור או לבדיקה",
+    "render.penumbra.click_to_prepare": "אתחול Penumbra יתחיל בלחיצה על רינדור או בדיקה.",
+    "render.penumbra.inline_denoise_unavailable": "אין תמיכה בהפחתת רעש מובנית ב־Penumbra.",
+    "render.penumbra.clear_denoise": "ניקוי הגדרות הפחתת רעש שאינן נתמכות",
+    "render.penumbra.clear_denoise_required": "הבקשה כוללת הגדרות הפחתת רעש שאינן נתמכות ב־Penumbra. יש לנקות אותן ידנית תחת דגימה.",
+    "render.penumbra.preset_denoise_off": "ההגדרות המובנות של Penumbra שומרות על הגודל, מספר הדגימות והעומק ומשביתות את הפחתת הרעש.",
+    "render.penumbra.samples_unavailable": "מספר הדגימות חורג מהמגבלה הנוכחית של Penumbra, שהיא 512 דגימות לפיקסל. יש להקטין את המספר ידנית כדי לרנדר."
+  },
+  "ja": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "レンダリングまたはチェックが可能です",
+    "render.penumbra.click_to_prepare": "「レンダリング」または「チェック」をクリックすると Penumbra の初期化が始まります。",
+    "render.penumbra.inline_denoise_unavailable": "Penumbra では内蔵のノイズ除去を使用できません。",
+    "render.penumbra.clear_denoise": "非対応のノイズ除去設定をクリア",
+    "render.penumbra.clear_denoise_required": "このリクエストには Penumbra が対応していないノイズ除去設定があります。「サンプリング」で手動でクリアしてください。",
+    "render.penumbra.preset_denoise_off": "Penumbra のインラインプリセットでは、サイズ、サンプル数、深度を維持し、ノイズ除去をオフにします。",
+    "render.penumbra.samples_unavailable": "Penumbra の現在の上限（ピクセルあたり 512 サンプル）を超えています。レンダリングするにはサンプル数を手動で減らしてください。"
+  },
+  "vi": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "Sẵn sàng kết xuất hoặc kiểm tra",
+    "render.penumbra.click_to_prepare": "Penumbra sẽ khởi tạo khi bạn nhấp vào Kết xuất hoặc Kiểm tra.",
+    "render.penumbra.inline_denoise_unavailable": "Penumbra không hỗ trợ khử nhiễu tích hợp.",
+    "render.penumbra.clear_denoise": "Xóa các thiết lập khử nhiễu không được hỗ trợ",
+    "render.penumbra.clear_denoise_required": "Yêu cầu này có các thiết lập khử nhiễu mà Penumbra không hỗ trợ. Hãy xóa chúng theo cách thủ công trong mục Lấy mẫu.",
+    "render.penumbra.preset_denoise_off": "Các thiết lập sẵn trên thanh công cụ của Penumbra giữ nguyên kích thước, số mẫu và độ sâu, đồng thời tắt khử nhiễu.",
+    "render.penumbra.samples_unavailable": "Số mẫu vượt quá giới hạn hiện tại của Penumbra là 512 mẫu mỗi điểm ảnh. Hãy giảm số mẫu theo cách thủ công để kết xuất."
+  },
+  "zh": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "可以渲染或检查",
+    "render.penumbra.click_to_prepare": "点击“渲染”或“检查”时，Penumbra 将开始初始化。",
+    "render.penumbra.inline_denoise_unavailable": "Penumbra 不支持内置降噪。",
+    "render.penumbra.clear_denoise": "清除不支持的降噪设置",
+    "render.penumbra.clear_denoise_required": "此请求包含 Penumbra 不支持的降噪设置。请在“采样”中手动清除这些设置。",
+    "render.penumbra.preset_denoise_off": "Penumbra 的内联预设保留尺寸、采样数和深度，并关闭降噪。",
+    "render.penumbra.samples_unavailable": "采样数超过了 Penumbra 当前每像素 512 个样本的上限。请手动减少采样数后再渲染。"
+  },
+  "de": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "Bereit zum Rendern oder Prüfen",
+    "render.penumbra.click_to_prepare": "Penumbra wird beim Klick auf „Rendern“ oder „Prüfen“ initialisiert.",
+    "render.penumbra.inline_denoise_unavailable": "Penumbra unterstützt keine integrierte Rauschreduzierung.",
+    "render.penumbra.clear_denoise": "Nicht unterstützte Einstellungen zur Rauschreduzierung entfernen",
+    "render.penumbra.clear_denoise_required": "Penumbra unterstützt die gewählte Rauschreduzierung nicht. Entfernen Sie diese Einstellungen unter „Abtastung“.",
+    "render.penumbra.preset_denoise_off": "Die Penumbra-Voreinstellungen behalten Bildgröße, Sample-Anzahl und Pfadtiefe bei. Die Rauschreduzierung bleibt aus.",
+    "render.penumbra.samples_unavailable": "Penumbra unterstützt derzeit maximal 512 Samples pro Pixel. Verringern Sie die Anzahl vor dem Rendern."
+  },
+  "ko": {
+    "render.penumbra.renderer_name": "Penumbra Render",
+    "render.penumbra.awaiting_render": "렌더링 또는 검사 준비 완료",
+    "render.penumbra.click_to_prepare": "렌더링이나 검사를 클릭하면 Penumbra가 초기화됩니다.",
+    "render.penumbra.inline_denoise_unavailable": "Penumbra에서는 내장 노이즈 제거 기능을 사용할 수 없습니다.",
+    "render.penumbra.clear_denoise": "지원되지 않는 노이즈 제거 설정 지우기",
+    "render.penumbra.clear_denoise_required": "Penumbra에서 지원하지 않는 노이즈 제거 설정이 있습니다. 샘플링에서 해당 설정을 직접 지우세요.",
+    "render.penumbra.preset_denoise_off": "Penumbra의 기본 프리셋은 이미지 크기, 샘플 수, 경로 깊이를 유지하고 노이즈 제거를 끕니다.",
+    "render.penumbra.samples_unavailable": "현재 Penumbra는 픽셀당 최대 512개의 샘플을 지원합니다. 렌더링하려면 샘플 수를 직접 줄이세요."
+  }
+}

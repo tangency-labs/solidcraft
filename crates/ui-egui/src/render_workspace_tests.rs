@@ -2896,6 +2896,567 @@ fn image_method_requests_never_fall_back_or_mix_cpu_and_gpu_options() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod penumbra_one_click {
+    use super::*;
+    use solidcraft_engine::render::job;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    struct RefusingPenumbra(Arc<AtomicUsize>);
+    impl job::ImageExecutor for RefusingPenumbra {
+        fn supports_linear_exr(&self) -> bool {
+            true
+        }
+        fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+            let mut d = job::CpuHost::cooperative().descriptor()?;
+            d.id = ExecutorId::new(solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+            d.profiles[0].features.push(solidcraft_engine::render::RenderFeature::Progressive);
+            Ok(d)
+        }
+        fn admit(&self, _: &ProductScene, _: &job::ImageRequest, _: job::JobOptions) -> job::Result<job::Admission> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(job::JobError::new(job::ErrorCode::InvalidRequest, "test Penumbra refusal"))
+        }
+        fn begin(&self, _: ProductScene, _: job::ImageRequest, _: job::JobOptions, _: job::CancelToken) -> job::Result<Box<dyn job::ImageWork>> {
+            panic!("refused Penumbra must not begin")
+        }
+    }
+
+    fn fixture() -> Harness {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":3})).unwrap();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        enter(&mut h.app, true).unwrap();
+        h.app.render_workspace.view.live_paused = true;
+        h.app.render_workspace.view.draft.width = 64;
+        h.app.render_workspace.view.draft.height = 48;
+        h.frames(3);
+        assert!(penumbra_selected(&h.app));
+        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::NotStarted));
+        assert!(matches!(h.app.render_workspace.path_host, PathHost::NotStarted));
+        h
+    }
+
+    #[test]
+    fn native_default_is_lazy_and_preserves_explicit_saved_choices() {
+        let mut h = fixture();
+        let doc = h.app.session.doc.clone();
+        let request = image_request(&h.app).unwrap();
+        assert_eq!(request["experimental_executor"], "wavefront_v2");
+        assert_eq!(request["settings"]["backend"], "penumbra");
+        assert_eq!(request["settings"]["job"]["options"]["linear_exr"], true);
+        assert_eq!(request["settings"]["job"]["options"]["denoise"], false);
+        assert_eq!(request["settings"]["camera"], json!(h.app.cam));
+        assert!(ribbon::action_ready(&h.app, "render.start").is_ok());
+        assert!(h.app.render_workspace.view.job.is_none());
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+        for (job, method) in [
+            (json!({"method":"gpu_path"}), ImageMethod::GpuRaytrace),
+            (json!({"method":"cpu_raytrace"}), ImageMethod::CpuRaytrace),
+            (json!({"method":"raster"}), ImageMethod::Raster),
+            (serde_json::Value::Null, ImageMethod::Raster),
+        ] {
+            h.app.run("render.settings.set", json!({"name":"Studio","set":{"job":job}})).unwrap();
+            setups::load(&mut h.app);
+            assert_eq!(h.app.render_workspace.view.method, method);
+            assert!(!penumbra_selected(&h.app));
+        }
+    }
+
+    #[test]
+    fn ordinary_render_waits_for_one_producer_and_a_failed_admission_never_falls_back() {
+        let mut h = fixture();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = ImageHost::with_executor(Arc::new(RefusingPenumbra(calls.clone()))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        h.app.start("render.start");
+        assert!(penumbra_pending(&h.app));
+        assert!(ribbon::action_ready(&h.app, "render.start").is_err());
+        assert!(h.app.render_workspace.view.job.is_none());
+        h.app.start("render.start");
+        assert!(penumbra_pending(&h.app));
+        tx.send(Ok(host.clone())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while penumbra_pending(&h.app) || super::prepare::busy(&h.app) {
+            assert!(Instant::now() < deadline);
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        h.frames(3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{:?}", h.app.status);
+        assert!(h.app.render_workspace.view.job.is_none());
+        assert!(h.app.session.render_queue_state().job.is_none());
+        super::close(&mut h.app);
+        assert!(!host.is_available());
+    }
+
+    #[test]
+    fn cold_penumbra_check_is_not_accepted_during_another_final_job() {
+        let mut h = fixture();
+        // Keep the previous renderer's final job queued without pumping it.
+        // Its CPU-only cooperative host is just a deterministic busy barrier.
+        let prior_host = job::CpuHost::cooperative();
+        h.app.session.set_render_job_host(Some(prior_host.clone())).unwrap();
+        h.app.render_workspace.image_host = Some(prior_host.clone());
+        select_image_producer(&mut h.app, ImageMethod::Raster, false);
+        let reply = h.app.session.execute("render.start", &json!({"settings":{"width":32,"height":24,"job":{"method":"raster"}}})).unwrap();
+        let prior = serde_json::from_value(reply["job"].clone()).unwrap();
+        h.app.render_workspace.view.job = Some(prior);
+        assert!(ribbon::busy(&h.app), "the previous final job is still active");
+        select_image_producer(&mut h.app, ImageMethod::GpuRaytrace, true);
+        assert!(penumbra_selected(&h.app));
+        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::NotStarted));
+        let prior_phase = h.app.session.render_job_handle(prior).unwrap().status().unwrap().progress.phase;
+        assert!(!prior_phase.terminal());
+        let readiness = ribbon::action_ready(&h.app, "render.preflight");
+        // Exercise the real Scene Check entry point without opening a device
+        // even on the regressed path: a held channel simulates cold startup.
+        let (_tx, rx) = mpsc::channel();
+        h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        let clicked = ribbon::perform_job(&mut h.app, "render.preflight");
+        let queued = penumbra_pending(&h.app);
+        // Retire both intents before asserting; a regressed test still leaves
+        // no real driver initialization or renderer workload.
+        super::penumbra::cancel(&mut h.app);
+        // An existing producer can check the draft without opening a device
+        // or replacing the current final. Starting another final stays blocked.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = ImageHost::with_executor(Arc::new(RefusingPenumbra(calls.clone()))).unwrap();
+        h.app.render_workspace.penumbra_host = PathHost::Ready(host);
+        assert!(ribbon::action_ready(&h.app, "render.start").is_err());
+        ribbon::action_ready(&h.app, "render.preflight").unwrap();
+        ribbon::perform_job(&mut h.app, "render.preflight").unwrap();
+        assert!(super::prepare::busy(&h.app));
+        assert!(!penumbra_pending(&h.app));
+        // queue.job identifies a batch. Verify this individual job directly.
+        let queue = h.app.session.render_queue_state();
+        assert_eq!((queue.running, queue.waiting, queue.job), (1, 0, None));
+        assert_eq!(h.app.render_workspace.view.job, Some(prior));
+        assert_eq!(h.app.session.render_job_handle(prior).unwrap().status().unwrap().progress.phase, prior_phase);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        super::prepare::cancel(&mut h.app);
+        h.app.session.execute("render.cancel", &json!({"job":prior})).unwrap();
+        assert!(readiness.is_err(), "cold Check must not pretend to be ready while a different final occupies the lane; {readiness:?}");
+        assert!(clicked.is_err(), "Scene Check must not queue a request that later busy-check will discard; {clicked:?}");
+        assert!(!queued, "a rejected cold Check cannot start a second producer");
+    }
+
+    #[test]
+    fn cold_render_drops_a_recoloured_weld_but_keeps_the_ready_host() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        weld_a_tee(&mut h);
+        h.app.preferences.weld_bead_colour = None;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        enter(&mut h.app, true).unwrap();
+        h.app.render_workspace.view.live_paused = true;
+        h.app.render_workspace.view.draft.width = 64;
+        h.app.render_workspace.view.draft.height = 48;
+        h.frames(3);
+        assert!(penumbra_selected(&h.app));
+        let blue = solidcraft_engine::doc::weld_process::BLUE;
+        assert_eq!(product_scene(&h.app).unwrap().meshes[2].color, blue);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = ImageHost::with_executor(Arc::new(RefusingPenumbra(calls.clone()))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        h.app.start("render.start");
+        assert!(penumbra_pending(&h.app));
+        let revision = h.app.session.revision;
+        let document = h.app.session.doc.clone();
+        let model = h.app.session.model.state();
+        let visual = ribbon::final_visual(&h.app);
+        h.app.preferences.weld_bead_colour = Some(blue);
+        assert_eq!(ribbon::final_visual(&h.app), visual, "explicit and implicit blue look the same");
+        super::penumbra::sync(&mut h.app);
+        assert!(penumbra_pending(&h.app));
+        let red = [200, 30, 30];
+        h.app.preferences.weld_bead_colour = Some(red);
+        assert_eq!(product_scene(&h.app).unwrap().meshes[2].color, red);
+        assert_eq!(revision, h.app.session.revision);
+        assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+        assert!(Arc::ptr_eq(&model, &h.app.session.model.state()));
+        tx.send(Ok(host.clone())).unwrap();
+        super::penumbra::sync(&mut h.app);
+        assert_ne!(ribbon::final_visual(&h.app), visual);
+        assert!(!penumbra_pending(&h.app));
+        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::Ready(_)));
+        assert!(host.is_available());
+        assert!(!super::prepare::busy(&h.app));
+        assert!(h.app.render_workspace.view.job.is_none());
+        let queue = h.app.session.render_queue_state();
+        assert_eq!((queue.running, queue.waiting, queue.job), (0, 0, None));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        super::close(&mut h.app);
+        assert!(!host.is_available());
+    }
+
+    #[test]
+    fn changing_the_default_bead_colour_does_not_invalidate_a_plain_box() {
+        let mut h = fixture();
+        h.app.preferences.weld_bead_colour = None;
+        let visual = ribbon::final_visual(&h.app);
+        h.app.preferences.weld_bead_colour = Some([200, 30, 30]);
+        assert_eq!(ribbon::final_visual(&h.app), visual);
+    }
+
+    #[test]
+    fn failed_initialization_requires_a_fresh_click() {
+        let mut h = fixture();
+        let (tx, rx) = mpsc::channel();
+        h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        h.app.start("render.start");
+        assert!(penumbra_pending(&h.app));
+        tx.send(Err("device unavailable".into())).unwrap();
+        h.frames(4);
+        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::Failed(_)));
+        assert!(!penumbra_pending(&h.app));
+        assert!(h.app.session.render_queue_state().job.is_none());
+        assert!(ribbon::action_ready(&h.app, "render.start").is_ok());
+        let (_tx, rx) = mpsc::channel();
+        h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        h.app.start("render.start");
+        assert!(penumbra_pending(&h.app));
+        h.app.start("render.cancel");
+        assert!(!penumbra_pending(&h.app));
+    }
+
+    #[test]
+    fn safe_graphics_refuses_penumbra_without_opening_a_device() {
+        let mut h = fixture();
+        h.app.safe_graphics = true;
+        assert!(ribbon::action_ready(&h.app, "render.start").is_err());
+        assert!(ribbon::action_ready(&h.app, "render.preflight").is_err());
+        h.app.start("render.start");
+        h.app.start("render.preflight");
+        h.frames(3);
+        assert!(penumbra_selected(&h.app));
+        assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::NotStarted));
+        assert!(!penumbra_pending(&h.app));
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+
+    #[test]
+    fn delayed_penumbra_readiness_after_document_reset_or_switch_keeps_host_but_drops_request() {
+        for transition in ["reset", "switch-ready-away", "switch-ready-back"] {
+            let replace_document = transition == "reset";
+            let mut h = fixture();
+            let original = h.app.session.doc.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let host = ImageHost::with_executor(Arc::new(RefusingPenumbra(calls.clone()))).unwrap();
+            let (tx, rx) = mpsc::channel();
+            h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+            h.app.start("render.start");
+            assert!(penumbra_pending(&h.app));
+            if replace_document {
+                // Real file.new command resets this document's Render state.
+                h.app.run("file.new", json!({})).unwrap();
+            } else {
+                // Real tab transition, without destroying the original design.
+                crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+            }
+            assert!(!Arc::ptr_eq(&original, &h.app.session.doc));
+            assert!(!penumbra_pending(&h.app));
+            assert!(matches!(h.app.render_workspace.penumbra_host, PathHost::Preparing(..)));
+            if transition == "switch-ready-back" {
+                // Return before the initialization worker supplies its host.
+                crate::documents::switch(&mut h.app, 0);
+                assert!(Arc::ptr_eq(&original, &h.app.session.doc));
+                assert!(!penumbra_pending(&h.app));
+            }
+            tx.send(Ok(host.clone())).unwrap();
+            h.frames(4);
+            assert!(matches!(&h.app.render_workspace.penumbra_host, PathHost::Ready(ready) if ready.same_host(&host)));
+            assert!(!penumbra_pending(&h.app));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(h.app.render_workspace.view.job.is_none());
+            assert!(h.app.session.render_queue_state().job.is_none());
+            if transition == "switch-ready-away" {
+                crate::documents::switch(&mut h.app, 0);
+                assert!(Arc::ptr_eq(&original, &h.app.session.doc));
+                // No original intent may resurrect when its owner comes back.
+                h.frames(4);
+                assert!(!penumbra_pending(&h.app));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(h.app.render_workspace.view.job.is_none());
+                assert!(h.app.session.render_queue_state().job.is_none());
+            }
+            assert!(matches!(h.app.render_workspace.path_host, PathHost::NotStarted));
+            super::close(&mut h.app);
+            assert!(!host.is_available());
+        }
+    }
+
+    // Deliberately refuse the image after recording the actual prepared input.
+    // It exercises the producer's admission path, without opening any GPU or rendering.
+    type CapturedSettings = (u32, u32, u32, u32, u32, serde_json::Value);
+    struct RecordingPenumbra {
+        seen: Arc<std::sync::Mutex<Vec<CapturedSettings>>>,
+        refusal: RefusingPenumbra,
+    }
+    impl job::ImageExecutor for RecordingPenumbra {
+        fn supports_linear_exr(&self) -> bool {
+            true
+        }
+        fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+            self.refusal.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &job::ImageRequest, options: job::JobOptions) -> job::Result<job::Admission> {
+            self.seen.lock().unwrap().push((request.width, request.height, options.samples, options.max_depth, options.seed, json!(request.camera)));
+            self.refusal.admit(scene, request, options)
+        }
+        fn begin(
+            &self,
+            scene: ProductScene,
+            request: job::ImageRequest,
+            options: job::JobOptions,
+            cancel: job::CancelToken,
+        ) -> job::Result<Box<dyn job::ImageWork>> {
+            self.refusal.begin(scene, request, options, cancel)
+        }
+    }
+
+    #[test]
+    fn scene_card_and_output_dispatch_identical_delayed_nondefault_penumbra_settings() {
+        let mut captures = Vec::new();
+        for scene in [false, true] {
+            let mut h = fixture();
+            h.app.pending_fit = None;
+            h.app.cancel_view_animation();
+            h.app.cam = Camera { yaw: 0.41, pitch: 0.87, distance: 45.0, fov: 0.52, ..Default::default() };
+            // The fake implements the Preview profile; keep this test on that profile.
+            h.app.render_workspace.view.draft.mode = RenderMode::Preview;
+            h.app.render_workspace.view.draft.width = 96;
+            h.app.render_workspace.view.draft.height = 64;
+            h.app.render_workspace.view.samples = 37;
+            h.app.render_workspace.view.max_depth = 11;
+            h.app.render_workspace.view.seed = 1977;
+            let expected = (96, 64, 37, 11, 1977, json!(h.app.cam));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let host =
+                ImageHost::with_executor(Arc::new(RecordingPenumbra { seen: seen.clone(), refusal: RefusingPenumbra(calls.clone()) })).unwrap();
+            let (tx, rx) = mpsc::channel();
+            h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+            if scene {
+                // The Scene card invokes perform_job directly, unlike Output's app.start.
+                ribbon::perform_job(&mut h.app, "render.start").unwrap();
+            } else {
+                h.app.start("render.start");
+            }
+            assert!(penumbra_pending(&h.app));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            tx.send(Ok(host.clone())).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while penumbra_pending(&h.app) || super::prepare::busy(&h.app) {
+                assert!(Instant::now() < deadline);
+                h.frames(1);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            h.frames(3);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{:?}", h.app.status);
+            let captured = seen.lock().unwrap().clone();
+            assert_eq!(captured, vec![expected]);
+            assert!(h.app.render_workspace.view.job.is_none());
+            assert!(h.app.session.render_queue_state().job.is_none());
+            captures.push(captured);
+            assert!(matches!(h.app.render_workspace.path_host, PathHost::NotStarted));
+            super::close(&mut h.app);
+            assert!(!host.is_available());
+        }
+        assert_eq!(captures[0], captures[1], "the two entry points must prepare the same request");
+    }
+
+    #[test]
+    fn compact_render_focus_and_history_resolve_the_shot_before_the_inspector_is_painted() {
+        fn check(h: &mut Harness, penumbra: bool) {
+            h.frames(1);
+            assert!(test_panel(&h.app, "render-inspector").is_none());
+            let reply = h.call("ui.inspect", json!({}));
+            let state = &reply["result"]["render"];
+            assert_eq!(state["draft_dirty"], false);
+            assert_eq!(state["method"], "gpu_path", "{reply}");
+            assert_eq!(state["penumbra"], penumbra);
+            assert_eq!(state["penumbra_preparing"], false);
+            assert_eq!(state["queue"]["running"], 0);
+            assert_eq!(state["queue"]["waiting"], 0);
+            assert!(state["job"].is_null());
+            assert_eq!(state["results"], json!([]));
+        }
+
+        let mut h = Harness::new();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":3})).unwrap();
+        let before = h.app.session.doc.clone();
+        let history = h.app.session.undo.len();
+        let reply = h.call("ui.workspace", json!({"workspace":"render"}));
+        assert_eq!(reply["result"]["workspace"], "render");
+        check(&mut h, true);
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert_eq!(h.app.session.undo.len(), history);
+
+        // Stay compact while a legacy GPU setup replaces the unsaved default.
+        h.app.run("view.render_stage", json!({"stage":"output"})).unwrap();
+        h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
+        h.app
+            .run(
+                "render.settings.set",
+                json!({"name":"Studio","set":{
+                    "backend":"builtin","width":321,"height":241,
+                    "job":{"method":"gpu_path","options":{"samples":37,"max_depth":11,"seed":1977,"denoise":false}}
+                }}),
+            )
+            .unwrap();
+        let legacy = h.app.session.doc.render.setups["Studio"].clone();
+        check(&mut h, false);
+        h.app.run("edit.undo", json!({})).unwrap();
+        check(&mut h, true);
+        assert!(h.app.session.doc.render.setups.is_empty());
+        h.app.run("edit.redo", json!({})).unwrap();
+        check(&mut h, false);
+        assert_eq!(h.app.session.doc.render.setups["Studio"], legacy);
+        assert_eq!(h.app.session.undo.len(), history + 1);
+    }
+
+    #[test]
+    fn compact_render_tile_syncs_only_the_committed_camera_and_first_job_after_undo() {
+        use crate::documents::{view_activate, view_beside, view_open};
+        use solidcraft_views::{Edge, ViewKind};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":3})).unwrap();
+        let app = &mut h.app;
+        app.pending_fit = None;
+        app.cancel_view_animation();
+        let model = app.docs.views.active().id;
+        app.cam.yaw = 0.25;
+        let design = app.cam;
+        let render = view_open(app, ViewKind::Render, None, false);
+        app.cam.yaw = 1.25;
+        let shot = app.cam;
+        assert_ne!(design, shot);
+        assert_eq!(view_beside(app, Some(model), Edge::Left), Some(model));
+        assert!(view_activate(app, model));
+        assert!(tiled(app));
+        let before = app.session.doc.clone();
+        let lights = app.render_workspace.view.lights.visibility.clone();
+        with_tile_camera(app, |app| {
+            assert_eq!(app.cam, shot);
+            sync_backend(app);
+            assert!(app.render_workspace.view.clean_setup.is_none());
+        });
+        assert_eq!(app.cam, design);
+        assert!(view_activate(app, render));
+        assert_eq!(app.cam, shot);
+        sync_backend(app);
+        assert_eq!(app.render_workspace.view.clean_setup.as_ref().unwrap().camera, shot);
+        assert!(penumbra_selected(app));
+        assert!(!app.render_workspace.view.dirty);
+        assert_eq!(app.render_workspace.view.lights.visibility, lights);
+        assert!(Arc::ptr_eq(&before, &app.session.doc));
+        assert!(matches!(app.render_workspace.penumbra_host, PathHost::NotStarted));
+        assert!(app.render_workspace.view.job.is_none());
+
+        app.run(
+            "render.settings.set",
+            json!({"name":"Studio","set":{
+                "backend":"builtin","width":321,"height":241,
+                "job":{"method":"gpu_path","options":{"samples":37,"max_depth":11,"seed":1977,"denoise":false}}
+            }}),
+        )
+        .unwrap();
+        sync_backend(app);
+        assert!(!penumbra_selected(app));
+        assert_eq!(app.render_workspace.view.draft.width, 321);
+        let saved = app.session.doc.render.setups["Studio"].clone();
+        app.render_workspace.view.draft.width = 419;
+        assert!(view_activate(app, model));
+        with_tile_camera(app, |app| {
+            assert_eq!(app.cam, shot);
+            sync_backend(app);
+        });
+        assert_eq!(app.cam, design);
+        assert!(view_activate(app, render));
+        assert_eq!(app.cam, shot);
+        assert_eq!(app.session.doc.render.setups["Studio"], saved);
+
+        // Keep driver preparation pending. Dispatch through the real action before
+        // another frame, inspector paint, status request or backend tick can run.
+        let (_tx, rx) = mpsc::channel();
+        app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        app.run("edit.undo", json!({})).unwrap();
+        app.start("render.start");
+        let pending = app.render_workspace.penumbra_pending.as_ref().expect("first action must use the restored producer");
+        assert!(ribbon::pending_current(app, pending));
+        let request = image_request(app).unwrap();
+        assert_eq!(request["settings"]["backend"], "penumbra");
+        assert_eq!(request["settings"]["camera"], json!(shot));
+        assert_eq!(request["settings"]["width"], 419);
+        assert!(app.render_workspace.view.dirty);
+        assert!(app.session.doc.render.setups.is_empty());
+        assert!(app.render_workspace.view.job.is_none());
+        app.start("render.cancel");
+        assert!(!penumbra_pending(app));
+        app.run("edit.redo", json!({})).unwrap();
+        sync_backend(app);
+        assert!(!penumbra_selected(app));
+        assert_eq!(app.render_workspace.view.draft.width, 419);
+        assert_eq!(app.session.doc.render.setups["Studio"], saved);
+        assert_eq!(app.cam, shot);
+    }
+
+    #[test]
+    fn cancel_or_edit_while_initializing_cannot_submit_a_late_job() {
+        enum Change {
+            Cancel,
+            Samples,
+            Placement,
+            Camera,
+            Document,
+        }
+        for change in [Change::Cancel, Change::Samples, Change::Placement, Change::Camera, Change::Document] {
+            let mut h = fixture();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let host = ImageHost::with_executor(Arc::new(RefusingPenumbra(calls.clone()))).unwrap();
+            let (tx, rx) = mpsc::channel();
+            h.app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+            h.app.start("render.start");
+            assert!(penumbra_pending(&h.app));
+            match change {
+                Change::Cancel => {
+                    h.app.start("render.cancel");
+                }
+                Change::Samples => h.app.render_workspace.view.samples += 1,
+                Change::Placement => {
+                    h.app.session.exploded.insert(1, [[0.0; 4]; 4]);
+                }
+                Change::Camera => h.app.cam.yaw += 0.1,
+                Change::Document => h.app.session = Session::default(),
+            }
+            h.frames(2);
+            assert!(!penumbra_pending(&h.app));
+            tx.send(Ok(host.clone())).unwrap();
+            h.frames(4);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(h.app.render_workspace.view.job.is_none());
+            assert!(host.close(Duration::from_secs(2)));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn new_render_setups_use_available_cpu_progressive_without_saving_or_starting() {
     use solidcraft_engine::render::job::{CpuHost, CpuProgressiveOptions};
@@ -5622,6 +6183,129 @@ mod linear_format_choices {
                     egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
                 ],
             );
+        }
+    }
+
+    #[test]
+    fn retained_regrade_runs_while_model_results_are_stale() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":5})).unwrap();
+        let host = job::ImageHost::with_executor(Arc::new(Executor(Arc::new(AtomicBool::new(true))))).unwrap();
+        h.app.session.register_render_job_host(host).unwrap();
+        let request = json!({"progressive":true,"samples":2,"linear_exr":true,"settings":{"width":2,"height":2}});
+        let reply = h.app.session.execute("render.start", &request).unwrap();
+        let source = serde_json::from_value(reply["job"].clone()).unwrap();
+        let handle = h.app.session.render_job_handle(source).unwrap();
+        assert_eq!(handle.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+        assert!(handle.frame().unwrap().unwrap().linear_exr().is_some());
+        h.app.render_workspace.view.completed = Some(source);
+        h.app.session.model.results[0].stale = true;
+        assert!(h.app.session.model.is_stale());
+        ribbon::action_ready(&h.app, "render.result.regrade").unwrap();
+        ribbon::perform_job(&mut h.app, "render.result.regrade").unwrap();
+        let regraded = h.app.render_workspace.view.job.unwrap();
+        assert_ne!(source, regraded);
+        let result = h.app.session.render_job_handle(regraded).unwrap();
+        assert_eq!(result.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+        assert!(h.app.session.model.is_stale());
+    }
+
+    #[test]
+    fn retained_regrade_waits_for_live_release_and_keeps_or_rejects_the_exact_master() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Unchanged,
+            OtherSelected,
+            MasterDiscarded,
+            PresentationChanged,
+        }
+        for case in [Case::Unchanged, Case::OtherSelected, Case::MasterDiscarded, Case::PresentationChanged] {
+            let Some(mut h) = live_cpu_fixture() else { return };
+            let host = job::ImageHost::with_executor(Arc::new(Executor(Arc::new(AtomicBool::new(true))))).unwrap();
+            h.app.session.register_render_job_host(host).unwrap();
+            let request = json!({"progressive":true,"samples":2,"linear_exr":true,"settings":{"width":2,"height":2}});
+            let mut retained = Vec::new();
+            for _ in 0..2 {
+                let reply = h.app.session.execute("render.start", &request).unwrap();
+                let id = serde_json::from_value(reply["job"].clone()).unwrap();
+                let handle = h.app.session.render_job_handle(id).unwrap();
+                assert_eq!(handle.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+                let frame = handle.frame().unwrap().unwrap();
+                assert!(frame.linear_exr().is_some());
+                retained.push((id, frame));
+            }
+            let source = retained[0].0;
+            let other = retained[1].0;
+            assert_ne!(source, other);
+            assert_eq!(h.app.session.render_retained_results().unwrap().len(), 2);
+            assert!(!Arc::ptr_eq(&retained[0].1, &retained[1].1));
+            h.app.render_workspace.view.completed = Some(source);
+            h.app.render_workspace.view.result = false;
+            assert!(h.app.render_workspace.view.job.is_none());
+            live::advance(&mut h.app, &h.ctx, 1.0);
+            live::advance(&mut h.app, &h.ctx, 1.3);
+            // Capture is recorded until the next live tick, even if its worker
+            // has already returned. No timing race with the cancellation below.
+            assert_eq!(live::inspect(&h.app)["pending"], true, "{case:?}");
+            h.app.session.model.results[0].stale = true;
+            assert!(h.app.session.model.is_stale());
+            let presentation = ribbon::presentation(&h.app);
+            ribbon::perform_job(&mut h.app, "render.result.regrade").unwrap();
+            assert!(live::final_pending(&h.app), "{case:?}");
+            assert!(h.app.render_workspace.view.job.is_none(), "must not submit before releasing Live");
+            assert!(ribbon::perform_job(&mut h.app, "render.result.regrade").is_err(), "must not duplicate a deferred click");
+            match case {
+                Case::OtherSelected => {
+                    let index = h.app.session.render_retained_results().unwrap().iter().position(|result| result.frame.job == other).unwrap();
+                    h.app.session.execute("render.result.select", &json!({"index":index})).unwrap();
+                    h.app.render_workspace.view.completed = Some(other);
+                }
+                Case::MasterDiscarded => {
+                    let index = h.app.session.render_retained_results().unwrap().iter().position(|result| result.frame.job == source).unwrap();
+                    h.app.session.execute("render.result.discard", &json!({"index":index})).unwrap();
+                    h.app.render_workspace.view.completed = Some(other);
+                    assert!(h.app.session.render_job_handle(source).is_err());
+                }
+                Case::PresentationChanged => h.app.render_workspace.view.draft.exposure_ev += 1.0,
+                Case::Unchanged => {}
+            }
+            h.app.status = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                live::advance(&mut h.app, &h.ctx, 1.4);
+                let state = live::inspect(&h.app);
+                if state["pending"] == false && state["draining"] == 0 && !live::final_pending(&h.app) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{case:?}: deferred action did not drain: {state}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(h.app.session.model.is_stale());
+            match case {
+                Case::Unchanged | Case::OtherSelected => {
+                    let regraded = h.app.render_workspace.view.job.expect("unchanged source must submit once");
+                    assert_ne!(regraded, source);
+                    assert_ne!(regraded, other);
+                    let handle = h.app.session.render_job_handle(regraded).unwrap();
+                    assert_eq!(handle.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, job::Phase::Completed);
+                    let frame = handle.frame().unwrap().unwrap();
+                    let info = frame.presentation().unwrap();
+                    assert_eq!(info.source_job, source);
+                    assert_eq!(info.master_job, source);
+                    assert_eq!(info.presentation, presentation);
+                    assert!(Arc::ptr_eq(&frame.master_source().unwrap(), &retained[0].1));
+                    assert_eq!(h.app.session.render_retained_results().unwrap().len(), 3);
+                }
+                Case::MasterDiscarded | Case::PresentationChanged => {
+                    assert!(h.app.render_workspace.view.job.is_none(), "must not replace changed intent");
+                    assert_eq!(h.app.session.render_retained_results().unwrap().len(), if case == Case::MasterDiscarded { 1 } else { 2 });
+                    let status = h.app.status.as_ref().expect("deferred refusal must be visible");
+                    assert!(status.2);
+                    if case == Case::PresentationChanged {
+                        assert_eq!(status.0, h.app.tr_by_id("render.live.final_changed"));
+                    }
+                }
+            }
         }
     }
 
@@ -16746,6 +17430,70 @@ fn render_quality_edit_number(h: &mut Harness, handle: &str, value: &str) {
 }
 
 #[test]
+fn output_penumbra_legacy_gpu_switch_roundtrips_and_undo_restores_the_selected_producer() {
+    use solidcraft_engine::doc::render_settings::RenderJob;
+    let mut h = render_quality_controls_fixture(ImageMethod::GpuRaytrace, 37);
+    h.app.render_workspace.view.live_paused = true;
+    h.app.render_workspace.view.max_depth = 11;
+    h.app.render_workspace.view.seed = 1977;
+    h.app.render_workspace.view.studio.denoise = false;
+    h.app.render_workspace.view.studio.clamp_indirect = None;
+    setups::save(&mut h.app).unwrap();
+    let name = h.app.render_workspace.view.name.clone();
+    inspector::select_editor(&mut h.app, inspector::Editor::Output);
+    let initial = h.app.session.doc.render.setups[&name].clone();
+    assert!(!initial.uses_penumbra());
+    let history = h.app.session.undo.len();
+
+    for (index, (choice, penumbra)) in
+        [("render:method-penumbra", true), ("render:method-gpu", false), ("render:method-penumbra", true)].into_iter().enumerate()
+    {
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"render:method"}})).unwrap();
+        h.step(&json!({"click":{"handle":choice}})).unwrap();
+        h.frames(3);
+        let saved = h.app.session.doc.render.setups[&name].clone();
+        assert_eq!(saved.uses_penumbra(), penumbra);
+        assert_eq!(penumbra_selected(&h.app), penumbra);
+        assert_eq!(h.app.session.undo.len(), history + index + 1);
+        assert_eq!(saved.camera, initial.camera);
+        assert_eq!(saved.job, initial.job, "changing producer must preserve the shared GPU options");
+        assert!(matches!(saved.job, Some(RenderJob::GpuPath { .. })));
+        let bytes = solidcraft_engine::io::write_design_container(&h.app.session.doc).unwrap();
+        let reopened = solidcraft_engine::io::read_design(&bytes).unwrap();
+        assert_eq!(reopened.render.setups[&name], saved);
+        let mut fresh = SolveApp::new(solidcraft_engine_app::session_new(reopened), Default::default());
+        fresh.render_workspace.view.name = name.clone();
+        setups::load(&mut fresh);
+        assert_eq!(penumbra_selected(&fresh), penumbra);
+        assert_eq!(fresh.render_workspace.view.method, ImageMethod::GpuRaytrace);
+        assert_eq!((fresh.render_workspace.view.samples, fresh.render_workspace.view.max_depth, fresh.render_workspace.view.seed), (37, 11, 1977));
+        assert!(fresh.render_workspace.view.job.is_none());
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+
+    // Undo must change the runtime selector, not merely the stored backend ID.
+    // Keep an unrelated unsaved local draft to exercise the revision merge.
+    h.app.render_workspace.view.samples = 51;
+    for penumbra in [false, true, false] {
+        h.app.run("edit.undo", json!({})).unwrap();
+        setups::sync_revision(&mut h.app);
+        let persisted = &h.app.session.doc.render.setups[&name];
+        assert_eq!(persisted.uses_penumbra(), penumbra);
+        assert_eq!(setups::draft(&h.app).unwrap().uses_penumbra(), penumbra);
+        assert_eq!(penumbra_selected(&h.app), penumbra, "the selector and host routing must follow Undo");
+        assert_eq!(h.app.render_workspace.view.method, ImageMethod::GpuRaytrace);
+        assert_eq!(h.app.render_workspace.view.samples, 51);
+    }
+    h.app.run("edit.redo", json!({})).unwrap();
+    setups::sync_revision(&mut h.app);
+    assert!(penumbra_selected(&h.app));
+    assert!(setups::draft(&h.app).unwrap().uses_penumbra());
+    assert_eq!(h.app.render_workspace.view.samples, 51);
+    assert!(h.app.render_workspace.view.job.is_none());
+}
+
+#[test]
 fn render_quality_settings_roundtrip_offline_runtime_and_one_step_undo() {
     use solidcraft_engine::render::job::DenoiseSettings;
     for method in [ImageMethod::CpuRaytrace, ImageMethod::GpuRaytrace] {
@@ -17462,4 +18210,23 @@ fn render_workspace_decal_gpu_images_include_face_decals_only() {
     assert_eq!(crate::ref_images::decal_gpu_images(&h.app).len(), 1);
     h.app.run("browser.visibility", json!({"items": ["Box"], "visible": false})).unwrap();
     assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+}
+
+#[test]
+fn scene_method_recovers_from_an_incomplete_hdr_draft() {
+    let mut h = render_quality_controls_fixture(ImageMethod::GpuRaytrace, 37);
+    inspector::select_editor(&mut h.app, inspector::Editor::Scene);
+    h.frames(3);
+    let doc = h.app.session.doc.to_json();
+    let history = h.app.session.undo.len();
+    h.app.render_workspace.view.studio.environment = studio::Environment::Hdr;
+    h.app.render_workspace.view.studio.hdr = hdr::Input::Empty;
+    assert!(setups::draft(&h.app).is_err());
+    h.step(&json!({"click":{"handle":"render:method"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:method-raster"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.render_workspace.view.method, ImageMethod::Raster);
+    assert!(setups::draft(&h.app).is_ok());
+    assert_eq!(h.app.session.doc.to_json(), doc);
+    assert_eq!(h.app.session.undo.len(), history);
 }

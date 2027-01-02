@@ -271,8 +271,9 @@ preserved, and a conflicting conversion fails instead of clearing them.
 
 An inline `{"settings": full_setup}` has the same semantics as a saved `setup` name.
 The engine resolves the typed job **before** choosing CPU or GPU dispatch. A saved
-`gpu_path` method requires the `gpu-path` executor; another executor announcing
-progressive sampling cannot replace it. A missing or unsupported host blocks
+`gpu_path` job uses the original `gpu-path` executor on the builtin backend.
+An explicit setup-level `"backend": "penumbra"` selects Penumbra
+(`wavefront-v2-experimental`). Neither choice permits executor substitution. A missing or unsupported host blocks
 Check/Start while leaving the saved intent intact.
 
 For a complete job, additional request fields are `replace` and optional transient

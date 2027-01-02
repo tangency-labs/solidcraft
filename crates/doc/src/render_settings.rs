@@ -120,6 +120,16 @@ pub fn largest_accepted_size(width: u32, height: u32, accepts: impl Fn(u32, u32)
 }
 
 impl RenderSetup {
+    /// A named final-image backend keeps the wire shape readable by earlier
+    /// releases. They cannot resolve this backend and must not run legacy GPU.
+    pub fn penumbra_backend() -> BackendId {
+        BackendId::penumbra()
+    }
+
+    pub fn uses_penumbra(&self) -> bool {
+        self.backend.as_str() == BackendId::PENUMBRA
+    }
+
     pub fn validate(&self) -> Result<()> {
         let (limits, cpu) = match &self.job {
             Some(RenderJob::CpuRaytrace { options, .. }) => (
@@ -824,6 +834,78 @@ mod tests {
         for limit in [0.0, -1.0, 2e6] {
             let job = GpuJob { clamp_indirect: Some(limit), ..(**options).clone() };
             assert!(job.validate(0.0).unwrap_err().to_string().contains("clamp_indirect"), "{limit}");
+        }
+    }
+
+    #[test]
+    fn mixed_saved_producer_choice_keeps_legacy_wire_shape_and_settings() {
+        use serde_json::{Value, json};
+
+        fn assert_same_shape_and_values_except_producer(old: &Value, new: &Value, path: &str) {
+            match (old, new) {
+                (Value::Object(a), Value::Object(b)) => {
+                    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "wire keys changed at {path}");
+                    for (key, value) in a {
+                        assert_same_shape_and_values_except_producer(value, &b[key], &format!("{path}/{key}"));
+                    }
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    assert_eq!(a.len(), b.len(), "array length changed at {path}");
+                    for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                        assert_same_shape_and_values_except_producer(a, b, &format!("{path}/{index}"));
+                    }
+                }
+                // The old setup already contains a backend string; a producer
+                // representation in an existing field may change only this
+                // value, not any other saved interpretation or wire shape.
+                _ if path == "/backend" => {
+                    assert!(old.is_string() && new.is_string());
+                }
+                _ => assert_eq!(old, new, "saved numerical intent changed at {path}"),
+            }
+        }
+
+        let settings: RenderSettings = serde_json::from_value(json!({"setups":{
+            "Legacy GPU":{"width":1280,"height":720,"exposure_ev":0.75,"job":{"method":"gpu_path","options":{
+                "samples":47,"max_depth":9,"seed":123,"lighting":{"environment":[0.05,0.12,0.3],"area_lights":[]}
+            }}},
+            "CPU":{"width":640,"height":480,"exposure_ev":-0.5,"job":{"method":"cpu_raytrace"}},
+            "Raster":{"width":320,"height":200,"job":{"method":"raster","transparent_background":true}}
+        }}))
+        .unwrap();
+        let original = Document { render: Arc::new(settings), ..Default::default() };
+        let before: Value = serde_json::from_str(&original.to_json()).unwrap();
+
+        let mut mixed = original.clone();
+        let mut selected = mixed.render.setups["Legacy GPU"].clone();
+        selected.backend = RenderSetup::penumbra_backend();
+        Arc::make_mut(&mut mixed.render).setups.insert("Penumbra".into(), selected);
+        mixed.render.validate().unwrap();
+        let serialized = mixed.to_json_checked().unwrap();
+        let wire: Value = serde_json::from_str(&serialized).unwrap();
+        let shots = wire["render"]["setups"].as_object().unwrap();
+        assert_eq!(shots.len(), 4);
+        for name in ["Legacy GPU", "CPU", "Raster"] {
+            assert_eq!(shots[name], before["render"]["setups"][name], "unrelated shot changed: {name}");
+        }
+        let reopened = Document::from_json(&serialized).unwrap();
+        assert_eq!(reopened.render, mixed.render);
+        assert_same_shape_and_values_except_producer(&shots["Legacy GPU"], &shots["Penumbra"], "");
+    }
+
+    #[test]
+    fn penumbra_choice_round_trips_without_promoting_older_gpu_jobs() {
+        use serde_json::json;
+        for expected in [false, true] {
+            let mut setup: RenderSetup = serde_json::from_value(json!({"job":{"method":"gpu_path"}})).unwrap();
+            if expected {
+                setup.backend = RenderSetup::penumbra_backend();
+            }
+            let mut doc = Document::default();
+            std::sync::Arc::make_mut(&mut doc.render).setups.insert("Studio".into(), setup.clone());
+            let reopened = Document::from_json(&doc.to_json()).unwrap();
+            assert_eq!(reopened.render.setups["Studio"], setup);
+            assert_eq!(setup.uses_penumbra(), expected);
         }
     }
 

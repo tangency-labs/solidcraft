@@ -51,6 +51,15 @@ macro_rules! render_id {
 render_id!(BackendId);
 render_id!(ExecutorId);
 
+impl BackendId {
+    /// Saved image producer identity, independent of runtime GPU availability.
+    pub const PENUMBRA: &'static str = "penumbra";
+
+    pub fn penumbra() -> Self {
+        Self(Self::PENUMBRA.into())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderMode {

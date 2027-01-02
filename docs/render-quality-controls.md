@@ -6,6 +6,15 @@ and explicit denoising settings. These controls are saved with the selected
 render setup. Check and Render consume the same captured values; reopening a
 file, changing an unrelated control or applying Undo does not clamp a legacy job.
 
+These shared controls describe authored intent, not the capabilities of every
+producer. New native desktop setups use Penumbra Render; the previous GPU path
+tracer and CPU methods are explicit alternatives. The current Penumbra producer
+admits at most 512 spp and 16 bounces and refuses inline denoising and its
+diagnostics. Inline Penumbra presets keep denoising off. High/Final (2,048 spp)
+and sample buttons above 512 spp are disabled for Penumbra. Saved and manually
+entered budgets remain visible. Check and Render explain when they exceed the limit.
+Other backend and resource constraints still apply.
+
 ## Controls and saved values
 
 | Control | Saved CPU option | Saved GPU option | Meaning |
@@ -35,8 +44,10 @@ execution path. Existing API and saved sample counts above 16,384 remain support
 within their original backend/profile limits; the UI preserves them and explains
 that newly authored selections stop at 16,384. Canonical GPU quality presets retain
 64, 512 and 2,048 spp for Draft, Balanced and High, together with their authored
-sizes, depths, seeds and denoising choices. CPU quality budgets retain 16, 32 and
-64 spp. All three quality buttons remain available within the UI sample limit.
+sizes, depths, seeds and denoising choices for the previous GPU path tracer.
+Penumbra keeps the inline sample budgets but disables inline denoising as noted
+above. CPU quality budgets retain 16, 32 and 64 spp. The buttons retain their
+authored budgets within the UI sample limit, subject to producer restrictions.
 
 ## Resolution and linear X2 reconstruction
 
