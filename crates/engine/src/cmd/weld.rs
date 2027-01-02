@@ -2601,7 +2601,9 @@ const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "
 const SHAPE: &[&str] = &["size", "face", "spans"];
 
 /// The lengths in the [`SHAPE`] fields of `set`, and its density, evaluated as weld.create takes them.
-fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Value>) -> Result<()> {
+/// `expressions` keeps those that name a parameter, under the field each sets, so the edited welds
+/// follow it as weld.create's do (#46460).
+fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Value>, expressions: &mut serde_json::Map<String, Value>) -> Result<()> {
     if let Some(size) = set.get_mut("size") {
         let letters: Vec<String> = size.as_object().map(|values| values.keys().cloned().collect()).unwrap_or_default();
         if letters.is_empty() {
@@ -2611,11 +2613,13 @@ fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Val
             let expr = req_expr(cmd, size, &letter)?;
             let value = if letter == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
             size[letter.as_str()] = serde_json::json!(value);
+            keep(expressions, format!("size.{letter}"), &expr);
         }
     }
     if let Some(density) = set.get_mut("density").filter(|v| !v.is_null()) {
         let expr = req_expr(cmd, &serde_json::json!({ "density": density }), "density")?;
         *density = serde_json::json!(s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?);
+        keep(expressions, "density".into(), &expr);
     }
     let Some(spans) = set.get_mut("spans").filter(|v| !v.is_null()) else { return Ok(()) };
     if !spans.is_object() {
@@ -2626,9 +2630,20 @@ fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Val
             let expr = req_expr(cmd, spans, key)?;
             let value = super::sketch::rebuilt_value(&s.doc, &expr, Kind::Length, false).map_err(|e| bad(cmd, e.to_string()))?;
             spans[key] = serde_json::json!(value);
+            keep(expressions, format!("spans.{key}"), &expr);
         }
     }
     Ok(())
+}
+
+/// Whether the expressed field `field` (`size.a`, `density`, `spans.pitch_mm`) is one that `set`, a
+/// weld.edit's fields, gives a value of its own.
+fn set_here(set: &serde_json::Map<String, Value>, field: &str) -> bool {
+    match field.split_once('.') {
+        Some((group @ ("size" | "spans"), key)) => set.get(group).is_some_and(|v| v.is_null() || v.get(key).is_some()),
+        Some(_) => false,
+        None => set.contains_key(field),
+    }
 }
 
 /// Sets the [`SHAPE`] field `key` of a weld's settings `fields` to `value`, or says why this weld has it not.
@@ -2740,7 +2755,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "ids must name 1 to 1000 welds"));
     }
     let mut set = params.set.unwrap_or_default();
-    shape_evaluated(s, CMD, &mut set)?;
+    let mut expressions = serde_json::Map::new();
+    shape_evaluated(s, CMD, &mut set, &mut expressions)?;
     let data = set.keys().filter(|k| !SHAPE.contains(&k.as_str()));
     let unknown = data.chain(params.clear.iter()).find(|k| !EDITABLE.contains(&k.as_str()));
     if let Some(key) = unknown {
@@ -2787,6 +2803,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let name = record.name();
         let mut settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         settings.drop_expressions_changed_since(&record.settings);
+        // A field set here takes the expression it was given, or none for a bare number, though
+        // its old expression came to the same value (#46460).
+        settings.expressions.retain(|field, _| !set_here(&set, field));
+        for (field, text) in &expressions {
+            if let Some(text) = text.as_str() {
+                settings.expressions.insert(field.clone(), text.to_owned());
+            }
+        }
+        settings.read_expressions_in(&s.doc.rule_units(), Some(&record.settings));
         settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         // (a weld saved before a check was added keeps its other settings open to change)
         if record.settings.validate_new().is_ok() {
