@@ -10690,3 +10690,29 @@ fn an_edit_that_gives_no_input_names_leaves_each_reader_on_its_edge() {
     run(&mut s, "timeline.edit", json!({"feature": "Bands", "set": {"edges": edges}}));
     assert_eq!(param(&mut s, "reader"), 20.0, "{:?}", segment_names(&mut s));
 }
+
+#[test]
+fn timeline_clear_removes_all_features_in_one_undo_step() {
+    let mut s = Session::default();
+    let f1 = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}))["feature"].as_u64().unwrap();
+    let f2 = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "operation": "new", "body_name": "B"}))
+        ["feature"]
+        .as_u64()
+        .unwrap();
+    let folder = new_folder(&mut s, json!({"name": "Parts", "features": [f1, f2]}));
+    let before_undo = s.undo.len();
+    let reply = run(&mut s, "timeline.clear", json!({}));
+    assert_eq!(reply["deleted"].as_array().map(Vec::len), Some(2), "{reply}");
+    assert_eq!(reply["groups"], json!([folder]));
+    assert!(s.doc.features.is_empty());
+    assert!(s.doc.timeline_groups.is_empty());
+    assert!(s.model.state().bodies.is_empty());
+    assert_eq!(s.undo.len(), before_undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features.len(), 2);
+    assert_eq!(s.model.state().bodies.len(), 2);
+    // Clearing an already empty design succeeds cleanly with no deleted features.
+    run(&mut s, "timeline.clear", json!({}));
+    let empty = run(&mut s, "timeline.clear", json!({}));
+    assert_eq!(empty["deleted"], json!([]));
+}

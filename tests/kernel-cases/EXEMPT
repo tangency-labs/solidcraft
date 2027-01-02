@@ -923,6 +923,7 @@ tab.window.move_to_display        positions a native window; no geometry
 tab.window.options                reads pop-out presentation settings; no geometry
 tab.window.rename                 changes a window label; no geometry
 tab.window.set_options            changes pop-out presentation settings; no geometry
+timeline.clear                    clears the timeline in one undo step; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.dependents               a listing of dependents
 timeline.export_script            writes the history as a script
 timeline.inspect                  a listing of the timeline
