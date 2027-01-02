@@ -648,40 +648,6 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
     }
 }
 
-/// W242: what is told is so. Four lengths round a tube at a pitch of the path divided by four, typed to four decimals, are cut by 0.04 µm,
-/// which is not told as a cut. At 47.2, where 0.3 mm go, it is. And a tube flush with its plate has an inside: picked in there, it is the
-/// other side, outside, that has no corner.
-#[test]
-fn a_cut_nobody_sees_and_an_inside_that_is_there_are_not_told_wrong_w242() {
-    let plate = block([-100.0, -100.0, -8.0], [100.0, 100.0, 0.0]);
-    let up: solidcraft_kernel::api::Vec3 = [0.0, 0.0, 1.0].into();
-    let round = |r: f64| solidcraft_kernel::cylinder([0.0; 3].into(), up, r, 60.0).unwrap();
-    let tube = solidcraft_kernel::boolean(&round(30.0), &round(26.0), BoolOp::Cut).unwrap().unwrap();
-    let at = [30.0, 0.0, 0.0];
-    let pick = edge_pick("tube", tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
-    for (pitch_mm, told) in [(47.1238, false), (47.1239, false), (47.125, false), (47.2, true)] {
-        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick.clone()])], |s| {
-            (s.face, s.all_around) = ("flat".into(), true);
-            s.spans = Some(WeldSpans { count: 4, length_mm: 20.0, pitch_mm });
-        });
-        let got = build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap();
-        let past = got.notices.iter().any(|n| matches!(n, WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { .. })));
-        assert_eq!(past, told, "pitch {pitch_mm}: {:?}", got.notices);
-    }
-    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
-    let square = cut(&block([-20.0, -20.0, 0.0], [20.0, 20.0, 60.0]), &block([-17.0, -17.0, -1.0], [17.0, 17.0, 61.0]));
-    let at = [17.0, 0.0, 0.0];
-    let pick = edge_pick("tube", square.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
-    for (half, why) in [(20.0, Some(super::NO_FAR_CORNER)), (30.0, None)] {
-        let plate = block([-half, -half, -8.0], [half, half, 0.0]);
-        let parts = [("plate", &plate), ("tube", &square)];
-        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick.clone()])], |s| (s.face, s.all_around) = ("flat".into(), true));
-        assert_eq!(super::no_other_side(&s, &parts), why, "a plate of {}", 2.0 * half);
-        let other = build_weld(&WeldSettings { side: "other".into(), ..s }, &parts);
-        assert_eq!(other.err(), why.map(super::WeldBuildRefusal::Picks), "a plate of {}", 2.0 * half);
-    }
-}
-
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.
@@ -15112,6 +15078,40 @@ fn posts_tubes_and_webs_inside_their_plate_are_welded_where_they_come_out_w572()
         }
     }
     none_w572(&bad);
+}
+
+/// W242: what is told is so. Four lengths round a tube at a pitch of the path divided by four, typed to four decimals, are cut by 0.04 µm,
+/// which is not told as a cut. At 47.2, where 0.3 mm go, it is. And a tube flush with its plate has an inside: picked in there, it is the
+/// other side, outside, that has no corner.
+#[test]
+fn a_cut_nobody_sees_and_an_inside_that_is_there_are_not_told_wrong_w242() {
+    let plate = block([-100.0, -100.0, -8.0], [100.0, 100.0, 0.0]);
+    let up: solidcraft_kernel::api::Vec3 = [0.0, 0.0, 1.0].into();
+    let round = |r: f64| solidcraft_kernel::cylinder([0.0; 3].into(), up, r, 60.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&round(30.0), &round(26.0), BoolOp::Cut).unwrap().unwrap();
+    let at = [30.0, 0.0, 0.0];
+    let pick = edge_pick("tube", tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
+    for (pitch_mm, told) in [(47.1238, false), (47.1239, false), (47.125, false), (47.2, true)] {
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick.clone()])], |s| {
+            (s.face, s.all_around) = ("flat".into(), true);
+            s.spans = Some(WeldSpans { count: 4, length_mm: 20.0, pitch_mm });
+        });
+        let got = build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap();
+        let past = got.notices.iter().any(|n| matches!(n, WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { .. })));
+        assert_eq!(past, told, "pitch {pitch_mm}: {:?}", got.notices);
+    }
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let square = cut(&block([-20.0, -20.0, 0.0], [20.0, 20.0, 60.0]), &block([-17.0, -17.0, -1.0], [17.0, 17.0, 61.0]));
+    let at = [17.0, 0.0, 0.0];
+    let pick = edge_pick("tube", square.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
+    for (half, why) in [(20.0, Some(super::NO_FAR_CORNER)), (30.0, None)] {
+        let plate = block([-half, -half, -8.0], [half, half, 0.0]);
+        let parts = [("plate", &plate), ("tube", &square)];
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick.clone()])], |s| (s.face, s.all_around) = ("flat".into(), true));
+        assert_eq!(super::no_other_side(&s, &parts), why, "a plate of {}", 2.0 * half);
+        let other = build_weld(&WeldSettings { side: "other".into(), ..s }, &parts);
+        assert_eq!(other.err(), why.map(super::WeldBuildRefusal::Picks), "a plate of {}", 2.0 * half);
+    }
 }
 
 /// W929e: a post 30 x 20 whose foot slopes from 0.5 inside the plate to 0.5 over it, sawn so or, 1 degree, standing so (15 sin 1 =
