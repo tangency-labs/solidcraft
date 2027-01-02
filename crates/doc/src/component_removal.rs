@@ -226,6 +226,7 @@ impl Document {
             .chain(self.appearances.faces.iter().map(|face| face.body.as_str()))
             .chain(self.identification.bodies.keys().map(String::as_str))
             .chain(self.collision_shapes.keys().map(String::as_str))
+            .chain(self.body_visual_styles.keys().map(String::as_str))
             .chain(self.edgeless_bodies.iter().map(String::as_str))
             .chain(self.triangle_edge_bodies.iter().map(String::as_str))
             .chain(self.massless_bodies.iter().map(String::as_str))

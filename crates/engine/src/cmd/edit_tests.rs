@@ -8590,6 +8590,35 @@ fn a_numbered_body_passes_over_the_name_of_a_removed_body_with_a_material() {
     }
 }
 
+/// #46532: a pasted body passes over the name of one that is gone and keeps only its visual style, which is still
+/// there when the history goes back to before the Remove.
+#[test]
+fn a_pasted_body_passes_over_the_name_of_a_removed_body_with_a_visual_style() {
+    let mut source = Session::default();
+    small_box(&mut source, "Pad (2)", 0.0);
+    let copy = std::sync::Arc::new(crate::ForeignCopy::of(&source, vec!["Pad (2)".into()], Vec::new()).unwrap());
+    for from_design in [false, true] {
+        let mut s = Session::default();
+        let first = small_box(&mut s, "Pad", 0.0)["feature"].clone();
+        small_box(&mut s, "Pad (2)", 30.0);
+        run(&mut s, "body.visual_style", json!({"body": "Pad (2)", "style": "wireframe"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Pad (2)"]}));
+        if from_design {
+            s.foreign_copy = Some(copy.clone());
+            run(&mut s, "component.paste_from_design", json!({}));
+        } else {
+            run(&mut s, "timeline.copy", json!({"features": [first]}));
+            run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+        }
+        assert_eq!(live_names(&s), ["Pad", "Pad (3)"], "from another design {from_design}");
+        assert!(!s.doc.body_visual_styles.contains_key("Pad (3)"), "from another design {from_design}");
+        run(&mut s, "timeline.roll_to", json!({"position": 2}));
+        assert_eq!(live_names(&s), ["Pad", "Pad (2)"], "from another design {from_design}");
+        let style = s.doc.body_visual_styles.get("Pad (2)").copied();
+        assert_eq!(style, Some(solidcraft_doc::BodyVisualStyle::Wireframe), "from another design {from_design}");
+    }
+}
+
 /// A folder of its own for test `test`, and the path of `file` in it.
 fn file_in_own_folder(test: &str, file: &str) -> (std::path::PathBuf, String) {
     let dir = std::env::temp_dir().join(format!("solidcraft-42482-{test}-{}", std::process::id()));
