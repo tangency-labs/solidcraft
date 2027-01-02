@@ -2,8 +2,9 @@
 //! (`crates/kernel`) runs them before it asks a registered kernel, and solidcore's own operation
 //! before it builds. Each refuses what it checks with [`KernelError::Invalid`].
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::{DraftCorner, Taper};
 
 use crate::{KernelError, MAX_BLEND_EDGES, Result};
 
@@ -304,6 +305,87 @@ pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) 
     }
     self::chains(chains, "extrude")?;
     Ok((lo, hi))
+}
+
+/// [`crate::extrude_sheet_tapered`]'s inputs as its walls are built from them: `plane` moved to
+/// `start` and each region's [`Taper`] from there to `end`. Refused unless the frame is orthonormal,
+/// the ends are finite, there is one corner rule a region and every loop closes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub(crate) fn tapered_sheet(
+    plane: &Plane,
+    regions: &[Region2],
+    corners: &[DraftCorner],
+    start: f64,
+    end: f64,
+    taper: f64,
+) -> Result<(Plane, Vec<Taper>)> {
+    if !crate::build::frame_ok(plane) {
+        return Err(KernelError::Invalid("extrude frame is not finite and orthonormal".into()));
+    }
+    if !(start.is_finite() && end.is_finite() && start.abs() < 1e7 && end.abs() < 1e7) {
+        return Err(KernelError::Invalid("extrude distance is not finite".into()));
+    }
+    if regions.is_empty() || regions.len() > MAX_CHAINS {
+        return Err(KernelError::Invalid("pick the profiles to extrude".into()));
+    }
+    if corners.len() != regions.len() {
+        return Err(KernelError::Invalid("a tapered extrude takes one corner rule for each profile".into()));
+    }
+    let loops: Vec<Vec<Seg2>> = crate::numbered::profile_loops(regions).map(|l| l.segs.clone()).collect();
+    self::chains(&loops, "extrude")?;
+    let closes = |c: &Vec<Seg2>| c.first().zip(c.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6);
+    if !loops.iter().all(closes) {
+        return Err(KernelError::Invalid("a taper needs closed profiles: a chain of curves is open".into()));
+    }
+    let dir_sign = if end >= start { 1.0 } else { -1.0 };
+    let of = |&corner: &DraftCorner| Taper { from: 0.0, to: (end - start).abs(), foot: 0.0, dir_sign, angle: taper, corner };
+    Ok((plane.offset(start), corners.iter().map(of).collect()))
+}
+
+/// The walls of `regions` on `plane` from `start` to `end` along its normal, leaning by `taper`
+/// (radians), each region's sharp corners closed by its rule in `corners`: the plane moved to the
+/// start and each region's [`Taper`] from there, as a kernel is asked for them. Refused with the
+/// inputs [`crate::extrude_sheet_tapered`] refuses before it builds a region: with those of the
+/// frame, the ends and the loops, a distance of zero, an angle out of range and a region with no
+/// area. Every region is checked here at once; solidcore's own checks each as it builds it.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused; [`KernelError::Failed`] where the kernel gives
+/// no tolerance to tell an area by.
+pub fn extrude_sheet_tapered(
+    plane: &Plane,
+    regions: &[Region2],
+    corners: &[DraftCorner],
+    start: f64,
+    end: f64,
+    taper: f64,
+) -> Result<(Plane, Vec<Taper>)> {
+    let (base, tapers) = tapered_sheet(plane, regions, corners, start, end, taper)?;
+    regions.iter().zip(&tapers).try_for_each(|(region, t)| crate::build::taper_ok(region, t))?;
+    Ok((base, tapers))
+}
+
+/// A Thicken of the sheet `body` by `from_thickness` at `from`, changing at a constant rate to
+/// `to_thickness` at `to`: the thickness where it is the same all over the sheet (a plain
+/// [`crate::thicken`]'s), `None` where it varies. Refused unless the points are apart, the
+/// thickness stays on one side of zero on the sheet and, where it varies, the sheet is open and its
+/// faces lie on one plane, turned one way. Of a body another kernel holds no record is read where
+/// that kernel gives its box, its faces' planes and whether it is a sheet, but for the reach along
+/// a line that is not an axis, which solidcore measures on its own form of the body.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused, or a mesh body; [`KernelError::Failed`] where
+/// the sheet's reach can't be measured.
+pub fn thicken_tapered(body: &crate::Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64) -> Result<Option<f64>> {
+    use crate::thicken_taper::{Asked, asked};
+    body.brep_query("thicken", || {
+        Ok(match asked(body, from, from_thickness, to, to_thickness)? {
+            Asked::Even(thickness) => Some(thickness),
+            Asked::Varying { .. } => None,
+        })
+    })
 }
 
 /// A sheet revolution of `chains` on `plane` about the axis through `axis_origin` along

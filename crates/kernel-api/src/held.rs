@@ -1334,6 +1334,28 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The walls of `regions`, each extruded with sloping sides as its own of `tapers` says (one a
+    /// region), without the caps: one surface body facing out of the regions. `plane` is the one
+    /// the regions stand on, already moved to where the walls start: each [`crate::Taper`] runs
+    /// from 0 (the region as drawn) to the height, along the normal or against it as its
+    /// `dir_sign` says, with no foot. The router has checked the inputs: every loop closes and
+    /// encloses an area, the angle is under a right angle and the height is not zero.
+    ///
+    /// Held by this kernel, with its history over no operands: each wall comes from the profile
+    /// segments it stands on, numbered through the regions in order (each its outer loop, then its
+    /// holes). A wall can come from several segments (lines that carry straight on) and a segment
+    /// can have several walls (where the section splits on the way up); a wall a corner rule adds
+    /// (the cone at a rounded corner) comes from none, so its origins are empty. `None`: the
+    /// router runs solidcore's.
+    fn extrude_sheet_tapered(
+        &self,
+        _plane: &crate::Plane,
+        _regions: &[crate::Region2],
+        _tapers: &[crate::Taper],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A surface body of `chains` on `plane` turned about `axis` (plane coordinates) from
     /// `start` through `sweep` (radians); `faced` closes the turn's ends on a full turn's seam as
     /// faces the way the solid revolve does, else as the older sheets did. Held by this kernel,
@@ -1511,6 +1533,29 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// (`symmetric`), held by this kernel with its history over `[body]`. `None`: the router runs
     /// solidcore's.
     fn thicken(&self, _body: &dyn HeldBody, _thickness: f64, _symmetric: bool) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The flat sheet `body` (a body this kernel holds) thickened into a solid whose thickness is
+    /// `from.1` at the point `from.0` and changes at a constant rate to `to.1` at `to.0` (and on at
+    /// that rate past them), along the faces' normals (negative: against them), or half each way
+    /// when `symmetric`. The router has checked the inputs: the sheet is open, its faces lie on one
+    /// plane and face one way, and the thickness varies and stays on one side of zero on all of it.
+    /// One that is the same all over the sheet is asked of [`HeldKernel::thicken`].
+    ///
+    /// Held by this kernel, with its history over `[body]`. To one side, the skin away from the
+    /// sheet is the offset of every face of the sheet, whichever side that is, and the skin on the
+    /// sheet is those faces themselves. When `symmetric`, the skin the normals point to is the
+    /// offset and the one behind it the faces, moved. A slab cut back by the skin's plane has to
+    /// say so itself, since the cut's own history names the cutting plane there. `None`: the
+    /// router runs solidcore's.
+    fn thicken_tapered(
+        &self,
+        _body: &dyn HeldBody,
+        _from: (crate::Vec3, f64),
+        _to: (crate::Vec3, f64),
+        _symmetric: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

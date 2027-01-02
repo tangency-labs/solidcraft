@@ -429,6 +429,15 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::held_kernel::bypassed(|| crate::extrude_sheet(plane, chains, start, end)))
     }
 
+    fn extrude_sheet_tapered(
+        &self,
+        plane: &solidcore_record::Plane,
+        regions: &[solidcore_record::Region2],
+        tapers: &[solidcraft_kernel_api::Taper],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::surfaces::tapered_walls(plane, regions, tapers))
+    }
+
     fn revolve_sheet(
         &self,
         plane: &solidcore_record::Plane,
@@ -527,6 +536,16 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
 
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::thicken(Self::own(body)?, thickness, symmetric))
+    }
+
+    fn thicken_tapered(
+        &self,
+        body: &dyn HeldBody,
+        from: (solidcore_record::Vec3, f64),
+        to: (solidcore_record::Vec3, f64),
+        symmetric: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::thicken_tapered(Self::own(body)?, from.0, from.1, to.0, to.1, symmetric))
     }
 
     fn offset_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
