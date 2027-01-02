@@ -746,11 +746,12 @@ fn the_moves_of_two_pieces_whose_names_are_stored_in_order_stay_with_their_copie
             let mut s = start();
             s.settle_recheck(true);
             assert_eq!(up(&mut s), is(80, 240), "as it was");
+            let before = s.undo.len();
             for (skip, spacing, a, b) in [(skip, 100, (a - 1) * 100, (b - 1) * 100), (skip, 40, (a - 1) * 40, (b - 1) * 40), (&[2, 6], 40, 80, 240)] {
                 run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skip, spacing)}));
                 assert_eq!(up(&mut s), is(a, b), "{skip:?} skipped, {spacing} apart");
             }
-            for _ in 0..3 {
+            while s.undo.len() > before {
                 run(&mut s, "edit.undo", json!({}));
             }
             assert_eq!(up(&mut s), is(80, 240), "undone");

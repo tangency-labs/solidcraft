@@ -25,6 +25,7 @@ fn make_params(mut h: Harness, axis: Value, extra: Value) -> Harness {
 fn unchanged_all_profiles_retains_future_geometry_but_reselection_is_explicit() {
     for reselect in [false, true] {
         let mut h = make(Harness::new(), json!("Y"));
+        let undo = h.app.session.undo.len();
         open(&mut h);
         if reselect {
             let selection = h.app.dialog.as_ref().unwrap().inputs[0].items[0].clone();
@@ -36,6 +37,8 @@ fn unchanged_all_profiles_retains_future_geometry_but_reselection_is_explicit() 
             h.frames(4);
         }
         h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.undo.len(), undo + usize::from(reselect), "only an explicit profile pick changes the definition");
         let FeatureKind::Revolve { profiles, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
         assert_eq!(matches!(profiles, solidcraft_engine::doc::ProfileSel::All), !reselect);
         h.app.run("sketch.edit", json!({"sketch":"Profile"})).unwrap();
@@ -82,7 +85,7 @@ fn to_object_noop_preserves_cut_targets_and_untargeted_body() {
     assert!((solidcraft_engine::doc::kernel::measure(&state.body("B").unwrap().body).unwrap().volume - 2000.0).abs() < 1e-7);
     assert!((cut_volume(&state) - before_a).abs() < 1e-7);
     assert_eq!(state.bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect::<Vec<_>>(), before_bounds);
-    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.undo.len(), undo);
     let FeatureKind::Revolve { targets, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
     assert_eq!(targets, &["A"]);
 }
