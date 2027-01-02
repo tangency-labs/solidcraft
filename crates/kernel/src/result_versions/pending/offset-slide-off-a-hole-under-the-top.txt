@@ -1,0 +1,1 @@
+offset: Transform Face refuses a half-ball end moved off a hole or a pin that ran on inside it, which the top closing over its place left standing through the top (#46472)

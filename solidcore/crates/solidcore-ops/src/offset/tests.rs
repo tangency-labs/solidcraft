@@ -9432,6 +9432,117 @@ fn a_half_ball_does_not_move_through_another_face() {
     }
 }
 
+/// The solid the outline (-9, 0), an arc of radius 4 about (-5, 0) to (-5, 4), (5, 4), (8, 0) turns
+/// about the line y = 0, z = 12: a ball of radius 4 about (-5, 0, 12), a cylinder of radius 4 along
+/// x on to x = 5, and a cone from there to a point at x = 8. Half of it stands above z = 12.
+fn turned_on_the_top() -> Body {
+    let union = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    // z onto x, then moved to `at`
+    let along_x = |b: Body, [x, y, z]: [f64; 3]| {
+        b.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [x, y, z, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let side = along_x(
+        make_cylinder([0.0; 3], 4.0, 10.0).unwrap(),
+        [-5.0, 0.0, 12.0],
+    );
+    let point = along_x(
+        crate::make_cone([0.0; 3], 4.0, 0.0, 3.0).unwrap(),
+        [5.0, 0.0, 12.0],
+    );
+    union(
+        union(side, point),
+        make_sphere([-5.0, 0.0, 12.0], 4.0).unwrap(),
+    )
+}
+
+/// solidcraft#46472: [`turned_on_the_top`] joined to a block 30 x 30 x 12 (a boss with a half-ball
+/// end), a hole of radius 0.3 cut from below at x = -7 up to `top`, or cut out of it (a groove with a
+/// half-ball end), a bar on two legs over the groove at x = -7 and a pin of radius 0.3 from the bar
+/// down to `top`. The half-ball end moved 5 along x leaves x < -4: the block's top closes over the
+/// place it left, where the hole ran on up into the boss, or the pin down into the groove. The move
+/// took the top on over them as it was, with the hole's wall or the pin's through it and their ends
+/// beyond it, or, at the top's height, lying on it. Each such move is refused, and the body is as it
+/// was. Moved 1, the half ball still covers the hole at x = -7 (its surface stands
+/// sqrt(16 - 3.3^2) = 2.26 over the top at x = -7.3), and a hole that ends under the top is not in
+/// the way: these move.
+///
+/// By hand: above the top stands half of each piece: a quarter ball, 64 pi / 3, half the cylinder of
+/// length L = 10 - d, 8 pi L, and half the cone, 8 pi. The hole takes 0.09 pi from each unit of its
+/// height in the block and the boss. The groove takes those pieces, and the bridge adds its legs
+/// 2 x 1 x 1 twice and its bar 2 x 12 x 1, 28, and the pin 0.09 pi for each unit of its length
+/// from the bar down to 1.5 below it.
+#[test]
+fn a_half_ball_does_not_move_off_a_hole_that_ends_under_it() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let union = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let block = || make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 12.0]).unwrap();
+    let boss = |top: f64| {
+        let hole = make_cylinder([-7.0, 0.0, -1.0], 0.3, top + 1.0).unwrap();
+        cut(union(block(), turned_on_the_top()), hole)
+    };
+    let groove = |top: f64| {
+        let mut b = cut(block(), turned_on_the_top());
+        for (corner, size) in [
+            ([-8.0, 5.0, 12.0], [2.0, 1.0, 1.0]),
+            ([-8.0, -6.0, 12.0], [2.0, 1.0, 1.0]),
+            ([-8.0, -6.0, 13.0], [2.0, 12.0, 1.0]),
+        ] {
+            b = union(b, make_box(corner, size).unwrap());
+        }
+        union(b, make_cylinder([-7.0, 0.0, top], 0.3, 13.5 - top).unwrap())
+    };
+    // (0.6, 0, 0.8) of the ball's radius from its centre, up for the boss, down for the groove
+    let (up, down) = ([-7.4, 0.0, 15.2], [-7.4, 0.0, 8.8]);
+    let above = |d: f64| PI * (64.0 / 3.0 + 8.0 * (10.0 - d) + 8.0);
+    for (b, at) in [
+        (boss(12.5), up),
+        (boss(14.0), up),
+        (boss(12.0), up),
+        (groove(11.5), down),
+        (groove(12.0), down),
+    ] {
+        let (o, before) = (order(&b), volume(&b));
+        let ball = through(&b, &o, at);
+        let moved = transform_face(
+            &b,
+            &o,
+            ball,
+            [5.0, 0.0, 0.0],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            0.0,
+        );
+        assert!(moved.is_err(), "{at:?}: {moved:?}");
+        assert!(rel(volume(&b), before) < 1e-12, "{at:?}");
+    }
+    let hole = |height: f64| 0.09 * PI * height;
+    let way = [1.0, 0.0, 0.0];
+    slides(&boss(12.5), up, way, 1.0, 10800.0 + above(1.0) - hole(12.5));
+    slides(&boss(11.0), up, way, 5.0, 10800.0 + above(5.0) - hole(11.0));
+    let bridge = 28.0 + hole(1.5);
+    slides(&groove(11.5), down, way, 1.0, 10800.0 - above(1.0) + bridge);
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
 fn transform_face_retrims_two_tangent_step_rounds() {
