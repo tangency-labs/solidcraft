@@ -682,7 +682,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
 
     // A face made only of an unnamed tool's faces has no exact name.
     let unnamed = Operand::Made(vec![Vec::new()]);
-    let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false };
+    let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false, as_guessed: false };
     let only = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: solidcraft_kernel::history::Change::Kept };
     assert!(from_origins(&only, &[one], 1).is_none());
 }
@@ -1249,4 +1249,222 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
         assert_eq!(names.info[wall].synonyms, [format!("F6:face:{wall}")]);
     }
     assert_eq!(named.faces, kept.faces);
+}
+
+/// A box 26.5 x 38 x 23 with a long lower edge rounded 3.5 and a shell of 2.5 open below, then the
+/// features `later`. The shell leaves a wall 21.5 x 2.5 under the end of the round, which builds
+/// before #3438 took for a piece of the round inside: they named it [`END_WALL`].
+fn round_ended_shell(later: &[serde_json::Value]) -> crate::Model {
+    rounded_shell("F1:+y|F1:-z", [13.25, 38.0, 0.0], later)
+}
+
+/// [`round_ended_shell`] with the box's edge `edge`, at `at`, rounded.
+fn rounded_shell(edge: &str, at: [f64; 3], later: &[serde_json::Value]) -> crate::Model {
+    let mut features = vec![
+        json!({"id": 1, "name": "Box1", "type": "box", "operation": "new_body", "body_names": ["Body1"],
+               "corner": [0.0, 0.0, 0.0], "length": "26.5", "width": "38", "height": "23"}),
+        json!({"id": 2, "name": "Round", "type": "fillet", "edge_names": [edge], "edges": [at], "radius": "3.5"}),
+        json!({"id": 3, "name": "Hollow", "type": "shell", "face_names": ["F1:-z"], "faces": [[5.0, 20.0, 0.0]], "thickness": "2.5"}),
+    ];
+    features.extend_from_slice(later);
+    let doc = json!({"format": "solidcraft/110", "units": "mm", "name": "tray", "next_id": 20, "params": [], "features": features});
+    let mut model = crate::Model::new();
+    model.evaluate(&crate::Document::from_json(&doc.to_string()).unwrap());
+    model
+}
+
+/// The name builds before #3438 gave the end wall of [`round_ended_shell`].
+const END_WALL: &str = "F3:inner(F2:blend(F1:+y|F1:-z))#[F2:blend(F1:+y|F1:-z)]";
+
+/// A Surface Offset of the face of `Body1` a design saved as `name`, picked at `at`.
+fn offset_of(id: u64, name: &str, at: [f64; 3]) -> serde_json::Value {
+    json!({"id": id, "name": format!("Skin{id}"), "type": "surface_offset", "body": "Body1", "body_names": [format!("Skin{id}")],
+           "face_names": [name], "faces": [at], "distance": "0.01", "corners": "extended", "stays_surface": true})
+}
+
+/// A box 6 x 8 x 6 cut out of `Body1` from `x` on, right through the end wall of [`round_ended_shell`].
+fn cut_through_end_wall(id: u64, x: f64) -> serde_json::Value {
+    json!({"id": id, "name": format!("Cut{id}"), "type": "box", "operation": "cut", "participants": ["Body1"],
+           "corner": [x, 33.0, -1.0], "length": "6", "width": "8", "height": "6"})
+}
+
+/// What later features make of the wall a shell leaves at the end of a round was saved, before #3438,
+/// with the name that wall had then, a piece of the round beside it. Each such reference still finds
+/// its own face: the pieces a Split Face or a cut parts the wall into (a cut's were found on the round
+/// instead, in silence), a chamfer on an edge of it and what that leaves of it, and that chamfer after
+/// a round on its own edge. The areas are worked out by hand, each face offset by next to nothing.
+#[test]
+fn what_is_made_of_a_shells_end_wall_answers_to_the_names_designs_saved() {
+    use cad_geom::det::DetMath;
+    let wall = |bounds: &str| format!("F3:inner(F2:blend(F1:+y|F1:-z))#[F2:blend(F1:+y|F1:-z),{bounds}]");
+    let corner = format!("F3:inner(F1:-x)|{END_WALL}");
+    let strip = format!("F4:blend({corner})");
+    let chamfer = |distance: &str| json!({"id": 4, "name": "Chamfer", "type": "chamfer", "edge_names": [corner], "edges": [[2.5, 34.5, 1.25]], "distance": distance});
+    // The chamfer's strip, `t` in from the wall, ends on the round's cylinder (radius 1, axis 3.5 up):
+    // its area up to there is the integral of 3.5 - sqrt(1 - t^2), along the strip.
+    let strip_area = |t: f64| std::f64::consts::SQRT_2 * (3.5 * t - (t * (1.0 - t * t).sqrt() + t.det_asin()) / 2.0);
+    // A round of 0.3 between the wall and a strip at 45 degrees takes 0.3 tan(22.5) of the strip.
+    let taken = 0.3 * (std::f64::consts::SQRT_2 - 1.0) / std::f64::consts::SQRT_2;
+    let cases = [
+        (
+            vec![
+                json!({"id": 4, "name": "Line", "type": "split_face", "face_names": [END_WALL], "faces": [[13.0, 34.5, 1.0]],
+                       "plane": {"type": "custom", "plane": {"origin": [13.0, 0.0, 0.0], "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, 1.0]}}}),
+                offset_of(10, &wall("F4:split:-"), [8.0, 34.5, 1.0]),
+                offset_of(11, &wall("F4:split:+"), [18.0, 34.5, 1.0]),
+            ],
+            vec![10.5 * 2.5, 11.0 * 2.5],
+        ),
+        (
+            vec![
+                cut_through_end_wall(4, 10.0),
+                offset_of(10, &wall("F3:inner(F1:-x),F4:-x"), [6.0, 34.5, 1.0]),
+                offset_of(11, &wall("F3:inner(F1:+x),F4:+x"), [20.0, 34.5, 1.0]),
+            ],
+            vec![7.5 * 2.5, 8.0 * 2.5],
+        ),
+        (
+            vec![chamfer("0.4"), offset_of(10, &strip, [2.7, 34.3, 1.25]), offset_of(11, END_WALL, [13.0, 34.5, 1.0])],
+            vec![strip_area(0.4), 21.1 * 2.5],
+        ),
+        (
+            vec![
+                chamfer("1"),
+                json!({"id": 5, "name": "Soft", "type": "fillet", "edge_names": [format!("{END_WALL}|{strip}")], "edges": [[3.5, 34.5, 1.25]], "radius": "0.3"}),
+                offset_of(10, &strip, [2.9, 33.9, 1.25]),
+            ],
+            vec![strip_area(1.0) - strip_area(taken)],
+        ),
+    ];
+    for (features, areas) in cases {
+        let model = round_ended_shell(&features);
+        let errors: Vec<_> = model.results.iter().filter_map(|result| result.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{}: {errors:?}", features[0]["name"]);
+        for (id, area) in (10..).zip(areas) {
+            let skin = solidcraft_kernel::measure(&model.state().body(&format!("Skin{id}")).unwrap().body).unwrap();
+            assert!((skin.area - area).abs() < 1e-6, "{} Skin{id}: {} for {area}", features[0]["name"], skin.area);
+        }
+    }
+}
+
+/// A face is found by its name of today and by the one builds before #3438 gave it, each time alone,
+/// beside the end wall, on its pieces and on a chamfer of it. The name of the whole round inside is
+/// that round's, and its pieces', and no longer the wall's: a colour on it paints nothing else.
+#[test]
+fn a_name_beside_an_end_wall_finds_one_face_by_the_name_of_today_and_of_before() {
+    let chamfer = json!({"id": 4, "name": "Chamfer", "type": "chamfer", "edge_names": [format!("F3:inner(F1:-x)|{END_WALL}")],
+                         "edges": [[2.5, 34.5, 1.25]], "distance": "0.4"});
+    for (later, rounds) in [(vec![], 1), (vec![cut_through_end_wall(4, 10.0)], 2), (vec![chamfer], 1)] {
+        let model = round_ended_shell(&later);
+        let state = model.state();
+        let body = state.body("Body1").unwrap();
+        let names = crate::naming::names(body);
+        let (lookup, before) = (crate::name_lookup::FaceNameLookup::new(&names), names.as_guessed().unwrap());
+        let count = names.faces.len();
+        for face in 0..count {
+            assert_eq!(lookup.matching_faces(&names.faces[face], count), [face], "{}", names.faces[face]);
+            assert_eq!(lookup.look_faces(&names.faces[face], count), [face], "{}", names.faces[face]);
+            assert_eq!(lookup.matching_faces(&before.faces[face], count), [face], "{}", before.faces[face]);
+        }
+        let inside = lookup.look_faces("F3:inner(F2:blend(F1:+y|F1:-z))", count);
+        assert!(inside.len() == rounds && inside.iter().all(|face| body.body.planar_face(*face).is_none()), "{inside:?}");
+    }
+}
+
+/// A reference saved to the whole end wall could mean either piece once a cut parts that wall, so it
+/// is refused as any lost pick is, and never lands on one of them, or on the round beside them, in
+/// silence. So is one saved to a piece whose cut is gone, and one to a piece that is two now.
+#[test]
+fn a_saved_name_of_an_end_wall_that_means_two_faces_now_is_refused() {
+    let left = "F3:inner(F2:blend(F1:+y|F1:-z))#[F2:blend(F1:+y|F1:-z),F3:inner(F1:-x),F4:-x]";
+    let (at, piece) = ([6.0, 34.5, 1.0], [5.0, 34.5, 1.0]);
+    let designs = [
+        vec![cut_through_end_wall(4, 10.0), offset_of(10, END_WALL, at)],
+        vec![offset_of(10, left, piece)],
+        vec![cut_through_end_wall(4, 14.0), cut_through_end_wall(5, 4.0), offset_of(10, left, piece)],
+    ];
+    for features in designs {
+        let model = round_ended_shell(&features);
+        let error = model.results.iter().find(|result| result.id == 10).and_then(|result| result.error.clone()).unwrap_or_default();
+        assert!(error.ends_with("no longer exists as it was picked; reselect it"), "{error:?}");
+        assert!(model.state().body("Skin10").is_none());
+    }
+}
+
+/// The end wall can become part of another face of the same plane: here a Combine joins a tab to the
+/// shell, whose side lies in the wall's plane and, the tab being the target, gives the face its name.
+/// The chamfer a design saved on a corner of the wall, by the name the wall had before #3438, stays on
+/// that corner and fills it from the opening up to the round inside, whose radius is 1: at a distance `u`
+/// from the corner it is `0.4 - u` wide and `3.5 - sqrt(1 - u^2)` high.
+#[test]
+fn an_end_wall_joined_into_another_face_answers_to_the_name_designs_saved() {
+    use cad_geom::det::DetMath;
+    let tab = json!({"id": 4, "name": "Plate", "type": "box", "operation": "new_body", "body_names": ["Tab"],
+                     "corner": [2.5, 34.5, -5.0], "length": "21.5", "width": "5.5", "height": "6"});
+    let join = json!({"id": 5, "name": "Join", "type": "combine", "target": "Tab", "tools": ["Body1"], "operation": "join"});
+    let chamfer = json!({"id": 6, "name": "Chamfer", "type": "chamfer", "edge_names": [format!("F3:inner(F1:-x)|{END_WALL}")],
+                         "edges": [[2.5, 34.5, 1.25]], "distance": "0.4"});
+    let volume = |later: &[serde_json::Value]| {
+        let model = round_ended_shell(later);
+        let errors: Vec<_> = model.results.iter().filter_map(|result| result.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = model.state();
+        let body = state.body("Tab").unwrap();
+        let names = crate::naming::names(body);
+        let merged = names.info.iter().filter(|info| info.aliases.iter().any(|alias| alias == END_WALL)).count();
+        assert_eq!(merged, 1, "{:?}", names.faces);
+        body.body.volume_at(1e-3).unwrap()
+    };
+    let plain = volume(&[tab.clone(), join.clone()]);
+    let change = volume(&[tab, join, chamfer]) - plain;
+    let (t, chord) = (0.4f64, 0.84f64.sqrt());
+    let want = 3.5 * t * t / 2.0 - t * (t * chord + t.det_asin()) / 2.0 + (1.0 - chord * chord * chord) / 3.0;
+    assert!((change - want).abs() < 1e-6, "{change}, not {want}");
+}
+
+/// A damaged model cache can give each of many faces of one stem another name of before, and each of
+/// them the others as the faces around it. Worked out as those builds did, they hold no more names
+/// than were read, and few such names all stay.
+#[test]
+fn names_of_before_take_no_more_room_than_was_read() {
+    for (count, held) in [(MOST_STEMS, MOST_STEMS * MOST_STEMS), (1000, 1000)] {
+        let faces = (0..count).map(|i| format!("F3:wall#{i}")).collect();
+        let info = |i| FaceInfo { guessed: Some(format!("F2:round{i}:old")), bounds: BTreeSet::from(["F3:wall".to_string()]), ..FaceInfo::default() };
+        let names = Names::new(faces, (0..count).map(info).collect());
+        let then = names.as_guessed().unwrap();
+        assert_eq!(then.info.iter().map(|info| info.bounds.len()).sum::<usize>(), held, "{count} faces");
+    }
+}
+
+/// Only a body with a face builds before #3438 named otherwise is named a second time, as they named
+/// it: after each step of a timeline without such a wall (the rounded edge is not at the opening) not
+/// once, and after each step of the same timeline with one, exactly once.
+#[test]
+fn only_a_body_with_a_face_named_otherwise_before_is_named_twice() {
+    let later = [
+        json!({"id": 4, "name": "Pocket", "type": "box", "operation": "cut", "participants": ["Body1"],
+               "corner": [8.0, 8.0, 21.5], "length": "10", "width": "20", "height": "5"}),
+        json!({"id": 5, "name": "Rim", "type": "fillet", "edge_names": ["F1:+z|F4:-y"], "edges": [[13.0, 8.0, 23.0]], "radius": "0.4"}),
+        json!({"id": 6, "name": "Bore", "type": "hole", "face_names": ["F1:+z"], "position": [22.0, 31.0, 23.0], "direction": [0.0, 0.0, -1.0],
+               "diameter": "3", "hole": {"type": "simple"}}),
+        json!({"id": 7, "name": "Line", "type": "split_face", "face_names": ["F1:+z"], "faces": [[4.0, 4.0, 23.0]],
+               "plane": {"type": "custom", "plane": {"origin": [0.0, 19.0, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 0.0, 1.0]}}}),
+        json!({"id": 8, "name": "Twin", "type": "mirror", "features": [], "bodies": ["Body1"], "combine": true,
+               "plane": {"type": "custom", "plane": {"origin": [26.5, 0.0, 0.0], "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, 1.0]}}}),
+    ];
+    for (edge, at, twice) in [("F1:+y|F1:+z", [13.25, 38.0, 23.0], 0), ("F1:+y|F1:-z", [13.25, 38.0, 0.0], 1)] {
+        for steps in 0..=later.len() {
+            let model = rounded_shell(edge, at, &later[..steps]);
+            let errors: Vec<_> = model.results.iter().filter_map(|result| result.error.as_ref()).collect();
+            assert!(errors.is_empty(), "{edge}, {steps}: {errors:?}");
+            let state = model.state();
+            let body = state.body("Body1").unwrap();
+            let (o, lineage) = (body.names.origin.as_ref().unwrap(), body.names.lineage().unwrap());
+            derive(body, o, lineage).unwrap(); // (names the bodies it is made of, which keep their names)
+            let before = NAMED_AS_BEFORE.with(|n| n.get());
+            let names = derive(body, o, lineage).unwrap();
+            assert_eq!(NAMED_AS_BEFORE.with(|n| n.get()) - before, twice, "{edge}, {steps} steps");
+            assert_eq!(names.as_guessed().is_some(), twice == 1);
+        }
+    }
 }

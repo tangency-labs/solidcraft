@@ -706,6 +706,11 @@ impl Writer {
         if !lent.is_empty() {
             record["lent"] = json!(lent);
         }
+        // The names builds before guessed (`FaceInfo::guessed`), the same way.
+        let guessed: Vec<(usize, &String)> = names.info.iter().enumerate().filter_map(|(face, i)| Some((face, i.guessed.as_ref()?))).collect();
+        if !guessed.is_empty() {
+            record["guessed"] = json!(guessed);
+        }
         // The names faces had before a projected curve was laid out anew, beside `info` as well.
         let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
             names.info.iter().enumerate().filter(|(_, i)| !i.earlier.is_empty()).map(|(face, i)| (face, &i.earlier)).collect();
@@ -1487,6 +1492,12 @@ impl SavedModel {
                 let lent: Vec<(usize, String)> = decode(lent).map_err(|_| bad("saved model: names"))?;
                 for (face, name) in lent {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.lent = Some(name);
+                }
+            }
+            if let Some(guessed) = n.get("guessed") {
+                let guessed: Vec<(usize, String)> = decode(guessed).map_err(|_| bad("saved model: names"))?;
+                for (face, name) in guessed {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.guessed = Some(name);
                 }
             }
             if let Some(earlier) = n.get("earlier") {

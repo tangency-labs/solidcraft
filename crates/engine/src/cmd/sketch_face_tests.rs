@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1563,6 +1564,385 @@ fn face_at(s: &Session, body: &str, normal: Vec3, point: Vec3) -> Value {
         "no flat face of {body} at {point:?} facing {normal:?}"
     );
     json!({"face": [point.x, point.y, point.z]})
+}
+
+/// The angle a quarter round leaves out of a square corner of side 1: 1 - π / 4.
+const CORNER: f64 = 1.0 - std::f64::consts::FRAC_PI_4;
+
+/// A block of 26.5 x 38 x 23 with its edge at y = 38, z = 0 rounded by `Round` (3.5), hollowed by
+/// `Hollow` to walls of 2.5 and open below: a flat wall 2.5 high closes the cavity at the round's
+/// end, at y = 38 - 3.5.
+fn hollow_rounded_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 26.5, "width": 38, "height": 23}));
+    run(&mut s, "solid.fillet", json!({"edges": [[13.25, 38, 0]], "radius": 3.5, "name": "Round"}));
+    run(&mut s, "solid.shell", json!({"faces": [[5, 20, 0]], "thickness": 2.5, "name": "Hollow"}));
+    s
+}
+
+/// What [`hollow_rounded_block`] holds with a round of `r` and walls of `t`, `t < r`: the block less
+/// what the round takes off, less the cavity, whose corner over the round has the radius r - t and
+/// which is t high under that, as far as the round's end.
+fn hollow_rounded_volume(r: f64, t: f64) -> f64 {
+    let cavity = (38. - 2. * t) * (23. - 2. * t) - (r - t) * (r - t) * CORNER + t * (38. - r - t);
+    26.5 * (38. * 23. - r * r * CORNER) - (26.5 - 2. * t) * cavity
+}
+
+/// Sets the first size of feature `feature` to `value` mm.
+fn resize(s: &mut Session, feature: &str, value: f64) {
+    let name = s.doc.find_feature(feature).unwrap().param_names[0].clone();
+    run(s, "parameters.change", json!({"name": name, "expression": format!("{value} mm")}));
+}
+
+/// Sketch `sketch` stands on its face, in the plane through `at` with normal `normal`, and no
+/// feature fails.
+fn assert_sketch_stands_at(s: &Session, sketch: u64, at: Vec3, normal: Vec3, what: &str) {
+    use solidcraft_doc::FaceAttachmentStatus;
+    assert!(timeline_errors(s).is_empty(), "{what}: {:?}", timeline_errors(s));
+    let status = s.placed_document().sketch_face_attachment(sketch, &s.model);
+    assert!(matches!(status, FaceAttachmentStatus::Healthy { .. }), "{what}: {status:?}");
+    let plane = s.model.state().sketch(sketch).unwrap().plane;
+    assert!(plane.normal().dot(normal) > 1. - 1e-9 && (plane.origin - at).dot(normal).abs() < 1e-6, "{what}: {plane:?}");
+}
+
+/// #3438: the flat wall a shell leaves across the end of a round takes a sketch that follows it. It
+/// was refused, as only its place told it from the round's own inside. The sketch stays on that wall
+/// when the round or the shell changes size, and after the design is saved and opened. Where the edit
+/// leaves no such wall (walls thicker than the round, or no round at all) the sketch says that its
+/// face is gone, on no other face, and has it again once the edit is undone.
+#[test]
+fn the_wall_a_shell_leaves_across_the_end_of_a_round_takes_a_sketch_that_follows_it() {
+    let pi = std::f64::consts::PI;
+    let mut s = hollow_rounded_block();
+    assert!((exact_volume(&s, "Body1") - hollow_rounded_volume(3.5, 2.5)).abs() < 1e-3);
+    let at = Vec3::new(13., 34.5, 1.2);
+    let pick = face_at(&s, "Body1", -Vec3::Y, at);
+    // A peg of radius 0.5 that stands 1 mm out of the wall, into the cavity.
+    assert_eq!(circle_on_face(&mut s, pick, at, 0.5, 1., "join"), json!("exact_face"));
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let check = |s: &Session, r: f64, t: f64, what: &str| {
+        assert_sketch_stands_at(s, sketch, Vec3::new(0., 38. - r, 0.), -Vec3::Y, what);
+        let want = hollow_rounded_volume(r, t) + pi * 0.25;
+        let got = exact_volume(s, "Body1");
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got} vs {want}");
+    };
+    check(&s, 3.5, 2.5, "as drawn");
+    resize(&mut s, "Round", 5.);
+    check(&s, 5., 2.5, "a larger round");
+    resize(&mut s, "Hollow", 2.);
+    check(&s, 5., 2., "thinner walls");
+    let dir = tempfile::tempdir().unwrap();
+    check(&save_and_reopen(&mut s, dir.path(), "wall.solidcraft"), 5., 2., "opened again");
+    // (walls of 5 meet the rounded block's own corner: the cavity has no wall across there)
+    let gone = |s: &mut Session, what: &str, edit: &dyn Fn(&mut Session)| {
+        edit(s);
+        let error = s.model.result(sketch).unwrap().error.clone();
+        assert!(error.is_some(), "{what}: the sketch must say that its face is gone");
+        run(s, "edit.undo", json!({}));
+        check(s, 5., 2., &format!("{what}, undone"));
+    };
+    gone(&mut s, "walls thicker than the round", &|s| resize(s, "Hollow", 6.));
+    gone(&mut s, "no round", &|s| {
+        run(s, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
+    });
+}
+
+/// A colour on the wall a shell leaves at a round's end, or on the inside of that round, is on that
+/// face alone and stays there when the round changes size (#3438). The two had one name between them,
+/// told apart by the faces around, and a look goes to each piece of a name: either painted both.
+#[test]
+fn a_colour_on_the_wall_at_a_rounds_end_or_on_the_rounds_inside_paints_that_face_alone() {
+    let half = 0.5f64.sqrt();
+    let (wall, inside) = (([13., 34.5, 1.], "#ff0000", true), ([13., 34.5 + half, 3.5 - half], "#00ff00", false));
+    for looks in [vec![wall], vec![inside], vec![inside, wall]] {
+        let mut s = hollow_rounded_block();
+        for (at, color, _) in &looks {
+            run(&mut s, "appearance.assign", json!({"body": "Body1", "faces": [at], "color": color}));
+        }
+        for radius in [3.5, 5., 3.] {
+            resize(&mut s, "Round", radius);
+            let reply = run(&mut s, "appearance.list", json!({"body": "Body1"}));
+            let faces = s.model.state().body("Body1").unwrap().body.faces(0.01).unwrap();
+            // each coloured face: its colour, and whether it is flat
+            let mut worn: Vec<(String, bool)> = Vec::new();
+            for look in reply["body"]["faces"].as_array().unwrap() {
+                let face = look["face"].as_u64().unwrap();
+                let flat = faces.iter().find(|f| f.index as u64 == face).unwrap().plane_normal.is_some();
+                worn.push((look["appearance"]["color"].as_str().unwrap().to_lowercase(), flat));
+            }
+            worn.sort();
+            let want: Vec<(String, bool)> = looks.iter().map(|(_, color, flat)| (color.to_string(), *flat)).collect();
+            assert_eq!(worn, want, "round {radius}");
+        }
+    }
+}
+
+/// A block of 40 x 24 x 30 with a ledge `floor` (20) high cut into its front corner, x 5 to 25 and
+/// 6 deep, and the blind hole `Bore` of 6.5 into the ledge, 4 from the front and 10 deep: it reaches
+/// 1.25 in under the wall behind the ledge, which ends over it in a flat face.
+fn bored_ledge() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "ledge", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 30}));
+    let notch = json!({"corner": [5, 0, "ledge"], "length": 20, "width": 6, "height": "30 mm - ledge", "operation": "cut", "targets": ["Body1"]});
+    run(&mut s, "solid.box", notch);
+    run(&mut s, "solid.hole", json!({"position": [15, 4, "ledge"], "diameter": 6.5, "depth": 10, "direction": [0, 0, -1], "name": "Bore"}));
+    s
+}
+
+/// #3438: the flat face over a hole that reaches in under a wall takes a sketch that follows it. It
+/// was refused, as nothing but its place said what it is. The sketch stays on it when the ledge moves
+/// or the hole grows, and after the design is saved and opened. A hole that reaches no wall has no
+/// such face: the sketch says that it is gone, and has it again once that is undone.
+#[test]
+fn the_face_over_a_hole_under_a_wall_takes_a_sketch_that_follows_it() {
+    let pi = std::f64::consts::PI;
+    let holds = |ledge: f64, d: f64| 40. * 24. * 30. - 20. * 6. * (30. - ledge) - pi * d * d / 4. * 10.;
+    let mut s = bored_ledge();
+    assert!((exact_volume(&s, "Body1") - holds(20., 6.5)).abs() < 1e-3);
+    let at = Vec3::new(15., 6.6, 20.);
+    let pick = face_at(&s, "Body1", -Vec3::Z, at);
+    // A pin of radius 0.2 that hangs 2 mm down into the hole.
+    assert_eq!(circle_on_face(&mut s, pick, at, 0.2, 2., "join"), json!("exact_face"));
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let check = |s: &Session, ledge: f64, d: f64, what: &str| {
+        assert_sketch_stands_at(s, sketch, Vec3::new(0., 0., ledge), -Vec3::Z, what);
+        let want = holds(ledge, d) + pi * 0.04 * 2.;
+        let got = exact_volume(s, "Body1");
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got} vs {want}");
+    };
+    check(&s, 20., 6.5, "as drawn");
+    run(&mut s, "parameters.change", json!({"name": "ledge", "expression": "17 mm"}));
+    check(&s, 17., 6.5, "a lower ledge");
+    resize(&mut s, "Bore", 7.5);
+    check(&s, 17., 7.5, "a wider hole");
+    let dir = tempfile::tempdir().unwrap();
+    check(&save_and_reopen(&mut s, dir.path(), "ledge.solidcraft"), 17., 7.5, "opened again");
+    resize(&mut s, "Bore", 3.5);
+    assert!(s.model.result(sketch).unwrap().error.is_some(), "a hole clear of the wall has no face over it");
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, 17., 7.5, "undone");
+    run(&mut s, "timeline.suppress", json!({"feature": "Bore", "suppressed": true}));
+    assert!(s.model.result(sketch).unwrap().error.is_some(), "no hole, no face over it");
+    run(&mut s, "timeline.suppress", json!({"feature": "Bore", "suppressed": false}));
+    check(&s, 17., 7.5, "the hole back");
+}
+
+/// #3438: every flat face takes an attached sketch whatever makes the two kinds: a shell outside,
+/// inside or to both sides of the block, one with a round on each side of its opening, and a hole
+/// with a recess, drilled at a sketch's point, in a corner between two walls, through to a wall under
+/// the part, or copied by a pattern or a mirror.
+#[test]
+fn every_flat_face_of_a_shelled_round_or_a_hole_under_a_wall_takes_a_sketch() {
+    let ledge = [
+        ("solid.box", json!({"length": 40, "width": 24, "height": 30})),
+        ("solid.box", json!({"corner": [5, 0, 20], "length": 20, "width": 6, "height": 10, "operation": "cut", "targets": ["Body1"]})),
+    ];
+    let rounded = |edges: Value| {
+        [("solid.box", json!({"length": 30, "width": 38, "height": 23})), ("solid.fillet", json!({"edges": edges, "radius": 3.5}))].to_vec()
+    };
+    let shell = |way: &str| ("solid.shell", json!({"faces": [[15, 20, 0]], "thickness": 2.5, "direction": way}));
+    let hole = |x: f64, d: f64| json!({"position": [x, 4, 20], "diameter": d, "depth": 10, "direction": [0, 0, -1], "name": "Bore"});
+    let with = |mut params: Value, more: Value| {
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("solid.hole", params)
+    };
+    let on_ledge = |steps: Vec<(&'static str, Value)>| ledge.iter().cloned().chain(steps).collect::<Vec<_>>();
+    let one = json!([[15, 38, 0]]);
+    let round = json!([[15, 38, 0], [15, 0, 0], [0, 19, 0], [30, 19, 0]]);
+    let cases: Vec<(&str, Vec<(&'static str, Value)>, usize)> = vec![
+        ("shell outside", [rounded(one.clone()), vec![shell("outside")]].concat(), 11),
+        ("shell to both sides", [rounded(one), vec![shell("both")]].concat(), 12),
+        ("a round on every side", [rounded(round), vec![shell("inside")]].concat(), 14),
+        ("counterbore", on_ledge(vec![with(hole(15., 5.), json!({"type": "counterbore", "cb_diameter": 7, "cb_depth": 3}))]), 13),
+        ("countersink", on_ledge(vec![with(hole(15., 4.), json!({"type": "countersink", "cs_diameter": 7}))]), 12),
+        ("in a corner", on_ledge(vec![with(hole(7., 6.5), json!({}))]), 12),
+        (
+            "pattern",
+            {
+                let copies = json!({"features": ["Bore"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10});
+                on_ledge(vec![with(hole(9., 5.), json!({})), ("solid.pattern.rectangular", copies)])
+            },
+            14,
+        ),
+        (
+            "mirror",
+            {
+                let twin = json!({"features": ["Bore"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}});
+                on_ledge(vec![with(hole(9., 5.), json!({})), ("solid.mirror", twin)])
+            },
+            14,
+        ),
+        (
+            "far seat",
+            vec![
+                ("solid.box", json!({"length": 40, "width": 24, "height": 20})),
+                ("solid.box", json!({"corner": [0, 6, -10], "length": 40, "width": 18, "height": 10, "operation": "join", "targets": ["Body1"]})),
+                (
+                    "solid.hole",
+                    json!({"position": [15, 3, 20], "diameter": 4, "direction": [0, 0, -1], "far": {"type": "counterbore", "cb_diameter": 7, "cb_depth": 4}}),
+                ),
+            ],
+            11,
+        ),
+        (
+            "sketch point",
+            on_ledge(vec![
+                ("sketch.create", json!({"plane": {"origin": [15, 4, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"})),
+                ("sketch.point", json!({"point": [0, 0]})),
+                ("sketch.finish", json!({})),
+                ("solid.hole", json!({"sketch": "Spot", "diameter": 6.5, "depth": 10})),
+            ]),
+            12,
+        ),
+    ];
+    for (what, steps, flat) in cases {
+        let mut s = Session::default();
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        let faces = flat_faces(&s);
+        assert_eq!(faces.len(), flat, "{what}: {faces:?}");
+        for (body, index, point, normal) in faces {
+            let mut t = s.scratch();
+            let pick = json!({"body": body, "index": index, "face": [point.x, point.y, point.z]});
+            let made =
+                t.execute("sketch.create", &json!({"plane": pick, "project_edges": false})).unwrap_or_else(|e| panic!("{what}, {point:?}: {e}"));
+            assert_eq!(made["attachment"], json!("exact_face"), "{what}, {point:?}: {made}");
+            let plane = t.model.state().sketch(made["sketch"].as_u64().unwrap()).unwrap().plane;
+            assert!(plane.normal().dot(normal) > 1. - 1e-9 && (plane.origin - point).dot(normal).abs() < 1e-6, "{what}, {point:?}: {plane:?}");
+        }
+    }
+}
+
+/// #3438: a design saved by a build before finds the two kinds of face by the names that build gave
+/// them, and builds as it did: the wall across a round's end as a piece of the round's inside, told
+/// from it by its neighbours, the face over a hole by its place in the result, and the same for a
+/// pattern's copy of it. The round's inside, no longer one of two pieces, is found by the name it had
+/// as one as well. Each is held by a feature on it: an Extrude, an Offset Face, a chamfer of its edge.
+#[test]
+fn the_wall_at_a_rounds_end_and_the_face_over_a_hole_answer_to_the_names_older_designs_hold() {
+    let pi = std::f64::consts::PI;
+    let wall = hollow_rounded_volume(3.5, 2.5);
+    let inside = "F3:inner(F2:blend(F1:+y|F1:-z))";
+    let ledge = 40. * 24. * 30. - 20. * 6. * 10.;
+    // The part of a circle of radius r past a line at distance d from its centre.
+    let past = |r: f64, d: f64| r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    let bored = |copies: bool| {
+        let mut s = bored_ledge();
+        if copies {
+            resize(&mut s, "Bore", 5.);
+            run(&mut s, "solid.pattern.rectangular", json!({"features": ["Bore"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6}));
+        }
+        s
+    };
+    let offset = |at: [f64; 3]| ("solid.offset_face", json!({"faces": [at], "distance": 0.5, "body": "Body1"}));
+    let chamfer = |at: [f64; 3]| ("solid.chamfer", json!({"edges": [at], "distance": 0.5, "body": "Body1"}));
+    let pull = ("solid.extrude", json!({"face": [13, 34.5, 1], "face_body": "Body1", "distance": 1, "operation": "join"}));
+    let cases = [
+        // The wall, 21.5 wide and 2.5 high, 1 mm into the cavity.
+        (hollow_rounded_block(), pull, [13., 34.5, 1.], format!("{inside}#[F2:blend(F1:+y|F1:-z)]"), Some(wall + 21.5 * 2.5)),
+        // Its edge with the opened side, and the round's own inside: moved as with the name of today.
+        (hollow_rounded_block(), chamfer([13., 34.5, 0.]), [13., 34.5, 1.], format!("{inside}#[F2:blend(F1:+y|F1:-z)]"), None),
+        (
+            hollow_rounded_block(),
+            offset([13., 34.5 + 0.5f64.sqrt(), 3.5 - 0.5f64.sqrt()]),
+            [13., 34.5 + 0.5f64.sqrt(), 3.5 - 0.5f64.sqrt()],
+            format!("{inside}#[F3:inner(F1:+y)]"),
+            None,
+        ),
+        (bored(false), offset([15., 6.6, 20.]), [15., 6.6, 20.], "F3:face:12".into(), Some(ledge - pi * 3.25 * 3.25 * 10. + past(3.25, 2.) * 0.5)),
+        (bored(true), offset([21., 6.2, 20.]), [21., 6.2, 20.], "F4:face:15".into(), Some(ledge - 2. * pi * 2.5 * 2.5 * 10. + past(2.5, 2.) * 0.5)),
+    ];
+    for (mut s, (command, params), at, old, want) in cases {
+        let at = Vec3::new(at[0], at[1], at[2]);
+        let name = solidcraft_doc::naming::face_names_at(&s.model.state(), &[at]).pop().unwrap();
+        assert_ne!(name, old);
+        run(&mut s, command, params);
+        let volume = exact_volume(&s, "Body1");
+        assert!(want.is_none_or(|want| (volume - want).abs() < 1e-6 * want), "{old}: {volume} vs {want:?}");
+        let saved = s.doc.to_json();
+        assert!(saved.contains(&name), "a feature holds the name {name}");
+        // (those builds had no exact face there, so a sketch on it holds no anchor)
+        let mut older: serde_json::Value = serde_json::from_str(&saved.replace(&name, &old)).unwrap();
+        for plane in older["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.get_mut("plane")?.as_object_mut()) {
+            plane.remove("anchor");
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
+        assert!(timeline_errors(&reopened).is_empty(), "{old}: {:?}", timeline_errors(&reopened));
+        assert!(reopened.doc.to_json().contains(&old), "{old} is still what the feature holds");
+        let found = exact_volume(&reopened, "Body1");
+        assert!((found - volume).abs() < 1e-9 * volume, "{old}: {found} vs {volume}");
+    }
+}
+
+/// #3438: a design a build before saved with a chamfer on an edge of the wall across a round's end and
+/// a sketch on that chamfer. The chamfer, and so the sketch's plane, has in its name the one that wall
+/// had then. It opens with its peg on the chamfer, and the peg stays on it when the shell's walls
+/// become thinner. The chamfer ends on the round's inside, so it fills, a depth s in from the wall, a
+/// width of 1 - s and a height of 3.5 - sqrt(r^2 - s^2) for the round's inside of radius r.
+#[test]
+fn a_sketch_on_the_chamfer_of_a_wall_at_a_rounds_end_opens_as_an_older_design_saved_it() {
+    let edge = "F3:inner(F1:-x)|F3:inner(F2:blend(F1:+y|F1:-z))#[F2:blend(F1:+y|F1:-z)]";
+    let sketch = json!({
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "c1.center", "pos": [25.986, 1.25], "fixed": true}],
+        "curves": [{"id": "c1", "type": "circle", "c": 1, "r": 0.3, "construction": false}],
+        "constraints": [],
+        "counters": {"c": 1},
+    });
+    let along = 0.5f64.sqrt();
+    let doc = json!({"format": "solidcraft/110", "units": "mm", "name": "tray", "next_id": 7, "params": [], "features": [
+        {"id": 1, "name": "Box1", "type": "box", "operation": "new_body", "body_names": ["Body1"],
+         "corner": [0.0, 0.0, 0.0], "length": "26.5", "width": "38", "height": "23"},
+        {"id": 2, "name": "Round", "type": "fillet", "edge_names": ["F1:+y|F1:-z"], "edges": [[13.25, 38.0, 0.0]], "radius": "3.5"},
+        {"id": 3, "name": "Hollow", "type": "shell", "face_names": ["F1:-z"], "faces": [[5.0, 20.0, 0.0]], "thickness": "2.5"},
+        {"id": 4, "name": "Corner", "type": "chamfer", "edge_names": [edge], "edges": [[2.5, 34.5, 1.25]], "distance": "1"},
+        {"id": 5, "name": "Sketch1", "type": "sketch", "sketch": sketch, "plane": {"type": "face", "name": format!("F4:blend({edge})"),
+         "at": [3.0, 34.0, 1.25], "plane": {"origin": [-15.5, 15.5, 0.0], "x_dir": [along, along, 0.0], "y_dir": [0.0, 0.0, 1.0]}}},
+        {"id": 6, "name": "Peg", "type": "extrude", "sketch": 5, "profiles": {"type": "all"}, "operation": "join", "targets": ["Body1"],
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "2"}},
+    ]});
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    for t in [2.5, 2.] {
+        if t != 2.5 {
+            run(&mut s, "timeline.edit", json!({"feature": "Hollow", "set": {"thickness": t}}));
+        }
+        assert!(timeline_errors(&s).is_empty(), "walls of {t}: {:?}", timeline_errors(&s));
+        let r: f64 = 3.5 - t;
+        let end = (r * r - 1.).sqrt();
+        let under = (end + r * r * (1. / r).det_asin()) / 2. + (end * end * end - r * r * r) / 3.;
+        let want = hollow_rounded_volume(3.5, t) + 3.5 / 2. - under + 2. * 0.09 * std::f64::consts::PI;
+        let volume = exact_volume(&s, "Body1");
+        assert!((volume - want).abs() < 1e-6 * want, "walls of {t}: {volume} vs {want}");
+    }
+}
+
+/// The wall a shell or a Thicken raises on an edge has that edge in its name, as a round has (#3438).
+/// Press Pull took the wall of a thickened sheet for a round it could not resize and refused it. It
+/// moves such a wall as any flat face: the sheet's, 10 x 3, by 2, and the one across the round's end
+/// in [`hollow_rounded_block`], 21.5 x 2.5, by 1. A round's own size it still changes: from 3.5 to 4.5.
+#[test]
+fn press_pull_moves_the_walls_a_thicken_or_a_shell_raises_on_an_edge() {
+    let mut sheet = Session::default();
+    run(&mut sheet, "sketch.create", json!({"plane": "XY"}));
+    run(&mut sheet, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut sheet, "sketch.finish", json!({}));
+    run(&mut sheet, "surface.patch", json!({"sketch": 1, "body_name": "Sheet"}));
+    run(&mut sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 3}));
+    let end = flat_faces(&sheet).into_iter().find(|(_, _, _, normal)| normal.x > 0.999).unwrap();
+    run(&mut sheet, "solid.press_pull", json!({"face": [end.2.x, end.2.y, end.2.z], "body": end.0, "distance": 2}));
+    let volume = exact_volume(&sheet, &end.0);
+    assert!((volume - 22. * 10. * 3.).abs() < 1e-6, "{volume}");
+    let mut s = hollow_rounded_block();
+    run(&mut s, "solid.press_pull", json!({"face": [13, 34.5, 1], "body": "Body1", "distance": 1}));
+    let want = hollow_rounded_volume(3.5, 2.5) + 21.5 * 2.5;
+    assert!((exact_volume(&s, "Body1") - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s, "Body1"));
+    let mut s = hollow_rounded_block();
+    let on_round = 3.5 * (1. - 0.5f64.sqrt());
+    run(&mut s, "solid.press_pull", json!({"face": [13, 38. - on_round, on_round], "body": "Body1", "distance": 1}));
+    let want = hollow_rounded_volume(4.5, 2.5);
+    assert!((exact_volume(&s, "Body1") - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s, "Body1"));
+    assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
 }
 
 /// A stepped profile with an edge on the axis, revolved a full turn about Z, gives one whole

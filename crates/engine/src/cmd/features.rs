@@ -5261,9 +5261,12 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 None => solidcraft_doc::naming::face_names_at(&st, &[fp]).into_iter().next().unwrap_or_default(),
             }
         };
-        let fid = solidcraft_doc::persistent_name::made_by(&name);
-        if solidcraft_doc::persistent_name::is_blend(&name) {
-            let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
+        let made_by = solidcraft_doc::persistent_name::made_by(&name).and_then(|id| s.doc.feature(id));
+        // The wall a Thicken or a Shell raises on an edge has the name of that edge in it too, and no
+        // size of its own: it moves as any other face does (#3438).
+        let wall = made_by.is_some_and(|f| matches!(f.kind, FeatureKind::Thicken { .. } | FeatureKind::Shell { .. }));
+        if solidcraft_doc::persistent_name::is_blend(&name) && !wall {
+            let f = made_by.cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
             let (key, old) = match &f.kind {
                 FeatureKind::Fillet { style: solidcraft_doc::FilletStyle::FullRound, .. } => {
                     return Err(bad(cmd, "the sides set the radius of a full round. Edit the distance between them instead"));

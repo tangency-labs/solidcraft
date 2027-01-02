@@ -298,6 +298,39 @@ fn shell_of_a_stepped_body_joins_its_walls() {
     assert_eq!(offsets, b.face_count() - 1, "{h:?}");
 }
 
+/// #3438: a shell opened at a face that a round runs out into smoothly. The round's inside never
+/// reaches the opening, so a flat wall closes the gap to it, square to the opened face, along the
+/// edge the two meet at: it is made in place of that edge, where no face of the block says what it
+/// is. Every other inner wall is still the offset of the face it lines.
+///
+/// The block is 26.5 x 38 x 23 with its edge at y = 38, z = 0 rounded by 3.5. With `c` = 1 - π / 4
+/// it holds 26.5 (38 · 23 - 3.5² c), and the cavity of walls 2.5 thick, open below, has the section
+/// (38 - 5) (23 - 5) - (3.5 - 2.5)² c above z = 2.5 and 2.5 (38 - 3.5 - 2.5) under it.
+#[test]
+fn shell_wall_across_the_end_of_a_smooth_round_stands_on_its_edge() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(26.5, 38.0, 23.0)).unwrap();
+    let b = crate::fillet(&block, &[Vec3::new(13.25, 38.0, 0.0)], 3.5).unwrap();
+    let under = Vec3::new(5.0, 20.0, 0.0);
+    let r = crate::shell(&b, &[under], 2.5).unwrap();
+    let c = 1.0 - std::f64::consts::FRAC_PI_4;
+    let want = 26.5 * (38.0 * 23.0 - 3.5 * 3.5 * c) - 21.5 * (33.0 * 18.0 - c + 2.5 * 32.0);
+    assert!((volume(&r) - want).abs() < 1e-6 * want, "{} vs {want}", volume(&r));
+    let h = verified(&r, &b, reach(2.5 * 1.5));
+    let meets = edge_at(&b, Vec3::new(13.25, 34.5, 0.0));
+    let across = with(h, &[edge(meets)]);
+    assert_eq!(across.len(), 1, "{h:?}");
+    assert_eq!(h.faces[across[0]].change, Change::Generated);
+    // the wall lies in the plane y = 34.5
+    let plane = r.planar_face(across[0]).expect("a flat wall");
+    let off = [plane.origin.y - 34.5, plane.x.y, plane.y.y];
+    assert!(off.iter().all(|d| d.abs() < 1e-9), "{plane:?}");
+    let opened = face_at(&b, under);
+    for f in (0..b.face_count()).filter(|f| *f != opened) {
+        assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: f }]).len(), 1, "face {f}: {h:?}");
+    }
+    assert!(h.faces.iter().all(|f| !f.origins.is_empty()), "{h:?}");
+}
+
 /// A shell of a painted block: the painted face (face 0) comes through as one face on its own
 /// support, so the paint has one face to follow, and each of the five inner walls is an offset of
 /// the face it lines, as on the plain block (`shell_lines_the_walls_with_offsets`).

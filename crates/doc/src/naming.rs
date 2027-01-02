@@ -1337,13 +1337,6 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     geometric_names_from(b, o, nf, &face_names, None).0
 }
 
-/// [`geometric_names`] after the faces of the bodies of the model before that `among` names alone,
-/// and whether that can give other names than [`geometric_names`]: whether a body it leaves out
-/// could lend a face its name.
-pub(crate) fn geometric_names_among(b: &ModelBody, o: &NamingOrigin, nf: usize, among: &BTreeSet<&str>) -> (Vec<String>, bool) {
-    geometric_names_from(b, o, nf, &face_names, Some(among))
-}
-
 /// [`geometric_names`] with the input bodies' faces named as `named` says, after the faces of the
 /// bodies `among` names alone (`None`: of any body), and whether a body it leaves out so could lend
 /// a face its name.
