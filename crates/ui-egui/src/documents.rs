@@ -4603,6 +4603,8 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
     // The start page can overlay existing designs; only its untouched launch/last-close
     // session represents no open design. Documents::count includes that placeholder.
     let no_design = app.home.open && app.docs.count() == 1 && active_is_blank(app);
+    // Named as its tab is: a file renamed outside SolidCraft shows its new name (#35615).
+    let design = tab_name(app, &app.session);
     let child_title = app.view_windows.is_child().then(|| {
         let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
         let window = if app.preferences.clear_view_tabs {
@@ -4610,9 +4612,9 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             locale.given_name(&app.docs.views.active().name)
         };
-        format!("{} · {window}", locale.design_name(&app.session.doc.name))
+        format!("{} · {window}", locale.design_name(&design))
     });
-    let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
+    let name = child_title.as_deref().or_else(|| (!no_design).then_some(design.as_str()));
     let kernel = solidcraft_engine::kernel::held_kernel::first();
     if let Some(title) = app.window_title.update(name, shown_unsaved(app), &app.preferences.language, kernel.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -6606,6 +6608,38 @@ mod tests {
         assert_eq!(title_commands(&mut a), [format!("{saved} — SolidCraft")]);
         std::fs::remove_file(copy).unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A design file renamed outside SolidCraft keeps the old name inside it: the window title and
+    /// the notice after opening it name it as its tab does (#35615).
+    #[test]
+    fn a_file_renamed_outside_is_named_alike_in_the_tab_the_title_and_the_notice() {
+        let dir = solidcraft_engine::io::vfs::temp_dir();
+        let file = |name: &str| dir.join(format!("{name}-{}.solidcraft", std::process::id())).to_string_lossy().into_owned();
+        let (old, new) = (file("old-name"), file("new-name"));
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.save", &json!({"path": old})).unwrap();
+        let stored = part.doc.name.clone();
+        assert!(stored.starts_with("old-name"), "{stored}");
+        std::fs::rename(&old, &new).unwrap();
+        for from_file in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.names_from_file = from_file;
+            let request = crate::file_load::open_request(&h.app, &new);
+            crate::file_load::queue(&mut h.app, request).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.path.as_deref(), Some(new.as_str()));
+            assert_eq!(h.app.session.doc.name, stored, "opening leaves the name in the design alone");
+            let shown = if from_file { format!("new-name-{}", std::process::id()) } else { stored.clone() };
+            assert_eq!(tab_name(&h.app, &h.app.session), shown);
+            h.app.window_title = WindowTitle::default();
+            assert_eq!(title_commands(&mut h.app), [format!("{shown} — SolidCraft")]);
+            let notice = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            assert!(notice.starts_with(&format!("Opened {shown}")), "{notice}");
+        }
+        std::fs::remove_file(new).unwrap();
     }
 
     #[test]

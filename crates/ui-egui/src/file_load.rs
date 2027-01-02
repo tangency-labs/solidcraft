@@ -2824,7 +2824,7 @@ fn show_provisional(app: &mut SolveApp) {
 fn adopt_preview(app: &mut SolveApp, session: Session) {
     let Some(r) = app.file_load.running.as_ref() else { return };
     let progressive = browser_progress(r).is_some();
-    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&session.doc.name);
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&crate::documents::tab_name(app, &session));
     // The rebuilt design takes this one's place and keeps its folders (`replace_provisional`).
     let scope = r.request.link_scope();
     app.open_meshing_next = true;
@@ -3268,7 +3268,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         && matches!(running.ready, Some(Ok(_)))
         && let Some(Ok(made)) = running.ready.take()
     {
-        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&made.session.doc.name);
+        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&crate::documents::tab_name(app, &made.session));
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
             app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
             crate::timeline::keep_warnings(app, &made.result);
@@ -3537,7 +3537,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                         .map_or_else(|| request.path.clone(), |n| n.to_string_lossy().into_owned())
                                 })
                             } else {
-                                language.design_name(&app.session.doc.name)
+                                language.design_name(&crate::documents::tab_name(app, &app.session))
                             };
                             // A blank design is replaced in place; anything else gets a tab of its own.
                             let key = if request.insert() {

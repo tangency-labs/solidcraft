@@ -197,6 +197,15 @@ pub(crate) fn reorder(s: &Session, d: &mut Dialog, order: &[usize]) {
     if let Kind::Loft { continuity, .. } | Kind::Surface(Surf::Loft { continuity, .. }) = &mut d.kind {
         *continuity = if joins { [Continuity::G0; 2] } else { crate::loft_handles::ends_reordered(*continuity, order, &Continuity::G0) };
     }
+    if let Kind::Surface(Surf::Loft { crown, guide_alignment, .. }) = &mut d.kind {
+        if joins {
+            *crown = [0.0; 2];
+            *guide_alignment = None;
+        } else {
+            *crown = crate::loft_handles::ends_reordered(*crown, order, &0.0);
+            *guide_alignment = guide_alignment.map(|ends| crate::loft_handles::ends_reordered(ends, order, &false));
+        }
+    }
     if joins {
         crate::loft_handles::forget(&mut d.extra);
     } else {
