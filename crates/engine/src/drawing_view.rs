@@ -1030,9 +1030,13 @@ fn made_for(placed: &Session, choice: &Choice, on_grooves: bool) -> std::result:
 /// has a modelled thread the view can draw as a symbol, whether or not it is set to: in the configuration it
 /// shows or one an overlay of it switches to, by the rule their copies are made by ([`ViewSessions::choice`]).
 pub fn has_modelled_threads(s: &Session, d: &Drawing, view: &ResolvedView) -> bool {
-    let mut symbols = view.clone();
-    symbols.thread_symbols.value = true;
     s.drawn(d, view.source).is_ok_and(|from| {
+        // Most designs have none in any row: then the table isn't read, each time the panel is drawn.
+        if from.doc.modelled_threads().next().is_none() {
+            return false;
+        }
+        let mut symbols = view.clone();
+        symbols.thread_symbols.value = true;
         let sessions = ViewSessions::new(from);
         let mut overlays = view.overlays.value.iter();
         sessions.choice(&symbols).thread_symbols || overlays.any(|pose| sessions.choice_in(&symbols, pose).thread_symbols)

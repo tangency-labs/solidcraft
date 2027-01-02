@@ -351,7 +351,7 @@ impl crate::Document {
 
     /// The features that cut their thread into their body unless they are suppressed, as far as the design's
     /// history is played: each one's id, and whether it is suppressed.
-    fn modelled_threads(&self) -> impl Iterator<Item = (u64, bool)> {
+    pub fn modelled_threads(&self) -> impl Iterator<Item = (u64, bool)> {
         let played = self.features.iter().take(self.marker.unwrap_or(usize::MAX));
         played
             .filter(|f| matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }))
