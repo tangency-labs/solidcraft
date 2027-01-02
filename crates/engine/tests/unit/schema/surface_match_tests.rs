@@ -50,7 +50,7 @@ fn boss_and_skirt(s: &mut Session) -> [f64; 3] {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<MatchSurfaceParams>(),
-        &["body", "edges", "faces", "keep_other_faces", "name", "order", "participants", "plane", "target"],
+        &["body", "edges", "faces", "keep_other_faces", "name", "order", "participants", "plane", "sides", "target"],
     );
 }
 

@@ -50,6 +50,8 @@ use crate::history::{Change, EdgeProv, History};
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
 
+pub(crate) mod sides;
+
 /// Stations a match reads along the seam and along the boundary it keeps.
 const STATIONS: usize = 33;
 
@@ -191,11 +193,7 @@ pub fn match_surface_with_warning(
     };
     let (leave, candidates, supply) = found;
     if order.conditions() > supply.conditions() {
-        return Err(KernelError::Invalid(format!(
-            "the target's own surfaces part company at the picked edges: they hold only {} there, so a seam cannot hold {}",
-            supply.as_str(),
-            order.as_str()
-        )));
+        return Err(parts_company(supply, order));
     }
     // The face the match goes on from: the target's, or in a mirror plane the one it rebuilds, whose
     // own side it then keeps.
@@ -240,38 +238,8 @@ pub fn match_surface_with_warning(
         }
     };
     if keep_others && record.faces.len() > 1 {
-        // Whether the rebuilt face, which has the target's sense, faces against the one it takes
-        // the place of among the sheet's other faces, which are then turned to it: read at the
-        // middle of the kept side, where the two share their tangent plane.
-        let used = |r: &b::Brep, f: usize| Some((Patch::of(r, f).ok()?.surface, crate::surfaces::face_sides(r).get(f) != Some(&false)));
-        let oppose = |at: Vec3, a: (&b::Brep, usize), b: (&b::Brep, usize)| {
-            let (a, b) = (used(a.0, a.1)?, used(b.0, b.1)?);
-            faces_oppose(at, (&a.0, a.1), (&b.0, b.1))
-        };
-        let turn = oppose(mid_far, (sheet.record(), 0), (record, face)) == Some(true);
-        let (out, mut notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
-        // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
-        // middle of an edge it shares with it.
-        let o = out.record();
-        let origins = crate::match_sheet::origins(&out).unwrap_or_default();
-        let now = origins.iter().position(|f| *f == face);
-        let turned = now.and_then(|now| {
-            crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
-                let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
-                let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
-                oppose(at, (o, g), (record, *origins.get(g)?))
-            })
-        });
-        if turned == Some(true) {
-            notes.push(crate::match_sheet::TURNED.into());
-        }
-        // The rebuilt face against the target as the target is used, at the middle of the seam: the
-        // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
-        // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
-        // as in 0.74.0.
-        if square.is_none() && now.and_then(|now| oppose(mid_near, (o, now), (target_record, target_face))) == Some(true) {
-            notes.push(crate::match_sheet::AGAINST.into());
-        }
+        let against = if square.is_none() { vec![(mid_near, target_record, target_face)] } else { Vec::new() };
+        let (out, notes) = among_others(body, &[target], face, &sheet, mid_far, &against)?;
         let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
         return Ok((out, (!said.is_empty()).then(|| said.join("; "))));
     }
@@ -281,6 +249,67 @@ pub fn match_surface_with_warning(
         edges: (0..sheet.edge_count()).map(|_| EdgeProv { faces: vec![0], origins: Vec::new() }).collect(),
     };
     Ok((sheet.with_history(history, &[body, target])?, warning))
+}
+
+/// The refusal of a seam asked to hold more than the target's own faces do along the picked edges.
+fn parts_company(supply: Continuity, order: Continuity) -> KernelError {
+    KernelError::Invalid(format!(
+        "the target's own surfaces part company at the picked edges: they hold only {} there, so a seam cannot hold {}",
+        supply.as_str(),
+        order.as_str()
+    ))
+}
+
+/// `sheet`, rebuilt from face `face` of `body` by a match to `targets`, back among the other faces
+/// of `body` ([`crate::match_sheet::put_back`]), with what the user should know of it. `shared` is a
+/// point at which the sheet and the face share their tangent plane; each of `against` is a place on
+/// a seam, the target's record and the face of it the sheet goes on from there.
+fn among_others(
+    body: &Body,
+    targets: &[&Body],
+    face: usize,
+    sheet: &Body,
+    shared: Vec3,
+    against: &[(Vec3, &b::Brep, usize)],
+) -> Result<(Body, Vec<String>)> {
+    let record = body.record();
+    // Whether the rebuilt face, which has the target's sense, faces against the one it takes
+    // the place of among the sheet's other faces, which are then turned to it: read at the
+    // middle of the kept side, where the two share their tangent plane.
+    let turn = oppose(shared, (sheet.record(), 0), (record, face)) == Some(true);
+    let (out, mut notes) = crate::match_sheet::put_back(body, targets, face, sheet, turn)?;
+    // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
+    // middle of an edge it shares with it.
+    let o = out.record();
+    let origins = crate::match_sheet::origins(&out).unwrap_or_default();
+    let now = origins.iter().position(|f| *f == face);
+    let turned = now.and_then(|now| {
+        crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
+            let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
+            let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
+            oppose(at, (o, g), (record, *origins.get(g)?))
+        })
+    });
+    if turned == Some(true) {
+        notes.push(crate::match_sheet::TURNED.into());
+    }
+    // The rebuilt face against the target as the target is used, at the middle of the seam: the
+    // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
+    // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
+    // as in 0.74.0.
+    let faces_against = |now: usize| against.iter().any(|(at, r, f)| oppose(*at, (o, now), (r, *f)) == Some(true));
+    if now.is_some_and(faces_against) {
+        notes.push(crate::match_sheet::AGAINST.into());
+    }
+    Ok((out, notes))
+}
+
+/// Whether two faces, each of a record, face opposite ways at `at`, as each is used; `None` where
+/// that cannot be read.
+fn oppose(at: Vec3, a: (&b::Brep, usize), b: (&b::Brep, usize)) -> Option<bool> {
+    let used = |r: &b::Brep, f: usize| Some((Patch::of(r, f).ok()?.surface, crate::surfaces::face_sides(r).get(f) != Some(&false)));
+    let (a, b) = (used(a.0, a.1)?, used(b.0, b.1)?);
+    faces_oppose(at, (&a.0, a.1), (&b.0, b.1))
 }
 
 /// The unit direction in which a match leaves the mirror plane its seam `own` lies in, square to it:

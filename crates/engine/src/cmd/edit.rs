@@ -7488,6 +7488,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // also when it is edited, as its window's OK does: what was made on that face still fits.
     if let FeatureKind::SurfaceMatch { keep_other_faces, .. } = &old.kind
         && cid == "surface.match"
+        && params.get("sides").is_none_or(Value::is_null)
         && params.get("keep_other_faces").is_none_or(Value::is_null)
         && let Some(parameters) = params.as_object_mut()
     {

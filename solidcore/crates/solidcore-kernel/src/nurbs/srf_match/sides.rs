@@ -127,6 +127,29 @@ pub struct Carried {
     pub knots: Vec<(f64, usize)>,
 }
 
+impl Carried {
+    /// What the spline curve of `degree` on `knots` carries, run from its parameter `from` to `to`
+    /// (either way round).
+    #[must_use]
+    pub fn of(degree: usize, knots: &[f64], [from, to]: [f64; 2]) -> Self {
+        let near = (to - from).abs() * 1e-9;
+        let (lo, hi) = (from.min(to) + near, from.max(to) - near);
+        let mut inner: Vec<(f64, usize)> = Vec::new();
+        for &knot in knots.iter().filter(|k| **k > lo && **k < hi) {
+            let share = (knot - from) / (to - from);
+            match inner.last_mut() {
+                Some((last, times)) if (share - *last).abs() <= 1e-9 => *times += 1,
+                _ => inner.push((share, 1)),
+            }
+        }
+        inner.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self {
+            degree,
+            knots: inner,
+        }
+    }
+}
+
 /// What one side of a surface is matched to.
 pub struct SideAsk<'a> {
     /// The side of the surface's parameter box.

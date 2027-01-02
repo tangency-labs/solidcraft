@@ -222,6 +222,11 @@ const MAX_WHOLE_LEN: usize = 4096;
 /// ``unknown operation `bogus` (…)``), so [`parse_issue`] doesn't put the key in front.
 const WHOLE: char = '\u{1}';
 
+/// `message` without the mark [`whole`] puts on it: for one that goes into a longer message.
+pub fn said(message: &str) -> String {
+    message.trim_start_matches(WHOLE).to_string()
+}
+
 /// `message`, marked as complete (see [`WHOLE`]).
 pub(crate) fn whole(message: impl std::fmt::Display) -> String {
     format!("{WHOLE}{message}")

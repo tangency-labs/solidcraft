@@ -810,6 +810,16 @@ pub fn match_surface(
     solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, seam, turned_side, keep_others)
 }
 
+/// [`solidcraft_kernel_solidcore::match_sides_with_warning`], one to four sides of a face matched
+/// together, marking the families [`match_surface`] does.
+pub fn match_sides(body: &Body, faces: &[Vec3], sides: &[SideTarget<'_>]) -> Result<(Body, Option<String>)> {
+    let _ = which(OpKind::OffsetFaces);
+    let held: Vec<&Body> = std::iter::once(body).chain(sides.iter().map(|s| s.target)).collect();
+    crate::held_kernel::only_solidcore(&held, OpKind::OffsetFaces.name())?;
+    crate::result_versions::mark_family(crate::result_versions::Family::Split);
+    solidcraft_kernel_solidcore::match_sides_with_warning(body, faces, sides)
+}
+
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
 /// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]

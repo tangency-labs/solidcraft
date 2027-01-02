@@ -946,7 +946,9 @@ impl FeatureKind {
             FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
+            FeatureKind::SurfaceMatch { body, target, also, .. } => {
+                [body, target].into_iter().chain(also.iter().map(|side| &side.target)).map(AsRef::as_ref).collect()
+            }
             kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
@@ -1115,7 +1117,7 @@ impl FeatureKind {
                     Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            FeatureKind::SurfaceMatch { body, faces, target, edges, mirror, .. } => {
+            FeatureKind::SurfaceMatch { body, faces, target, edges, mirror, also, .. } => {
                 let sheet = moved(body);
                 if let Some(d) = &sheet {
                     for p in faces.iter_mut() {
@@ -1132,9 +1134,12 @@ impl FeatureKind {
                     Some(p) => map_plane_ref(m, p),
                     None => {}
                 }
-                if let Some(d) = moved(target) {
-                    for e in edges.iter_mut() {
-                        e.0 = apply_point(&d, e.0);
+                let more = also.iter_mut().map(|side| (&side.target, &mut side.edges));
+                for (target, edges) in std::iter::once((&*target, edges)).chain(more) {
+                    if let Some(d) = moved(target) {
+                        for e in edges.iter_mut() {
+                            e.0 = apply_point(&d, e.0);
+                        }
                     }
                 }
             }

@@ -375,7 +375,7 @@ fn a_face_that_cannot_be_sewn_back_is_kept_beside_and_said() {
     let upright = face(Vec3::ZERO, Y, Z, 10.0, 10.0);
     let sheet = sewn_up(&[&floor(), &upright], 1);
     let f = sheet.face_at(v(5.0, 5.0, 0.0), 1e-6).unwrap();
-    let (out, notes) = put_back(&sheet, &target_from(15.0), f, &upright, false).unwrap();
+    let (out, notes) = put_back(&sheet, &[&target_from(15.0)], f, &upright, false).unwrap();
     println!("{} faces, {} shared, {notes:?}", out.face_count(), shared_count(&out));
     assert_eq!((out.face_count(), shared_count(&out)), (2, 0));
     assert!(notes.first().is_some_and(|n| n.starts_with("the rebuilt face could not be joined to the faces next to it (")), "{notes:?}");
