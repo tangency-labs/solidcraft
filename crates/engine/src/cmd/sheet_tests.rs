@@ -22797,24 +22797,28 @@ fn an_edge_flange_put_in_before_a_hem_leaves_it_the_rest_of_the_edge() {
     }
 }
 
-/// #46670: beside an edge flange on part of a hole's edge, a hem gives up the relief's width, 2 mm,
-/// at the hole's corner only, not at the flange's end.
+/// #46670: beside an edge flange on part of a hole's edge, a hem gives up the relief's width, 2 mm, at
+/// each of its ends, the hole's corner and the flange's end, so that the two lie apart in the hole
+/// when laid flat. Beside an "outside" or "middle" flange it did so before; beside the others it was
+/// refused. Of 30 mm beside the flange it takes 26.
 #[test]
-fn a_hem_beside_an_edge_flange_in_a_hole_gives_way_at_the_holes_corner_only() {
-    for up in [true, false] {
-        let z = if up { 2.0 } else { 0.0 };
-        let mut s = Session::default();
-        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 3, "k_factor": 0.4, "active": true}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
-        run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 200], [0, 200]], "closed": true}));
-        run(&mut s, "sketch.line", json!({"points": [[50, 50], [150, 50], [150, 150], [50, 150]], "closed": true}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
-        run(&mut s, "sheet.flange", json!({"edges": [[100, 50, z]], "height": 30, "start_setback": 30, "end_setback": 30, "position": "inside"}));
-        let before = volume(&mut s);
-        hem_on(&mut s, json!([[65, 50, z]]));
-        let hem = volume(&mut s) - before;
-        let want = 28.0 * (19.0 + 3.0 * std::f64::consts::PI);
-        assert!((hem - want).abs() < 1e-3, "up {up}: {hem} want {want}");
+fn a_hem_beside_an_edge_flange_in_a_hole_gives_way_at_both_its_ends() {
+    for (position, _) in STARTS {
+        for (z, pick) in [(2.0, 65.0), (0.0, 65.0), (2.0, 135.0), (0.0, 135.0)] {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 3, "k_factor": 0.4, "active": true}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 200], [0, 200]], "closed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[50, 50], [150, 50], [150, 150], [50, 150]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+            let first = json!({"edges": [[100, 50, z]], "height": 30, "start_setback": 30, "end_setback": 30, "position": position});
+            run(&mut s, "sheet.flange", first);
+            let before = volume(&mut s);
+            hem_on(&mut s, json!([[pick, 50, z]]));
+            let hem = volume(&mut s) - before;
+            let want = 26.0 * (19.0 + 3.0 * std::f64::consts::PI);
+            assert!((hem - want).abs() < 1e-3, "{position}, picked at {pick}, {z}: {hem} want {want}");
+        }
     }
 }

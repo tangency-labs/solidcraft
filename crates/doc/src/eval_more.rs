@@ -5050,9 +5050,8 @@ fn sheet_eval_ending(
                         ),
                     );
                 }
-                // Where a flange ends is no corner of a hole.
-                let line = if parted { before.outline_edge(&whole) } else { whole };
-                found.push((edge, before.hole_corners(&line, &edge), k, *p));
+                let corners = if parted { before.part_corners(&whole, &edge) } else { before.hole_corners(&whole, &edge) };
+                found.push((edge, corners, k, *p));
                 parts.extend(parted.then_some(whole));
             }
             front.keyed(PanelsBy::Bends(&[], 0.0), |sk| {
