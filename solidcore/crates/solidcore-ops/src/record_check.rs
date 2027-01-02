@@ -184,34 +184,50 @@ pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
     meeting
 }
 
-/// The faces of a flat sheet that `patches` would only double: closed by them, it would be a shell
-/// of no volume. Each patch is the record edges it runs along. Faces and patches that share an
-/// edge are one piece, read from the edges' uses (a record shell can also be joined at a vertex
-/// alone); a piece is closed when a patch runs along every edge only one face uses. The faces of a
-/// closed piece all in one plane, within the record's tolerance inside the box from `min` to `max`
-/// ([`crate::face_surface::same_surface`]; the body's box), are such a sheet. For explicit planes
-/// the patches between edges of that plane are taken to lie in it. A spline can ask for a tangent
-/// fill, so its piece also needs the actual `fills` (one per patch in order), all in that plane.
-/// With no fills supplied only explicit planes qualify. A patch along some edges only, or one that
-/// joins it to faces out of its plane, does not double it. Of several sheets the one with the
-/// lowest face, its faces ascending; `None` where no patch does so.
+/// How a piece of a record stands once patches are sewn into it ([`patched_pieces`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shut {
+    /// Every edge has a face or a patch on both sides.
+    Closed,
+    /// Closed by patches that lie in the one plane of its faces: a shell of no volume.
+    Doubled,
+    /// Some edge has one face and no patch.
+    Open,
+}
+
+/// Faces that shared edges join, with the patches along their edges ([`patched_pieces`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchedPiece {
+    /// Its faces, ascending.
+    pub faces: Vec<usize>,
+    /// Its patches, ascending.
+    pub patches: Vec<usize>,
+    /// How it stands with them.
+    pub shut: Shut,
+}
+
+/// The pieces of `b` with `patches` sewn in, in order of their lowest faces. Each patch is the
+/// record edges it runs along. Faces and patches that share an edge are one piece, read from the
+/// edges' uses (a record shell can also be joined at a vertex alone); a piece is closed when a
+/// patch runs along every edge only one face uses. A closed piece with patches whose faces are all
+/// in one plane, within the record's tolerance inside the box from `min` to `max`
+/// ([`crate::face_surface::same_surface`]; the body's box), is a sheet they only double. For
+/// explicit planes the patches between edges of that plane are taken to lie in it. A spline can ask
+/// for a tangent fill, so its piece also needs the actual `fills` (one per patch in order), all in
+/// that plane. With no fills supplied only explicit planes qualify. A patch along some edges only,
+/// or one that joins it to faces out of its plane, does not double it.
 ///
 /// # Errors
 /// [`crate::Error::Argument`] for a patch along an edge past the record's or a mismatched
 /// number of fills; the kernel's for a plane of no normal or an empty or nonfinite box.
-pub fn sheet_doubled_by(
+pub fn patched_pieces(
     b: &Brep,
     patches: &[Vec<usize>],
     fills: &[&Brep],
     min: [f64; 3],
     max: [f64; 3],
-) -> crate::Result<Option<Vec<usize>>> {
+) -> crate::Result<Vec<PatchedPiece>> {
     use cad_geom::disjoint::{join_least, root};
-    #[derive(Default)]
-    struct Piece {
-        faces: Vec<usize>,
-        patches: Vec<usize>,
-    }
 
     if !fills.is_empty() && fills.len() != patches.len() {
         return Err(crate::Error::Argument);
@@ -240,27 +256,78 @@ pub fn sheet_doubled_by(
             join_least(&mut parent, first, side);
         }
     }
-    let mut closed = std::collections::BTreeMap::<_, Piece>::new();
-    for i in 0..patches.len() {
-        let piece = closed.entry(root(&mut parent, faces + i)).or_default();
-        piece.patches.push(i);
+    let mut pieces = std::collections::BTreeMap::<usize, PatchedPiece>::new();
+    for i in 0..faces + patches.len() {
+        let piece = pieces
+            .entry(root(&mut parent, i))
+            .or_insert_with(|| PatchedPiece {
+                faces: Vec::new(),
+                patches: Vec::new(),
+                shut: Shut::Closed,
+            });
+        match i.checked_sub(faces) {
+            Some(patch) => piece.patches.push(patch),
+            None => piece.faces.push(i),
+        }
     }
     for (edge, by) in b.edges.iter().zip(&along) {
         if let ([open], []) = (edge.uses.as_slice(), by.as_slice()) {
-            closed.remove(&root(&mut parent, open.face as usize));
+            if let Some(piece) = pieces.get_mut(&root(&mut parent, open.face as usize)) {
+                piece.shut = Shut::Open;
+            }
         }
     }
-    for f in 0..faces {
-        if let Some(piece) = closed.get_mut(&root(&mut parent, f)) {
-            piece.faces.push(f);
+    let mut out: Vec<PatchedPiece> = pieces.into_values().collect();
+    for piece in &mut out {
+        if piece.shut == Shut::Closed
+            && !piece.patches.is_empty()
+            && in_one_plane(b, &piece.faces, &piece.patches, fills, min, max)?
+        {
+            piece.shut = Shut::Doubled;
         }
     }
-    for piece in closed.into_values() {
-        if in_one_plane(b, &piece.faces, &piece.patches, fills, min, max)? {
-            return Ok(Some(piece.faces));
+    Ok(out)
+}
+
+/// The area of the flat view of the sheet `faces` that shows most of it: the length of the vector
+/// area `½ ∮ x × dx` round its free edges ([`solidcore::query::rim_turn::view_area`]), whatever the
+/// surface between them. A flat sheet's is its area. The farther a sheet comes round, the smaller
+/// the part of its area it is: 1/2 for a half ball, 0 for the wall of a tube. `None` where a free
+/// edge is in no shell's face or has no exact spline form (a traced intersection curve).
+///
+/// # Errors
+/// The kernel's, for an edge it cannot evaluate.
+pub fn sheet_view_area(b: &Brep, faces: &[usize]) -> crate::Result<Option<f64>> {
+    let mut rim = Vec::new();
+    for edge in &b.edges {
+        let [u] = edge.uses.as_slice() else { continue };
+        if !faces.contains(&(u.face as usize)) {
+            continue;
         }
+        let Some(forward) = shell_side(b, u.face) else {
+            return Ok(None);
+        };
+        let Ok((curve, _)) = crate::tspline_attach::edge_curve(b, edge) else {
+            return Ok(None);
+        };
+        rim.push((curve, u.upper != forward));
     }
-    Ok(None)
+    if rim.is_empty() {
+        return Ok(Some(0.0));
+    }
+    let rim: Vec<_> = rim.iter().map(|(curve, along)| (curve, *along)).collect();
+    let area = solidcore::query::rim_turn::view_area(&rim).map_err(crate::error::status)?;
+    Ok(Some(area))
+}
+
+/// The side the first shell that holds record face `face` uses it by.
+fn shell_side(b: &Brep, face: u32) -> Option<bool> {
+    b.shells.iter().find_map(|shell| match shell {
+        solidcore_record::brep::Shell::Faces { faces, .. } => {
+            faces.iter().find(|f| f.face == face).map(|f| f.forward)
+        }
+        _ => None,
+    })
 }
 
 /// A spline must be a plane over its whole positive-weight control hull, to roundoff.

@@ -9,7 +9,7 @@
   "nav.creo.help": "Arrastar com o botão do meio orbita, Shift+meio desloca, Ctrl+meio arrastando na vertical aproxima (para baixo aproxima); role a roda para aproximar",
   "nav.drag_keeps_mode.help": "Um arraste com o botão do meio ou direito continua orbitando, deslocando ou aproximando como começou até o botão ser solto, quaisquer que sejam as teclas pressionadas ou soltas nesse meio-tempo. Desativado: as teclas seguradas decidem a cada momento do arraste.",
   "nav.drag_keeps_mode.label": "Um arraste mantém a navegação com que começou",
-  "nav.free_orbit.snap_help": "Mouse e mouse 3D giram através dos dois polos e preservam a rotação da imagem. Mantenha Shift pressionado durante uma órbita por arraste para alinhar a direção da vista e a rotação da imagem.",
+  "nav.free_orbit.snap_help": "O mouse gira através dos dois polos e preserva a rotação da imagem. O mouse 3D segue esta configuração, a menos que você escolha outro estilo de órbita na página dele. Mantenha Shift pressionado durante uma órbita por arraste para alinhar a direção da vista e a rotação da imagem.",
   "nav.free_orbit_key.help": "Segure esta tecla quando um arrasto de órbita começa e esse arrasto é uma órbita livre, ou uma órbita de mesa giratória se Livre for escolhida acima. O arrasto mantém seu estilo até que o botão seja solto, quando \"Um arrasto mantém a navegação com que começou\" está ativado; desligado, a tecla segurada a cada momento decide. Uma tecla que o mapeamento do mouse já precisa para a órbita não faz nada.",
   "nav.free_orbit_key.label": "Órbita livre enquanto segura",
   "nav.free_orbit_upright.help": "Arrastes laterais do mouse giram o modelo em torno do eixo vertical do mundo; arrastes para cima e para baixo inclinam por cima sem limite.",

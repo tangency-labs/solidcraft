@@ -144,6 +144,39 @@ fn drilling_through_a_narrow_hem_removes_only_two_discs() {
     }
 }
 
+/// #45236: three flanges in a row, a window cut out of the last one (the lip) down to its bend, and a
+/// tab in the window that ends at x = 86, on the plane of the lip's far face. A round on the lip's
+/// corner 80 mm away was refused at about half of the K-factors: with a rounding in where the fold puts
+/// the lip, the tab's end was read as the floor of a pocket in it. The round takes 4 - pi mm3 off, 1 mm
+/// thick. The same with the tab's end a hair inside the lip.
+#[test]
+fn a_tab_that_ends_level_with_a_lip_leaves_its_far_corner_free_to_round() {
+    for (end, k_factors) in [(86.0, &[0.2, 0.25, 0.3, 0.31, 0.38, 0.4, 0.44, 0.45, 0.5][..]), (85.99999, &[0.3, 0.4][..])] {
+        for &k in k_factors {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "Rule", "active": true, "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": k}));
+            let outline = |s: &mut Session, name: &str, z: f64, p0: [f64; 2], p1: [f64; 2]| {
+                run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+                run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+                run(s, "sketch.finish", json!({}));
+            };
+            outline(&mut s, "Blank", 0.0, [0.0, 0.0], [100.0, 200.0]);
+            run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+            for (edge, height) in [([100, 80, 1], 22), ([99, 80, 22], 15), ([85, 80, 22], 11)] {
+                run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [edge], "height": height, "angle": "90 deg", "position": "inside"}));
+            }
+            outline(&mut s, "Window", 32.0, [85.0, 80.0], [87.0, 140.0]);
+            run(&mut s, "solid.extrude", json!({"sketch": "Window", "operation": "cut", "direction": "negative", "distance": 11}));
+            outline(&mut s, "Strip", 22.0, [end, 82.0], [87.0, 138.0]);
+            run(&mut s, "sheet.tab", json!({"sketch": "Strip"}));
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[85.5, 0, 32]], "radius": 2}));
+            let (after, want) = (volume(&mut s), before - (4.0 - PI));
+            assert!((after - want).abs() < 1e-5, "tab from {end}, K {k}: {after} vs {want}");
+        }
+    }
+}
+
 /// #32780: a base, a leg bent up from it, and on the leg an end flange folded back over the base
 /// and a side flange whose top end stands 1 mm into the end flange's thickness. The end flange's
 /// faces show that end unevenly, before any cut. A hole 2 mm deep in the base under the end
