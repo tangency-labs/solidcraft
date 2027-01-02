@@ -588,3 +588,69 @@ fn line_on_two_equal_circles_with_extra_free_circles_keeps_free_dofs() {
     assert!(!rep.point_determined[p1], "free circle center 1 not determined");
     assert!(!rep.point_determined[p2], "free circle center 2 not determined");
 }
+
+/// A line from a held point where a held free-form curve ends, as two projections of one corner
+/// give, and `Tangent` between them (#44590). The two curves meet there without sharing a point,
+/// so the tangency is read at that end: as a touch anywhere along the curve it was a double root,
+/// which left one degree of freedom unexplained and a re-added tangent marked redundant.
+#[test]
+fn tangent_where_a_held_spline_ends_beside_the_line_start() {
+    for line_first in [true, false] {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> =
+            [v(16.0, -72.0), v(9.0, -55.0), v(2.0, -30.0), v(0.0, -12.0), v(0.0, 0.0)].map(|at| sk.add_point(at, None).unwrap()).to_vec();
+        let end = pts[4];
+        let kind = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, handles: Vec::new(), nurbs: None };
+        let spline = sk.add_curve(kind, Some("s")).unwrap();
+        let corner = sk.add_point(v(-3e-13, 5e-13), None).unwrap();
+        for p in pts.iter().copied().chain([corner]) {
+            sk.points[p].fixed = true;
+        }
+        let line = sk.add_line(v(-3e-13, 5e-13), v(0.5, 11.9), Some(corner), None, Some("l")).unwrap();
+        sk.add_constraint(ConstraintKind::Length { l: line, value: 12.0 }, None).unwrap();
+        let (a, b) = if line_first { (line, spline) } else { (spline, line) };
+        sk.add_constraint(ConstraintKind::Tangent { a, b }, None).unwrap();
+
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(rep.dof, 0, "{rep:?}");
+        assert!(rep.redundant.is_empty(), "{rep:?}");
+        let CurveKind::Line { b: free_end, .. } = sk.curves[line].kind else { panic!("line") };
+        // The control polygon ends upwards, so the line runs straight on from the corner.
+        let at = sk.points[free_end].pos;
+        assert!(at.dist(v(0.0, 12.0)) < 1e-8, "{at:?} from {end}");
+    }
+}
+
+/// Two splines whose held ends meet at two places, as separate points: the tangency is read at one
+/// of them, the same one whichever curve is named first.
+#[test]
+fn tangent_between_splines_meeting_at_two_held_places_ignores_the_order() {
+    let solved = [true, false].map(|first| {
+        let mut sk = Sketch::new();
+        let mut spline = |at: [Vec2; 4], name: &str| {
+            let pts = at.map(|at| sk.add_point(at, None).unwrap()).to_vec();
+            let kind = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, handles: Vec::new(), nurbs: None };
+            (sk.add_curve(kind, Some(name)).unwrap(), pts)
+        };
+        let (s, s_pts) = spline([v(0.0, 0.0), v(3.0, 4.0), v(7.0, 4.0), v(10.0, 0.0)], "s");
+        // Runs the other way, so its first end is the second place.
+        let (t, t_pts) = spline([v(10.0 + 3e-13, 0.0), v(8.0, 3.0), v(2.0, 2.0), v(-3e-13, 5e-13)], "t");
+        let free = s_pts[1];
+        for p in s_pts.iter().chain(&t_pts).copied().filter(|p| *p != free) {
+            sk.points[p].fixed = true;
+        }
+        let (a, b) = if first { (s, t) } else { (t, s) };
+        sk.add_constraint(ConstraintKind::Tangent { a, b }, None).unwrap();
+
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        assert!(rep.redundant.is_empty(), "{rep:?}");
+        (rep.dof, sk.points[free].pos)
+    });
+    assert_eq!(solved[0].0, 1, "{solved:?}");
+    assert_eq!(solved[1].0, 1, "{solved:?}");
+    assert!(solved[0].1.dist(solved[1].1) < 1e-9, "{solved:?}");
+    // Along the other spline's end direction at the first place.
+    assert!((solved[0].1.x - solved[0].1.y).abs() < 1e-8, "{solved:?}");
+}
