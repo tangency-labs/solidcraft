@@ -450,16 +450,19 @@ mod tests {
         assert_eq!((saved.size.as_str(), saved.length), ("M10", Some(40.0)));
     }
 
-    /// Choose `option` in the Length list as a person would: the last entry is below the list's view
-    /// until the mouse wheel has turned it to its end.
+    /// Choose `option` in the Length list as a person would. The list opens where its chosen entry is, and
+    /// the entry for a typed length is below the view while a short length is chosen (and the other way
+    /// round), so the mouse wheel turns the list to that end first.
     fn choose_length(h: &mut crate::scenario::Harness, option: &str) {
-        let at = |name: &str| crate::scenario::handle_at(name).unwrap_or_else(|| panic!("{name}"));
+        let other = tr!("parts.length_other");
+        let first = editor(&h.app).lengths().unwrap()[0];
+        let first = crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", first);
+        let (shown, delta) = if editor(&h.app).typed_length.is_some() { (other, 10000.0) } else { (first.as_str(), -10000.0) };
         h.step(&json!({"click": {"handle": "dialog:Length"}})).unwrap();
         h.frames(2);
-        if option == tr!("parts.length_other") {
-            let first = editor(&h.app).lengths().unwrap()[0];
-            let over = at(&format!("dialog:Length:{}", crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", first)));
-            h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": -10000.0}));
+        if (option == other) != (shown == other) {
+            let over = crate::scenario::handle_at(&format!("dialog:Length:{shown}")).expect("an entry in the open list");
+            h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": delta}));
             h.frames(60);
         }
         h.step(&json!({"click": {"handle": format!("dialog:Length:{option}")}})).unwrap();
