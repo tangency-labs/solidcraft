@@ -16007,3 +16007,79 @@ fn trimming_a_3d_line_away_drops_the_parameter_of_its_length() {
     run(&mut s, "sketch.trim", json!({"curve": "w1", "at": [10, 0]}));
     assert!(s.doc.params.is_empty(), "{:?}", s.doc.params);
 }
+
+/// An offset picked with its original moves with it. It was refused as "point `p1` is fixed".
+#[test]
+fn an_offset_moves_turns_and_scales_with_its_original() {
+    circle_offsets_keep_their_shared_centres_rules();
+    let (half, root) = (0.5, 3f64.sqrt() / 2.0);
+    // A 10 x 4 rectangle at (20, 20) and its 1 mm offset.
+    for (tool, params, to) in [
+        ("sketch.move", json!({"translate": [5, 7]}), [[1.0, 0.0, 5.0], [0.0, 1.0, 7.0]]),
+        ("sketch.transform", json!({"angle": 30}), [[root, -half, 0.0], [half, root, 0.0]]),
+        ("sketch.scale", json!({"factor": 3}), [[3.0, 0.0, 0.0], [0.0, 3.0, 0.0]]),
+    ] {
+        let mut s = new_sketch();
+        let lines =
+            ids(&run(&mut s, "sketch.line", json!({"points": [[20, 20], [30, 20], [30, 24], [20, 24]], "closed": true}))["created"]["curves"]);
+        let copies = ids(&run(&mut s, "sketch.offset", json!({"curves": lines, "distance": 1}))["created"]["curves"]);
+        let before = sketch(&s);
+        let mut both = params.clone();
+        both["entities"] = json!(lines.iter().chain(&copies).collect::<Vec<_>>());
+        let out = run(&mut s, tool, both);
+        assert_eq!(out["sketch"]["solved"], true, "{tool}: {out}");
+        let after = sketch(&s);
+        // The offset's own distance scales with the pair, as its typed value does.
+        let distance =
+            |sk: &Sketch| sk.constraints.iter().find_map(|c| if let ConstraintKind::OffsetDistance { .. } = c.kind { c.param.clone() } else { None });
+        let want = if tool == "sketch.scale" { "3 mm" } else { "1 mm" };
+        assert_eq!(s.doc.param(&distance(&after).unwrap()).unwrap().expr, want, "{tool}");
+        for p in &before.points {
+            if p.id == "origin" {
+                continue;
+            }
+            let want = Vec2::new(to[0][0] * p.pos.x + to[0][1] * p.pos.y + to[0][2], to[1][0] * p.pos.x + to[1][1] * p.pos.y + to[1][2]);
+            let now = after.point(after.resolve_point(&p.id).unwrap()).unwrap();
+            assert!(now.dist(want) < 1e-6, "{tool} {}: {now:?}, not {want:?}", p.id);
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sketch(&s), before, "{tool}: one undo");
+        // The offset alone still follows its original and cannot leave it.
+        let mut alone = params.clone();
+        alone["entities"] = json!(copies);
+        assert!(s.execute(tool, &alone).unwrap_err().to_string().contains("is fixed and cannot move"), "{tool}");
+        assert_eq!(sketch(&s), before, "{tool}: the refusal changed the sketch");
+    }
+}
+
+/// A circle and its offset share a centre: it says neither which circle was picked, nor that a
+/// centre placed by an expression may move.
+fn circle_offsets_keep_their_shared_centres_rules() {
+    let distance = |s: &Session| {
+        let name = sketch(s).constraints.iter().find_map(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. }).then(|| c.param.clone()));
+        s.doc.param(&name.flatten().unwrap()).unwrap().expr.clone()
+    };
+    let radii = |s: &Session| {
+        let mut r: Vec<f64> = sketch(s).curves.iter().filter_map(|c| if let CurveKind::Circle { r, .. } = c.kind { Some(r) } else { None }).collect();
+        r.sort_by(f64::total_cmp);
+        r
+    };
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"]);
+    run(&mut s, "sketch.offset", json!({"curves": circle, "distance": 1}));
+    let (was, before) = (distance(&s), radii(&s));
+    run(&mut s, "sketch.scale", json!({"entities": circle, "factor": 3}));
+    assert_eq!(distance(&s), was, "the original alone keeps the offset's distance");
+    let gap = (radii(&s)[1] - radii(&s)[0]).abs();
+    assert!((gap - (before[1] - before[0])).abs() < 1e-9, "{:?}", radii(&s));
+
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "cx", "expression": "20 mm"}));
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": ["cx", "0 mm"], "radius": 10}))["curves"]);
+    let copy = ids(&run(&mut s, "sketch.offset", json!({"curves": circle, "distance": 1}))["created"]["curves"]);
+    let before = sketch(&s);
+    let both: Vec<&String> = circle.iter().chain(&copy).collect();
+    let err = s.execute("sketch.move", &json!({"entities": both, "translate": [5, 0]})).unwrap_err().to_string();
+    assert!(err.contains("is fixed and cannot move"), "{err}");
+    assert_eq!(sketch(&s), before);
+}
