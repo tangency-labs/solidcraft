@@ -173,6 +173,8 @@ pub(crate) struct Counts {
     pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
+    /// Uncached face-body lookups run while fingerprinting the timeline.
+    pub fingerprint_face_lookups: usize,
 }
 
 thread_local! {
@@ -239,6 +241,7 @@ thread_local! {
             pick_edge_measures: 0,
             level_shell_cuts: 0,
             faces_alone: 0,
+            fingerprint_face_lookups: 0,
         })
     };
 }
@@ -477,6 +480,7 @@ pub(crate) fn add(delta: Counts) {
         pick_edge_measures,
         level_shell_cuts,
         faces_alone,
+        fingerprint_face_lookups,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -540,6 +544,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_edge_measures += pick_edge_measures;
         c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
+        c.fingerprint_face_lookups += fingerprint_face_lookups;
     });
 }
 
@@ -21909,6 +21914,88 @@ mod placement_component_table {
             let work = counted(|| model.evaluate(&doc));
             assert!(model.placement_local, "{n} blocks");
             assert_eq!(work.placement_body_walks, 0, "{n} blocks, evaluated again");
+        }
+    }
+
+    /// #46549: evaluating after an edit to a sketch at the end of a timeline with many To Object
+    /// extrudes must reuse cached face-body lookups across unchanged input states instead of
+    /// scanning every body twice per extrude.
+    #[test]
+    fn to_object_extrude_fingerprint_face_lookups_are_reused_across_evaluations() {
+        for n in [8usize, 24] {
+            let mut doc = Document::new("to-object-cache");
+            doc.add_component(Some("Fixture"), 0).unwrap();
+            for k in 0..n {
+                block(&mut doc, &format!("Plate{k}"), Vec3::new(20.0 * k as f64, 0.0, 20.0), [10.0, 10.0, 4.0]);
+            }
+            let first_box = doc.features[0].id;
+            let mut names_model = Model::new();
+            names_model.evaluate(&doc);
+            let names_state = names_model.state();
+            for k in 0..n {
+                let x = 20.0 * k as f64;
+                let pick = Vec3::new(x + 5.0, 5.0, 20.0);
+                let face_name = crate::naming::face_names_at(&names_state, &[pick]).pop().filter(|s| !s.is_empty()).expect("plate bottom face name");
+                let sk = doc
+                    .add_feature(rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(x + 2.0, 2.0), Vec2::new(x + 8.0, 8.0)), None)
+                    .unwrap();
+                let kind = FeatureKind::Extrude {
+                    thin: None,
+                    sketch: SketchId(sk),
+                    profiles: ProfileSel::All,
+                    extent: serde_json::from_value(serde_json::json!({"distance": "1", "to": [pick.x, pick.y, pick.z]})).unwrap(),
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                };
+                let id = doc.add_feature(kind, None).unwrap();
+                doc.feature_mut(id).unwrap().face_names = vec![face_name];
+            }
+            let last =
+                doc.add_feature(rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(0.0, 40.0), Vec2::new(5.0, 45.0)), None).unwrap();
+
+            let mut model = Model::new();
+            let first = counted(|| model.evaluate(&doc));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{n} plates: {:?}", model.results.iter().find(|r| r.error.is_some()));
+            assert_eq!(first.fingerprint_face_lookups, n, "{n} plates: each To Object extrude resolves its face once");
+
+            let add_line = |doc: &mut Document, y: f64| {
+                let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(last).unwrap().kind else { panic!("last is a sketch") };
+                let a = sketch.add_point(Vec2::new(0.0, y), None).unwrap();
+                let b = sketch.add_point(Vec2::new(5.0, y), None).unwrap();
+                sketch.add_line_pts(a, b, None).unwrap();
+            };
+
+            // Editing the trailing sketch reuses every earlier input state's face lookup.
+            add_line(&mut doc, 50.0);
+            let work = counted(|| model.evaluate(&doc));
+            assert_eq!(model.last_recomputed, 1, "{n} plates");
+            assert_eq!(work.fingerprint_face_lookups, 0, "{n} plates: trailing sketch edit");
+            let mut fresh = Model::new();
+            fresh.evaluate(&doc);
+            let fps = |m: &Model| m.results.iter().map(|r| r.fingerprint).collect::<Vec<_>>();
+            assert_eq!(fps(&model), fps(&fresh), "{n} plates: fingerprints match fresh evaluation");
+
+            let mut current = false;
+            let work = counted(|| current = model.is_current(&doc));
+            assert!(current, "{n} plates: model is current");
+            assert_eq!(work.fingerprint_face_lookups, 0, "{n} plates: is_current reuses cached lookups");
+
+            // A cloned model (as `Session::scratch` creates for dimension previews) inherits the cache.
+            let mut scratch = model.clone();
+            add_line(&mut doc, 55.0);
+            let work = counted(|| scratch.evaluate(&doc));
+            assert_eq!(work.fingerprint_face_lookups, 0, "{n} plates: scratch preview edit");
+            let mut fresh = Model::new();
+            fresh.evaluate(&doc);
+            assert_eq!(fps(&scratch), fps(&fresh), "{n} plates: scratch fingerprints match fresh evaluation");
+
+            // Changing an earlier feature invalidates downstream states and still matches fresh fingerprints.
+            doc.feature_mut(first_box).unwrap().suppressed = true;
+            scratch.evaluate(&doc);
+            let mut fresh = Model::new();
+            fresh.evaluate(&doc);
+            assert_eq!(fps(&scratch), fps(&fresh), "{n} plates: modified plate matches fresh evaluation");
         }
     }
 

@@ -719,3 +719,77 @@ fn a_long_edge_name_is_compared_once_for_each_edge() {
         assert_eq!((hit, compared, read), (None, 0, 0), "{} bytes", many.len());
     }
 }
+
+/// The body-finding helpers used by fingerprinting and face lookup filter bodies by `made_by`
+/// (`Names::answers_to`) and parse the wanted name at most once per call.
+#[test]
+fn face_body_helpers_filter_by_maker_and_parse_once() {
+    let compared = || crate::history_names::COMPARED.with(|n| n.get());
+    let mut bodies = plain_bodies(50, 6);
+    let mut info = vec![FaceInfo::default(); 6];
+    info[0].synonyms.push("F90:top".into());
+    info[1].aliases.push("F91:top".into());
+    info[2].former = Some("F92:top".into());
+    info[3].bounds.insert("F20:side:l1".into());
+    let faces = naming::names(&bodies[3]).faces.to_vec();
+    bodies[3].names = NameCell::saved(Arc::new(Names::new(faces, info)), None);
+    let mut st = ModelState::default();
+    st.bodies = bodies.into_iter().collect();
+    let p = Vec3::new(1., 1., 1.);
+
+    for (name, expected_body, max_compared, expected_parses) in [
+        ("F20:side:l2", Some(19usize), 2usize, 1usize),
+        ("F20:side:l2#[F20:side:l1]", None, 12usize, 2usize),
+        ("F99:link:1b02716a67587f54", None, 0usize, 1usize),
+        ("F90:top", Some(3usize), 1usize, 1usize),
+        ("F91:top", None, 6usize, 1usize),
+        ("F92:top", Some(3usize), 3usize, 1usize),
+        ("B3:face:1", None, 50 * 6, 1usize),
+    ] {
+        let before_c = compared();
+        let before_p = parses();
+        let idx = face_body_index(&st, name);
+        let after_c = compared();
+        let after_p = parses();
+        assert_eq!(idx, expected_body, "face_body_index({name})");
+        assert_eq!(face_body(&st, name).map(|b| &b.name), expected_body.and_then(|i| st.bodies.get(i)).map(|b| &b.name), "face_body({name})");
+        assert!(after_c - before_c <= max_compared, "face_body_index({name}) comparisons: {} > {max_compared}", after_c - before_c);
+        assert!(after_p - before_p <= expected_parses, "face_body_index({name}) parses: {} > {expected_parses}", after_p - before_p);
+        if name == "F99:link:1b02716a67587f54" {
+            assert_eq!(after_c - before_c, 0, "missing maker skips every body");
+        }
+        if name == "B3:face:1" {
+            assert_eq!(after_c - before_c, 50 * 6, "unprefixed name checks all faces");
+            assert_eq!(after_p - before_p, 1, "unprefixed name still parses once");
+        }
+
+        let before_c = compared();
+        let before_p = parses();
+        let _ = sole_exact_face_body(&st, name, p);
+        let sole_c = compared() - before_c;
+        let sole_p = parses() - before_p;
+        if expected_body.is_none() {
+            assert!(sole_c <= max_compared, "sole_exact_face_body({name}) comparisons: {sole_c} > {max_compared}");
+            assert_eq!(sole_p, 1, "sole_exact_face_body({name}) parses");
+        } else {
+            assert!(sole_c <= max_compared + 6, "sole_exact_face_body({name}) comparisons: {sole_c}");
+            assert!(sole_p <= 2, "sole_exact_face_body({name}) parses: {sole_p}");
+        }
+
+        let before_c = compared();
+        let before_p = parses();
+        assert!(!several_bodies_have_face(&st, name), "several_bodies_have_face({name})");
+        assert!(compared() - before_c <= max_compared, "several_bodies_have_face({name}) comparisons");
+        assert_eq!(parses() - before_p, 1, "several_bodies_have_face({name}) parses");
+    }
+
+    // `unique_resuffixed_on_body` skips bodies whose maker cannot answer the name.
+    let before_c = compared();
+    assert_eq!(unique_resuffixed_on_body(&naming::names(&st.bodies[0]), "F99:side:l1#[F99:side:l2]"), None);
+    assert_eq!(compared() - before_c, 0);
+
+    // `is_exact_level_face_on_body` checks exact single-face resolution on the resolved body.
+    assert!(!is_exact_level_face_on_body(&st, 0, "F99:link:1b02716a67587f54", p));
+    assert!(is_exact_level_face_on_body(&st, 19, "F20:side:l2", p));
+    assert!(is_exact_level_face_on_body(&st, 3, "F90:top", p));
+}

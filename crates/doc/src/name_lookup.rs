@@ -3951,36 +3951,44 @@ fn recover_numbered_face_in(st: &ModelState, name: &str, p: Vec3, round: bool) -
 /// The one body of `st` with a face the stored face name finds, as [`locate_face`] looks for it.
 /// `None` when no body has one, several do, or the name is one saved before format 14.
 pub(crate) fn face_body<'a>(st: &'a ModelState, name: &str) -> Option<&'a ModelBody> {
+    face_body_index(st, name).and_then(|i| st.bodies.get(i))
+}
+
+/// The index in `st.bodies` of the one body with a face the stored face name finds, as
+/// [`face_body`] looks for it.
+pub(crate) fn face_body_index(st: &ModelState, name: &str) -> Option<usize> {
     if let Some((body, _)) = crate::sheet::split_sheet_face_name(name) {
-        return st.bodies.iter().find(|b| b.name == body && !b.body.is_mesh());
+        return st.bodies.iter().position(|b| b.name == body && !b.body.is_mesh());
     }
     if name.is_empty() || legacy_name(name).is_some() {
         return None;
     }
-    let solids = || st.bodies.iter().filter(|b| !b.body.is_mesh());
-    naming::warm_names(solids());
-    let mut exact = solids().filter(|b| body_has_exact_face_named(b, name));
+    let solids = || st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh());
+    naming::warm_names(solids().map(|(_, b)| b));
+    let maker = crate::persistent_name::made_by(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let mut exact = solids().filter(|(_, b)| body_has_exact_face_read(b, name, maker, wanted.as_ref())).map(|(i, _)| i);
     match (exact.next(), exact.next()) {
-        (Some(b), None) => return Some(b),
+        (Some(i), None) => return Some(i),
         (Some(_), Some(_)) => return None,
         (None, _) => {}
     }
-    let mut fallback = solids().filter(|b| unique_resuffixed_on_body(&naming::names(b), name).is_some());
+    let mut fallback = solids().filter(|(_, b)| unique_resuffixed_on_body(&naming::names(b), name).is_some()).map(|(i, _)| i);
     match (fallback.next(), fallback.next()) {
-        (Some(b), None) => Some(b),
+        (Some(i), None) => Some(i),
         _ => None,
     }
 }
 
-/// The one body of `st` with a single direct match for `name`. A level pick whose name
-/// needs piece selection, recovery, or a fallback to its point may read other bodies.
-pub(crate) fn exact_level_face_body<'a>(st: &'a ModelState, name: &str, p: Vec3) -> Option<&'a ModelBody> {
-    let body = face_body(st, name)?;
+/// Whether `name` matches one face of `st.bodies[bi]` exactly (not just as a piece) and resolves
+/// on that body alone.
+pub(crate) fn is_exact_level_face_on_body(st: &ModelState, bi: usize, name: &str, p: Vec3) -> bool {
+    let Some(body) = st.bodies.get(bi) else { return false };
     let names = naming::names(body);
-    let mut faces = (0..names.faces.len()).filter_map(|i| crate::history_names::matches(&names, i, name).filter(|m| exactly(*m)));
-    (faces.next() == Some(Match::Exact) && faces.next().is_none()).then_some(())?;
-    let bi = st.bodies.iter().position(|b| std::ptr::eq(b, body))?;
-    face_resolved_on_body(st, bi, name, p).then_some(body)
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let mut faces =
+        (0..names.faces.len()).filter_map(|i| crate::history_names::matches_read(&names, i, name, wanted.as_ref()).filter(|m| exactly(*m)));
+    faces.next() == Some(Match::Exact) && faces.next().is_none() && face_resolved_on_body(st, bi, name, p)
 }
 
 /// [`locate_face`] for a feature that works on the faces of the body called `body` (a shell, a
@@ -4116,10 +4124,11 @@ pub(crate) fn sole_exact_face_body(st: &ModelState, name: &str, p: Vec3) -> Opti
     if crate::sheet::split_sheet_face_name(name).is_some() || legacy_name(name).is_some() {
         return None;
     }
+    let maker = crate::persistent_name::made_by(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
     let mut owner = None;
     for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
-        let names = naming::names(b);
-        if (0..names.faces.len()).any(|face| crate::history_names::matches(&names, face, name).is_some_and(exactly)) && owner.replace(i).is_some() {
+        if body_has_exact_face_read(b, name, maker, wanted.as_ref()) && owner.replace(i).is_some() {
             return None;
         }
     }
@@ -4153,11 +4162,16 @@ pub fn face_moved_along_normal(st: &ModelState, name: &str, p: Vec3) -> Option<F
     if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
         return None;
     }
+    let maker = crate::persistent_name::made_by(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
     let mut under = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let names = naming::names(b);
+        if maker.is_some_and(|maker| !names.answers_to(maker)) {
+            continue;
+        }
         let tolerance = on_tolerance(b);
-        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches_read(&names, f, name, wanted.as_ref()).is_some_and(exactly)) {
             let nearest = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??;
             let (distance, point) = (nearest.distance, nearest.to);
             if distance <= tolerance {
@@ -4696,6 +4710,9 @@ pub(crate) fn unique_resuffixed_on_body(names: &Names, name: &str) -> Option<usi
     if legacy_name(name).is_some() || !name.contains("#[") {
         return None;
     }
+    if crate::persistent_name::made_by(name).is_some_and(|maker| !names.answers_to(maker)) {
+        return None;
+    }
     let today = names.with_same_meshes(name);
     let name = today.as_deref().unwrap_or(name);
     let wanted = crate::persistent_name::holds_a_name(name).then(|| crate::persistent_name::FaceName::parse(name).ok()).flatten();
@@ -5039,16 +5056,32 @@ fn face_answers_to(b: &ModelBody, index: usize, name: &str, compare: Compare) ->
 }
 
 /// Whether some face of a body matches the stored name directly (without neighbour-overlap
+/// fallback), using the feature maker and parsed name computed once by the caller.
+fn body_has_exact_face_read(b: &ModelBody, name: &str, maker: Option<u64>, wanted: Option<&crate::persistent_name::FaceName>) -> bool {
+    let names = naming::names(b);
+    if maker.is_some_and(|maker| !names.answers_to(maker)) {
+        return false;
+    }
+    (0..names.faces.len()).any(|i| crate::history_names::matches_read(&names, i, name, wanted).is_some_and(exactly))
+}
+
+/// Whether some face of a body matches the stored name directly (without neighbour-overlap
 /// fallback).
 pub(crate) fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
-    let names = naming::names(b);
-    (0..names.faces.len()).any(|i| crate::history_names::matches(&names, i, name).is_some_and(exactly))
+    let maker = crate::persistent_name::made_by(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    body_has_exact_face_read(b, name, maker, wanted.as_ref())
 }
 
 /// Whether several solid bodies have a face the stored name matches directly, as the halves of a
 /// split do: only the saved point or the saved body tells those faces apart.
 pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
-    legacy_name(name).is_none() && st.bodies.iter().filter(|b| !b.body.is_mesh() && body_has_exact_face_named(b, name)).nth(1).is_some()
+    if legacy_name(name).is_some() {
+        return false;
+    }
+    let maker = crate::persistent_name::made_by(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    st.bodies.iter().filter(|b| !b.body.is_mesh() && body_has_exact_face_read(b, name, maker, wanted.as_ref())).nth(1).is_some()
 }
 
 /// The body and the face of it called `name`, read from the names and the exact faces, never from the
@@ -5061,8 +5094,13 @@ pub(crate) fn named_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str
     if legacy_name(name).is_some() {
         return None;
     }
-    let with: Vec<&ModelBody> =
-        st.bodies.iter().filter(|b| !b.body.is_mesh() && on.is_none_or(|on| b.name == on) && body_has_exact_face_named(b, name)).collect();
+    let maker = crate::persistent_name::made_by(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let with: Vec<&ModelBody> = st
+        .bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && on.is_none_or(|on| b.name == on) && body_has_exact_face_read(b, name, maker, wanted.as_ref()))
+        .collect();
     if with.is_empty() {
         return resuffixed_named_face(st, on, name, p);
     }
