@@ -171,115 +171,30 @@ fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symm
     kernel::failure::with_code(kernel::KernelError::Failed(words), code)
 }
 
-/// Whether `body` has a face a fillet's swept corner leaves: a torus of two equal radii, whose tube
-/// touches its axis, so that the face comes to a point there.
-fn has_a_swept_corner(body: &Body) -> bool {
+/// `refused`, a refusal to thicken `sheet`, with the way out said after it where a swept corner of a
+/// fillet is in it: there the round's tube touches the corner's axis (a torus of two equal radii), so
+/// no offset of it is found that closes, and half each way folds at that point. A mitred corner has no
+/// such point. Any other refusal is returned as it is.
+fn swept_corner_way_out(sheet: &Body, thickness: f64, refused: kernel::KernelError) -> kernel::KernelError {
+    use kernel::KernelError as E;
+    const WAY: &str = " The sheet has a corner that comes to a point, as a fillet's swept corner does, and a mitred corner does not: set that \
+                       fillet's turn to mitre, with a smaller radius where its mitre does not build.";
     let touches_its_axis = |face| {
-        let found = kernel::face_surface(body, face);
+        let found = kernel::face_surface(sheet, face);
         matches!(found, Some(kernel::FaceSurface::Torus { major, minor, .. }) if (major - minor).abs() <= 1e-6 * minor)
     };
-    body.is_surface() && (0..body.face_count()).any(touches_its_axis)
-}
-
-/// `refused`, a refusal to thicken `sheet`, with the way out said after it where a swept corner of a
-/// fillet is in it ([`has_a_swept_corner`]): no offset of it is found that closes, and half each way
-/// folds at its point. A mitred corner has no such point. What is said is tried first
-/// ([`way_by_a_mitre`]), so the advice works. Any other refusal is returned as it is.
-fn swept_corner_way_out(sheet: &Body, thickness: f64, symmetric: bool, refused: kernel::KernelError) -> kernel::KernelError {
-    use kernel::KernelError as E;
     // The fold at the point itself, not one where a wall is thicker than a face curves.
     let at_a_point = matches!(&refused, E::WallFolds { largest: Some(w), .. } if *w < 1e-3 * thickness.abs());
-    if !(at_a_point || matches!(refused, E::Failed(_) | E::Wrapper { .. })) || !has_a_swept_corner(sheet) {
+    let failed = matches!(refused, E::Failed(_) | E::Wrapper { .. });
+    if !((at_a_point || failed) && sheet.is_surface() && (0..sheet.face_count()).any(touches_its_axis)) {
         return refused;
     }
-    // (read first: the tries below may fail in the kernel with codes of their own)
-    let code = kernel::failure::code_for(&refused);
-    // This refusal is dropped for a certified run's, which says it.
-    if kernel::rigor::certified_retry_follows() {
-        kernel::rigor::worded_by_rigor();
-        return refused;
-    }
-    if WORDING.with(std::cell::Cell::get).0 {
-        worded_without(Untried::LeftOut);
-        return refused;
-    }
-    let way = match way_by_a_mitre(sheet, thickness, symmetric) {
-        Err(stopped @ E::Stopped(_)) => return stopped,
-        Ok(way) => way.unwrap_or_else(|| ".".into()),
-        Err(_) => ".".into(),
-    };
-    let words = format!(" The sheet has a corner that comes to a point, as a fillet's swept corner does{way}");
-    let refused = match refused {
+    if at_a_point {
         // (the words of a fold are for a face whose control points can be moved apart)
-        E::WallFolds { .. } => E::Invalid(format!("Thicken can't make a wall on both sides of this sheet.{words}")),
-        refused => kernel::failure::and_said(refused, &words),
-    };
-    kernel::failure::with_code(refused, code)
-}
-
-/// What to change in the fillet that made `sheet`, so that it thickens: its turn to mitre, and where
-/// the mitre does not build at its radius, a smaller radius too. Each is built and thickened first,
-/// and nothing is said where neither thickens. Where the fillet is not known (`sheet` was changed
-/// after it), or the time for tries ran out, only that a mitred corner has no such point.
-fn way_by_a_mitre(sheet: &Body, thickness: f64, symmetric: bool) -> kernel::Result<Option<String>> {
-    const UNTRIED: &str = ", and a mitred corner does not: set that fillet's turn to mitre, with a smaller radius where its mitre does not build.";
-    let (began, limit) = (web_time::Instant::now(), TRIED_FOR.with(std::cell::Cell::get));
-    let out_of_time = || {
-        let out = began.elapsed() >= limit;
-        if out {
-            worded_without(Untried::CutShort);
-        }
-        out
-    };
-    // (a moved sheet's fillet is that of the sheet it was moved from, which thickens alike)
-    let made = sheet.rounds().or_else(|| sheet.rounds_moved_from().and_then(|(from, _)| from.rounds()));
-    let Some((before, rounds, _)) = made.filter(|(before, ..)| !has_a_swept_corner(before)) else {
-        return Ok(Some(UNTRIED.into()));
-    };
-    let mut edges = Vec::with_capacity(rounds.len());
-    for (edge, _) in rounds {
-        let Some(middle) = kernel::edge_middle(before, *edge)? else { return Ok(Some(UNTRIED.into())) };
-        edges.push(middle);
+        let code = kernel::failure::code_for(&refused);
+        return kernel::failure::with_code(E::Invalid(format!("{NO_CLOSED_WALL}{WAY}")), code);
     }
-    let radii: Vec<f64> = rounds.iter().map(|(_, r)| *r).collect();
-    let mitred = |radii: &[f64]| {
-        let build = || kernel::fillet_each(before, &edges, radii, kernel::FilletTurn::Mitre);
-        kernel::validating(kernel::Validation::EachStep, build).0
-    };
-    let thickens = |rounded: &Body| {
-        let build = || kernel::thicken(rounded, thickness, symmetric);
-        match kernel::validating(kernel::Validation::EachStep, build).0 {
-            Err(stopped @ kernel::KernelError::Stopped(_)) => Err(stopped),
-            made => Ok(made.is_ok()),
-        }
-    };
-    if out_of_time() {
-        return Ok(Some(UNTRIED.into()));
-    }
-    match mitred(&radii) {
-        Ok(rounded) => {
-            let way = ": set that fillet's turn to mitre, then thicken.";
-            return Ok(thickens(&rounded)?.then(|| way.into()));
-        }
-        Err(stopped @ kernel::KernelError::Stopped(_)) => return Err(stopped),
-        Err(_) => {}
-    }
-    let Some(&r) = radii.first().filter(|r| radii.iter().all(|x| x == *r)) else { return Ok(Some(UNTRIED.into())) };
-    if out_of_time() {
-        return Ok(Some(UNTRIED.into()));
-    }
-    let Some((largest, _)) = kernel::fillet_max_why(before, &edges, r, kernel::FilletTurn::Mitre, None)?.found else { return Ok(None) };
-    if out_of_time() {
-        return Ok(Some(UNTRIED.into()));
-    }
-    // Named with three digits, rounded down, and tried as it is named.
-    let digit = 10_f64.det_powi(largest.det_log10().floor() as i32 - 2);
-    let named = show_mm((largest / digit).floor() * digit);
-    let Ok(smaller) = named.parse::<f64>() else { return Ok(None) };
-    let fits = smaller > 0.0 && thickens(&mitred(&vec![smaller; radii.len()])?)?;
-    Ok(fits.then(|| {
-        format!(": set that fillet's turn to mitre and its radius to {named} mm, then thicken. Its mitre does not build at the radius it has.")
-    }))
+    kernel::failure::and_said(refused, WAY)
 }
 
 /// Prefer the two-sided history for a new symmetric wall. Direct thickening
@@ -693,7 +608,7 @@ pub(super) fn eval(
                     let source = b.traced();
                     let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| {
                         let why = walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e);
-                        kernel::failure::and_said(swept_corner_way_out(&source.body, t, *symmetric, why), &note)
+                        kernel::failure::and_said(swept_corner_way_out(&source.body, t, why), &note)
                     })?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {

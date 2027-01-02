@@ -4185,10 +4185,12 @@ fn sharp_sheet(s: &mut Session, scale: f64, at: [f64; 2]) {
     run(s, "surface.stitch", json!({"bodies": ["W", "F"]}));
 }
 
+/// The floor of [`sharp_sheet`]: round the outside of the walls, whose feet are its last three points.
 const SHARP_FLOOR: [[f64; 2]; 8] =
     [[-10.0, 0.0], [-10.0, -10.0], [10.0, -10.0], [10.0, 16.0], [-7.686825, 16.0], [-7.686825, 8.118665], [-9.396926, 3.420201], [0.0, 0.0]];
 
-fn sharp_feet(scale: f64, at: [f64; 2]) -> Value {
+/// A point on the foot of each wall of [`sharp_sheet`].
+fn sharp_feet(scale: f64, at: [f64; 2]) -> serde_json::Value {
     json!([[-5.0 * scale + at[0], at[1], 0], [-4.698463 * scale + at[0], 1.7101005 * scale + at[1], 0]])
 }
 
@@ -4311,24 +4313,23 @@ fn a_mitred_corner_is_named_again_when_the_saved_radii_are_built() {
     assert!(rel(second.1.0, first.1.0) < 1e-9 && second.1.1 == first.1.1, "{first:?}, then {second:?}");
 }
 
-/// #46634: a sheet with a swept corner thickens to neither side nor to both. The refusal names what
-/// does, and that works: on [`sharp_sheet`] at r 2, whose mitre does not build, the mitre at a radius
-/// of 1.76, at a hundredth and a hundred times the size too. The walls' volumes are 0.80.0's for
-/// that mitred sheet.
+/// #46634: a sheet with a swept corner thickens to neither side nor to both. The refusal says to mitre
+/// the corner, with a smaller radius where its mitre does not build, and that works: on
+/// [`sharp_sheet`] at r 2, whose mitre does not build, the mitre at 1.76 thickens, at a hundredth and a
+/// hundred times the size too. The walls' volumes are 0.80.0's for that mitred sheet.
 #[test]
-fn thicken_of_a_swept_corner_names_a_mitre_that_thickens() {
-    for (scale, radius) in [(1.0, "1.76 mm"), (0.01, "0.0176 mm"), (100.0, "176 mm")] {
+fn thicken_of_a_swept_corner_says_to_mitre_it() {
+    for (scale, smaller) in [(1.0, "1.76 mm"), (0.01, "0.0176 mm"), (100.0, "176 mm")] {
         for (symmetric, volume_at_1) in [(false, 340.436_894_840_942), (true, 331.964_479_533_043)] {
             let mut s = Session::default();
             sharp_sheet(&mut s, scale, [0.0, 0.0]);
             let round = json!({"edges": sharp_feet(scale, [0.0, 0.0]), "radius": 2.0 * scale, "turn": "swept", "name": "Round"});
             run(&mut s, "solid.fillet", round);
             let thicken = json!({"bodies": ["W"], "thickness": 0.5 * scale, "symmetric": symmetric});
-            let hour = web_time::Duration::from_secs(3600);
-            let e = solidcraft_doc::trying_faces_for(hour, || s.execute("surface.thicken", &thicken)).unwrap_err().to_string();
-            let way = format!("set that fillet's turn to mitre and its radius to {radius}, then thicken");
-            assert!(e.contains(&way) && !e.contains("control points"), "x{scale}, symmetric {symmetric}: {e}");
-            run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"turn": "mitre", "radius": radius}}));
+            let e = s.execute("surface.thicken", &thicken).unwrap_err().to_string();
+            let way = "set that fillet's turn to mitre, with a smaller radius where its mitre does not build";
+            assert!(e.contains(way) && !e.contains("control points"), "x{scale}, symmetric {symmetric}: {e}");
+            run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"turn": "mitre", "radius": smaller}}));
             run(&mut s, "surface.thicken", thicken);
             let v = volume(&mut s) / scale.det_powi(3);
             assert!(rel(v, volume_at_1) < 1e-4, "x{scale}, symmetric {symmetric}: {v}");
