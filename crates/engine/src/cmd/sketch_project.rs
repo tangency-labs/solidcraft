@@ -1700,14 +1700,19 @@ fn add_link_unless_present(
     Ok(Added::Link(link, cut_at_edge))
 }
 
+/// The frame sketch `id` is built in, where the design has it.
+pub(in crate::cmd) fn built_frame(doc: &Document, id: u64) -> Option<solidcraft_doc::Mat> {
+    let comp = doc.sketch_component(id);
+    match attachment(doc, id) {
+        Some(anchor) => anchor.author_frame(doc, comp).ok(),
+        None => Some(doc.component_transform(comp)),
+    }
+}
+
 /// The frames sketch `id` is built in and drawn in. None when no body can be shown elsewhere beside it
 /// than the design has it: no move is pending, and the two are one.
 fn built_and_drawn(s: &Session, doc: &Document, placed: &Document, id: u64) -> Option<(solidcraft_doc::Mat, solidcraft_doc::Mat)> {
-    let comp = doc.sketch_component(id);
-    let built = match attachment(doc, id) {
-        Some(anchor) => anchor.author_frame(doc, comp).ok()?,
-        None => doc.component_transform(comp),
-    };
+    let built = built_frame(doc, id)?;
     let (_, drawn) = sketch_frame(s, placed, id)?;
     (!s.pending_moves.is_empty() || !super::sketch::face::same_place(&built, &drawn)).then_some((built, drawn))
 }

@@ -276,3 +276,83 @@ fn the_curve_of_a_copied_component_follows_the_copys_faces() {
     let z: Vec<f64> = st.sketch(sketch).unwrap().sketch.wires.iter().flat_map(|w| w.pts.iter().map(|p| p.z)).collect();
     assert!(!z.is_empty() && z.iter().all(|z| (z - 60.0).abs() < 1e-6), "the copy's: {z:?}");
 }
+
+/// A folder of its own for the files of a test.
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-curve-sides-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A rod about (50, 10) through a slab from z = 5 to 7, both in component `Part`. With `inside`, the rod is
+/// in a component of its own in there, 30 mm from where it was drawn.
+fn rod_and_slab(s: &mut Session, inside: bool) {
+    run(s, "component.create", json!({"name": "Part"}));
+    let slab = json!({"corner": [40, 0, 5], "length": 20, "width": 20, "height": 2, "body_name": "Slab", "name": "Floor", "operation": "new"});
+    run(s, "solid.box", slab);
+    if inside {
+        run(s, "component.create", json!({"name": "Sub", "parent": "Part"}));
+    }
+    let base = json!([if inside { 20 } else { 50 }, 10, 0]);
+    run(s, "solid.cylinder", json!({"base": base, "diameter": 10, "height": 20, "body_name": "Rod", "name": "Post", "operation": "new"}));
+    run(s, "component.activate", json!({"component": 0}));
+    if inside {
+        run(s, "occurrence.move", json!({"occurrence": "Sub:1", "translate": [30, 0, 0]}));
+    }
+}
+
+/// The curve where the rod's side meets the slab's top, in a sketch outside the part.
+fn round_the_rod(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.intersection_curve", json!({"a": {"face": [55, 10, 9], "body": "Rod"}, "b": {"face": [42, 2, 7], "body": "Slab"}}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Extract to File and Break Link give the faces of a part other names, and the curve of a sketch outside
+/// takes them: both commands go through as they did before curves kept names, and the curve is on the same
+/// faces. Also drawn on the part behind its link, and with the rod in a part inside the part.
+#[test]
+fn an_intersection_curve_on_a_part_goes_through_extract_and_break_link() {
+    for (inside, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("inside {inside}, drawn behind the link {behind}");
+        let dir = folder("extract");
+        let mut s = crate::session();
+        rod_and_slab(&mut s, inside);
+        if !behind {
+            round_the_rod(&mut s);
+            on_top(&s, 7.0, &what);
+        }
+        run(&mut s, "component.extract", json!({"component": "Part", "path": dir.join("part.sc")}));
+        if behind {
+            round_the_rod(&mut s);
+        }
+        on_top(&s, 7.0, &format!("{what}: linked"));
+        assert_eq!(kept(&s), [true, true], "{what}: linked");
+        let out = run(&mut s, "component.break_link", json!({"component": "Part"}));
+        assert_eq!(out["history"], true, "{what}: {out}");
+        on_top(&s, 7.0, &format!("{what}: unlinked"));
+        assert_eq!(kept(&s), [true, true], "{what}: unlinked");
+        // The slab's top, by its name: 4 mm higher the point is nearer to other faces.
+        run(&mut s, "timeline.edit", json!({"feature": "Floor", "set": {"height": "6"}}));
+        on_top(&s, 11.0, &format!("{what}: thicker"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Replace with Link leaves no body of the part's own, so the curve is lost, as before curves kept names.
+/// The names must not make the command refuse.
+#[test]
+fn replace_with_link_takes_a_part_that_an_intersection_curve_is_on() {
+    let dir = folder("replace");
+    let file = dir.join("part.sc");
+    let mut s = crate::session();
+    rod_and_slab(&mut s, false);
+    run(&mut s, "component.extract", json!({"component": "Part", "path": file}));
+    run(&mut s, "component.break_link", json!({"component": "Part"}));
+    round_the_rod(&mut s);
+    run(&mut s, "component.replace_with_link", json!({"component": "Part", "path": file}));
+    assert_eq!(error(&s), "");
+    assert_eq!(kept(&s), [false, false]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

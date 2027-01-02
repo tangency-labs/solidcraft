@@ -26,6 +26,7 @@ use solidcraft_doc::config::Column;
 use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Mat, Metadata, ModelBody, ModelState, ObjectRef, PlaneRef};
+use solidcraft_sketch::LinkSource;
 
 use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
@@ -551,6 +552,146 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             f.edge_names = edges;
         }
     }
+}
+
+/// A face that a curve of a sketch is made on and that its link keeps by name ([`faces_of_curves`]).
+struct CurveFace {
+    sketch: u64,
+    link: String,
+    /// Which side of an intersection curve it is; `None` for a curve made on this face alone.
+    side: Option<usize>,
+    name: String,
+    /// The body it is on, as the sketch finds it, and the point the link keeps, both where the design has them.
+    was: ModelBody,
+    near: Vec3,
+}
+
+/// Body `body` of `state`, a state of `doc`, where the design has its first placement, or the further
+/// placement the world calls by this name.
+fn as_designed(doc: &Document, state: &ModelState, body: &str) -> Option<ModelBody> {
+    let Some(own) = state.body(body) else {
+        return solidcraft_doc::world_state(doc, state).ok()?.body(body).cloned();
+    };
+    let at = doc.component_transform(doc.model_body_component(own));
+    let at = doc.model_body_offset(own).map_or(at, |offset| solidcraft_doc::mat_mul(&at, offset));
+    state.body_in_frame(own, &at).ok()
+}
+
+/// The faces that the curves of the design's sketches keep by name: of a curve made on a face, and of the
+/// sides of an intersection curve. Taken before a swap, for [`follow_faces_of_curves`]. A sketch that
+/// fails keeps the names it has: it lost a face before.
+fn faces_of_curves(s: &Session) -> Vec<CurveFace> {
+    let mut out = Vec::new();
+    for f in &s.doc.features {
+        let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+        if s.model.result(f.id).is_some_and(|r| r.error.is_some()) {
+            continue;
+        }
+        for link in &sketch.links {
+            let mut kept: Vec<(Option<usize>, &str, Vec3, &str)> = Vec::new();
+            if let Some(((body, at), name)) = link.source.on_one_face().zip(link.kept_face()) {
+                kept.push((None, body, at, name));
+            }
+            for (k, (side, name)) in link.source.sides().into_iter().flatten().zip(link.kept_sides()).enumerate() {
+                if let (LinkSource::Face { body, at }, Some(name)) = (side, name) {
+                    kept.push((Some(k), body, *at, name));
+                }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            let Some(frame) = crate::cmd::sketch_project::built_frame(&s.doc, f.id) else { continue };
+            let state = s.model.state_before(f.id);
+            for (side, body, at, name) in kept {
+                if let Some(was) = as_designed(&s.doc, &state, body) {
+                    let near = solidcraft_doc::apply_point(&frame, at);
+                    out.push(CurveFace { sketch: f.id, link: link.id.clone(), side, name: name.to_string(), was, near });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The body that has the face `kept` now, and the name its link is to keep: the face in the very same place,
+/// as another feature builds the body now. `None` where there is none, or none with a name to keep.
+fn face_of_curve_now(doc: &Document, state: &ModelState, kept: &CurveFace) -> Option<(String, String)> {
+    use solidcraft_doc::naming::{face_on_body, level_face_pick_on_body};
+    let body = as_designed(doc, state, &kept.was.name)?;
+    // One body in pieces is a body a piece behind a link.
+    let pieces = state.bodies.iter().filter(|b| b.feature == body.feature && b.name != body.name);
+    let mut now: Vec<ModelBody> = pieces.filter_map(|b| as_designed(doc, state, &b.name)).collect();
+    now.insert(0, body);
+    let alone = |b: &ModelBody| {
+        let mut state = ModelState::default();
+        state.bodies.push(b.clone());
+        state
+    };
+    // Looked for from a point clear of the face's edges: the point kept can be on one, as can the nearest
+    // point of a face that has moved off it, and the face beside it has that edge too.
+    let was = alone(&kept.was);
+    let (_, pick) = level_face_pick_on_body(&kept.was, &kept.name, kept.near)?;
+    let name = renamed_with(&was, &now.iter().collect::<Vec<_>>(), &kept.name, pick, true)?;
+    let (body, index) = now.iter().find_map(|b| Some((b, face_on_body(b, &name, pick)?.0)))?;
+    let on = solidcraft_doc::project::Resolved {
+        source: LinkSource::Iso { body: body.name.clone(), at: kept.near, dir: String::new() },
+        face_index: Some(index),
+        ..Default::default()
+    };
+    let name = solidcraft_doc::project::resolved_curve_face_name(doc, &alone(body), &on)?;
+    Some((body.name.clone(), name))
+}
+
+/// After a swap the curves of the design's other sketches name their faces as the features do that build
+/// the bodies now, in both directions: behind a link, and out of one. The point a link keeps is in the
+/// sketch's frame, where the face still is, so it stays. A curve whose face is not found again goes by that
+/// point, as one saved without a name does. Called once the design's own features on those bodies find their
+/// faces and edges again: until then a body lacks what they make of it. One sketch after the other, as a
+/// feature that uses one can make the face that a later one is on.
+fn follow_faces_of_curves(next: &mut Session, kept: &[CurveFace]) {
+    for faces in kept.chunk_by(|a, b| a.sketch == b.sketch) {
+        let Some(sketch) = faces.first().map(|face| face.sketch).filter(|id| next.doc.sketch(*id).is_ok()) else {
+            continue; // it went with the history
+        };
+        let state = next.model.state_before(sketch);
+        let has_it = |face: &&CurveFace| {
+            let body = as_designed(&next.doc, &state, &face.was.name);
+            body.is_some_and(|b| solidcraft_doc::naming::face_on_body(&b, &face.name, face.near).is_some())
+        };
+        let gone = faces.iter().filter(|face| !has_it(face));
+        let moved: Vec<_> = gone.map(|face| (face, face_of_curve_now(&next.doc, &state, face))).collect();
+        if moved.is_empty() {
+            continue;
+        }
+        let Ok(sketch) = next.doc_mut().sketch_mut(sketch) else { continue };
+        for (face, now) in moved {
+            if let Some(link) = sketch.links.iter_mut().find(|link| link.id == face.link) {
+                put_on_face(link, face.side, now);
+            }
+        }
+        next.refresh();
+    }
+}
+
+/// Curve `link`, or its side `side`, is on the face `now` of a body from now on: the body, and the name to
+/// keep. With `None` it goes by its point.
+fn put_on_face(link: &mut solidcraft_sketch::Link, side: Option<usize>, now: Option<(String, String)>) {
+    let (holder, name) = now.unzip();
+    let Some(side) = side else {
+        if let Some((holder, (body, _))) = holder.zip(link.source.on_one_face_mut()) {
+            *body = holder;
+        }
+        link.keep_face(name);
+        return;
+    };
+    let mut names = link.kept_sides().map(|name| name.map(str::to_string));
+    if let Some(kept) = names.get_mut(side) {
+        *kept = name;
+    }
+    if let (Some(holder), Some(LinkSource::Face { body, .. })) = (holder, link.source.sides_mut().into_iter().flatten().nth(side)) {
+        *body = holder;
+    }
+    link.keep_sides(names);
 }
 
 /// Which body of a link each body of the design it is made of is, in each of its placements there.
@@ -1140,7 +1281,6 @@ fn sketches_on_bodies(
     sketches: &BTreeSet<u64>,
     leaves: &dyn Fn(&str) -> bool,
 ) -> BTreeSet<u64> {
-    use solidcraft_sketch::LinkSource;
     let projected = |f: &solidcraft_doc::Feature| -> Vec<LinkSource> {
         match &f.kind {
             FeatureKind::Sketch { sketch, .. } => sketch.links.iter().filter(|link| !link.frozen).map(|link| link.source.clone()).collect(),
@@ -2349,6 +2489,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;
     let was: Vec<ModelBody> = state.bodies.iter().filter(in_frame).cloned().collect();
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
+    let curves = faces_of_curves(s);
     let gone = clear_history(s, sc);
     if !gone.names.is_empty() {
         notices.push(format!("converted welds that go into {stem} with their bodies: {}", gone.names.join(", ")));
@@ -2371,6 +2512,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
+    follow_faces_of_curves(s, &curves);
     rename_joint_faces(s, &state, id, &sc.own);
     let from = s.doc.links.get(&comp).map(|link| LinkBodies::of(&part, s, link)).unwrap_or_default();
     rename_measured_bodies(s, &state, &measured, &|b| sc.has(&b.name), &|b| b.feature == id, &sc.own, &from);
@@ -2509,6 +2651,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         let pictures = outside_pictures(s, &sc);
         let measured = measurements::standing(s);
         let from = LinkBodies::of(&part, s, &link);
+        let curves = faces_of_curves(s);
         let gone = clear_history(s, &sc);
         if !gone.names.is_empty() {
             warnings.push(format!("converted welds that went with the history of {}: {}", sc.name, gone.names.join(", ")));
@@ -2540,6 +2683,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             s.active_occurrence_path = None;
         }
         s.refresh();
+        follow_faces_of_curves(s, &curves);
         rename_joint_faces(s, &state, link.feature, &sc.own);
         crate::cmd::weld_along::onto_new_bodies(
             s,
@@ -3246,14 +3390,6 @@ fn history_brought_in(
             held.join(", ")
         ));
     }
-    let lost = lost_couplings(&s.doc, &old_state, &next);
-    if !lost.is_empty() {
-        let (find, its) = if lost.len() == 1 { ("no longer finds", "its") } else { ("no longer find", "their") };
-        warnings.push(format!(
-            "{name}: {} {find} the circle or edges that gave {its} motion: pick those again on the component that now has them",
-            lost.join(", ")
-        ));
-    }
     // What this design shows of the linked bodies by another name now: a further placement is
     // named by its way down from the root.
     let (before_names, now_names) = (s.placed_body_names(), next.placed_body_names());
@@ -3335,6 +3471,16 @@ fn history_brought_in(
     }
     next.refresh();
     rename_kept_pieces(&mut next, s, &ids);
+    follow_faces_of_curves(&mut next, &faces_of_curves(s));
+    // (after the curves: a circle or edge that gives a motion can be on a body made along one)
+    let lost = lost_couplings(&s.doc, &old_state, &next);
+    if !lost.is_empty() {
+        let (find, its) = if lost.len() == 1 { ("no longer finds", "its") } else { ("no longer find", "their") };
+        warnings.push(format!(
+            "{name}: {} {find} the circle or edges that gave {its} motion: pick those again on the component that now has them",
+            lost.join(", ")
+        ));
+    }
     number_the_only_part(&mut next, s, comp, &new_ids);
     if !part.doc.configs.is_empty() {
         // A design with no table of its own has the one of a design it links.

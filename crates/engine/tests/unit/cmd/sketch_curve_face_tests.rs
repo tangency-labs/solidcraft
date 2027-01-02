@@ -504,3 +504,121 @@ fn a_helix_on_a_copy_of_a_grid_stays_on_that_copy_when_a_count_changes() {
     run(&mut s, "timeline.edit", json!({"feature": "Grid", "set": {"pattern.spacing1": "60", "pattern.spacing2": "60"}}));
     check(&s, 60.0, "twice as far apart");
 }
+
+/// A folder of its own for the files of a test.
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-curve-face-{}-{}", name.replace('.', "-"), std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Extract to File and Break Link give the faces of a part other names. The curve `cmd` makes on the part,
+/// in a sketch outside it, takes them: both commands go through, and the curve stays on its post and goes
+/// with it when that is moved.
+fn goes_through_extract_and_break_link(cmd: &str) {
+    let dir = folder(cmd);
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, 0, -5], "length": 140, "width": 40, "height": 5, "body_name": "Plate", "name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [0, 20, 0], "operation": "join", "targets": ["Plate"], "name": "A"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Source"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, -15], [130, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    draw(&mut s, cmd, 0);
+    run(&mut s, "sketch.finish", json!({}));
+    let id = feature(&s, "S");
+    let named = |s: &Session| s.doc.sketch(id).unwrap().links[0].kept_face().is_some();
+    assert!(named(&s), "{cmd}");
+    run(&mut s, "component.extract", json!({"component": "Part", "path": dir.join("part.sc")}));
+    built(&s, cmd);
+    round_post(&s, id, 0.0, &format!("{cmd}: linked"));
+    assert!(named(&s), "{cmd}: linked");
+    let out = run(&mut s, "component.break_link", json!({"component": "Part"}));
+    assert_eq!(out["history"], true, "{cmd}: {out}");
+    built(&s, cmd);
+    round_post(&s, id, 0.0, &format!("{cmd}: unlinked"));
+    assert!(named(&s), "{cmd}: unlinked");
+    move_post(&mut s, "A", 5);
+    built(&s, cmd);
+    round_post(&s, id, 5.0, &format!("{cmd}: moved"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_helix_on_a_part_goes_through_extract_and_break_link() {
+    goes_through_extract_and_break_link("sketch.helix");
+}
+
+#[test]
+fn an_isoparametric_curve_on_a_part_goes_through_extract_and_break_link() {
+    goes_through_extract_and_break_link("sketch.isoparametric_curve");
+}
+
+#[test]
+fn a_curve_projected_to_a_part_goes_through_extract_and_break_link() {
+    goes_through_extract_and_break_link("sketch.project_to_surface");
+}
+
+/// A chamfer this design cuts on a linked block is not there for a moment while Break Link brings the
+/// block's history in. A curve on it stays on it, and does not take the name of a face beside it.
+#[test]
+fn a_curve_on_a_chamfer_of_a_linked_body_stays_on_it_through_break_link() {
+    let dir = folder("chamfer");
+    let file = dir.join("block.sc");
+    let mut block = crate::session();
+    run(&mut block, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut block, "file.save", json!({"path": file}));
+    let mut s = crate::session();
+    run(&mut s, "component.insert_design", json!({"path": file, "name": "A", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[120, 0, 20]], "distance": 2}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.isoparametric_curve", json!({"face": [120, 1, 19], "direction": "v"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = feature(&s, "S");
+    // From (0, 18) to (2, 20) in y and z, across the chamfer.
+    let across = |s: &Session, what: &str| {
+        let pts = points(s, id);
+        assert!(pts.len() > 1, "{what}: {pts:?}");
+        assert!(pts.iter().all(|p| (p[2] - p[1] - 18.0).abs() < 1e-6 && p[1] > -1e-6 && p[1] < 2.0 + 1e-6), "{what}: {pts:?}");
+    };
+    across(&s, "linked");
+    let out = run(&mut s, "component.break_link", json!({"component": "A"}));
+    assert_eq!(out["history"], true, "{out}");
+    built(&s, "unlinked");
+    across(&s, "unlinked");
+    assert!(s.doc.sketch(id).unwrap().links[0].kept_face().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The wall of a part is made lower than the point a curve was picked at, so the nearest point of the wall
+/// is on the edge it shares with the top. Extract to File keeps the curve on the wall, from z = 0 to 10.
+#[test]
+fn a_curve_on_a_wall_lower_than_its_point_stays_on_it_through_extract() {
+    let dir = folder("wall");
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 0], [0, 14], [-20, 0], [0, -14], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": "30", "name": "Up", "body_name": "Blob"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.isoparametric_curve", json!({"face": [20, 0, 15], "direction": "v"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = feature(&s, "S");
+    let upright = |s: &Session, top: f64, what: &str| {
+        let z: Vec<f64> = points(s, id).iter().map(|p| p[2]).collect();
+        let (lo, hi) = (z.iter().copied().fold(f64::INFINITY, f64::min), z.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        assert!(lo.abs() < 1e-6 && (hi - top).abs() < 1e-6, "{what}: z from {lo} to {hi}, not 0 to {top}");
+    };
+    upright(&s, 30.0, "drawn");
+    run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"extent.distance": "10"}}));
+    upright(&s, 10.0, "lower");
+    run(&mut s, "component.extract", json!({"component": "Part", "path": dir.join("part.sc")}));
+    built(&s, "linked");
+    upright(&s, 10.0, "linked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
