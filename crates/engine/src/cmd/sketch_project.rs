@@ -1235,13 +1235,17 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let bodies: std::collections::BTreeSet<&str> = live().flat_map(|l| bodies_by_face(&l.source)).collect();
     let bodies: std::collections::BTreeSet<String> =
         bodies.into_iter().filter(|body| shown_apart(s, captured, &doc, id, body)).map(str::to_string).collect();
+    // A side saved without its body is asked about once the refresh has found one.
+    let no_body = |source: &LinkSource| source.sides().is_some_and(|sides| sides.into_iter().filter_map(side_body).any(str::is_empty));
     let apart: Vec<solidcraft_sketch::Link> =
-        live().filter(|l| bodies_by_face(&l.source).into_iter().any(|body| bodies.contains(body))).cloned().collect();
+        live().filter(|l| no_body(&l.source) || bodies_by_face(&l.source).into_iter().any(|body| bodies.contains(body))).cloned().collect();
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
     for was in apart {
         let Some(l) = sk.links.iter_mut().find(|l| l.id == was.id) else { continue };
         if was.source.sides().is_some() {
-            put_sides_back(l, &was, &bodies);
+            put_sides_back(l, &was, |saved, found| {
+                if saved.is_empty() { !found.is_empty() && shown_apart(s, captured, &doc, id, found) } else { bodies.contains(saved) }
+            });
         } else if was.kept_face().is_some() {
             (l.source, l.face_name, l.face_name_at) = (was.source, was.face_name, was.face_name_at);
         } else {
@@ -1786,23 +1790,23 @@ fn bodies_by_face(source: &LinkSource) -> Vec<&str> {
     source.on_one_face().map(|(body, _)| body).into_iter().chain(sides).collect()
 }
 
-/// After a refresh read the sides of intersection curve `l` where they are shown: a side on a body of
-/// `apart`, not where the design has it, keeps the face and the point it had in `was`, and gets no
-/// name when it had none.
-fn put_sides_back(l: &mut solidcraft_sketch::Link, was: &solidcraft_sketch::Link, apart: &std::collections::BTreeSet<String>) {
+/// After a refresh read the sides of intersection curve `l` where they are shown: a side on a body that
+/// is not where the design has it keeps the face and the point it had in `was`, and gets no name when it
+/// had none. One that `was` has without its body goes on so: the one found now need not be the one the
+/// design finds there. `apart` says it of a side by its body in `was` and the one found.
+fn put_sides_back(l: &mut solidcraft_sketch::Link, was: &solidcraft_sketch::Link, apart: impl Fn(&str, &str) -> bool) {
     let named = was.kept_sides().map(|name| name.is_some());
     let (Some(before), Some(now)) = (was.source.sides(), l.source.sides_mut()) else { return };
     let faces = [(&was.side_faces.a, &mut l.side_faces.a), (&was.side_faces.b, &mut l.side_faces.b)];
     for (((before, now), (had, face)), named) in before.into_iter().zip(now).zip(faces).zip(named) {
-        if !side_body(before).is_some_and(|body| apart.contains(body)) {
+        let Some((saved, found)) = side_body(before).zip(side_body(now)) else { continue };
+        if !apart(saved, found) {
             continue;
         }
-        if named {
+        if named || saved.is_empty() {
             now.clone_from(before);
-            face.clone_from(had);
-        } else {
-            *face = None;
         }
+        *face = if named { had.clone() } else { None };
     }
 }
 
