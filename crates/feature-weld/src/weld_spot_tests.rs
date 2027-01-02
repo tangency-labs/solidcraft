@@ -661,6 +661,31 @@ fn a_sheet_crossed_twice_apart_is_welded_at_its_first_wall() {
     assert!((got[0].1 - 1.5).abs() < 1e-9 && (got[1].1 - 1.0).abs() < 1e-9, "{got:?}");
 }
 
+/// B25-1: two touching 1.5 mm sheets lying on a slope, clicked at 12 places up it, each on the upper
+/// face to within rounding: every one is taken, wherever it is and whatever the slope (5 of the 12
+/// on 30°, and 4 on 1.7°, were said to be off the face).
+#[test]
+fn a_spot_on_a_slope_is_taken_wherever_it_is_clicked() {
+    for slope in [1.7_f64, 30.0, 45.0] {
+        let (sin, cos) = (slope.to_radians().det_sin(), slope.to_radians().det_cos());
+        let p = |u: f64, v: f64, y: f64| [u * cos - v * sin, y, u * sin + v * cos];
+        // 100 up the slope, 60 wide, from `lo` to `hi` over it
+        let slab = |lo: f64, hi: f64| {
+            let at = [p(0.0, lo, 60.0), p(100.0, lo, 60.0), p(100.0, hi, 60.0), p(0.0, hi, 60.0)];
+            let section = [pline(at[0], at[1]), pline(at[1], at[2]), pline(at[2], at[3]), pline(at[3], at[0])];
+            solidcraft_kernel::profiles::extrude_curves(&section, [0.0, -1.0, 0.0], 60.0, true).unwrap()
+        };
+        let (lower, upper) = (slab(0.0, 1.5), slab(1.5, 3.0));
+        for u in [5.0, 12.0, 20.0, 33.0, 41.0, 50.0, 57.3, 66.0, 73.0, 81.0, 90.0, 95.0] {
+            let at = p(u, 3.0, 30.0);
+            let face = upper.face_within(at.into(), 1e-6).unwrap().unwrap();
+            let s = spot_site(&[&lower, &upper], 1, face, at, D).unwrap_or_else(|e| panic!("{slope} degrees, {u} up: {e}"));
+            assert_eq!(s.sheets.iter().map(|x| x.sheet).collect::<Vec<_>>(), [1, 0], "{slope} degrees, {u} up");
+            assert!(s.sheets.iter().all(|x| (x.thickness - 1.5).abs() < 1e-9), "{slope} degrees, {u} up: {s:?}");
+        }
+    }
+}
+
 /// A curved picked face is not flat; a sheet tilted 5° under the line is not square to it.
 #[test]
 fn a_face_not_flat_or_not_square_is_refused() {
@@ -856,6 +881,169 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
         PI * (big + r - d).det_powi(2) * (d * d + 2.0 * d * r - 3.0 * r * r + 2.0 * d * big + 6.0 * r * big - 3.0 * big * big) / (12.0 * d)
     };
     close(volume(&inside[0].body), lens(52.5) - lens(50.0), "dome ball");
+}
+
+/// B25-6: the domes 0.05 apart, or pressed 0.1 into each other, build as found and tell it, where the
+/// strict site refuses them: the marks are on the two outer spheres where they are (R 50, and 52.55 or
+/// 52.4), the pin runs from one to the other, and the ball is centred midway between the faces that
+/// should touch (R 51.525, or 51.45), cut flush with both.
+#[test]
+fn domes_apart_or_pressed_in_build_as_found_on_their_real_faces() {
+    let lower = dome(50.0, 51.5, 0.5);
+    let dir = radial(0.25, 1.0);
+    let zones = [0.0, 0.55 * D / 2.0, D / 2.0, 1.05 * D / 2.0];
+    let h = 0.006 * D;
+    for (gap, top, middle) in [(0.05, 52.55, 51.525), (-0.1, 52.4, 51.45)] {
+        let upper = dome(51.5 + gap, top, 0.5);
+        let both: &[&Body] = &[&lower, &upper];
+        let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+        let strict = spot_site_curved(both, 1, face, p, D);
+        assert!(matches!(strict, Err(SpotRefusal::SheetsApart { sheet: 0, .. } | SpotRefusal::SheetsOverlap { sheet: 0 })), "{strict:?}");
+        let found = spot_site_curved_as_found(both, 1, face, p, D).unwrap();
+        let told = match found.notices[..] {
+            [SpotNotice::Gap { sheet: 0, gap }] => gap,
+            [SpotNotice::Overlap { sheet: 0, overlap }] => -overlap,
+            _ => panic!("{:?}", found.notices),
+        };
+        assert!((told - gap).abs() < 1e-6, "{told} against {gap}");
+        let marks = spot_weld_found(both, &found, D, SpotLook::Marks.style()).unwrap();
+        assert_eq!(marks.len(), 6);
+        for (i, piece) in marks.iter().enumerate() {
+            let (a, b) = if piece.side == SpotSide::Lower { (top, top + h) } else { (50.0 - h, 50.0) };
+            let z = i % 3;
+            close(volume(&piece.body), sphere_disc(a, b, zones[z + 1]) - sphere_disc(a, b, zones[z]), "a mark on domes as found");
+            check(&piece.body, "a mark on domes as found");
+        }
+        let inside = |look: SpotLook| {
+            let mut got = spot_weld_found(both, &found, D, look.style()).unwrap();
+            got.retain(|x| x.zone == SpotZone::Inside);
+            assert_eq!(got.len(), 1, "{look:?}");
+            volume(&got[0].body)
+        };
+        close(inside(SpotLook::MarksThinPin), sphere_disc(50.0, top, 0.55 * D / 2.0), "a pin across domes as found");
+        // the ball's lens inside a sphere, the closed form of the test above
+        let (r, d) = (D / 2.0, middle);
+        let lens = |big: f64| {
+            PI * (big + r - d).det_powi(2) * (d * d + 2.0 * d * r - 3.0 * r * r + 2.0 * d * big + 6.0 * r * big - 3.0 * big * big) / (12.0 * d)
+        };
+        close(inside(SpotLook::Ball), lens(top) - lens(50.0), "a ball between domes as found");
+    }
+}
+
+/// Spots on one pair of rolled sheets (R 100 to 102 and 102 to 104) are one spot moved round and along
+/// them: every look's second spot, at another angle and height, is the one built there on its own, and
+/// lies there (the marks' box at its place). A plane and a cylinder tell by themselves that a face is
+/// single-valued, as its footprint does, on a whole tube too; past an eighth of a turn they do not.
+#[test]
+fn a_second_spot_on_rolled_sheets_is_the_first_one_moved() {
+    let (inner, outer) = (shell(100.0, 102.0, 0.5), shell(102.0, 104.0, 0.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let place = |angle: f64, z: f64| {
+        let out = [angle.det_cos(), angle.det_sin(), 0.0];
+        let (face, p) = first_hit(&outer, [120.0 * out[0], 120.0 * out[1], z], out.map(|v| -v));
+        spot_site_curved(both, 1, face, p, D).unwrap()
+    };
+    let (first, second) = (place(0.15, -5.0), place(0.32, 6.0));
+    for look in SpotLook::ALL {
+        let alone = spot_weld_on(both, &second, D, look.style()).unwrap();
+        let _repeats = weld_repeat::Repeats::start();
+        spot_weld_on(both, &first, D, look.style()).unwrap();
+        let moved = spot_weld_on(both, &second, D, look.style()).unwrap();
+        assert_eq!(moved.len(), alone.len(), "{look:?}");
+        for (m, a) in moved.iter().zip(&alone) {
+            assert_eq!((m.zone, m.side, m.body.face_count()), (a.zone, a.side, a.body.face_count()), "{look:?}");
+            let (vm, va) = (volume(&m.body), volume(&a.body));
+            assert!((vm - va).abs() <= 1e-5 * va, "{look:?}: {vm} against {va}");
+            let ((ml, mh), (al, ah)) = (extent(&m.body), extent(&a.body));
+            assert!((ml - al).abs() < 1e-4 && (mh - ah).abs() < 1e-4, "{look:?}: {ml}..{mh} against {al}..{ah}");
+        }
+    }
+
+    let tol = profiles::zone_tolerance().unwrap();
+    let told = |b: &Body, face: usize, at: [f64; 3], u: [f64; 3], r: f64| told_by_surface(b, face, at, u, r, tol).unwrap();
+    for s in &first.sheets {
+        for face in [s.near, s.far] {
+            let hit = both[s.sheet].face_hits_by_ray(along(first.at, first.normal, -10.0), first.normal).unwrap();
+            let at = hit.iter().find(|h| h.face == face).unwrap().point;
+            assert!(told(both[s.sheet], face, at, first.normal, D / 2.0));
+            assert!(single_valued(&face_sheet(both[s.sheet], face, tol).unwrap(), at, first.normal, D / 2.0).unwrap());
+        }
+    }
+    let flat = sheet(0.0, 1.5);
+    let top = face_at(&flat, [0.0, 0.0, 1.5]);
+    assert!(told(&flat, top, [0.0, 0.0, 1.5], [0.0, 0.0, -1.0], 2.5));
+    let tube = shell(8.0, 10.0, TAU);
+    let (face, p) = first_hit(&tube, [12.0, 16.0, 0.0], [-0.6, -0.8, 0.0]);
+    let into_tube = [-0.6, -0.8, 0.0];
+    assert!(told(&tube, face, p, into_tube, 1.0), "the wall clicked, not the tube's far side");
+    assert!(single_valued(&face_sheet(&tube, face, tol).unwrap(), p, into_tube, 1.0).unwrap(), "its footprint is that wall alone");
+    let into = affine::directed_unit([-120.0, -10.0, 0.0]).unwrap();
+    let (face, p) = first_hit(&outer, [120.0, 10.0, 0.0], into);
+    assert!(told(&outer, face, p, into, 70.0) && !told(&outer, face, p, into, 75.0), "R 104 / sqrt 2 is 73.5");
+}
+
+/// B25-2: a saddle (R 30 to 31.5) on a whole tube (R 28 to 30), a spot at 1.2 radian. Every look is
+/// the one on the same tube cut open (2.5 radian of it), on the wall clicked: nothing lies on the far
+/// side. The marks are two discs of 1.05 d by 0.006 d, 1.2989 mm3, a hundredth more or less for the
+/// curve. A 4 mm hole in the far wall, straight opposite, changes nothing.
+#[test]
+fn a_spot_on_a_whole_tube_is_on_the_wall_clicked() {
+    let (tube, open, saddle) = (shell(28.0, 30.0, TAU), shell(28.0, 30.0, 2.5), shell(30.0, 31.5, 2.5));
+    let out = [1.2_f64.det_cos(), 1.2_f64.det_sin(), 0.0];
+    let back = out.map(|v| -v);
+    let drill = cylinder(v3([0.0; 3]), v3(back), 2.0, 40.0).unwrap();
+    let drilled = boolean(&tube, &drill, BoolOp::Cut).unwrap().unwrap();
+    let (face, p) = first_hit(&saddle, out.map(|v| 40.0 * v), back);
+    let build = |under: &Body, look: SpotLook| {
+        let both: &[&Body] = &[&saddle, under];
+        let site = spot_site_curved(both, 0, face, p, D).unwrap();
+        spot_weld_on(both, &site, D, look.style()).unwrap()
+    };
+    for look in SpotLook::ALL {
+        let want = build(&open, look);
+        for under in [&tube, &drilled] {
+            let got = build(under, look);
+            assert_eq!(got.len(), want.len(), "{look:?}");
+            for (g, w) in got.iter().zip(&want) {
+                let (vg, vw) = (volume(&g.body), volume(&w.body));
+                assert!((vg - vw).abs() <= 1e-5 * vw, "{look:?} {:?}: {vg} against {vw}", g.zone);
+                let b = g.body.exact_bounds().unwrap();
+                let middle = affine::distance_along([0.0; 3], out, [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, 0.0]);
+                assert!(middle > 25.0, "{look:?} {:?}: {middle} from the axis", g.zone);
+            }
+        }
+    }
+    let marks: f64 = build(&tube, SpotLook::Marks).iter().map(|x| volume(&x.body)).sum();
+    assert!((marks - 1.2989).abs() < 1.3e-2, "{marks}");
+}
+
+/// B25-13: on rolled sheets (R 48.5 to 50 and 50 to 51.5) every look but the dent is built from the
+/// sheets' cylinders, clicked outside or inside: piece for piece the bodies cut from the faces.
+#[test]
+fn a_spot_on_rolled_sheets_is_built_from_their_cylinders() {
+    let (inner, outer) = (shell(48.5, 50.0, 1.0), shell(50.0, 51.5, 1.0));
+    let both: &[&Body] = &[&inner, &outer];
+    let out = [0.5_f64.det_cos(), 0.5_f64.det_sin(), 0.0];
+    let tol = profiles::zone_tolerance().unwrap();
+    for (picked, from, way) in [(1, 60.0, -1.0), (0, 40.0, 1.0)] {
+        let (face, p) = first_hit(both[picked], out.map(|v| from * v), out.map(|v| way * v));
+        let site = spot_site_curved(both, picked, face, p, D).unwrap();
+        for look in SpotLook::ALL {
+            let layout = checked_layout(&spot_at(&site, D, look.style())).unwrap().0;
+            let Some(got) = rolled_pieces(both, &site, &layout, tol).unwrap() else {
+                assert_eq!(look, SpotLook::Dent);
+                continue;
+            };
+            let want = curved_pieces(both, &site, D, &layout, tol).unwrap();
+            assert_eq!(got.len(), want.len(), "{look:?}");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!((g.zone, g.side), (w.zone, w.side), "{look:?}");
+                let (vg, vw) = (volume(&g.body), volume(&w.body));
+                assert!((vg - vw).abs() <= 1e-4 * vw, "{look:?} {:?} {:?}: {vg} against {vw}", g.zone, g.side);
+                check(&g.body, "a piece on rolled sheets");
+            }
+        }
+    }
 }
 
 /// A footprint's column runs only along the face sheet's box ([`span`]), not the sheets' boxes
