@@ -482,7 +482,8 @@ mod tests {
         }
         let listed = editor(&h.app).lengths().unwrap();
         assert!(listed.contains(&20.0) && !listed.contains(&33.5), "the part's own length stays listed: {listed:?}");
-        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", "25 mm");
+        let label = crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", 25.0);
+        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", &label);
         h.frames(3);
         assert_eq!(length(&h), Ok(Some(json!(25.0))));
         assert!(editor(&h.app).typed_length.is_none());
