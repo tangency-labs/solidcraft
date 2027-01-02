@@ -105,6 +105,33 @@ fn option_images_allow_larger_files_and_refuse_oversized_or_escaping_ones() {
     assert!(swatches::decode_image("wide.png", &wide).is_err());
 }
 
+/// Synthetic pixels only: the root of an entry's input schema names the picture beside its dialog,
+/// under the picture rules; a refused one is a warning, never a refused plugin.
+#[test]
+fn an_entry_picture_at_the_schema_root_follows_the_picture_rules() {
+    let mut value = manifest();
+    value["runtime"]["entries"] =
+        json!([{"name":"make","input_schema":{"type":"object","x-solidcraft-image":"pictures/screw.png","properties":{"length":{"type":"number"}}}}]);
+    let parsed = parse(&value).expect("a root picture never refuses a plugin");
+    let mut entries = parsed.runtime.unwrap().entries;
+    for bad in [json!("../outside.png"), json!(7)] {
+        let mut entry = entries[0].clone();
+        entry.input_schema["x-solidcraft-image"] = bad;
+        entries.push(entry);
+    }
+    let entries = &entries;
+    let pixels = image::RgbImage::from_pixel(600, 300, image::Rgb([20, 90, 160]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    let png = out.into_inner();
+    let report = swatches::check(entries, |path| if path == "pictures/screw.png" { Ok(png.clone()) } else { Err("missing".into()) });
+    assert_eq!(report.pictures.keys().collect::<Vec<_>>(), ["pictures/screw.png"], "{:?}", report.warnings);
+    assert_eq!(report.pictures["pictures/screw.png"].size, [512, 256], "kept at most 512 pixels on a side");
+    assert!(report.images.is_empty(), "a root picture is not a swatch");
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    assert!(check_input(&entries[0].input_schema, &json!({"length":3.0})).is_ok(), "the annotation is not an input");
+}
+
 /// Synthetic pixels only: one file named as a swatch and as a picture is judged by each limit.
 #[test]
 fn a_file_named_as_swatch_and_picture_keeps_a_result_for_each_annotation() {
