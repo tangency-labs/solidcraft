@@ -40,6 +40,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+mod round;
+
 use std::borrow::Cow;
 
 use crate::error::{Result, SolidError};
@@ -55,6 +57,48 @@ use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::{lies_on, plane_of_net, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::surface::Surface;
+
+/// The common radius of circular sections of a rational spline, for measurement
+/// only. Checks every span of the support, hence also any face trimmed from it.
+/// A partial arc and a curved spine need neither a ring centre nor a common axis.
+/// Returns no measurement if either the sections or their constancy are uncertain.
+///
+/// # Errors
+///
+/// Propagates conversion, decomposition and cancellation errors.
+pub fn round_radius(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<f64>> {
+    const MAX_PATCHES: usize = 4096;
+    // Keep the former bicubic budget (about 2 MiB of homogeneous coordinates).
+    const MAX_POLES: usize = 16 * MAX_PATCHES;
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    let Some(net) = form.gw_nurb().filter(|_| form.is_rational()) else {
+        return Ok(None);
+    };
+    // Only the section must be quadratic or cubic. A higher-degree spine
+    // can use more poles per patch, so bound the expanded net separately.
+    let (p, q) = (net.p(), net.q());
+    if !(tol.is_finite() && tol > 0.0)
+        || !(matches!(p, 2 | 3) || matches!(q, 2 | 3))
+        || p.min(q) == 0
+        || p > net.n()
+        || q > net.m()
+        || net.n().saturating_mul(net.m()) > MAX_PATCHES
+        || net.counts_are_valid().is_err()
+    {
+        return Ok(None);
+    }
+    let (u, v) = net.knot_vectors()?;
+    let spans = u.span_count(p).saturating_mul(v.span_count(q));
+    if spans.saturating_mul((p + 1) * (q + 1)) > MAX_POLES {
+        return Ok(None);
+    }
+    let patches = crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll(net, || {
+        k.check_cancelled("surface::recognise::round_radius")
+    })?;
+    Ok(round::radius(net, &patches, tol))
+}
 
 /// A recognised analytic surface.
 #[derive(Debug, Clone, Copy, PartialEq)]

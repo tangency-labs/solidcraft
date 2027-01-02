@@ -342,6 +342,8 @@ pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String
             lines.push((format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])), length));
             lines.push((format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")), Some("angle")));
         }
+    } else if let Some(radius) = it.get("radius") {
+        lines.push((format!("R  {}", mm(radius)), Some("radius")));
     }
     if let Some(sl) = it.get("slot") {
         lines.push((format!("{}  {}", tr!("Slot width"), mm(&sl["width"])), None));

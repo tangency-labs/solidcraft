@@ -29,6 +29,15 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
     surface_of(b.record(), face).or_else(|| torus_of_face(b, face))
 }
 
+/// A constant cross-section radius for Measure only. It implies no axis or analytic surface.
+#[must_use]
+pub fn spline_round_radius(b: &Body, face: usize, tol: f64) -> Option<f64> {
+    if b.is_mesh() || b.held_body().is_some() {
+        return None;
+    }
+    solidcore_ops::face_surface::spline_round_radius(b.record(), face, tol).ok().flatten()
+}
+
 /// The cones faces of `b` lie on, by face, as the way of the axis and the angle between it and
 /// the side. A lazily placed body is read from its part's record, only the axes turned with it, so
 /// asking makes no record of its own.
