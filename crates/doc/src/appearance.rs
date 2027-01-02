@@ -998,9 +998,28 @@ pub fn one_face_problem(body: &str, at: Vec3, held: &[usize]) -> String {
 
 /// The faces of `b` that hold `p` within `tolerance`, in ascending order: one when `p` lies on a
 /// face, several when it lies on an edge or a vertex they share, none when it floats. Each face is
-/// decided exactly on its surface and trim, not on the display mesh.
+/// decided exactly on its surface and trim, not on the display mesh. One whose box is too far from
+/// `p` to hold it is not asked: each exact answer opens the whole body, so on a converted mesh of
+/// tens of thousands of faces asking them all took minutes (#46225).
 pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize> {
-    (0..b.body.face_count()).filter(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()).collect()
+    // A body another kernel holds is asked face by face: boxes would make its record first. None
+    // (a body the kernel cannot box) leaves every face to ask too.
+    let near = if b.body.held_body().is_none() { b.body.faces_near(p, tolerance) } else { None };
+    let may_hold = |face: usize| near.as_ref().and_then(|near| near.get(face)).is_none_or(|near| *near);
+    (0..b.body.face_count()).filter(|&face| may_hold(face) && holds(b, face, p, tolerance)).collect()
+}
+
+/// Whether face `face` of `b` holds `p` within `tolerance`, decided exactly.
+fn holds(b: &crate::ModelBody, face: usize, p: Vec3, tolerance: f64) -> bool {
+    #[cfg(test)]
+    ASKED.with(|n| n.set(n.get() + 1));
+    b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The faces [`faces_within`] asked exactly on this thread.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The face of `b` nearest `p` and how far it is, however far. A click's point lies on a display
@@ -1140,6 +1159,57 @@ mod tests {
         assert_eq!(one_face_at(&b, Vec3::new(10.05, 5., 10.05)), Err(both), "off an edge");
         assert_eq!(one_face_at(&b, Vec3::new(10.05, 5., 5.)), Ok(side), "snapped from just beside");
         assert_eq!(one_face_at(&b, Vec3::new(50., 50., 50.)), Err(Vec::new()), "far from the body");
+    }
+
+    /// #46225: the faces that hold a point are looked for among those near it, so a body of many
+    /// faces asks no more of them exactly than one of few, and the answer is that of asking all.
+    #[test]
+    fn a_point_is_looked_for_only_on_the_faces_near_it() {
+        // Upright prisms, one corner on +X.
+        let prism = |n: usize| crate::ModelBody::new("Prism".into(), prism_solid(n, 10.0, 5.0), 1);
+        let points = [
+            ("inside the top", Vec3::new(1.0, 0.5, 5.0), 1),
+            ("on a top corner", Vec3::new(10.0, 0.0, 5.0), 3),
+            ("on an upright edge", Vec3::new(10.0, 0.0, 2.0), 2),
+            ("inside the body", Vec3::new(1.0, 0.5, 2.0), 0),
+            ("off the body", Vec3::new(50.0, 50.0, 50.0), 0),
+        ];
+        let (few, many) = (prism(12), prism(48));
+        for (what, p, held) in points {
+            let asked = [&few, &many].map(|b| {
+                ASKED.with(|n| n.set(0));
+                let found = faces_within(b, p, 1e-6);
+                let asked = ASKED.with(|n| n.replace(0));
+                assert_eq!(found.len(), held, "{what}: {found:?}");
+                let all: Vec<usize> = (0..b.body.face_count()).filter(|&face| holds(b, face, p, 1e-6)).collect();
+                assert_eq!(found, all, "{what}: the faces asked one by one");
+                asked
+            });
+            assert!(asked.iter().all(|asked| *asked <= 4), "{what}: {asked:?} faces asked of 14 and 50");
+        }
+    }
+
+    /// #46225: no face is ruled out that holds the point, on round faces and near the edge of the
+    /// reach either.
+    #[test]
+    fn a_round_face_near_the_point_is_still_asked() {
+        let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let b = crate::ModelBody::new("Rod".into(), body, 1);
+        let points = [
+            ("on the wall", 10.0, 7.0, 1e-6, true),
+            ("on the rim", 10.0, 20.0, 1e-6, true),
+            ("just off the wall", 10.009, 7.0, 1e-2, true),
+            ("just off the top", 3.0, 20.009, 1e-2, true),
+            ("past the reach", 10.011, 7.0, 1e-2, false),
+        ];
+        // At +X the wall ends against its box, so there only the reach takes in a point off it.
+        for (turn, (what, r, z, tolerance, held)) in [0.0_f64, 0.7].into_iter().flat_map(|turn| points.map(|point| (turn, point))) {
+            let p = Vec3::new(r * turn.det_cos(), r * turn.det_sin(), z);
+            let found = faces_within(&b, p, tolerance);
+            let all: Vec<usize> = (0..b.body.face_count()).filter(|&face| holds(&b, face, p, tolerance)).collect();
+            assert_eq!(found, all, "{what} at {turn}");
+            assert_eq!(!found.is_empty(), held, "{what} at {turn}: {found:?}");
+        }
     }
 
     fn imported_box() -> crate::ModelBody {

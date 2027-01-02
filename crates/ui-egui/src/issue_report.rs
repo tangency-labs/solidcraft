@@ -1201,6 +1201,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_move_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_transform_face_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_occ_triad"));
+        crate::gizmo::cancel(ctx, egui::Id::unique(crate::dialogs_capture::TRIAD_ID));
         if let Some(focus) = app.issue_report.cad_focus.take() {
             ctx.memory_mut(|m| m.request_focus(focus));
         }
@@ -1879,17 +1880,9 @@ mod tests {
         assert_eq!(before, (app.session.doc.to_json(), app.session.revision, app.session.undo.len(), app.session.redo.len(), app.cam));
     }
 
-    /// The sample with Fillet1 failing (the plate made narrower than its fillets).
-    fn failing_sample() -> SolveApp {
-        let mut s = solidcraft_engine_app::session();
-        s.run_script(&solidcraft_engine::sample::script()).unwrap();
-        s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
-        SolveApp::new(s, Default::default())
-    }
-
     #[test]
     fn issue_report_lists_the_last_messages_and_a_failing_feature_that_is_not_the_latest() {
-        let mut app = failing_sample();
+        let mut app = crate::test_support::failing_sample();
         let fillet = app.session.doc.features.iter().find(|f| f.name == "Fillet1").unwrap();
         let error = app.session.model.result(fillet.id).and_then(|r| r.error.clone()).unwrap();
         let latest = app.session.doc.features.iter().rev().find(|f| reportable(f)).unwrap();
@@ -3896,7 +3889,7 @@ mod tests {
         app.issue_report.draft = None;
 
         // From a failed operation: the title, the description template and the failed command.
-        let mut app = failing_sample();
+        let mut app = crate::test_support::failing_sample();
         app.services.tickets_http = ticket_app(true, None).0.services.tickets_http.take();
         let dialog = app.dialog.clone();
         let error = dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| app.preview.error.clone()).unwrap_or_else(|| "operation failed".into());
@@ -3917,6 +3910,11 @@ mod tests {
         ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, as before");
     }
+
+    /// A radius no fillet of a top edge of a wall 2 thick and 10 high can have: the round would leave
+    /// nothing of the wall, as from 18.4 mm on (its bottom corner is farther from the round's axis than
+    /// the radius), so the kernel refuses it whatever rounds it learns to make.
+    const WALL_GONE: &str = "50 mm";
 
     /// #17926: a report of a fillet the kernel refuses carries, as `repro.failing.code`, the
     /// stable code of the kernel call the failure came from: the same code the failed command's
@@ -3948,7 +3946,7 @@ mod tests {
 
         // a new fillet the kernel refuses: its command's error
         let mut s = wall();
-        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": "1.5 mm"})).unwrap_err();
+        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": WALL_GONE})).unwrap_err();
         let code = e.error_code().cloned().expect("a kernel code");
         let mut app = SolveApp::new(s, Default::default());
         let failing = sent(&mut app, &e.to_string());
@@ -3957,7 +3955,7 @@ mod tests {
         // a fillet of the timeline that fails so after a parameter change: its result's
         let mut s = wall();
         s.execute("solid.fillet", &json!({"edges": edges, "radius": "top_radius"})).unwrap();
-        let _ = s.execute("parameters.change", &json!({"name":"top_radius", "expression":"1.8 mm"}));
+        let _ = s.execute("parameters.change", &json!({"name":"top_radius", "expression":"60 mm"}));
         let r = s.model.results.iter().find(|r| r.error.is_some()).cloned().unwrap();
         assert_eq!(r.error_code.as_ref(), Some(&code), "one failure, one code");
         let mut app = SolveApp::new(s, Default::default());
@@ -3983,7 +3981,7 @@ mod tests {
             ] {
                 s.execute(c, &p).unwrap();
             }
-            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
             let e = s.execute("solid.fillet", &params).unwrap_err();
             (params, e)
         }
@@ -4039,7 +4037,7 @@ mod tests {
         ] {
             s.execute(c, &p).unwrap();
         }
-        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
         let e = s.execute("solid.fillet", &params).unwrap_err();
         let mut app = SolveApp::new(s, Default::default());
         let plain = draft_for(&app, None, None);
@@ -4074,7 +4072,7 @@ mod tests {
         ] {
             s.execute(c, &p).unwrap();
         }
-        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
         let e = s.execute("solid.fillet", &params).unwrap_err();
         let mut app = SolveApp::new(s, Default::default());
         let mut draft = draft_for(&app, None, Some(&e.to_string()));
@@ -4148,7 +4146,7 @@ mod tests {
         ] {
             app.run(c, p).unwrap();
         }
-        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
         let error = app.run("solid.fillet", params.clone()).unwrap_err().to_string();
         let failed = |app: &SolveApp| {
             let mut draft = draft_for(app, None, Some(&error));
@@ -4721,7 +4719,7 @@ mod tests {
     fn ticket_report_error_is_cut_at_a_word_and_kept_whole_in_the_details() {
         let error = format!("SMLib boolean: SMLib's check refuses the result: {}Surface Natural Boundary", "Face has Coincident Edges; ".repeat(60));
         let failing = payload::Failing { command: Some("solid.extrude".into()), error: error.clone(), ..Default::default() };
-        let mut app = failing_sample();
+        let mut app = crate::test_support::failing_sample();
         let mut draft = draft_for(&app, None, Some(&error));
         draft.title_prefix = "EXTRUDE: ".into();
         let t = ticket::new_ticket(&mut app, &draft, None);

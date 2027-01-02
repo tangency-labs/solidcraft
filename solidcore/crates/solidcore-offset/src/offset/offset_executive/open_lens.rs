@@ -103,8 +103,16 @@ pub(super) struct Slot {
 /// offset of.
 pub(super) type OffsetLoop = Vec<(Slot, Option<EdgeId>)>;
 
-/// Each edge a rebuilt face was made with, and the source edge uses it stands for.
-type EdgeSources = Vec<(EdgeId, Vec<EdgeuseId>)>;
+/// Each loop occurrence on the rebuilt face's first side, with its source uses.
+/// A seam has two occurrences on that side, though both own the same edge.
+type UseSources = Vec<(EdgeuseId, Vec<EdgeuseId>)>;
+
+/// A slot's UV branch and loop direction, kept through face construction.
+struct SlotSource {
+    at: Point3,
+    along: Vec3,
+    sources: Vec<EdgeuseId>,
+}
 
 /// The curve of edge `e` of `b` trimmed to the edge's interval.
 fn edge_arc(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Curve> {
@@ -900,8 +908,8 @@ impl OffsetExecutive {
         for e in crate::topology::face::p4::edges(b, old, None, false, None)? {
             gone.extend(edge::edgeuses(b, e, None, None)?);
         }
-        // each source was related to an old edge use on one side of the face (its first
-        // face use, or the other): it is related to the new edge use on that same side
+        // Each source keeps its face side (first face use or the other).
+        // The slot identifies one loop occurrence there, including on a seam.
         let old_first = b.face(old)?.faceuse;
         let mut gone_sides = Vec::new();
         for &u in &gone {
@@ -910,14 +918,12 @@ impl OffsetExecutive {
             }
         }
         let mut new_sides = Vec::new();
-        for (new_face, owned) in made {
-            let new_first = b.face(new_face)?.faceuse;
-            for (edge_id, sources) in owned {
-                for nu in edge::edgeuses(b, edge_id, None, None)? {
-                    if eu::face(b, nu)? == Some(new_face) {
-                        new_sides.push((nu, sources.clone(), side_of(b, nu)? == new_first));
-                    }
-                }
+        for (_, owned) in made {
+            for (nu, sources) in owned {
+                let mate =
+                    eu::mate(b, nu)?.ok_or_else(|| missing("a rebuilt edge use has no mate"))?;
+                new_sides.push((nu, sources.clone(), true));
+                new_sides.push((mate, sources, false));
             }
         }
         let mut on_first: BTreeMap<EdgeuseId, bool> = BTreeMap::new();
@@ -1175,7 +1181,7 @@ fn gap_between(
 
 /// Builds in `b` the face on `old`'s surface (or on `on`'s surface and domain, where given)
 /// with `loops`, dropping onto that surface each slot's curve that has no UV curve; the
-/// face, and each edge made with the source edge uses it stands for.
+/// face, and each loop occurrence made with the source edge uses it stands for.
 fn rebuild_face_in(
     kernel: &mut Kernel,
     b: &mut Brep,
@@ -1183,7 +1189,7 @@ fn rebuild_face_in(
     on: Option<(Surface, Extent2d)>,
     loops: Vec<Vec<Slot>>,
     notifications: &mut OffsetNotifications<'_>,
-) -> Result<(FaceId, EdgeSources)> {
+) -> Result<(FaceId, UseSources)> {
     let (surface, uv_domain) = match on {
         Some(on) => on,
         None => (
@@ -1219,10 +1225,15 @@ fn rebuild_face_in(
                 )?;
                 nearest_branch(kernel, dropped.uv_curves, slot.near.as_ref())?
             };
+            let (at, along) = oriented_uv_middle(kernel, &uv, slot.orientation)?;
             curves_3d.push(Some(slot.curve));
             uv_curves.push(uv);
             input.orientations.push(slot.orientation);
-            sources.push(slot.sources);
+            sources.push(SlotSource {
+                at,
+                along,
+                sources: slot.sources,
+            });
         }
     }
     input.curves_3d = Some(curves_3d);
@@ -1252,12 +1263,97 @@ fn rebuild_face_in(
             )
         })?;
     let face = made.face.ok_or_else(|| missing("no face made"))?;
-    let owned = owners
-        .into_iter()
-        .zip(sources)
-        .filter_map(|(o, s)| o.map(|e| (e, s)))
-        .collect();
+    let owned = rebuilt_sources(kernel, b, face, owners, sources)?;
     Ok((face, owned))
+}
+
+/// The source of each loop occurrence on the first face side. The face constructor makes
+/// one edge for the two coincident slots of a seam and names it as the first slot's owner
+/// only. So the slots with an owner take their occurrences first, and each occurrence left
+/// over on one of those edges (a seam's other side) takes the ownerless slot that runs its
+/// way at its place. A degenerate slot has no occurrence and stays without one.
+fn rebuilt_sources(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    owners: Vec<Option<EdgeId>>,
+    slots: Vec<SlotSource>,
+) -> Result<UseSources> {
+    let first = b.face(face)?.faceuse;
+    // The occurrences of each owning edge, with their place and direction in the loop. A
+    // seam's two share the edge and the face use, but lie on different UV branches and run
+    // opposite ways.
+    let mut open = Vec::new();
+    let edges: BTreeSet<EdgeId> = owners.iter().copied().flatten().collect();
+    for e in edges {
+        for nu in edge::edgeuses(b, e, None, None)? {
+            if side_of(b, nu)? != first {
+                continue;
+            }
+            let uv = eu::uv_trim_curve(b, nu)?
+                .0
+                .ok_or_else(|| missing("a rebuilt edge use has no UV curve"))?;
+            let (at, along) = oriented_uv_middle(k, uv, eu::orientation(b, nu)?)?;
+            open.push((e, nu, at, along));
+        }
+    }
+    let runs_with = |slot: &SlotSource, along: Vec3| {
+        slot.along.dot(along).partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater)
+    };
+    let mut owned = Vec::new();
+    let mut ownerless = Vec::new();
+    for (owner, slot) in owners.into_iter().zip(slots) {
+        let Some(owner) = owner else {
+            ownerless.push(slot);
+            continue;
+        };
+        let nearest = open
+            .iter()
+            .enumerate()
+            .filter(|(_, (e, _, _, along))| *e == owner && runs_with(&slot, *along))
+            .map(|(i, (_, _, at, _))| (i, at.distance_squared(slot.at)))
+            .min_by(|(_, x), (_, y)| x.total_cmp(y));
+        let (i, _) =
+            nearest.ok_or_else(|| missing("a rebuilt slot has no matching loop occurrence"))?;
+        let (_, nu, _, _) = open.swap_remove(i);
+        owned.push((nu, slot.sources));
+    }
+    for (_, nu, at, along) in open {
+        let nearest = ownerless
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| runs_with(slot, along))
+            .map(|(i, slot)| (i, at.distance_squared(slot.at)))
+            .min_by(|(_, x), (_, y)| x.total_cmp(y));
+        if let Some((i, _)) = nearest {
+            owned.push((nu, ownerless.swap_remove(i).sources));
+        }
+    }
+    Ok(owned)
+}
+
+/// A UV branch's middle and tangent in loop order, independent of its edge's
+/// stored parameter direction. The branch is retained by the face constructor;
+/// its middle selects an occurrence, not a geometric containment certificate.
+fn oriented_uv_middle(k: &Kernel, uv: &Curve, orientation: OrientType) -> Result<(Point3, Vec3)> {
+    let interval = uv.natural_interval();
+    let pv = uv.evaluate(k, interval.evaluate(0.5), 1, true, true)?;
+    let at = pv
+        .first()
+        .copied()
+        .ok_or_else(|| missing("UV curve without point"))?;
+    let tangent = pv
+        .get(1)
+        .copied()
+        .ok_or_else(|| missing("UV curve without tangent"))?;
+    Ok((
+        at,
+        if orientation == OrientType::Same {
+            tangent
+        } else {
+            -tangent
+        },
+    ))
 }
 
 /// Orients each slot of `slots` marked `chain` (a lens's arc put in a loop) so that it

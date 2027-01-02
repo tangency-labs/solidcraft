@@ -675,3 +675,45 @@ fn a_stopped_job_stops_a_point_inside_a_face() {
     assert!(matches!(kept, Err(KernelError::Stopped(_))), "{kept:?}");
     assert_eq!(body.point_inside_face(0).unwrap(), inside);
 }
+
+/// A plate 20 thick with a 10 mm hole drilled 12 deep from the top at its middle: the 118 degree
+/// point ends 5 / tan(59 degrees) below z = 8.
+fn drilled_plate() -> (Body, f64) {
+    let point = 5.0 / 59f64.to_radians().det_tan();
+    let drill = crate::revolve_about_axis(Vec3::new(20.0, 20.0, 20.0), Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [5.0, 12.0], [0.0, 12.0 + point]]);
+    let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    (boolean(&plate, &drill[0], BoolOp::Cut).unwrap().unwrap(), 8.0 - point)
+}
+
+/// The tip of a drilled hole lies on the boundary and has no single normal: where it lies is told
+/// all the same, in any order and alone, and only the normal is refused.
+#[test]
+fn a_drill_tip_is_located_without_a_normal() {
+    use solidcraft_kernel_api::points::PointLocation::{Inside, On, Outside};
+    let (body, tip) = drilled_plate();
+    let at = [tip - 1e-3, tip, tip + 1e-3].map(|z| Vec3::new(20.0, 20.0, z));
+    assert_eq!(body.locate_points(&at).unwrap(), [Inside, On, Outside]);
+    let back: Vec<Vec3> = at.iter().rev().copied().collect();
+    assert_eq!(body.locate_points(&back).unwrap(), [Outside, On, Inside]);
+    for (p, place) in at.into_iter().zip([Inside, On, Outside]) {
+        assert_eq!(body.locate_points(&[p]).unwrap(), [place]);
+    }
+    assert_eq!(body.locate_points(&[]).unwrap(), []);
+    let refused = body.classify_points_with_normals(&at[1..2], None);
+    assert!(matches!(&refused, Err(crate::KernelError::Invalid(why)) if why.contains("no single outward normal")), "{refused:?}");
+    assert!(matches!(body.locate_points(&[Vec3::new(f64::NAN, 0.0, 0.0)]), Err(crate::KernelError::Invalid(_))));
+}
+
+/// Stopped work is a stop, not a class and not a failure of its own, with normals and without; a
+/// region the kernel is unsure of is named as that.
+#[test]
+fn locating_points_passes_on_a_stop_and_an_unsure_region() {
+    use solidcraft_kernel_api::points::PointLocation;
+    let (body, tip) = drilled_plate();
+    let at = [Vec3::new(20.0, 20.0, tip - 1e-3), Vec3::new(20.0, 20.0, 12.0)];
+    let (answer, stopped) = solidcraft_smlib::stop::within_polls(1, || body.locate_points(&at));
+    assert!(stopped && matches!(answer, Err(crate::KernelError::Stopped(_))), "{answer:?}");
+    let (answer, stopped) = solidcraft_smlib::stop::within_polls(1, || body.classify_points_with_normals(&at, None));
+    assert!(stopped && matches!(answer, Err(crate::KernelError::Stopped(_))), "{answer:?}");
+    assert_eq!(crate::body::point_location(solidcore_ops::PointLocation::Unsure { region: 3 }), PointLocation::Undecided);
+}

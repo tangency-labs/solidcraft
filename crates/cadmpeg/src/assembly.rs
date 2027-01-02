@@ -318,6 +318,7 @@ impl Walk<'_, '_> {
                                 copy_of: Some(original),
                                 sheet: u.record.sheet,
                                 unchecked_faces: Vec::new(),
+                                own_form: None,
                             },
                             None => {
                                 self.first.insert(i, at);
