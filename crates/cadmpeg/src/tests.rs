@@ -937,10 +937,14 @@ fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
 
 /// A FreeCAD part of one stored shape, the last of `shapes`, on `curves` and `surfaces`.
 fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes: &[String]) -> Vec<u8> {
+    freecad_part_at(locations, curves, surfaces, shapes, 0)
+}
+
+fn freecad_part_at(locations: &str, curves: &[String], surfaces: &[String], shapes: &[String], location: usize) -> Vec<u8> {
     let brep = [
         format!("\nCASCADE Topology V1, (c) Matra-Datavision\n{locations}\nCurve2ds 0\nCurves {}\n{}", curves.len(), curves.join("\n")),
         format!("Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces {}\n{}", surfaces.len(), surfaces.join("\n")),
-        format!("Triangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
+        format!("Triangulations 0\n\nTShapes {}\n{}\n\n+1 {location} \n", shapes.len(), shapes.join("\n")),
     ]
     .join("\n");
     let document = r#"<?xml version='1.0' encoding='utf-8'?>
@@ -953,6 +957,52 @@ fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes:
  </Properties></Object></ObjectData>
 </Document>"#;
     stored_zip(&[("Document.xml", document), ("PartShape.brp", &brep)])
+}
+
+/// A 10 by 20 mm rectangle translated 5 mm along X. Place either the root face or the
+/// same face inside a compound. Shape references count from the end of the table.
+fn placed_rectangle(compound: bool, free_curve: bool) -> Vec<u8> {
+    let locations = "Locations 1\n1\n1 0 0 5\n0 1 0 0\n0 0 1 0";
+    let mut curves = ["1 0 0 0 1 0 0", "1 10 0 0 0 1 0", "1 10 20 0 -1 0 0", "1 0 20 0 0 -1 0"].map(String::from).to_vec();
+    if free_curve {
+        // An independent record, deliberately coincident with the first edge's unplaced line.
+        curves.push("1 0 0 0 1 0 0".to_string());
+    }
+    let count = if compound { 11 } else { 10 };
+    let mut shapes: Vec<_> = [(0, 0), (10, 0), (10, 20), (0, 20)].map(|(x, y)| format!("Ve\n1e-07\n{x} {y} 0\n0 0\n\n0101101\n*")).into();
+    for (i, length) in [10, 20, 10, 20].into_iter().enumerate() {
+        let (a, b) = (count - i, count - (i + 1) % 4);
+        shapes.push(format!("Ed\n 1e-07 1 1 0\n1  {} 0 0 {length}\n0\n\n0101000\n+{a} 0 -{b} 0 *", i + 1));
+    }
+    let edges = (4..8).map(|i| format!("+{} 0 ", count - i)).collect::<String>();
+    shapes.push(format!("Wi\n\n0101100\n{edges}*"));
+    shapes.push(format!("Fa\n0  1e-07 1 0\n\n0101000\n+{} 0 *", count - 8));
+    if compound {
+        shapes.push("Co\n\n1100000\n+2 1 *".to_string());
+    }
+    freecad_part_at(locations, &curves, &["1 0 0 0 0 0 1 1 0 0 0 1 0".to_string()], &shapes, usize::from(!compound))
+}
+
+#[test]
+fn freecad_placed_face_warns_only_for_a_separate_curve() {
+    for (compound, free_curve) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("compound={compound}, free curve={free_curve}");
+        let file = placed_rectangle(compound, free_curve);
+        let (step, notes) = staged::restate_as_step("face.FCStd", &file, DEFAULT_MAX_BYTES).unwrap();
+        let read = solidcraft_kernel::step_import(&step).unwrap();
+        let [body] = read.bodies.as_slice() else { panic!("{what}: {:?} {notes:?}", read.warnings) };
+        let m = solidcraft_kernel::measure(&body.body).unwrap();
+        assert_eq!((m.faces, m.edges, m.vertices), (1, 4, 4), "{what}");
+        let (lo, hi) = (m.bbox.min, m.bbox.max);
+        for (got, want) in [(lo.x, 5.0), (hi.x, 15.0), (lo.y, 0.0), (hi.y, 20.0), (lo.z, 0.0), (hi.z, 0.0)] {
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        }
+        let warnings: Vec<_> = notes.iter().chain(&read.warnings).filter(|w| w.contains("free curve")).collect();
+        assert_eq!(warnings.len(), usize::from(free_curve), "{what}: {warnings:?}");
+        if let [warning] = warnings.as_slice() {
+            assert!(warning.starts_with("1 free curve(s) not imported"), "{what}: {warning}");
+        }
+    }
 }
 
 /// The part of [`slanted_cylinder`] with its side in two faces that meet at the angles `from` and

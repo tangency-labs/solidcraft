@@ -43,6 +43,9 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     }
     let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
 
+    if format == "fcstd" {
+        omit_placed_edge_bases(&mut ir);
+    }
     crate::decode::validated(name, format, &mut ir, bytes, max_bytes, &mut warnings)?;
 
     // Write it as STEP AP214.
@@ -58,6 +61,63 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     plan.write_to(&mut out).map_err(|e| e.to_string())?;
     let step = String::from_utf8(out).map_err(|e| e.to_string())?;
     Ok((name_unnamed_products(step, name), warnings))
+}
+
+/// A FreeCAD compound can place a face on its own. Its edge curves then carry their bases
+/// by value, but the reader also lists the original curves. Written separately, they become
+/// free STEP curves and the import warns that it lost them. Keep any base an edge uses
+/// directly, including a wire edge that validation may later set aside.
+fn omit_placed_edge_bases(ir: &mut CadIr) {
+    use std::collections::{HashMap, HashSet};
+
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+
+    let g = &mut ir.geometry;
+    // A construction may itself refer to the base by id. Leave those models alone.
+    if !g.procedural_curves.is_empty() || !g.procedural_surfaces.is_empty() {
+        return;
+    }
+    let mut placed = g
+        .curves
+        .iter()
+        .filter_map(|curve| match &curve.geometry {
+            CurveGeometry::Solved(SolvedCurveGeometry::Transformed(p)) => Some((curve, p.basis())),
+            _ => None,
+        })
+        .peekable();
+    if placed.peek().is_none() {
+        return;
+    }
+    let faced: HashSet<_> = g.coedges.iter().map(|c| c.edge.as_str()).collect();
+    let mut used = HashSet::new();
+    let mut on_face = HashSet::new();
+    for edge in &g.edges {
+        if let Some(id) = edge.carrier.curve() {
+            used.insert(id.as_str());
+            if faced.contains(edge.id.as_str()) {
+                on_face.insert(id.as_str());
+            }
+        }
+    }
+    let unused: HashMap<_, _> = g.curves.iter().filter(|c| !used.contains(c.id.as_str())).map(|c| (c.id.as_str(), c)).collect();
+    let mut omit = HashSet::new();
+    for (curve, basis) in placed.filter(|(c, _)| on_face.contains(c.id.as_str())) {
+        // The FCStd reader appends an escaped @ and a placement hash to the source id.
+        // Match that exact record: a separate curve can have the very same geometry.
+        let Some((id, hash)) = curve.id.as_str().rsplit_once("%40") else { continue };
+        if !id.starts_with("fcstd:model:curve#") || hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(base) = unused.get(id) else { continue };
+        if curve.source_object.is_some()
+            && curve.source_object == base.source_object
+            && curve.parameter_range == base.parameter_range
+            && matches!(&base.geometry, CurveGeometry::Solved(original) if original == basis)
+        {
+            omit.insert(base.id.clone());
+        }
+    }
+    g.curves.retain(|c| !omit.contains(&c.id));
 }
 
 /// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the
