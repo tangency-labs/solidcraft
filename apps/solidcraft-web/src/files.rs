@@ -74,6 +74,10 @@ pub struct Files {
     pub unsaved: RefCell<Vec<String>>,
     /// Messages for the status line (errors and confirmations).
     pub messages: RefCell<Vec<(String, bool)>>,
+    /// Mobile downloads waiting for their browser-storage acknowledgment, never a guessed save.
+    design_downloads: RefCell<Vec<DesignDownload>>,
+    /// The last download message said that no copy could be kept: the next waits until it's closed.
+    download_unkept: Cell<bool>,
     /// The stored designs are loaded (the app may open them).
     pub ready: Cell<bool>,
     /// The file panel is open.
@@ -118,6 +122,16 @@ pub struct Files {
 }
 
 pub type SaveOutcome = Result<(), String>;
+
+struct DesignDownload {
+    name: String,
+    /// Exactly the File passed to canShare; retained for the later notice-button click.
+    share: Option<Object>,
+    stored: Result<(), String>,
+    writing: Option<Receiver<SaveOutcome>>,
+    /// Why the browser refused to share the file. The message then offers it again.
+    refused: Option<String>,
+}
 
 struct Write {
     path: String,
@@ -691,6 +705,159 @@ pub fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
         let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000);
     }
     Ok(())
+}
+
+fn coarse_pointer() -> bool {
+    web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|m| m.matches())
+}
+
+/// Prepare and test the actual .sc file, not just the existence of navigator.share. Dynamic
+/// methods follow the File System Access adapter's pattern and need no unstable web-sys APIs.
+fn share_data(name: &str, bytes: &[u8]) -> Option<Object> {
+    let nav = web_sys::window()?.navigator();
+    let can_share = Reflect::get(&nav, &"canShare".into()).ok()?.dyn_into::<Function>().ok()?;
+    if !Reflect::get(&nav, &"share".into()).ok()?.is_function() {
+        return None;
+    }
+    let parts = Array::new();
+    parts.push(&Uint8Array::from(bytes));
+    let file = web_sys::File::new_with_u8_array_sequence(&parts, name).ok()?;
+    let files = Array::new();
+    files.push(&file);
+    let data = Object::new();
+    Reflect::set(&data, &"files".into(), &files).ok()?;
+    can_share.call1(&nav, &data).ok()?.as_bool()?.then_some(data)
+}
+
+/// File > Download design. A computer gets the download and its confirmation as ever. A touch device
+/// also gets a notice with a way to get the file out: the share sheet, or, where the browser can't
+/// share it, a copy under an unused name in the browser's own files.
+pub fn download_design(files: &Rc<Files>, name: &str, bytes: &[u8]) -> Result<solidcraft_ui_egui::DesignDownload, String> {
+    design_download(files, name, bytes, false)
+}
+
+/// Download in the file panel: its design is in the browser's files already, so no other copy is
+/// made while the storage still holds these bytes.
+pub fn download_stored_design(files: &Rc<Files>, name: &str, bytes: &[u8]) -> Result<solidcraft_ui_egui::DesignDownload, String> {
+    design_download(files, name, bytes, true)
+}
+
+fn design_download(files: &Rc<Files>, name: &str, bytes: &[u8], kept: bool) -> Result<solidcraft_ui_egui::DesignDownload, String> {
+    download(name, bytes)?;
+    let coarse = coarse_pointer();
+    let share = if coarse { share_data(name, bytes) } else { None };
+    if disk::download_choice(coarse, share.is_some(), kept) == disk::DownloadChoice::Plain {
+        return Ok(solidcraft_ui_egui::DesignDownload::Downloaded);
+    }
+    let notice = DesignDownload { name: name.to_string(), share, stored: Ok(()), writing: None, refused: None };
+    if notice.share.is_some() {
+        files.design_downloads.borrow_mut().push(notice);
+        files.wake();
+    } else {
+        let (files, bytes) = (files.clone(), bytes.to_vec());
+        spawn_local(async move {
+            let mut notice = notice;
+            // The list may be older than the storage: another tab can have changed the file.
+            let still_kept = kept && read_file(&notice.name).await.is_ok_and(|stored| stored == bytes);
+            if !still_kept {
+                // Never claim or overwrite the current design's file: this is a separate copy.
+                match unused_save_path(&files, &notice.name, &[]).await {
+                    Ok(path) => notice.writing = Some(persist_design(&files, path, bytes)),
+                    Err(error) => notice.stored = Err(error),
+                }
+            }
+            files.design_downloads.borrow_mut().push(notice);
+            files.wake();
+        });
+    }
+    Ok(solidcraft_ui_egui::DesignDownload::Pending)
+}
+
+/// Called during the host's file tick: shows the next download's message, one at a time. A queued
+/// write is not proof of persistence.
+pub fn download_notices(files: &Rc<Files>, app: &mut solidcraft_ui_egui::SolveApp) {
+    // Another message must not hide that a design has no copy.
+    if files.download_unkept.get() && app.shows_status_action() {
+        return;
+    }
+    // The app's own frame is over here, and its language with it.
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let Some(notice) = next_notice(files) else { return };
+    if !files.design_downloads.borrow().is_empty() {
+        files.wake();
+    }
+    // The file window would cover the status action, particularly on a phone.
+    files.panel.set(false);
+    let kept = notice.stored.is_ok();
+    let text: String = if let Some(error) = &notice.refused {
+        solidcraft_ui_egui::tr!("web.download.share_failed", error = error).into()
+    } else {
+        let error = notice.stored.as_ref().err().map(String::as_str).unwrap_or_default();
+        disk::download_choice(true, notice.share.is_some(), kept).text(&notice.name, error)
+    };
+    let failed = !kept || notice.refused.is_some();
+    let files_then = files.clone();
+    let action = if let Some(data) = notice.share {
+        let name = notice.name;
+        solidcraft_ui_egui::StatusAction {
+            label: solidcraft_ui_egui::tr!("web.download.share").into(),
+            activate: Box::new(move || share_design(&files_then, &name, &data)),
+        }
+    } else {
+        solidcraft_ui_egui::StatusAction {
+            label: solidcraft_ui_egui::tr!("file_menu.browser_files").into(),
+            activate: Box::new(move || files_then.panel.set(true)),
+        }
+    };
+    app.set_status_with_action(text, failed, action);
+    files.download_unkept.set(!kept);
+}
+
+/// The first download whose copy, if it makes one, is stored or refused.
+fn next_notice(files: &Files) -> Option<DesignDownload> {
+    let mut waiting = files.design_downloads.borrow_mut();
+    let ready = waiting.iter_mut().position(|notice| {
+        let Some(reply) = &notice.writing else { return true };
+        match reply.try_recv() {
+            Ok(result) => notice.stored = result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                notice.stored = Err(solidcraft_ui_egui::tr!("web.download.storage_stopped").into());
+            }
+        }
+        true
+    })?;
+    Some(waiting.remove(ready))
+}
+
+fn share_design(files: &Rc<Files>, name: &str, data: &Object) {
+    // The browser opens the share sheet only from a click, and the button's click is handled in
+    // this very call: share before anything is awaited.
+    let started = (|| {
+        let nav = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?.navigator();
+        let share = Reflect::get(&nav, &"share".into())?.dyn_into::<Function>()?;
+        share.call1(&nav, data)?.dyn_into::<js_sys::Promise>()
+    })();
+    let (files, name, data) = (files.clone(), name.to_string(), data.clone());
+    match started {
+        Ok(promise) => spawn_local(async move {
+            if let Err(error) = JsFuture::from(promise).await {
+                share_failed(&files, name, data, error);
+            }
+        }),
+        Err(error) => share_failed(&files, name, data, error),
+    }
+}
+
+/// A refused share gives its message and its button back, with the same file. A closed share sheet
+/// says nothing.
+fn share_failed(files: &Files, name: String, data: Object, error: JsValue) {
+    let kind = Reflect::get(&error, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+    if !disk::share_cancelled(&kind) {
+        let notice = DesignDownload { name, share: Some(data), stored: Ok(()), writing: None, refused: Some(err(error)) };
+        files.design_downloads.borrow_mut().push(notice);
+        files.wake();
+    }
 }
 
 /// Open a document made in memory (`name`, of media type `kind`) in a new tab, where the browser

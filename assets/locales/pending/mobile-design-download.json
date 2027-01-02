@@ -1,0 +1,66 @@
+{
+  "ar": {
+    "web.download.browser_kept": "تم تسليم {name} إلى المتصفح. قد يتجاهل المتصفح داخل تطبيق آخر التنزيل. افتح SolidCraft في Safari أو Chrome مباشرةً لتنزيله. حُفظت نسخة في «الملفات في هذا المتصفح».",
+    "web.download.browser_unkept": "تم تسليم {name} إلى المتصفح. قد يتجاهل المتصفح داخل تطبيق آخر التنزيل. افتح SolidCraft في Safari أو Chrome مباشرةً لتنزيله. تعذّر حفظ نسخة في «الملفات في هذا المتصفح»: {error}. أبقِ هذه الصفحة مفتوحة.",
+    "web.download.share": "مشاركة الملف أو حفظه",
+    "web.download.share_failed": "تعذّرت مشاركة الملف: {error}",
+    "web.download.share_text": "تم تسليم {name} إلى المتصفح. قد يتجاهل المتصفح داخل تطبيق آخر التنزيل. شارك الملف لحفظه في تطبيق الملفات أو إرساله.",
+    "web.download.storage_stopped": "توقفت الكتابة إلى تخزين المتصفح قبل تأكيد حفظ النسخة."
+  },
+  "de": {
+    "web.download.browser_kept": "{name} wurde an den Browser übergeben. Ein Browser innerhalb einer anderen App kann den Download verwerfen. Öffnen Sie SolidCraft direkt in Safari oder Chrome, um die Datei herunterzuladen. Eine Kopie bleibt unter „Dateien in diesem Browser“.",
+    "web.download.browser_unkept": "{name} wurde an den Browser übergeben. Ein Browser innerhalb einer anderen App kann den Download verwerfen. Öffnen Sie SolidCraft direkt in Safari oder Chrome, um die Datei herunterzuladen. Eine Kopie konnte unter „Dateien in diesem Browser“ nicht gespeichert werden: {error}. Lassen Sie diese Seite geöffnet.",
+    "web.download.share": "Datei teilen oder sichern",
+    "web.download.share_failed": "Die Datei konnte nicht geteilt werden: {error}",
+    "web.download.share_text": "{name} wurde an den Browser übergeben. Ein Browser innerhalb einer anderen App kann den Download verwerfen. Teilen Sie die Datei, um sie in „Dateien“ zu sichern oder weiterzusenden.",
+    "web.download.storage_stopped": "Das Schreiben in den Browserspeicher wurde vor der Bestätigung der Kopie beendet."
+  },
+  "en": {
+    "web.download.browser_kept": "Handed {name} to the browser. A browser inside another app may drop the download. Open SolidCraft in Safari or Chrome itself to download it. A copy is kept in Files in this browser.",
+    "web.download.browser_unkept": "Handed {name} to the browser. A browser inside another app may drop the download. Open SolidCraft in Safari or Chrome itself to download it. Could not keep a copy in Files in this browser: {error}. Keep this page open.",
+    "web.download.share": "Share or save file",
+    "web.download.share_failed": "Could not share the file: {error}",
+    "web.download.share_text": "Handed {name} to the browser. A browser inside another app may drop the download. Share it to save it to Files or send it on.",
+    "web.download.storage_stopped": "The browser storage writer stopped before confirming the copy."
+  },
+  "he": {
+    "web.download.browser_kept": "הקובץ {name} הועבר לדפדפן. דפדפן בתוך יישום אחר עלול להתעלם מההורדה. יש לפתוח את SolidCraft ישירות ב־Safari או ב־Chrome כדי להוריד אותו. עותק נשמר ב״קבצים בדפדפן זה״.",
+    "web.download.browser_unkept": "הקובץ {name} הועבר לדפדפן. דפדפן בתוך יישום אחר עלול להתעלם מההורדה. יש לפתוח את SolidCraft ישירות ב־Safari או ב־Chrome כדי להוריד אותו. לא ניתן לשמור עותק ב״קבצים בדפדפן זה״: {error}. יש להשאיר דף זה פתוח.",
+    "web.download.share": "שיתוף או שמירת קובץ",
+    "web.download.share_failed": "לא ניתן לשתף את הקובץ: {error}",
+    "web.download.share_text": "הקובץ {name} הועבר לדפדפן. דפדפן בתוך יישום אחר עלול להתעלם מההורדה. ניתן לשתף אותו כדי לשמור ביישום הקבצים או לשלוח הלאה.",
+    "web.download.storage_stopped": "הכתיבה לאחסון הדפדפן נעצרה לפני אישור שמירת העותק."
+  },
+  "ja": {
+    "web.download.browser_kept": "{name} をブラウザーに渡しました。アプリ内ブラウザーではダウンロードが無視される場合があります。Safari または Chrome で SolidCraft を直接開いてダウンロードしてください。「このブラウザー内のファイル」にコピーを保存しました。",
+    "web.download.browser_unkept": "{name} をブラウザーに渡しました。アプリ内ブラウザーではダウンロードが無視される場合があります。Safari または Chrome で SolidCraft を直接開いてダウンロードしてください。「このブラウザー内のファイル」にコピーを保存できませんでした: {error}。このページを開いたままにしてください。",
+    "web.download.share": "ファイルを共有または保存",
+    "web.download.share_failed": "ファイルを共有できませんでした: {error}",
+    "web.download.share_text": "{name} をブラウザーに渡しました。アプリ内ブラウザーではダウンロードが無視される場合があります。共有して「ファイル」に保存するか、送信できます。",
+    "web.download.storage_stopped": "コピーの保存を確認する前にブラウザーのストレージへの書き込みが停止しました。"
+  },
+  "ko": {
+    "web.download.browser_kept": "{name} 파일을 브라우저에 전달했습니다. 다른 앱에 내장된 브라우저는 다운로드를 무시할 수 있습니다. Safari 또는 Chrome에서 SolidCraft를 직접 열어 다운로드하세요. 이 브라우저의 파일에 사본을 보관했습니다.",
+    "web.download.browser_unkept": "{name} 파일을 브라우저에 전달했습니다. 다른 앱에 내장된 브라우저는 다운로드를 무시할 수 있습니다. Safari 또는 Chrome에서 SolidCraft를 직접 열어 다운로드하세요. 이 브라우저의 파일에 사본을 보관하지 못했습니다: {error}. 이 페이지를 열어 두세요.",
+    "web.download.share": "파일 공유 또는 저장",
+    "web.download.share_failed": "파일을 공유하지 못했습니다: {error}",
+    "web.download.share_text": "{name} 파일을 브라우저에 전달했습니다. 다른 앱에 내장된 브라우저는 다운로드를 무시할 수 있습니다. 공유하여 파일 앱에 저장하거나 다른 곳으로 보낼 수 있습니다.",
+    "web.download.storage_stopped": "사본을 확인하기 전에 브라우저 저장소 쓰기가 중단되었습니다."
+  },
+  "vi": {
+    "web.download.browser_kept": "Đã chuyển {name} cho trình duyệt. Trình duyệt bên trong ứng dụng khác có thể bỏ qua việc tải xuống. Hãy mở SolidCraft trực tiếp trong Safari hoặc Chrome để tải xuống. Đã giữ một bản sao trong Tệp trong trình duyệt này.",
+    "web.download.browser_unkept": "Đã chuyển {name} cho trình duyệt. Trình duyệt bên trong ứng dụng khác có thể bỏ qua việc tải xuống. Hãy mở SolidCraft trực tiếp trong Safari hoặc Chrome để tải xuống. Không thể giữ bản sao trong Tệp trong trình duyệt này: {error}. Hãy giữ trang này mở.",
+    "web.download.share": "Chia sẻ hoặc lưu tệp",
+    "web.download.share_failed": "Không thể chia sẻ tệp: {error}",
+    "web.download.share_text": "Đã chuyển {name} cho trình duyệt. Trình duyệt bên trong ứng dụng khác có thể bỏ qua việc tải xuống. Hãy chia sẻ để lưu vào Tệp hoặc gửi đi.",
+    "web.download.storage_stopped": "Việc ghi vào bộ nhớ trình duyệt đã dừng trước khi xác nhận bản sao."
+  },
+  "zh": {
+    "web.download.browser_kept": "已将 {name} 交给浏览器。其他应用内置的浏览器可能会忽略下载。请直接在 Safari 或 Chrome 中打开 SolidCraft 以下载文件。已在“此浏览器中的文件”中保留副本。",
+    "web.download.browser_unkept": "已将 {name} 交给浏览器。其他应用内置的浏览器可能会忽略下载。请直接在 Safari 或 Chrome 中打开 SolidCraft 以下载文件。无法在“此浏览器中的文件”中保留副本：{error}。请保持此页面打开。",
+    "web.download.share": "分享或保存文件",
+    "web.download.share_failed": "无法分享文件：{error}",
+    "web.download.share_text": "已将 {name} 交给浏览器。其他应用内置的浏览器可能会忽略下载。您可以分享文件，将其存入“文件”或发送给他人。",
+    "web.download.storage_stopped": "浏览器存储写入在确认副本前已停止。"
+  }
+}
