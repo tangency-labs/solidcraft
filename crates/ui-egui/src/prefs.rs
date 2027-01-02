@@ -5219,7 +5219,7 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
-/// The built-in templates of an assembly's drawings (`assembly`) or a part's, smallest paper first:
+/// The built-in templates of an assembly's drawings (`assembly`) or a part's, largest paper first:
 /// the ones Preferences and Apply Drawing Template list.
 pub(crate) fn templates_for(assembly: bool) -> Vec<&'static str> {
     template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect()
@@ -5720,7 +5720,10 @@ fn prepare_preferences(
         return Err("`drawing_sheets_visibility` must be multiple, always, off or legacy".into());
     }
     if !accepted::drawing_calibration(&new) || crate::drawing_sheet_page::SheetColour::parse(&new.drawing_sheet_colour).is_none() {
-        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, white_one_ink, theme, blueprint or prussian_blue".into());
+        return Err(
+            "`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, white_one_ink, warm_white, theme, blueprint or prussian_blue"
+                .into(),
+        );
     }
     if !accepted::drawing_panel_width(&new)
         || !["top", "bottom", "under_browser"].contains(&new.drawing_sheet_dock.as_str())

@@ -318,6 +318,9 @@ impl Tokens {
             // (#13159, D25), the same in both themes.
             paper_white: Color32::from_rgb(0xF2, 0xF2, 0xF2),
             paper_ink: Color32::from_rgb(0x1E, 0x1E, 0x1E),
+            // Warm white (#32556): half way from the screen's white (D65) to the white prints are
+            // viewed under (D50, ISO 3664), at White's luminance, so each line keeps White's contrast.
+            paper_warm_white: Color32::from_rgb(0xFC, 0xF1, 0xE2),
             paper_blueprint: Color32::from_rgb(0x1F, 0x4E, 0x8F),
             paper_blueprint_ink: Color32::from_rgb(0xF1, 0xF6, 0xFF),
             paper_prussian_blue: Color32::from_rgb(0x0A, 0x35, 0x55),

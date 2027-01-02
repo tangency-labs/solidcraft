@@ -10,7 +10,7 @@
 //! A template applied to a drawing ([`apply`]) gives each sheet its paper, drawing border and title
 //! block, and moves nothing on it. A logo in a block travels with it, its file brought into the drawing.
 //!
-//! The built-ins ([`BUILT_INS`]) are made in code when asked for, never stored: ISO A4 to A0, each
+//! The built-ins ([`BUILT_INS`]) are made in code when asked for, never stored: ISO A0 to A4, each
 //! for a part and for an assembly, one sheet with the ISO border and the built-in title block
 //! ([`default_block`](title_block::default_block)), the kind's general tolerances over its cell
 //! ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
@@ -42,22 +42,22 @@ use crate::{DocError, Document, Result};
 
 /// The built-in templates, by name: each ISO size for a part and for an assembly.
 pub const BUILT_INS: &[&str] = &[
-    "iso-a4-part",
-    "iso-a4-assembly",
-    "iso-a3-part",
-    "iso-a3-assembly",
-    "iso-a2-part",
-    "iso-a2-assembly",
-    "iso-a1-part",
-    "iso-a1-assembly",
     "iso-a0-part",
     "iso-a0-assembly",
+    "iso-a1-part",
+    "iso-a1-assembly",
+    "iso-a2-part",
+    "iso-a2-assembly",
+    "iso-a3-part",
+    "iso-a3-assembly",
+    "iso-a4-part",
+    "iso-a4-assembly",
 ];
 /// Where every built-in's ids come from, so one built-in is always the same bytes.
 const BUILT_IN_SEED: u64 = 3875;
 /// The ISO sizes the built-ins come in, as their names and titles write them.
 const SIZES: [(PaperSize, &str); 5] =
-    [(PaperSize::A4, "A4"), (PaperSize::A3, "A3"), (PaperSize::A2, "A2"), (PaperSize::A1, "A1"), (PaperSize::A0, "A0")];
+    [(PaperSize::A0, "A0"), (PaperSize::A1, "A1"), (PaperSize::A2, "A2"), (PaperSize::A3, "A3"), (PaperSize::A4, "A4")];
 
 /// The built-in message of the general tolerances a part's built-ins carry ("Unless stated: linear
 /// ±0.2 mm, …" in English).

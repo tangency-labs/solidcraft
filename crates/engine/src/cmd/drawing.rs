@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_LIST_CONTRACT)
         .output(output_schema_for::<TemplateListResult>)
         .params(
-            "→ templates: [{name, title, assembly: whether it is an assembly's, default: whether drawing.create starts from it for this design}], the built-ins: ISO A4 to A0 for a part and for an assembly, each with the ISO border, the built-in title block and its kind's general tolerances",
+            "→ templates: [{name, title, assembly: whether it is an assembly's, default: whether drawing.create starts from it for this design}], the built-ins: ISO A0 to A4 for a part and for an assembly, each with the ISO border, the built-in title block and its kind's general tolerances",
         ),
     CommandSpec::new("drawing.list", "List Drawings", list)
         .any_part()
