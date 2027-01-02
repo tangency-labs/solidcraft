@@ -785,13 +785,31 @@ impl<'a> ViewSessions<'a> {
     /// The key of the session saved view `view` draws from: what it draws ([`Choice::of`]), less a row
     /// that is the design's active row while the design still matches it ([`ViewSessions::matches`]),
     /// which draws the design itself, with no copy. A row that isn't the active one, or that the design
-    /// no longer has, never asks. Thread symbols count only where the design has a modelled thread. Every map of views by what they draw is keyed by it.
+    /// no longer has, never asks. Thread symbols count only where what the view shows can have a modelled
+    /// thread, whatever the active row has (#46919). Every map of views by what they draw is keyed by it.
     pub fn choice(&self, view: &ResolvedView) -> Choice {
         let choice = Choice::of(view);
         let own = |row: &u64| self.placed.doc.configs.active_row().is_some_and(|active| active.id == *row) && self.matches();
         let study_evaluates = choice.study.and_then(|at| at.drawn(&self.placed.doc.assembly.studies)).is_some_and(|(m, _)| m.has_model_keys());
-        let thread_symbols = choice.thread_symbols && self.placed.doc.has_modelled_threads();
-        Choice { configuration: choice.configuration.filter(|row| !own(row)), study_evaluates, thread_symbols, ..choice }
+        let configuration = choice.configuration.filter(|row| !own(row));
+        let thread_symbols = choice.thread_symbols && self.threads_in(configuration, choice.study.filter(|_| study_evaluates));
+        Choice { configuration, study_evaluates, thread_symbols, ..choice }
+    }
+
+    /// Whether the design can have a modelled thread in row `configuration` of its table, or as it is, and at
+    /// step `study` of a motion study that changes the model: the study can switch to another row, and its
+    /// parameters can turn a rule of the table.
+    fn threads_in(&self, configuration: Option<u64>, study: Option<StudyStep>) -> bool {
+        let doc = &self.placed.doc;
+        if configuration.is_none() && study.is_none() {
+            return doc.has_modelled_threads();
+        }
+        let switched = study
+            .and_then(|at| at.drawn(&doc.assembly.studies))
+            .and_then(|(study, step)| study.active_config_at(f64::from(step)))
+            .and_then(|name| doc.configs.row(RowKey::Name(name)))
+            .map(|row| row.id);
+        doc.can_have_modelled_threads(switched.or(configuration))
     }
 
     /// Whether the design is still in its active row ([`solidcraft_doc::Document::configuration_matches`]):
@@ -956,10 +974,13 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     Ok(ViewCopy { session: copy, failing })
 }
 
-/// Whether the design source `source` of drawing `d` names, this one or a linked one that is read, has a
-/// modelled thread a view can draw as a symbol.
-pub fn has_modelled_threads(s: &Session, d: &Drawing, source: u64) -> bool {
-    s.drawn(d, source).is_ok_and(|from| from.doc.has_modelled_threads())
+/// Whether what saved view `view` of drawing `d` shows of its design, this one or a linked one that is read,
+/// has a modelled thread the view can draw as a symbol, whether or not it is set to: in the configuration it
+/// shows, by the rule its copy is made by ([`ViewSessions::choice`]).
+pub fn has_modelled_threads(s: &Session, d: &Drawing, view: &ResolvedView) -> bool {
+    let mut symbols = view.clone();
+    symbols.thread_symbols.value = true;
+    s.drawn(d, view.source).is_ok_and(|from| ViewSessions::new(from).choice(&symbols).thread_symbols)
 }
 
 /// Each feature that fails in `now` with an error it doesn't have in `before`, as `name: error`.

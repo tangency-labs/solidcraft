@@ -2,6 +2,7 @@
 //! `drawing.view.snapshot` takes them whole; a saved view (W12) keeps the same fields, each one
 //! optional so that a projected view can follow its parent.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cad_values::Plane;
@@ -12,6 +13,7 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
 use crate::FeatureKind;
+use crate::config::{Column, RowKey, RuleEffect, suppression_cell};
 use crate::drawing::view::{kept_turn, turn_sin_cos};
 
 /// The most of its reference parts a view shows, as a percent.
@@ -313,8 +315,47 @@ impl ViewOverrides {
 impl crate::Document {
     /// Whether a feature of the design, as far as its history is played, cuts its thread into its body.
     pub fn has_modelled_threads(&self) -> bool {
-        let mut played = self.features.iter().take(self.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
-        played.any(|f| matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }))
+        self.modelled_threads().any(|(_, suppressed)| !suppressed)
+    }
+
+    /// Whether a copy of the design in row `row` of its configuration table, or with its own values where that
+    /// is none, can have a modelled thread ([`crate::Document::has_modelled_threads`]), read off the row's
+    /// cells with nothing applied. A thread that a rule of the table can suppress counts as one: what the rule
+    /// gives is only known once the row is applied or a parameter changed.
+    pub fn can_have_modelled_threads(&self, row: Option<u64>) -> bool {
+        let mut threads: BTreeMap<u64, bool> = self.modelled_threads().collect();
+        let row = row.and_then(|row| self.configs.row(RowKey::Id(row)));
+        // In the columns' order, as the row is applied: a later one wins.
+        for (column, cell) in row.into_iter().flat_map(|row| self.configs.columns.iter().zip(&row.cells)) {
+            let features = match column {
+                Column::Suppress(feature) => vec![*feature],
+                Column::SuppressFolder(folder) => self.timeline_group_contents(*folder).0,
+                _ => continue,
+            };
+            let Ok(on) = suppression_cell(cell) else { continue };
+            for feature in features {
+                if let Some(suppressed) = threads.get_mut(&feature) {
+                    *suppressed = on;
+                }
+            }
+        }
+        for rule in self.configs.rules.iter().filter(|rule| rule.enabled) {
+            if let RuleEffect::DriveSuppression { feature, .. } = &rule.effect
+                && let Some(suppressed) = threads.get_mut(feature)
+            {
+                *suppressed = false;
+            }
+        }
+        threads.values().any(|suppressed| !suppressed)
+    }
+
+    /// The features that cut their thread into their body unless they are suppressed, as far as the design's
+    /// history is played: each one's id, and whether it is suppressed.
+    fn modelled_threads(&self) -> impl Iterator<Item = (u64, bool)> {
+        let played = self.features.iter().take(self.marker.unwrap_or(usize::MAX));
+        played
+            .filter(|f| matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }))
+            .map(|f| (f.id, f.suppressed))
     }
 }
 

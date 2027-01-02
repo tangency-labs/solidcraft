@@ -637,7 +637,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            let has_threads = solidcraft_engine::drawing_view::has_modelled_threads(&app.session, drawing, settings.source);
+            let has_threads = solidcraft_engine::drawing_view::has_modelled_threads(&app.session, drawing, &settings);
             // Only the design the drawing is in can say which bodies hide their edge lines.
             let has_edgeless = !app.session.doc.edgeless_bodies.is_empty()
                 && drawing.sources.iter().any(|source| source.id == settings.source && source.path.is_none());
