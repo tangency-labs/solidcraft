@@ -84,11 +84,11 @@ use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
 use solidcore::blend::fillet_executive::session::{
-    is_lone_round, not_noting_narrow_rims, note_mitred_turn, noting_mitred_turns,
-    runs_on_across_seams, FilletObject, FilletSession, SizedFailure, BAND_CHAIN_TANGENCY,
+    is_lone_round, not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession,
+    SizedFailure, BAND_CHAIN_TANGENCY,
 };
 pub use solidcore::blend::fillet_executive::session::{
-    take_mitred_turn, take_narrow_rim_chamfer, with_failures_sized, MitredTurn,
+    take_narrow_rim_chamfer, with_failures_sized, MitredTurn,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -572,7 +572,7 @@ pub struct Hole {
 }
 
 /// What [`blend`] reports besides the blended body.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Blended {
     /// Per edge asked, whether a larger round that overflowed its faces and went first removed
     /// it whole (nothing of it was left to round). An asked edge that the blend joined into
@@ -586,6 +586,19 @@ pub struct Blended {
     /// include the rounds, chamfers, corners and flat ends of stopped run-outs.
     /// Other faces belong to the body, kept or cut back.
     pub made: Vec<usize>,
+    /// The first corner mitred because the swept turn that [`Turn::Auto`] asks for does not build
+    /// there. `None` too where the blend is not made in the kernel's fillet session, or is made
+    /// in turns of edges that don't meet.
+    pub mitred: Option<MitredTurn>,
+}
+
+impl Blended {
+    /// This blend, its [`Blended::mitred`] that of an earlier part of it, `earlier`, where that
+    /// has one.
+    fn or_mitred(mut self, earlier: Option<MitredTurn>) -> Self {
+        self.mitred = earlier.or(self.mitred);
+        self
+    }
 }
 
 /// The second size of [`chamfer_sides`].
@@ -1650,6 +1663,9 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
+    /// The first corner a session that built its blend mitred because the swept turn does not
+    /// build there ([`FilletSession::mitred_turn`]).
+    mitred: std::cell::RefCell<Option<MitredTurn>>,
     /// A session failed to map a generated edge into the fillet body.
     unmapped_edge: std::cell::Cell<bool>,
     /// What a session of the blend noted of polygon faces its blends take whole
@@ -1786,6 +1802,7 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
+            mitred: std::cell::RefCell::new(None),
             unmapped_edge: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
             left_without: std::cell::RefCell::new(None),
@@ -3159,6 +3176,12 @@ fn pass_at_its_tolerance(
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
         }
+        if let (Ok(Ok(_)), Some(mitred)) = (&ran, s.mitred_turn()) {
+            p.trim
+                .mitred
+                .borrow_mut()
+                .get_or_insert_with(|| mitred.clone());
+        }
         if s.kept_a_side_at_a_joint() {
             p.trim.kept_at_a_joint.set(true);
         }
@@ -3694,6 +3717,7 @@ fn mixed_saddle_passes(
                 dropped: dropped.to_vec(),
                 holes: Vec::new(),
                 made: Vec::new(),
+                mitred: None,
             }
         })));
     }
@@ -3760,6 +3784,7 @@ fn mixed_saddle_passes(
         dropped: dropped.to_vec(),
         holes: Vec::new(),
         made: Vec::new(),
+        mitred: None,
     })))
 }
 
@@ -5702,6 +5727,7 @@ fn blend_impl_tried(
             dropped: vec![false; edges.len()],
             holes: Vec::new(),
             made,
+            mitred: None,
         }))
     };
     // a round (or concave chamfer, solidcraft#43467) over a hole or boss inside its band:
@@ -5858,6 +5884,7 @@ fn blend_impl_tried(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                mitred: None,
             })
         }
         made => made,
@@ -7591,11 +7618,11 @@ fn blend_impl_in(
         }
     };
     if band_seams_asked() {
-        return noting_mitred_turns(|| every_way(body, order, sizes));
+        return every_way(body, order, sizes);
     }
     let asked = SecondRun::Edges(body, edges, picked_ends(body, edges));
     let builds = |size| builds_at(body, order, sizes, size, every_way);
-    noting_mitred_turns(|| or_with_poles_off(&asked, builds, || every_way(body, order, sizes)))
+    or_with_poles_off(&asked, builds, || every_way(body, order, sizes))
 }
 
 /// Whether `e` ends a blend at once: no other way is tried after it.
@@ -7930,6 +7957,7 @@ fn blend_routes(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                mitred: None,
             });
         }
         // (not upstream) an equal chamfer of a ball's flat face's whole rim by that face's
@@ -7951,6 +7979,7 @@ fn blend_routes(
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
+                        mitred: None,
                     });
                 }
                 match crate::attempts::run_opt("ops.blend.through_bore", || {
@@ -7967,6 +7996,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -8015,6 +8045,7 @@ fn blend_routes(
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
+                    mitred: None,
                 });
             }
         }
@@ -8213,6 +8244,7 @@ fn blend_routes(
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
+                    mitred: None,
                 });
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -8282,6 +8314,7 @@ fn blend_routes(
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
+                        mitred: None,
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -8430,10 +8463,10 @@ fn blend_routes(
                 );
                 tried.end(&session);
                 match session {
-                    ok @ Ok(_) => {
+                    Ok(mut made) => {
                         // the corners are mitred, those that sweep on their own too
-                        note_mitred_turn(MitredTurn { at: None, why });
-                        last = ok;
+                        made.mitred = Some(MitredTurn { at: None, why });
+                        last = Ok(made);
                         break;
                     }
                     err @ Err(Error::Cancelled | Error::OutOfFuel { .. }) => {
@@ -8590,6 +8623,7 @@ fn blend_routes(
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
+                        mitred: None,
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -8660,6 +8694,7 @@ fn blend_routes(
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
+                        mitred: None,
                     });
                 }
                 // a foot left open and the step not built at this size (one of its blends
@@ -8735,6 +8770,7 @@ fn blend_routes(
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
+                        mitred: None,
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -8773,6 +8809,7 @@ fn blend_routes(
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
+                        mitred: None,
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -8895,6 +8932,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -9011,6 +9049,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -9065,6 +9104,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -9127,6 +9167,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -9232,6 +9273,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -9283,6 +9325,7 @@ fn blend_routes(
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
+                            mitred: None,
                         });
                     }
                     Err(
@@ -9608,6 +9651,7 @@ fn blend_routes(
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
+                    mitred: None,
                 }),
                 Err(e) if ends_the_work(&e) => Err(e),
                 Ok(None) | Err(_) => {
@@ -9775,6 +9819,7 @@ fn paired_riser(
                                 dropped: vec![false; edges.len()],
                                 holes: Vec::new(),
                                 made: Vec::new(),
+                                mitred: None,
                             }
                         },
                     ),
@@ -10058,6 +10103,7 @@ fn with_earlier_round(
         dropped,
         holes: Vec::new(),
         made,
+        mitred: rounded.mitred,
     }))
 }
 
@@ -10541,6 +10587,7 @@ fn crossing_in_turns(
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
+        mitred: None,
     }))
 }
 
@@ -10665,6 +10712,7 @@ fn sides_in_turns(
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
+        mitred: None,
     }))
 }
 
@@ -11122,6 +11170,7 @@ fn touching_faces_first(
         dropped,
         holes: Vec::new(),
         made,
+        mitred: rounded.mitred,
     }))
 }
 
@@ -11355,6 +11404,7 @@ fn rims_before_feet(
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
+        mitred: rims.mitred.or(foot.mitred),
     }))
 }
 
@@ -11452,6 +11502,7 @@ fn pinched_wall_in_turns(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                mitred: None,
             })));
         }
     }
@@ -11657,6 +11708,7 @@ fn turned_over_in_turns(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                mitred: None,
             }))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
@@ -12622,6 +12674,7 @@ fn full_round_in_turns(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                mitred: None,
             }))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
@@ -12698,6 +12751,7 @@ fn rolling_wall_rounds(
         dropped: vec![false; asked.edges.len()],
         holes: Vec::new(),
         made,
+        mitred: None,
     }))
 }
 
@@ -12730,6 +12784,7 @@ fn square_walls(
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
+        mitred: None,
     };
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -13004,7 +13059,7 @@ fn blend_session(
         if trim.kept_at_a_joint.get() {
             kept.set(true);
         }
-        made
+        made.map(|made| made.or_mitred(trim.mitred.take()))
     };
     let whole_blend = |sides: JointSides, crossing: &mut Vec<[usize; 2]>| -> Result<Blended> {
         let trim = ConcaveTrim::on()
@@ -13489,6 +13544,7 @@ fn blend_on_body_inner(
                 dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
+                mitred: None,
             }));
         }
     }
@@ -13532,6 +13588,7 @@ fn blend_on_body_inner(
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
+                    mitred: None,
                 }));
             }
         }
@@ -13585,6 +13642,7 @@ fn blend_on_body_inner(
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
+                    mitred: None,
                 }));
             }
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
@@ -13644,6 +13702,7 @@ fn blend_on_body_inner(
                 dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
+                mitred: None,
             }));
         }
     };
@@ -13960,6 +14019,7 @@ fn blend_on_body_inner(
                         dropped: rolled_dropped,
                         holes: Vec::new(),
                         made: Vec::new(),
+                        mitred: None,
                     }));
                 }
                 Err(e) if e.is_cancelled() => return Err(e),
@@ -14015,6 +14075,7 @@ fn blend_on_body_inner(
                             dropped,
                             holes: Vec::new(),
                             made: Vec::new(),
+                            mitred: None,
                         }));
                     }
                     Err(e) if e.is_cancelled() => return Err(e),
@@ -14176,12 +14237,14 @@ fn blend_on_body_inner(
                 dropped: dropped_before,
                 holes: Vec::new(),
                 made: Vec::new(),
+                mitred: None,
             }));
         }
         return Ok(first.map(|()| Blended {
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
+            mitred: None,
         }));
     }
     if made.is_err() && ride_to_a_point(k, b, &p, may_ride, ride_from, expect)? {
@@ -14189,6 +14252,7 @@ fn blend_on_body_inner(
             dropped: dropped_before,
             holes: Vec::new(),
             made: Vec::new(),
+            mitred: None,
         }));
     }
     let made = match made {
@@ -14205,6 +14269,7 @@ fn blend_on_body_inner(
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
+            mitred: None,
         }));
     }
     // each corner opened: its patch removed, the edges round its hole in the result's
@@ -14248,6 +14313,7 @@ fn blend_on_body_inner(
         dropped,
         holes,
         made: Vec::new(),
+        mitred: None,
     }))
 }
 
@@ -16598,6 +16664,7 @@ fn build_run_out(
         made,
         dropped,
         holes: Vec::new(),
+        mitred: None,
     }))
 }
 
@@ -17079,6 +17146,7 @@ fn strips_then_the_rest(
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
+                mitred: None,
             }))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
@@ -21170,6 +21238,7 @@ fn step_ends_on_original(
     })??;
     let mut out = None;
     let mut dropped = vec![false; asked.edges.len()];
+    let mut mitred = None;
     for group in plan.groups {
         let part = snapshot.copy()?;
         let mut edges = Vec::new();
@@ -21201,6 +21270,7 @@ fn step_ends_on_original(
             }
         }
         tag_step_end_faces(&part, &built.made)?;
+        mitred = mitred.or(built.mitred);
         out = Some(match out {
             None => part,
             Some(previous) => crate::boolean::boolean_with(
@@ -21230,6 +21300,7 @@ fn step_ends_on_original(
         dropped,
         holes: Vec::new(),
         made,
+        mitred,
     }))
 }
 

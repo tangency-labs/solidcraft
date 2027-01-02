@@ -4170,40 +4170,217 @@ fn a_sheets_round_without_a_corner_says_it_is_reduced_and_nothing_of_a_mitre() {
     assert!(said.contains("10 mm") && !said.contains("mitred"), "{said}");
 }
 
-/// #46634: two walls 10 × 10 that meet at 20° along an upright edge, sewn to a floor, rounded at
-/// r 2 on the outside. The mitre would end r / sin 10° = 11.5 from the edge, past the floor, so
-/// the default turn builds the corner swept, as it does on a solid. With T = 160° the turn: the
-/// walls keep 200 − 20r, the floor its area less 20r and the sector T·r²/2, the rounds are
-/// 2·10·πr/2 and the corner T·r²(π/2 − 1).
-#[test]
-fn a_sheets_corner_too_sharp_for_the_mitre_is_swept_by_default() {
-    let floor =
-        [[-10.0, 0.0], [-10.0, -10.0], [10.0, -10.0], [10.0, 16.0], [-7.686825, 16.0], [-7.686825, 8.118665], [-9.396926, 3.420201], [0.0, 0.0]];
-    let twice: f64 = (0..floor.len())
+/// Two walls 10 × 10 that meet at 20° along an upright edge, sewn to a floor, as body `W`: `scale`
+/// times as large, moved by `at`. The feet of the walls are [`sharp_feet`].
+fn sharp_sheet(s: &mut Session, scale: f64, at: [f64; 2]) {
+    let place = |points: &[[f64; 2]]| points.iter().map(|[x, y]| [x * scale + at[0], y * scale + at[1]]).collect::<Vec<_>>();
+    run(s, "sketch.create", json!({"name": "SW", "plane": "XY"}));
+    run(s, "sketch.line", json!({"points": place(&[[-10.0, 0.0], [0.0, 0.0], SHARP_FLOOR[6]]), "closed": false}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "SW", "distance": 10.0 * scale, "body_name": "W", "curves": ["l1", "l2"]}));
+    run(s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+    run(s, "sketch.line", json!({"points": place(&SHARP_FLOOR), "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.patch", json!({"sketch": "SF", "body_name": "F"}));
+    run(s, "surface.stitch", json!({"bodies": ["W", "F"]}));
+}
+
+const SHARP_FLOOR: [[f64; 2]; 8] =
+    [[-10.0, 0.0], [-10.0, -10.0], [10.0, -10.0], [10.0, 16.0], [-7.686825, 16.0], [-7.686825, 8.118665], [-9.396926, 3.420201], [0.0, 0.0]];
+
+fn sharp_feet(scale: f64, at: [f64; 2]) -> Value {
+    json!([[-5.0 * scale + at[0], at[1], 0], [-4.698463 * scale + at[0], 1.7101005 * scale + at[1], 0]])
+}
+
+/// The area of [`sharp_sheet`] at scale 1 with its feet rounded at r, the corner (mitred, swept).
+/// With T = 160° the turn: the walls keep 200 − 20r, the floor its area less 20r, and the rounds
+/// along the walls are 2·10·πr/2.
+/// - Mitred, the rounds run on by r·k to the mitre, k = tan(T/2): the floor loses r²k more, and the
+///   rounds gain 2r·rk(π/2 − 1).
+/// - Swept, the floor loses the sector T·r²/2, and the corner is T·r²(π/2 − 1).
+fn sharp_areas(r: f64) -> (f64, f64) {
+    let twice: f64 = (0..SHARP_FLOOR.len())
         .map(|i| {
-            let ([x0, y0], [x1, y1]) = (floor[i], floor[(i + 1) % floor.len()]);
+            let ([x0, y0], [x1, y1]) = (SHARP_FLOOR[i], SHARP_FLOOR[(i + 1) % SHARP_FLOOR.len()]);
             x0 * y1 - x1 * y0
         })
         .sum();
-    let (r, t) = (2.0, 160.0_f64.to_radians());
-    let want = 200.0 - 40.0 * r + twice / 2.0 - t * r * r / 2.0 + 10.0 * PI * r + t * r * r * (PI / 2.0 - 1.0);
+    let (t, arc) = (160.0_f64.to_radians(), PI / 2.0 - 1.0);
+    let k = (t / 2.0).det_tan();
+    let along = 200.0 - 40.0 * r + twice / 2.0 + 10.0 * PI * r;
+    (along - r * r * k + 2.0 * r * r * k * arc, along - t * r * r / 2.0 + t * r * r * arc)
+}
+
+/// #46634: [`sharp_sheet`] rounded at r 2 on the outside. The mitre would end r / sin 10° = 11.5 from
+/// the edge, past the floor, so the default turn builds the corner swept, as it does on a solid
+/// ([`sharp_areas`]). So at a hundredth and a hundred times the size, and in a moved component.
+#[test]
+fn a_sheets_corner_too_sharp_for_the_mitre_is_swept_by_default() {
+    let want = sharp_areas(2.0).1;
     for turn in ["auto", "swept"] {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"name": "SW", "plane": "XY"}));
-        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], floor[6]], "closed": false}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.extrude", json!({"sketch": "SW", "distance": 10, "body_name": "W", "curves": ["l1", "l2"]}));
-        run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
-        run(&mut s, "sketch.line", json!({"points": floor, "closed": true}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.patch", json!({"sketch": "SF", "body_name": "F"}));
-        run(&mut s, "surface.stitch", json!({"bodies": ["W", "F"]}));
-        let reply = run(&mut s, "solid.fillet", json!({"edges": [[-5, 0, 0], [-4.698463, 1.7101005, 0]], "radius": r, "turn": turn}));
-        assert_eq!(reply["warning"], json!(null), "{turn}");
-        let (area, faces) = sheet_area(&mut s, "W");
-        assert_eq!(faces, 6, "{turn}");
-        assert!(rel(area, want) < 1e-6, "{turn}: {area}, not {want}");
+        for (scale, moved) in [(1.0, false), (0.01, false), (100.0, false), (1.0, true)] {
+            let mut s = Session::default();
+            let arm = moved.then(|| run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}))["occurrence"].clone());
+            sharp_sheet(&mut s, scale, [0.0, 0.0]);
+            let mut at = [0.0, 0.0];
+            if let Some(arm) = arm {
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "occurrence.move", json!({"occurrence": arm, "translate": [30, 50, 0]}));
+                at = [30.0, 50.0];
+            }
+            let picks = json!({"edges": sharp_feet(scale, at), "radius": 2.0 * scale, "turn": turn});
+            let reply = run(&mut s, "solid.fillet", picks);
+            assert_eq!(reply["warning"], json!(null), "{turn} x{scale}");
+            let (area, faces) = sheet_area(&mut s, "W");
+            assert_eq!(faces, 6, "{turn} x{scale}, moved {moved}");
+            assert!(rel(area, want * scale * scale) < 1e-5, "{turn} x{scale}, moved {moved}: {area}, not {want}");
+        }
     }
+}
+
+/// #46634: with `fit: reduce` the default turn mitres the corner of [`sharp_sheet`] wherever a radius
+/// builds it, as 0.80.0 did: asked for 2, it takes 10·tan 10° = 1.7633, where the mitre ends at the
+/// walls' ends. Chosen, the swept turn needs no smaller radius.
+#[test]
+fn a_reduced_sheet_round_is_mitred_by_default_and_swept_at_its_full_radius_when_asked() {
+    let largest = 10.0 * 10.0_f64.to_radians().det_tan();
+    for (turn, want, faces) in [("auto", sharp_areas(largest).0, 5), ("swept", sharp_areas(2.0).1, 6)] {
+        let mut s = Session::default();
+        sharp_sheet(&mut s, 1.0, [0.0, 0.0]);
+        let reply = run(&mut s, "solid.fillet", json!({"edges": sharp_feet(1.0, [0.0, 0.0]), "radius": 2, "turn": turn, "fit": "reduce"}));
+        let (area, count) = sheet_area(&mut s, "W");
+        // (the search for the radius ends a little below the largest)
+        assert!(rel(area, want) < 1e-5 && count == faces, "{turn}: {area}, not {want}, {count} faces");
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("reduced to 1.763 mm") == (turn == "auto") && !said.contains("mitred"), "{turn}: {said}");
+    }
+}
+
+/// #46634: two walls 10 × 10 at a right angle on a floor that goes 20 out from them, 1000 in all. A
+/// swept round of 12 is reduced to the walls' height of 10, and its corner is swept there. Whatever
+/// was tried at the sizes given up, the warning speaks of the smaller radius alone: 1000 − 40r −
+/// πr²/4 + 10πr + π/2·r²(π/2 − 1).
+#[test]
+fn a_radius_given_up_at_a_sheets_corner_leaves_no_word_of_a_mitre() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "SW", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [0, 10]], "closed": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "SW", "distance": 10, "body_name": "W", "curves": ["l1", "l2"]}));
+    run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [0, 10], [20, 10], [20, -20], [-10, -20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "SF", "body_name": "F"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["W", "F"]}));
+    let reply = run(&mut s, "solid.fillet", json!({"edges": [[-5, 0, 0], [0, 5, 0]], "radius": 12, "turn": "swept", "fit": "reduce"}));
+    let said = reply["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("reduced to") && !said.contains("mitred"), "{said}");
+    let r = reply["radius_applied"].as_f64().unwrap();
+    assert!(r > 9.9 && r <= 10.0, "{r}");
+    let want = 1000.0 - 40.0 * r - PI * r * r / 4.0 + 10.0 * PI * r + PI / 2.0 * r * r * (PI / 2.0 - 1.0);
+    let (area, _) = sheet_area(&mut s, "W");
+    assert!(rel(area, want) < 1e-6, "{area}, not {want}");
+}
+
+/// #46634: the boss of [`rounds_on_a_sheet_sweep_the_corners_a_ball_passes_and_name_the_one_it_does_not`],
+/// 6 high. A swept round of 12 is reduced to 6, and its inside corner is mitred. The design built
+/// again from the radii it saved says both, as the first build did.
+#[test]
+fn a_mitred_corner_is_named_again_when_the_saved_radii_are_built() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 60, "width": 60, "height": 5, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"name": "T", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10], [10, 10], [10, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 6, "operation": "join"}));
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 6], [5, 5, -5]]}));
+    let foot = [[10, 0, 0], [20, 5, 0], [5, 20, 0], [0, 10, 0], [15, 10, 0], [10, 15, 0]];
+    let round = json!({"body": "A", "edges": foot, "radius": 12, "turn": "swept", "fit": "reduce", "name": "Round"});
+    run(&mut s, "solid.fillet", round);
+    let first = (warning(&s, "Round"), sheet_area(&mut s, "A"));
+    for words in ["reduced to 6 mm", "one that is not is mitred", "(10.000, 10.000, 0.000)"] {
+        assert!(first.0.contains(words), "{}", first.0);
+    }
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let second = (warning(&again, "Round"), sheet_area(&mut again, "A"));
+    for words in ["reduced to 6 mm", "one that is not is mitred", "(10.000, 10.000, 0.000)"] {
+        assert!(second.0.contains(words), "built again: {}", second.0);
+    }
+    assert!(rel(second.1.0, first.1.0) < 1e-9 && second.1.1 == first.1.1, "{first:?}, then {second:?}");
+}
+
+/// #46634: a sheet with a swept corner thickens to neither side nor to both. The refusal names what
+/// does, and that works: on [`sharp_sheet`] at r 2, whose mitre does not build, the mitre at a radius
+/// of 1.76, at a hundredth and a hundred times the size too. The walls' volumes are 0.80.0's for
+/// that mitred sheet.
+#[test]
+fn thicken_of_a_swept_corner_names_a_mitre_that_thickens() {
+    for (scale, radius) in [(1.0, "1.76 mm"), (0.01, "0.0176 mm"), (100.0, "176 mm")] {
+        for (symmetric, volume_at_1) in [(false, 340.436_894_840_942), (true, 331.964_479_533_043)] {
+            let mut s = Session::default();
+            sharp_sheet(&mut s, scale, [0.0, 0.0]);
+            let round = json!({"edges": sharp_feet(scale, [0.0, 0.0]), "radius": 2.0 * scale, "turn": "swept", "name": "Round"});
+            run(&mut s, "solid.fillet", round);
+            let thicken = json!({"bodies": ["W"], "thickness": 0.5 * scale, "symmetric": symmetric});
+            let hour = web_time::Duration::from_secs(3600);
+            let e = solidcraft_doc::trying_faces_for(hour, || s.execute("surface.thicken", &thicken)).unwrap_err().to_string();
+            let way = format!("set that fillet's turn to mitre and its radius to {radius}, then thicken");
+            assert!(e.contains(&way) && !e.contains("control points"), "x{scale}, symmetric {symmetric}: {e}");
+            run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"turn": "mitre", "radius": radius}}));
+            run(&mut s, "surface.thicken", thicken);
+            let v = volume(&mut s) / scale.det_powi(3);
+            assert!(rel(v, volume_at_1) < 1e-4, "x{scale}, symmetric {symmetric}: {v}");
+        }
+    }
+}
+
+/// #46634: `sheet-sharp-corner-reduced-0.80.0.sc` was saved by SolidCraft 0.80.0 (`solidcraft-cli run
+/// --save`): [`sharp_sheet`] three times, its feet rounded at 2 with `fit: reduce`, which took 1.763
+/// for the mitre: `W` and `V` with `turn: swept`, which the release mitred without a word, `A` with
+/// the default. `V` and `A` are thickened by 0.5. They stay mitred when opened, built from nothing and
+/// given other radii, one that is reduced again and one that fits, and the walls after them build.
+/// The walls' volumes are the release's own after the same edits.
+///
+/// Without `fit: reduce` the saved swept turn is refused, as the release refused it; its turn chosen
+/// anew, it builds.
+#[test]
+fn a_sheets_sharp_corner_reduced_by_0_80_0_keeps_its_mitre_when_edited() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-sharp-corner-reduced-0.80.0.sc");
+    let largest = 10.0 * 10.0_f64.to_radians().det_tan();
+    let holds = |s: &mut Session, r: f64, wall: f64, when: &str| {
+        for name in ["W", "V", "A"] {
+            let (area, faces) = sheet_area(s, name);
+            let want = sharp_areas(r).0;
+            assert!(rel(area, want) < 1e-5 && faces == 5, "{when}, {name}: {area}, not {want}, {faces} faces");
+        }
+        let v = volume(s);
+        assert!(rel(v, 2.0 * wall) < 1e-5, "{when}: {v}, not twice {wall}");
+    };
+    let from_nothing = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let (reduced, at_1) = (340.425_834_384_441, 343.471_701_766_606);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, largest, reduced, "opened");
+    // (a later round at one of its corners builds them again with this turn)
+    let (_, _, turn) = s.model.state().body("W").unwrap().body.rounds().unwrap();
+    assert_eq!(turn, solidcraft_kernel::FilletTurn::Mitre);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    holds(&mut s, largest, reduced, "rechecked");
+    holds(&mut from_nothing(&s), largest, reduced, "built from nothing");
+    for (radius, r, wall) in [("2.2 mm", largest, reduced), ("1 mm", 1.0, at_1), ("1.9 mm", largest, reduced)] {
+        for round in ["Round W", "Round V", "Round A"] {
+            run(&mut s, "timeline.edit", json!({"feature": round, "set": {"radius": radius}}));
+        }
+        holds(&mut s, r, wall, radius);
+        holds(&mut from_nothing(&s), r, wall, radius);
+    }
+
+    run(&mut s, "timeline.edit", json!({"feature": "Round W", "set": {"radius": "2 mm"}}));
+    assert!(s.execute("timeline.edit", &json!({"feature": "Round W", "set": {"fit": "exact"}})).is_err());
+    run(&mut s, "timeline.edit", json!({"feature": "Round W", "set": {"fit": "exact", "turn": "swept"}}));
+    let (area, faces) = sheet_area(&mut s, "W");
+    assert!(rel(area, sharp_areas(2.0).1) < 1e-6 && faces == 6, "chosen anew: {area}, {faces} faces");
 }
 
 /// #46634: `sheet-swept-corner-mitred-0.80.0.sc` was saved by SolidCraft 0.80.0 (`solidcraft-cli run
@@ -4262,9 +4439,10 @@ fn a_sheets_swept_corner_mitred_by_0_80_0_stays_mitred_until_its_turn_is_chosen_
     }
     sweeps(&mut s, "changed to mitre and back");
 
-    for thickness in [1, -1] {
-        let e = s.execute("surface.thicken", &json!({"bodies": ["W"], "thickness": thickness})).unwrap_err().to_string();
-        assert!(e.contains("set that fillet's turn to mitre"), "{e}");
+    for (thickness, symmetric) in [(1, false), (-1, false), (1, true)] {
+        let thicken = json!({"bodies": ["W"], "thickness": thickness, "symmetric": symmetric});
+        let e = s.execute("surface.thicken", &thicken).unwrap_err().to_string();
+        assert!(e.contains("set that fillet's turn to mitre") && !e.contains("control points"), "{e}");
     }
     run(&mut s, "timeline.edit", json!({"feature": "Round W", "set": {"turn": "mitre"}}));
     run(&mut s, "surface.thicken", json!({"bodies": ["W"], "thickness": 1}));

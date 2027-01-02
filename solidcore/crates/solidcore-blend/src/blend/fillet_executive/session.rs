@@ -226,12 +226,10 @@ thread_local! {
     static FAILURES_SIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
-    /// The corner noted for [`take_mitred_turn`].
-    static MITRED_TURN: std::cell::RefCell<Option<MitredTurn>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Not upstream: a corner whose turn was left to [`TurnChoice::Auto`] and is mitred, since the
-/// swept turn does not build there.
+/// swept turn does not build there ([`FilletSession::mitred_turn`]).
 ///
 /// [`TurnChoice::Auto`]: crate::blend::blend_corner::TurnChoice::Auto
 #[derive(Debug, Clone, PartialEq)]
@@ -241,37 +239,6 @@ pub struct MitredTurn {
     pub at: Option<[f64; 3]>,
     /// Why the swept turn does not build.
     pub why: String,
-}
-
-/// The first corner this thread's blends mitred where the swept turn does not build, forgetting
-/// it. A caller forgets what an earlier blend noted before its own.
-#[must_use]
-pub fn take_mitred_turn() -> Option<MitredTurn> {
-    MITRED_TURN.with(|c| c.borrow_mut().take())
-}
-
-/// Note `turn` for [`take_mitred_turn`], where nothing is noted yet.
-pub fn note_mitred_turn(turn: MitredTurn) {
-    MITRED_TURN.with(|c| {
-        c.borrow_mut().get_or_insert(turn);
-    });
-}
-
-/// `f`, with what it notes for [`take_mitred_turn`] kept only where it succeeds: a failed blend's
-/// corners are not in the result, and another size can sweep them.
-///
-/// # Errors
-///
-/// Those of `f`.
-pub fn noting_mitred_turns<T, E>(
-    f: impl FnOnce() -> std::result::Result<T, E>,
-) -> std::result::Result<T, E> {
-    let earlier = take_mitred_turn();
-    let made = f();
-    if made.is_err() || earlier.is_some() {
-        MITRED_TURN.with(|c| *c.borrow_mut() = earlier);
-    }
-    made
 }
 
 /// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
@@ -955,6 +922,9 @@ struct SessionObjects<'target> {
     /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
     /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
     met_a_turn: bool,
+    /// Not upstream: the first corner the corners step mitred because the swept turn Auto asks for
+    /// does not build there ([`FilletSession::mitred_turn`]).
+    mitred_turn: Option<MitredTurn>,
     /// Not upstream (solidcraft#20018): sides roll over at a joint of the blend too
     /// ([`FilletSession::set_roll_over_at_joints`]).
     roll_over_at_joints: bool,
@@ -2921,6 +2891,7 @@ impl<'target> FilletSession<'target> {
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
+                mitred_turn: None,
                 roll_over_at_joints: false,
                 tubes_left_to_caller: false,
                 kept_a_side_at_a_joint: false,
@@ -3697,6 +3668,7 @@ impl<'target> FilletSession<'target> {
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
+            mitred_turn,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -4256,7 +4228,7 @@ impl<'target> FilletSession<'target> {
                                 .strip_prefix("Fillet Error:")
                                 .unwrap_or(why)
                                 .trim_start();
-                            note_mitred_turn(MitredTurn {
+                            mitred_turn.get_or_insert_with(|| MitredTurn {
                                 at: at.map(|p| [p.x, p.y, p.z]),
                                 why: why.to_owned(),
                             });
@@ -4796,6 +4768,14 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn met_a_turn(&self) -> bool {
         self.objects.met_a_turn
+    }
+
+    /// Not upstream: the first corner whose turn was left to
+    /// [`TurnChoice::Auto`](crate::blend::blend_corner::TurnChoice::Auto) and is mitred, since the
+    /// swept turn does not build there, with the reason.
+    #[must_use]
+    pub fn mitred_turn(&self) -> Option<&MitredTurn> {
+        self.objects.mitred_turn.as_ref()
     }
 
     /// Not upstream (solidcraft#20018): whether a side whose rail comes onto its own face at a

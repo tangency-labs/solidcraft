@@ -1711,22 +1711,15 @@ fn fillet_fitted(
     }
 }
 
-/// `build`, the constant rounds of `body` with `turn`, and for swept turns on a surface body the
-/// note of a corner that is mitred all the same: where, and why it is not swept.
-pub(crate) fn noting_unswept<T, E>(
-    body: &kernel::Body,
-    turn: crate::FilletTurn,
-    build: impl FnOnce() -> std::result::Result<T, E>,
-) -> std::result::Result<(T, Option<String>), E> {
-    // what an earlier blend on this thread noted is not this one's
-    let _ = kernel::take_mitred_turn();
-    let made = build()?;
-    let mitred = kernel::take_mitred_turn().filter(|_| turn == crate::FilletTurn::Swept && body.is_surface());
-    let note = mitred.map(|kernel::MitredTurn { at, why }| {
-        let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
-        format!("Not every corner is swept, and one that is not is mitred: the fillet's swept corner{at} is not built: {why}")
-    });
-    Ok((made, note))
+/// The note of a corner that is mitred all the same in `rounded`, the constant rounds of `body` with
+/// `turn`: where, and why it is not swept. Only for swept turns on a surface body.
+pub(crate) fn unswept_note(body: &kernel::Body, turn: crate::FilletTurn, rounded: &kernel::Body) -> Option<String> {
+    if turn != crate::FilletTurn::Swept || !body.is_surface() {
+        return None;
+    }
+    let kernel::MitredTurn { at, why } = rounded.mitred_turn()?;
+    let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+    Some(format!("Not every corner is swept, and one that is not is mitred: the fillet's swept corner{at} is not built: {why}"))
 }
 
 /// [`fillet_fitted`]'s work.
@@ -1737,6 +1730,16 @@ fn fillet_as_fitted(
     fit: crate::FilletFit,
     turn: kernel::FilletTurn,
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
+    // Reduced, the default turn on a surface body is the mitre wherever a radius builds it, as in
+    // every release before such a corner could be swept (#46634): a design's later features were made
+    // on that corner. Swept turns come after every mitre. (One edge has no corner to turn.)
+    if fit == crate::FilletFit::Reduce && turn == kernel::FilletTurn::MitreFirst && edges.len() > 1 && body.is_surface() {
+        match fillet_as_fitted(body, edges, r, fit, kernel::FilletTurn::Mitre) {
+            Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => return Err(stopped),
+            Err(_) => {}
+            mitred => return mitred,
+        }
+    }
     let blended = || kernel::fillet_removing(body, edges, r, turn);
     // A reduced radius is searched from the size the refusal names, and the design keeps what the
     // search ends on: the search's own size is asked for, not the size a reader is told of.
@@ -25152,11 +25155,15 @@ fn blend_body(
     if let (FeatureKind::Fillet { turn, swept_sheets, .. }, Some(own)) = (&f.kind, saved)
         && let Some(now) = own.shapes.insert(crate::saved_radii::rounded_shapes(&mb.body, edges, r)?.unwrap_or_default()).get(..edges.len())
         && let Some(radii) = crate::SavedRadii::held(own.saved, r, own.count, now)
-        && let Some(nb) = fillet_as_saved(&mb.body, edges, &radii, turn.on(*swept_sheets, &mb.body).kernel())?
+        && let turn = turn.on(*swept_sheets, &mb.body)
+        && let Some(nb) = fillet_as_saved(&mb.body, edges, &radii, turn.kernel())?
     {
         let reduced = radii.iter().any(|x| *x < r);
         if reduced {
             append_warning(warning, saved_radii_note(&radii, r));
+        }
+        if let Some(note) = unswept_note(&mb.body, turn, &nb) {
+            append_warning(warning, note);
         }
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), reduced.then_some(radii), Vec::new()));
     }
@@ -25266,11 +25273,11 @@ fn blend_raw(
         }
         FeatureKind::Fillet { fit, turn, swept_sheets, .. } => {
             let turn = turn.on(*swept_sheets, &mb.body);
-            let ((b, u, removed), unswept) = noting_unswept(&mb.body, turn, || fillet_fitted(&mb.body, edges, r, *fit, turn.kernel()))?;
+            let (b, u, removed) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
             }
-            if let Some(note) = unswept {
+            if let Some(note) = unswept_note(&mb.body, turn, &b) {
                 append_warning(warning, note);
             }
             gone = removed;

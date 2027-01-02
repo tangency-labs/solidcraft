@@ -315,6 +315,7 @@ pub(super) fn rounds_meeting_past_a_joint(
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
+        mitred: None,
     }))
 }
 

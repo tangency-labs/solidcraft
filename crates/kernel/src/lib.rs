@@ -433,13 +433,6 @@ pub struct MitredTurn {
     pub why: String,
 }
 
-/// The first corner mitred where a swept turn does not build (the stub build makes no round).
-#[cfg(not(feature = "solidcore"))]
-#[must_use]
-pub fn take_mitred_turn() -> Option<MitredTurn> {
-    None
-}
-
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]

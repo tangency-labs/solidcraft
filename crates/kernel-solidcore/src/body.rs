@@ -415,6 +415,9 @@ pub struct Body {
     /// anything else that makes a body leaves them out, and so does every new history: the rounds
     /// are over the body its history is over, unless they carry their own step.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::RoundsOf>>,
+    /// The first corner the rounds that made this body mitred because the swept turn asked for
+    /// does not build there ([`Body::mitred_turn`]).
+    pub(crate) mitred: Option<std::sync::Arc<crate::MitredTurn>>,
     /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
     /// heals tried on it that kept nothing, made once and shared by clones, which share the
     /// record. A body made of another record starts with nothing known.
@@ -1419,6 +1422,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            mitred: None,
             known: std::sync::Arc::default(),
         }
     }
@@ -2686,7 +2690,7 @@ impl Body {
     /// A proved no-op: keep the geometry with identity history over this step's input.
     /// The preceding fillet's rounds refer to its own input, not to this one.
     pub(crate) fn unchanged_step(&self) -> Body {
-        Body { history: Some(self.kept_identity()), rounds: None, ..self.clone() }
+        Body { history: Some(self.kept_identity()), rounds: None, mitred: None, ..self.clone() }
     }
 
     /// Attach the history of the operation that made this body from `operands`, after checking
@@ -2729,6 +2733,19 @@ impl Body {
         let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
         self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(Box::new(rounds))));
         self
+    }
+
+    /// This body with the corner `mitred` its rounds noted ([`Body::mitred_turn`]).
+    pub(crate) fn with_mitred_turn(mut self, mitred: Option<crate::MitredTurn>) -> Self {
+        self.mitred = mitred.map(std::sync::Arc::new);
+        self
+    }
+
+    /// Where the fillet that made this body was to sweep its turns ([`crate::FilletTurn::Auto`]):
+    /// the first corner it mitred because the swept turn does not build there. For the caller of
+    /// that fillet: a saved model does not keep it.
+    pub fn mitred_turn(&self) -> Option<&crate::MitredTurn> {
+        self.mitred.as_deref()
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
@@ -4228,6 +4245,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            mitred: None,
             known: std::sync::Arc::default(),
         })
     }
@@ -4278,6 +4296,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            mitred: None,
             known: std::sync::Arc::default(),
         })
     }

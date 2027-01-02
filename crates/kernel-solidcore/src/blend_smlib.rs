@@ -605,7 +605,7 @@ mod imp {
                 (None, false) => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
                 (None, true) => b.blend_dropping_into_square_walls(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
-            .map(|(out, dropped, _)| (out, dropped));
+            .map(|(out, notes, _)| (out, notes.dropped));
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
@@ -631,8 +631,9 @@ mod imp {
                 (None, false) => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
                 (None, true) => b.blend_dropping_into_square_walls(Blend::Round, turn, &picked.points, sizes, tol),
             })
-            .map(|(out, dropped, _)| {
-                (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
+            .map(|(out, notes, _)| {
+                let rounds = picked.edges.iter().copied().zip(sizes.iter().copied()).collect();
+                (out.with_rounds(body, rounds, fillet_turn).with_mitred_turn(notes.mitred), notes.dropped)
             }),
         }
     }
@@ -657,6 +658,7 @@ mod imp {
         let mut out = body.clone();
         let mut history: Option<History> = None;
         let mut dropped = vec![false; picked.edges.len()];
+        let mut mitred = None;
         for (k, group) in groups.iter().enumerate() {
             let mut group = group.clone();
             let mut at: Vec<Vec3> = group.iter().filter_map(|&i| picked.points.get(i)).map(|p| Vec3::new(p[0], p[1], p[2])).collect();
@@ -692,9 +694,10 @@ mod imp {
                 (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
                 _ => None,
             };
+            mitred = mitred.or_else(|| next.mitred_turn().cloned());
             out = next;
         }
-        Ok(Some((out.with_checked_history(history, &record::counts(&[body])), dropped)))
+        Ok(Some((out.with_checked_history(history, &record::counts(&[body])).with_mitred_turn(mitred), dropped)))
     }
 
     /// The blend `later` makes of its base, every round from the earliest meeting the new edges'
@@ -723,7 +726,7 @@ mod imp {
         let tol = pick_tolerance(base);
         let chord = (base.size() * 2e-3).max(1e-3);
         let mut no_point = false;
-        let (out, dropped, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
+        let (out, notes, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_dropping_turns_edges(Blend::Round, turn, &edge_turns, edge_ids, &radii),
             // The points only where SMLib's edges are not numbered as `base`'s.
             None => {
@@ -740,9 +743,11 @@ mod imp {
         })
         .map_err(|e| if no_point { failed(what, "corner", "an earlier round's edge has no curve or points to pick it by") } else { e })?;
         // The new edges are the last of `later.edges`.
+        let dropped = notes.dropped;
         let dropped_new = dropped.get(dropped.len().saturating_sub(later.new_count())..).map(<[bool]>::to_vec).unwrap_or_default();
         let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
-        Ok((out.with_checked_history(history, &record::counts(&[body])).inherit_regularization_protection(body), dropped_new))
+        let out = out.with_checked_history(history, &record::counts(&[body])).inherit_regularization_protection(body);
+        Ok((out.with_mitred_turn(notes.mitred), dropped_new))
     }
 
     /// Rounds with corner setbacks: each corner point picks the body's nearest vertex (within

@@ -149,6 +149,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         meshes: _,
         unchecked: _,
         rounds: _,
+        mitred: _,
         rounds_extended: _,
         known: _,
     } = body;

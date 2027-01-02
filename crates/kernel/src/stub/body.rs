@@ -2988,6 +2988,12 @@ impl Body {
         self
     }
 
+    /// The corner a fillet mitred though it was to sweep it: none, as the stub makes no round.
+    #[must_use]
+    pub fn mitred_turn(&self) -> Option<&crate::MitredTurn> {
+        None
+    }
+
     /// The same body: the stub knows no rounds to blend again later.
     ///
     /// # Errors

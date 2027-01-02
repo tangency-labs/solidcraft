@@ -713,8 +713,6 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::ChamfersAsBeforeScope;
 /// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
 pub use solidcore_ops::blend::take_narrow_rim_chamfer;
-/// The first corner this thread's rounds mitred where a swept turn does not build, forgetting it.
-pub use solidcore_ops::blend::{MitredTurn, take_mitred_turn};
 pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
@@ -744,6 +742,8 @@ pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, Ru
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
 /// What [`chamfer_corner_scope`] holds.
 pub use solidcraft_smlib::ChamferCornerScope;
+/// A corner mitred where a swept turn does not build ([`Body::mitred_turn`]): its place, and why.
+pub use solidcraft_smlib::MitredTurn;
 /// What [`fillet_overflow_scope`] holds.
 pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
