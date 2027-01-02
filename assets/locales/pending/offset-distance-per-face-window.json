@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.distance_per_face": "Distance per Face",
+    "ui.face_distance": "Face distance",
+    "ui.face_distance_tip": "This face's own distance. Empty: the Distance above."
+  },
+  "ar": {
+    "ui.distance_per_face": "المسافة لكل وجه",
+    "ui.face_distance": "مسافة الوجه",
+    "ui.face_distance_tip": "المسافة الخاصة بهذا الوجه. إذا كانت فارغة: المسافة أعلاه."
+  },
+  "de": {
+    "ui.distance_per_face": "Abstand je Fläche",
+    "ui.face_distance": "Flächenabstand",
+    "ui.face_distance_tip": "Der eigene Abstand dieser Fläche. Leer: der Abstand oben."
+  },
+  "he": {
+    "ui.distance_per_face": "מרחק לכל פאה",
+    "ui.face_distance": "מרחק הפאה",
+    "ui.face_distance_tip": "המרחק של הפאה הזאת בלבד. ריק: המרחק שלמעלה."
+  },
+  "ja": {
+    "ui.distance_per_face": "面ごとの距離",
+    "ui.face_distance": "面の距離",
+    "ui.face_distance_tip": "この面だけの距離。空欄の場合は上の距離を使います。"
+  },
+  "ko": {
+    "ui.distance_per_face": "면별 거리",
+    "ui.face_distance": "면 거리",
+    "ui.face_distance_tip": "이 면만의 거리입니다. 비워 두면 위의 거리를 따릅니다."
+  },
+  "vi": {
+    "ui.distance_per_face": "Khoảng cách theo từng mặt",
+    "ui.face_distance": "Khoảng cách của mặt",
+    "ui.face_distance_tip": "Khoảng cách riêng của mặt này. Để trống: dùng Khoảng cách ở trên."
+  },
+  "zh": {
+    "ui.distance_per_face": "每个面的距离",
+    "ui.face_distance": "面距离",
+    "ui.face_distance_tip": "此面自己的距离。留空则使用上方的距离。"
+  }
+}

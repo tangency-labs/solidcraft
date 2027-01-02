@@ -229,6 +229,8 @@ mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
 #[cfg(test)]
+mod offset_per_face_dialog_tests;
+#[cfg(test)]
 mod patch_dialog_tests;
 
 #[cfg(test)]
@@ -393,6 +395,7 @@ pub mod personal_sheet_rules;
 pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
+pub mod pick_values;
 pub(crate) mod place_gizmo;
 mod plane_resize;
 mod plugin_events;

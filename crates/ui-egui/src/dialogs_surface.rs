@@ -4,6 +4,7 @@
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
+use crate::pick_values::{PickValue, SavedValues};
 use crate::tool_form::{Field, Numeric};
 
 pub(crate) use cad_values::Vec3;
@@ -39,6 +40,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             tolerance: String = String::new() => tolerance.as_ref().map(ToString::to_string).unwrap_or_default(),
             // Open Advanced, which holds the tolerance, once when it is next drawn (one is in use).
             show_advanced: bool = false => tolerance.is_some(),
+            // The picked faces with a distance of their own (Distance per Face); `saved`: the
+            // distances an edited feature was opened with. `for_feature` fills them in and `commands`
+            // sends what they make. `show_own`: open the section once when it is next drawn.
+            own: Vec<PickValue> = Vec::new() => Vec::new(),
+            show_own: bool = false => false,
+            saved: Option<Box<SavedValues>> = None => None,
         } => json!({"distance": distance, "corners": if *apart { "apart" } else { "extended" }});
         Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Stitch { tolerance, allow_open, stays_surface, .. }) {
@@ -1071,8 +1078,10 @@ pub(crate) fn rows(
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
         }
-        Surf::Offset { distance, chain, apart, .. } => {
-            enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+        Surf::Offset { distance, chain, apart, own, .. } => {
+            // Greyed while every face has a distance of its own: there is none it would move.
+            let moves = crate::pick_values::uses_main(own, items(inputs, 0));
+            enter |= render(host, [Field::expr("distance", "Distance", distance, "").enabled(moves)]);
             let mut corners = usize::from(*apart);
             let several = offset_joins(*chain, inputs);
             let mut options = vec![Field::toggle("chain", "Tangent chain", chain)];
@@ -2072,13 +2081,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.patch", p)
         }
-        Surf::Offset { chain, tolerance, .. } => {
+        Surf::Offset { distance, chain, tolerance, own, saved, .. } => {
             need(0, "the faces to offset")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             if faces.is_empty() {
                 return Err("pick faces to offset".into());
             }
-            let mut p = json!({"body": body, "faces": faces});
+            let distance = crate::pick_values::sent(distance, own, saved.as_deref(), items(inputs, 0));
+            let mut p = json!({"body": body, "faces": faces, "distance": distance});
             if *chain {
                 p["chain"] = json!(true);
             }
@@ -2903,7 +2913,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceOffset { faces, body, tolerance, shown_pick, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceOffset { faces, body, tolerance, shown_pick, picks_on_bodies, distance, face_distances, .. } => {
             // The box emptied goes back to the default: named, or the edit keeps the saved value.
             if tolerance.is_some() {
                 kept.insert("tolerance".into(), Value::Null);
@@ -2916,7 +2926,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     crate::dialogs::saved_face_sel(s, on, p)
                 }
             };
-            (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| pick(p.0)).collect()])
+            let mut k = Surf::simple_restore(kind)?;
+            let picked: Vec<Option<Sel>> = faces.iter().map(|p| pick(p.0)).collect();
+            if let Surf::Offset { distance: main, own, show_own, saved, .. } = &mut k
+                && let Some((shown, cards, opened)) = crate::pick_values::restored(&picked, distance, face_distances)
+            {
+                *main = shown;
+                *show_own = !cards.is_empty();
+                *own = cards;
+                *saved = Some(Box::new(opened));
+            }
+            (k, vec![picked.into_iter().flatten().collect()])
         }
         FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, picks_on_bodies, .. } => {
             let k = Surf::Ruled {

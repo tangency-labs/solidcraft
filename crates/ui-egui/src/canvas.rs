@@ -575,7 +575,8 @@ fn stored_plane(d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 /// edge (#20233) alone places the plane: the axis, so the angle box stands beside it.
 fn anchor_item(app: &SolveApp, d: &Dialog) -> Option<Sel> {
     let items = &d.inputs.first()?.items;
-    let first = match items.first() {
+    // With sizes of their own on some picks, the arrow is on one that the main row moves.
+    let first = match crate::pick_values::main_pick(&d.kind, items).or(items.first()) {
         Some(first) => first.clone(),
         None if matches!(d.kind, Kind::AnglePlane { .. }) => d.inputs.get(1)?.items.first()?.clone(),
         None => return None,

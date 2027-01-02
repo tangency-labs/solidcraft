@@ -1196,6 +1196,8 @@ pub struct Dialog {
     /// The listed item (and its input) whose row is under the pointer: the view lights it as a
     /// hover (`viewport::list_hover`).
     pub(crate) list_hover: Option<(usize, Sel)>,
+    /// `list_hover` is of a card with a pick's own size ([`crate::pick_values`]), not of a listed row.
+    pub(crate) card_hover: bool,
     /// The listed item (and its input) whose member or plate is under the pointer in the view:
     /// its row is lit and scrolled into sight (`viewport::preview_row_hover`).
     pub(crate) view_hover: Option<(usize, Sel)>,
@@ -1760,6 +1762,7 @@ impl Dialog {
             pattern_marker_owner: std::sync::Arc::new(()),
             listed: None,
             list_hover: None,
+            card_hover: false,
             view_hover: None,
             marked: None,
             shell_chain: Default::default(),
@@ -3016,6 +3019,10 @@ impl Dialog {
     pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
         if matches!(self.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. })) && crate::sketch_move_ui::enabled(&self.extra) {
             // The spatial canvas box reads its own world-axis fields.
+            return None;
+        }
+        // With a distance of its own on every face, Offset's Distance has none to move.
+        if !crate::pick_values::main_moves(self) {
             return None;
         }
         let move_field = crate::dialogs_move::value_field(self);
@@ -7280,6 +7287,7 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     let ours = |h: &Option<(usize, Sel)>| {
         h.as_ref().is_some_and(|(i, _)| {
             drawn.contains(i)
+                && !d.card_hover
                 && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i)
                 && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, *i)
         })
@@ -7288,6 +7296,7 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     if hovered.is_some() || ours(&d.list_hover) {
         repaint = d.list_hover != hovered;
         d.list_hover = hovered;
+        d.card_hover = false;
     }
     if let Some(i) = events.toggle_list.and_then(|at| pick_index(d, at))
         && !crate::dialogs_frame::toggle_own_rows(&mut d.kind, i)
@@ -10680,8 +10689,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             opts.direction = fresh.direction;
         }
         // A tolerance that comes back opens the section it is in.
-        (Kind::Surface(crate::dialogs_surface::Surf::Offset { tolerance, show_advanced, .. }), _) => {
+        // What was set on single faces belonged to that window's picks.
+        (Kind::Surface(crate::dialogs_surface::Surf::Offset { tolerance, show_advanced, own, show_own, saved, .. }), _) => {
             *show_advanced = !tolerance.trim().is_empty();
+            own.clear();
+            *show_own = false;
+            *saved = None;
         }
         // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
         // curve, so a new Offset Curve adds one of its own.

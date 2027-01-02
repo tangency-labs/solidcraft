@@ -2974,11 +2974,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if d.legacy_closed_sheet {
                 keep_as_surface_row(host, &mut d.extra);
             }
-            // Last, so no row moves when Extend's Options show.
+            // Last, so no row moves when Extend's Options or Offset's Distance per Face show.
+            let mut pointed = crate::pick_values::Pointed::default();
             if let Kind::Surface(k) = &mut d.kind {
                 enter |= crate::dialogs_surface::offset_advanced(host, k, &d.inputs);
                 crate::dialogs_surface::extend_options(app, host, k, &d.inputs);
+                enter |= crate::pick_values::rows(host, k, selection::items(&d.inputs, 0), &mut pointed);
             }
+            crate::pick_values::apply(d, &app.session, host, pointed);
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),

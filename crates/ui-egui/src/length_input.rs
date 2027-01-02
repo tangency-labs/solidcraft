@@ -357,12 +357,13 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
             Surf::Extrude { distance, to_offset, start, .. } => vec![distance, to_offset, start],
-            Surf::Offset { distance, tolerance, .. } => {
+            Surf::Offset { distance, tolerance, own, saved, .. } => {
                 // The tolerance once one is typed: its box is folded away, empty for the default.
                 let mut values = vec![distance];
                 if !tolerance.trim().is_empty() {
                     values.push(tolerance);
                 }
+                values.extend(crate::pick_values::lengths(own, saved));
                 values
             }
             Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
