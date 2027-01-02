@@ -266,41 +266,18 @@ fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) 
     let origin = if offset { offset_hatch_origin(&boundaries, angle, spacing_mm) } else { Vec2::ZERO };
     let mut out = Vec::new();
     for (region, boundary) in regions.iter().zip(&boundaries) {
-        // Near a sharp tip, or in a sliver, the thinned sides can meet where the full outline's don't.
+        // Near a sharp tip, or in a sliver, the thinned sides can meet where the full outline's don't;
+        // if exact arc clipping still cannot decide a doubtful corner, fall back to the flattened
+        // outline for that face so one doubtful contact never costs the whole part its hatching.
         let lines = |boundary: &Region2| clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, origin);
-        out.extend(lines(boundary).or_else(|_| lines(&polygonal(region)))?);
+        out.extend(lines(boundary).or_else(|_| lines(&polygonal(region))).or_else(|_| lines(&flattened(region)))?);
     }
     Ok(out)
 }
 
-/// A full turn or one ordered partition of it. The kernel's arc partition check
-/// takes counter-clockwise endpoints. Keep the exact stored centre and radius
-/// and rule out reversals and extra turns before discarding the sweep fields.
+/// A full turn or one ordered partition of it, keeping the exact stored centre and radius.
 fn full_circle(ring: &Loop2) -> Option<(Vec2, f64)> {
-    use std::f64::consts::TAU;
-
-    let &Seg2::Arc { center, radius, start, sweep } = ring.segs.first()? else { return None };
-    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 || !start.is_finite() {
-        return None;
-    }
-    if ring.segs.len() == 1 {
-        return (sweep.abs() == TAU).then_some((center, radius));
-    }
-    // Match closed_arc_circle's input cap before allocating its endpoint list.
-    if ring.segs.len() > 512 || !ring.is_closed(EPS) {
-        return None;
-    }
-    let mut arcs = Vec::new();
-    for seg in &ring.segs {
-        let &Seg2::Arc { center: c, radius: r, sweep: turn, .. } = seg else { return None };
-        if c != center || r != radius || !turn.is_finite() || turn == 0.0 || turn.abs() >= TAU || turn.is_sign_positive() != sweep.is_sign_positive()
-        {
-            return None;
-        }
-        arcs.push(if turn > 0.0 { (center, seg.start(), seg.end()) } else { (center, seg.end(), seg.start()) });
-    }
-    cad_geom::sketch::closed_arc_circle(&arcs)?;
-    Some((center, radius))
+    ring.full_circle(EPS)
 }
 
 /// Flattening two almost coincident circles independently can make the polygons cross.
@@ -340,7 +317,7 @@ fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_m
         };
         all.extend(match circular_boundary(region) {
             Some(boundary) => across(&boundary)?,
-            None => across(&polygonal(&thinned(region))).or_else(|_| across(&polygonal(region)))?,
+            None => across(&polygonal(&thinned(region))).or_else(|_| across(&polygonal(region))).or_else(|_| across(&flattened(region)))?,
         });
     }
     Ok(all)
@@ -380,40 +357,18 @@ fn thinned(region: &Region2) -> Region2 {
     Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
 }
 
-/// `region` with each curved loop followed to within [`FLATTEN_MM`] by straight sides.
-/// Canonical full-circle holes are preserved as exact single-turn circles whenever their
-/// bounding box is clear of every curved segment of `region.outer` (padded by [`FLATTEN_MM`]),
-/// so interior holes in polygonal or filleted plates clip analytically while holes close to a
-/// flattened outer curve stay topology-consistent with it.
+/// `region` with only spline and higher-order curve segments (`Cubic`, `Conic`, `Bezier`)
+/// followed to within [`FLATTEN_MM`] by straight sides. Straight `Seg2::Line` segments,
+/// partial `Seg2::Arc` segments, and canonical full-circle loops are kept exact unless a
+/// hole's box meets a flattened higher-order curve on `region.outer`.
 pub(crate) fn polygonal(region: &Region2) -> Region2 {
-    let ring = |l: &Loop2| {
-        let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
-        points.dedup();
-        if points.len() > 1 && points.first() == points.last() {
-            points.pop();
-        }
-        Loop2::polygon(&points)
-    };
-    let curved_boxes: Vec<cad_geom::Aabb2> = region
-        .outer
-        .segs
-        .iter()
-        .filter(|seg| !matches!(seg, Seg2::Line { .. }))
-        .map(|seg| {
-            let b = seg.bounds();
-            cad_geom::Aabb2 { min: Vec2::new(b.min.x - FLATTEN_MM, b.min.y - FLATTEN_MM), max: Vec2::new(b.max.x + FLATTEN_MM, b.max.y + FLATTEN_MM) }
-        })
-        .collect();
-    let hole = |l: &Loop2| {
-        if let Some((center, radius)) = full_circle(l) {
-            let hb = cad_geom::Aabb2 { min: Vec2::new(center.x - radius, center.y - radius), max: Vec2::new(center.x + radius, center.y + radius) };
-            if !curved_boxes.iter().any(|cb| cb.meets(&hb)) {
-                return Loop2::circle(center, radius).reversed();
-            }
-        }
-        ring(l)
-    };
-    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(hole).collect() }
+    region.flatten_higher_order(FLATTEN_MM, EPS)
+}
+
+/// `region` with all non-full-circle loops flattened to within [`FLATTEN_MM`], used as a
+/// per-face fallback when exact arc clipping cannot decide a doubtful contact.
+pub(crate) fn flattened(region: &Region2) -> Region2 {
+    region.flatten_non_circles(FLATTEN_MM, EPS)
 }
 
 /// Whether `region` is narrower than `spacing` everywhere: it would get one hatch line at most.
@@ -677,6 +632,9 @@ pub(super) fn part_names(part: &Body, section: &Body) -> std::result::Result<Par
     };
     // The cut body's edges as points, read only if the cut crosses a wall side on.
     let mut points: Option<Vec<Vec<Vec3>>> = None;
+    // Lazily index edges by incident face so flat-wall cut edges do not scan `history.edges`
+    // linearly ($O(E^2)$ on plates with many polygonal holes or slots).
+    let mut edges_by_face: Option<Vec<Vec<usize>>> = None;
     // Cache each face's plane so a cut cap meeting many walls does not re-scan the shell per edge.
     let mut face_planes: BTreeMap<usize, Option<Plane>> = BTreeMap::new();
     let mut curved: Vec<(usize, usize, usize, Vec3, Vec3)> = Vec::new();
@@ -711,7 +669,24 @@ pub(super) fn part_names(part: &Body, section: &Body) -> std::result::Result<Par
             continue;
         }
         let (Some(&start), Some(&end)) = (line.first(), line.last()) else { continue };
-        let walls = history.edges.iter().enumerate().filter(|(other, prov)| *other != edge && prov.faces.contains(&wall));
+        let by_face = edges_by_face.get_or_insert_with(|| {
+            let mut map = vec![Vec::new(); history.faces.len()];
+            for (e, p) in history.edges.iter().enumerate() {
+                for &f in &p.faces {
+                    if let Some(slot) = map.get_mut(f) {
+                        slot.push(e);
+                    }
+                }
+            }
+            map
+        });
+        let walls = by_face
+            .get(wall)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&other| other != edge)
+            .filter_map(|other| Some((other, history.edges.get(other)?)));
         // How far each edge of the wall runs along the cut line.
         let runs = walls.filter_map(|(other, prov)| Some((run_along(start, end, points.get(other)?)?, piece(prov)?)));
         if let Some((_, part)) = runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0))
@@ -1396,78 +1371,6 @@ mod tests {
         assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
     }
 
-    #[test]
-    fn thin_eccentric_annulus_and_filleted_plate_holes_hatch_consistently() {
-        // Outer circle R=10 at (0,0) and inner circle R=9.98 at (0.005,0): wall thickness
-        // is 0.015 mm (< FLATTEN_MM = 0.05 mm). `circular_boundary` keeps both circles exact
-        // and `thin_face_lines` hatches the eccentric annulus analytically with zero flattening.
-        let eccentric = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::new(0.005, 0.0), 9.98).reversed()] };
-        assert!(circular_boundary(&eccentric).is_some());
-        let strokes = thin_face_lines(std::slice::from_ref(&eccentric), FRAC_PI_4, 2.5, EPS).expect("eccentric annulus must hatch analytically");
-        assert!(!strokes.is_empty());
-
-        // Filleted rectangle (straight sides + one R=5 corner arc at top-right):
-        // an interior circular hole clear of the corner arc stays analytic, while a hole
-        // whose box meets the corner arc's FLATTEN_MM-padded box is flattened consistently.
-        let filleted_outer = Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
-                Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(40.0, 35.0) },
-                Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
-                Seg2::Line { a: Vec2::new(35.0, 40.0), b: Vec2::new(0.0, 40.0) },
-                Seg2::Line { a: Vec2::new(0.0, 40.0), b: Vec2::new(0.0, 0.0) },
-            ],
-        };
-        let filleted_plate = Region2 {
-            outer: filleted_outer,
-            holes: vec![Loop2::circle(Vec2::new(15.0, 15.0), 3.0).reversed(), Loop2::circle(Vec2::new(35.0, 35.0), 3.0).reversed()],
-        };
-        let converted = polygonal(&filleted_plate);
-        assert!(matches!(converted.holes[0].segs.first(), Some(Seg2::Arc { .. })));
-        assert!(matches!(converted.holes[1].segs.first(), Some(Seg2::Line { .. })));
-        let strokes = lines_across(std::slice::from_ref(&filleted_plate), FRAC_PI_4, 2.5, false)
-            .expect("filleted plate with interior and corner-adjacent circular holes must hatch");
-        assert!(!strokes.is_empty());
-    }
-
-    #[test]
-    fn perforated_sheet_with_500_circular_holes_hatches_to_exact_circle_endpoints() {
-        // 20 x 25 = 500 circular holes (R = 3 mm, 10 mm pitch) exceeds the ~455-hole
-        // ceiling of 18-gon flattening (500 * 18 = 9,000 > MAX_INPUT_PIECES = 8,192).
-        let mut holes = Vec::with_capacity(500);
-        for row in 0..25 {
-            for col in 0..20 {
-                let c = Vec2::new(10.0 + f64::from(col) * 10.0, 10.0 + f64::from(row) * 10.0);
-                holes.push(Loop2::circle(c, 3.0).reversed());
-            }
-        }
-        let plate =
-            Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(210.0, 0.0), Vec2::new(210.0, 260.0), Vec2::new(0.0, 260.0)]), holes };
-        let strokes =
-            lines_across(std::slice::from_ref(&plate), 0.0, 2.5, false).expect("500-hole perforated sheet must hatch through drawing_view_hatch");
-        // Each of the 25 rows is crossed by 3 horizontal lines (y_c - 2.5, y_c, y_c + 2.5),
-        // each crossing 20 holes -> 21 strokes per crossing line, plus uncrossed lines.
-        assert!(strokes.len() > 1500, "expected >1500 clipped strokes, got {}", strokes.len());
-        // Line y = 12.5 lies 2.5 mm above row 0's centres (y_c = 10.0, R = 3.0), so the
-        // first hole at (10.0, 10.0) cuts it at x = 10.0 - sqrt(3.0^2 - 2.5^2) = 10.0 - sqrt(2.75).
-        let expected_x = 10.0 - (3.0_f64 * 3.0 - 2.5 * 2.5).sqrt();
-        let hits_exact_circle = strokes.iter().any(|seg| match *seg {
-            Seg2::Line { a, b } => (a.y - 12.5).abs() < 1e-9 && (b.y - 12.5).abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
-            _ => false,
-        });
-        assert!(hits_exact_circle, "expected a horizontal hatch stroke at y=12.5 ending on the exact circle at x={expected_x}");
-
-        // Circular outer with a polygonal (rectangular) hole falls back cleanly to polygonal().
-        let circ_with_rect_hole = Region2 {
-            outer: Loop2::circle(Vec2::ZERO, 20.0),
-            holes: vec![Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(-5.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0)])],
-        };
-        assert!(circular_boundary(&circ_with_rect_hole).is_none());
-        let mixed_strokes = lines_across(std::slice::from_ref(&circ_with_rect_hole), FRAC_PI_4, 2.5, false)
-            .expect("circular outer with polygonal hole must hatch cleanly");
-        assert!(!mixed_strokes.is_empty());
-    }
-
     /// Batched curved-wall normal lookups and cached cap planes in `part_names` map every
     /// through-hole cut edge on a multi-hole plate: cut straight across, to a round edge of its
     /// cylindrical wall, and cut through a row's axes, to the walls' silhouettes. Every outer
@@ -1554,5 +1457,361 @@ mod tests {
             }
         }
         [silhouettes, rounds, flats]
+    }
+
+    /// A sectioned plate with many square through-holes maps every flat hole wall's cut line
+    /// segment (and all four outer walls) to an edge of that exact wall face without scanning
+    /// `history.edges` quadratically.
+    #[test]
+    fn part_names_maps_flat_wall_line_segments_on_a_multi_square_hole_plate() {
+        let mut plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 10.0)).unwrap();
+        let mut tools = Vec::new();
+        for ix in 0..4 {
+            for iy in 0..3 {
+                let x0 = 6.0 + ix as f64 * 12.0;
+                let y0 = 6.0 + iy as f64 * 12.0;
+                tools.push(box_solid(Vec3::new(x0, y0, -2.0), Vec3::new(x0 + 4.0, y0 + 4.0, 12.0)).unwrap());
+            }
+        }
+        let tool_refs: Vec<&Body> = tools.iter().collect();
+        let holes = solidcraft_kernel::union_all(&tool_refs).unwrap();
+        plate = boolean(&plate, &holes, BoolOp::Cut).unwrap().unwrap();
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).unwrap();
+        let (kept, _) = half_space(&plate, &plane, true).unwrap();
+        let section = kept.unwrap();
+
+        let names = part_names(&plate, &section).unwrap();
+        let history = traced(&section).unwrap();
+        let mut flat_cut_edges = 0usize;
+        let mut flat_wall_faces = std::collections::BTreeSet::new();
+        let mut flat_part_edges = std::collections::BTreeSet::new();
+        for (edge, prov) in history.edges.iter().enumerate() {
+            if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { operand: 0, .. })) {
+                continue;
+            }
+            let &[a, b] = prov.faces.as_slice() else { continue };
+            let wall = match (made_by_cut(history, a), made_by_cut(history, b)) {
+                (false, true) => a,
+                (true, false) => b,
+                _ => continue,
+            };
+            let wall_face = history.faces[wall]
+                .origins
+                .iter()
+                .find_map(|o| match o {
+                    FaceOrigin::Face { operand: 0, face } => Some(*face),
+                    _ => None,
+                })
+                .expect("flat cut wall has an operand-0 face");
+            match names.of(Source::Edge { edge, tangent: false }) {
+                Some(Source::Edge { edge: part_edge, .. }) => {
+                    assert!(plate.planar_face(wall_face).is_some(), "expected planar wall face {wall_face}");
+                    assert!(
+                        plate
+                            .topology()
+                            .face_edge_loops(wall_face)
+                            .is_some_and(|loops| loops.iter().flatten().any(|&(e, _)| e as usize == part_edge)),
+                        "cut edge {edge} mapped to edge {part_edge} not on wall face {wall_face}"
+                    );
+                    flat_wall_faces.insert(wall_face);
+                    flat_part_edges.insert(part_edge);
+                    flat_cut_edges += 1;
+                }
+                other => panic!("expected Source::Edge for flat wall cut edge {edge} (wall {wall_face}), got {other:?}"),
+            }
+        }
+        // 12 square holes * 4 flat walls + 4 outer walls = 52 flat side-wall cut line segments.
+        assert_eq!(flat_cut_edges, 52, "expected 52 flat side-wall cut edges, got {flat_cut_edges}");
+        assert_eq!(flat_wall_faces.len(), 52, "expected 52 distinct flat wall faces");
+        assert_eq!(flat_part_edges.len(), 52, "expected 52 distinct flat wall part edges");
+    }
+
+    #[test]
+    fn thin_eccentric_annulus_and_filleted_plate_holes_hatch_consistently() {
+        // Outer circle R=10 at (0,0) and inner circle R=9.98 at (0.005,0): wall thickness
+        // is 0.015 mm (< FLATTEN_MM = 0.05 mm). `circular_boundary` keeps both circles exact
+        // and `thin_face_lines` hatches the eccentric annulus analytically with zero flattening.
+        let eccentric = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::new(0.005, 0.0), 9.98).reversed()] };
+        assert!(circular_boundary(&eccentric).is_some());
+        let strokes = thin_face_lines(std::slice::from_ref(&eccentric), FRAC_PI_4, 2.5, EPS).expect("eccentric annulus must hatch analytically");
+        assert!(!strokes.is_empty());
+
+        // Filleted rectangle (straight sides + one R=5 corner arc at top-right):
+        // the outer corner arc and both circular holes stay exact `Seg2::Arc`.
+        let filleted_outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(40.0, 35.0) },
+                Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
+                Seg2::Line { a: Vec2::new(35.0, 40.0), b: Vec2::new(0.0, 40.0) },
+                Seg2::Line { a: Vec2::new(0.0, 40.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        };
+        let filleted_plate = Region2 {
+            outer: filleted_outer,
+            holes: vec![Loop2::circle(Vec2::new(15.0, 15.0), 3.0).reversed(), Loop2::circle(Vec2::new(35.0, 35.0), 3.0).reversed()],
+        };
+        let converted = polygonal(&filleted_plate);
+        assert!(converted.outer.segs.iter().any(|s| matches!(s, Seg2::Arc { .. })));
+        assert!(matches!(converted.holes[0].segs.first(), Some(Seg2::Arc { .. })));
+        assert!(matches!(converted.holes[1].segs.first(), Some(Seg2::Arc { .. })));
+        let strokes = lines_across(std::slice::from_ref(&filleted_plate), FRAC_PI_4, 2.5, false)
+            .expect("filleted plate with interior and corner-adjacent circular holes must hatch");
+        assert!(!strokes.is_empty());
+
+        // Spline/cubic outer still flattens only the cubic and any circular hole whose box meets it.
+        let cubic_outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                Seg2::Cubic { p0: Vec2::new(40.0, 0.0), p1: Vec2::new(42.0, 13.0), p2: Vec2::new(42.0, 27.0), p3: Vec2::new(40.0, 40.0) },
+                Seg2::Line { a: Vec2::new(40.0, 40.0), b: Vec2::new(0.0, 40.0) },
+                Seg2::Line { a: Vec2::new(0.0, 40.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        };
+        let cubic_plate = Region2 {
+            outer: cubic_outer,
+            holes: vec![Loop2::circle(Vec2::new(15.0, 20.0), 3.0).reversed(), Loop2::circle(Vec2::new(38.6, 20.0), 1.5).reversed()],
+        };
+        let converted_cubic = polygonal(&cubic_plate);
+        assert!(matches!(converted_cubic.holes[0].segs.first(), Some(Seg2::Arc { .. })));
+        assert!(matches!(converted_cubic.holes[1].segs.first(), Some(Seg2::Line { .. })));
+        let cubic_strokes =
+            lines_across(std::slice::from_ref(&cubic_plate), FRAC_PI_4, 2.5, false).expect("cubic-sided plate with circular holes must hatch");
+        assert!(!cubic_strokes.is_empty());
+    }
+
+    #[test]
+    fn semicircle_wedge_and_slot_hatch_to_exact_arc_endpoints() {
+        // Semicircle (R = 10, center = (0, 0), y >= 0): horizontal line at y = 5 ends at x = +/- sqrt(75).
+        let semi = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::PI },
+                    Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let strokes = lines_across(std::slice::from_ref(&semi), 0.0, 2.5, false).expect("semicircle must hatch analytically");
+        let expected_x = 75.0_f64.sqrt();
+        let exact_semi = strokes.iter().any(|s| match *s {
+            Seg2::Line { a, b } => (a.y - 5.0).abs() < 1e-9 && (a.x + expected_x).abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(exact_semi, "expected semicircle stroke at y=5 to span [-sqrt(75), +sqrt(75)], got {strokes:?}");
+
+        // 90-degree pie wedge (R = 10, first quadrant): horizontal line at y = 5 spans [0, sqrt(75)].
+        let wedge = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) },
+                    Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
+                    Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::ZERO },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let wedge_strokes = lines_across(std::slice::from_ref(&wedge), 0.0, 2.5, false).expect("wedge must hatch analytically");
+        let exact_wedge = wedge_strokes.iter().any(|s| match *s {
+            Seg2::Line { a, b } => (a.y - 5.0).abs() < 1e-9 && a.x.abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(exact_wedge, "expected wedge stroke at y=5 to span [0, sqrt(75)], got {wedge_strokes:?}");
+    }
+
+    #[test]
+    fn perforated_sheet_with_500_circular_holes_hatches_to_exact_circle_endpoints() {
+        // 20 x 25 = 500 circular holes (R = 3 mm, 10 mm pitch) exceeds the ~455-hole
+        // ceiling of 18-gon flattening (500 * 18 = 9,000 > MAX_INPUT_PIECES = 8,192).
+        let mut holes = Vec::with_capacity(500);
+        for row in 0..25 {
+            for col in 0..20 {
+                let c = Vec2::new(10.0 + f64::from(col) * 10.0, 10.0 + f64::from(row) * 10.0);
+                holes.push(Loop2::circle(c, 3.0).reversed());
+            }
+        }
+        let plate =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(210.0, 0.0), Vec2::new(210.0, 260.0), Vec2::new(0.0, 260.0)]), holes };
+        let strokes =
+            lines_across(std::slice::from_ref(&plate), 0.0, 2.5, false).expect("500-hole perforated sheet must hatch through drawing_view_hatch");
+        // Each of the 25 rows is crossed by 3 horizontal lines (y_c - 2.5, y_c, y_c + 2.5),
+        // each crossing 20 holes -> 21 strokes per crossing line, plus uncrossed lines.
+        assert!(strokes.len() > 1500, "expected >1500 clipped strokes, got {}", strokes.len());
+        // Line y = 12.5 lies 2.5 mm above row 0's centres (y_c = 10.0, R = 3.0), so the
+        // first hole at (10.0, 10.0) cuts it at x = 10.0 - sqrt(3.0^2 - 2.5^2) = 10.0 - sqrt(2.75).
+        let expected_x = 10.0 - (3.0_f64 * 3.0 - 2.5 * 2.5).sqrt();
+        let hits_exact_circle = strokes.iter().any(|seg| match *seg {
+            Seg2::Line { a, b } => (a.y - 12.5).abs() < 1e-9 && (b.y - 12.5).abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(hits_exact_circle, "expected a horizontal hatch stroke at y=12.5 ending on the exact circle at x={expected_x}");
+
+        // Circular outer with a polygonal (rectangular) hole falls back cleanly to polygonal().
+        let circ_with_rect_hole = Region2 {
+            outer: Loop2::circle(Vec2::ZERO, 20.0),
+            holes: vec![Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(-5.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0)])],
+        };
+        assert!(circular_boundary(&circ_with_rect_hole).is_none());
+        let mixed_strokes = lines_across(std::slice::from_ref(&circ_with_rect_hole), FRAC_PI_4, 2.5, false)
+            .expect("circular outer with polygonal hole must hatch cleanly");
+        assert!(!mixed_strokes.is_empty());
+
+        // Partial-arc D-shaped hole close to a cubic outer edge must also be flattened
+        // when its box meets the flattened outer cubic, so the cubic chord cannot cross
+        // a retained hole arc.
+        let cubic_with_d_hole = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                    Seg2::Cubic { p0: Vec2::new(40.0, 0.0), p1: Vec2::new(42.0, 13.0), p2: Vec2::new(42.0, 27.0), p3: Vec2::new(40.0, 40.0) },
+                    Seg2::Line { a: Vec2::new(40.0, 40.0), b: Vec2::new(0.0, 40.0) },
+                    Seg2::Line { a: Vec2::new(0.0, 40.0), b: Vec2::new(0.0, 0.0) },
+                ],
+            },
+            holes: vec![Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(38.44, 16.6), radius: 3.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                    Seg2::Line { a: Vec2::new(38.44, 19.6), b: Vec2::new(38.44, 13.6) },
+                ],
+            }],
+        };
+        let d_strokes = lines_across(std::slice::from_ref(&cubic_with_d_hole), FRAC_PI_4, 2.5, false)
+            .expect("cubic outer with near-boundary D-shaped hole must hatch without crossing");
+        assert!(!d_strokes.is_empty());
+    }
+
+    #[test]
+    fn round_plate_with_half_round_hole_and_slotted_plate_hatch_with_verified_strokes() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        // Plate 1: Round plate R=55 at (55, 55) with a half-round hole R=6 at (52, 52),
+        // arc from (58, 52) over (52, 58) to (46, 52), closed by straight line y = 52.
+        let round_plate = Region2 {
+            outer: Loop2::circle(Vec2::new(55.0, 55.0), 55.0),
+            holes: vec![Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(52.0, 52.0), radius: 6.0, start: 0.0, sweep: PI },
+                    Seg2::Line { a: Vec2::new(46.0, 52.0), b: Vec2::new(58.0, 52.0) },
+                ],
+            }],
+        };
+        let outer_c = Vec2::new(55.0, 55.0);
+        let hole_c = Vec2::new(52.0, 52.0);
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            for spacing in [1.5, 2.5, 4.0] {
+                let strokes =
+                    lines_across(std::slice::from_ref(&round_plate), angle, spacing, true).expect("round plate with half-round hole must hatch");
+                assert!(strokes.len() >= 25, "expected >=25 strokes at angle={angle} spacing={spacing}, got {}", strokes.len());
+                let mut hit_hole_arc = 0usize;
+                let mut hit_hole_flat = 0usize;
+                for seg in &strokes {
+                    let Seg2::Line { a, b } = *seg else { panic!("expected line stroke") };
+                    let mid = (a + b) * 0.5;
+                    assert!(mid.dist(outer_c) <= 55.0 + 1e-9, "stroke midpoint {mid:?} outside round plate");
+                    let inside_half_round = mid.y > 52.0 + 1e-9 && mid.dist(hole_c) < 6.0 - 1e-9;
+                    assert!(!inside_half_round, "stroke midpoint {mid:?} entered half-round hole");
+                    for pt in [a, b] {
+                        let on_outer = (pt.dist(outer_c) - 55.0).abs() <= 1e-6;
+                        let on_arc = pt.y >= 52.0 - 1e-6 && (pt.dist(hole_c) - 6.0).abs() <= 1e-6;
+                        let on_flat = (pt.y - 52.0).abs() <= 1e-6 && pt.x >= 46.0 - 1e-6 && pt.x <= 58.0 + 1e-6;
+                        assert!(on_outer || on_arc || on_flat, "stroke endpoint {pt:?} not on exact plate or half-round hole boundary");
+                        if on_arc && !on_flat {
+                            hit_hole_arc += 1;
+                        }
+                        if on_flat && !on_arc {
+                            hit_hole_flat += 1;
+                        }
+                    }
+                }
+                assert!(hit_hole_arc > 0 && hit_hole_flat > 0, "expected strokes to terminate on both arc and flat sides of half-round hole");
+            }
+        }
+
+        // Plate 2: 110 x 90 mm plate with a slot: two semicircles R=2 about (30, 72) and (34, 72),
+        // joined by y = 70 and y = 74.
+        let slotted_plate = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(110.0, 0.0), Vec2::new(110.0, 90.0), Vec2::new(0.0, 90.0)]),
+            holes: vec![Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(30.0, 74.0), b: Vec2::new(34.0, 74.0) },
+                    Seg2::Arc { center: Vec2::new(34.0, 72.0), radius: 2.0, start: FRAC_PI_2, sweep: -PI },
+                    Seg2::Line { a: Vec2::new(34.0, 70.0), b: Vec2::new(30.0, 70.0) },
+                    Seg2::Arc { center: Vec2::new(30.0, 72.0), radius: 2.0, start: -FRAC_PI_2, sweep: -PI },
+                ],
+            }],
+        };
+        let slot_dist = |pt: Vec2| {
+            let clamped_x = pt.x.clamp(30.0, 34.0);
+            pt.dist(Vec2::new(clamped_x, 72.0))
+        };
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            for spacing in [1.5, 2.5, 4.0] {
+                let strokes = lines_across(std::slice::from_ref(&slotted_plate), angle, spacing, true).expect("slotted plate must hatch");
+                assert!(strokes.len() >= 30, "expected >=30 strokes at angle={angle} spacing={spacing}, got {}", strokes.len());
+                let mut hit_slot = 0usize;
+                for seg in &strokes {
+                    let Seg2::Line { a, b } = *seg else { panic!("expected line stroke") };
+                    let mid = (a + b) * 0.5;
+                    assert!(mid.x > 0.0 && mid.x < 110.0 && mid.y > 0.0 && mid.y < 90.0, "stroke midpoint {mid:?} outside plate");
+                    assert!(slot_dist(mid) > 2.0 - 1e-6, "stroke midpoint {mid:?} entered slot hole");
+                    for pt in [a, b] {
+                        let on_outer = pt.x.abs() <= 1e-6 || (pt.x - 110.0).abs() <= 1e-6 || pt.y.abs() <= 1e-6 || (pt.y - 90.0).abs() <= 1e-6;
+                        let on_slot = (slot_dist(pt) - 2.0).abs() <= 1e-6;
+                        assert!(on_outer || on_slot, "stroke endpoint {pt:?} not on exact outer rectangle or slot boundary");
+                        if on_slot {
+                            hit_slot += 1;
+                        }
+                    }
+                }
+                assert!(hit_slot >= 2, "expected strokes to split cleanly on slot boundary at angle={angle} spacing={spacing}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_plate_half_round_hole_and_slotted_plate_3d_sections_hatch() {
+        use serde_json::json;
+        let mut s = crate::Session::default();
+        for (cmd, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Plate1"})),
+            ("sketch.circle.center", json!({"center": [55, 55], "radius": 55, "connect": false})),
+            ("sketch.arc.center_point", json!({"center": [52, 52], "start": [58, 52], "sweep": 180, "connect": false})),
+            ("sketch.line", json!({"points": [[46, 52], [58, 52]], "connect": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "Body1", "profiles": [{"point": [20, 55]}]})),
+            ("drawing.create", json!({"name": "D1", "standard_views": false})),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd} failed: {e}"));
+        }
+        let base = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"})).unwrap();
+        let base_id = base["view"].as_str().unwrap();
+        s.execute("drawing.view.section", &json!({"parent": base_id, "line": {"kind": "full", "points": [[-5, 5], [115, 5]], "arrows": "right"}}))
+            .unwrap();
+        let exp = s.execute("drawing.export", &json!({"sheet": "Sheet 1", "format": "svg"})).unwrap();
+        let views = exp["views"].as_array().expect("views array");
+        let sec = views.iter().find(|v| v.get("hatches").is_some()).expect("Plate 1 section view must hatch");
+        let strokes = sec["hatches"][0]["strokes"].as_u64().unwrap_or(0);
+        assert!(strokes >= 50, "expected >=50 hatch strokes on Plate 1, got {strokes}");
+
+        let mut s2 = crate::Session::default();
+        for (cmd, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Plate2"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [110, 90]})),
+            ("sketch.slot.center_point", json!({"center": [32, 72], "end": [34, 72], "width": 4, "connect": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "A", "profiles": [{"point": [10, 10]}]})),
+            ("drawing.create", json!({"name": "D2", "standard_views": false})),
+        ] {
+            s2.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd} failed: {e}"));
+        }
+        let base2 = s2.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"})).unwrap();
+        let base_id2 = base2["view"].as_str().unwrap();
+        s2.execute("drawing.view.section", &json!({"parent": base_id2, "line": {"kind": "full", "points": [[-5, 5], [115, 5]], "arrows": "left"}}))
+            .unwrap();
+        let exp2 = s2.execute("drawing.export", &json!({"sheet": "Sheet 1", "format": "svg"})).unwrap();
+        let views2 = exp2["views"].as_array().expect("views array");
+        let sec2 = views2.iter().find(|v| v.get("hatches").is_some()).expect("Plate 2 section view must hatch");
+        let strokes2 = sec2["hatches"][0]["strokes"].as_u64().unwrap_or(0);
+        assert!(strokes2 >= 50, "expected >=50 hatch strokes on Plate 2, got {strokes2}");
     }
 }

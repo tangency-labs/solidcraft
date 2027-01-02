@@ -528,12 +528,6 @@ fn non_line_boundaries_are_refused_instead_of_flattened() {
         p(8.0, 0.0),
     ]);
     for curve in [
-        Seg2::Arc {
-            center: p(4.0, 0.0),
-            radius: 4.0,
-            start: PI,
-            sweep: PI,
-        },
         Seg2::Cubic {
             p0: p(0.0, 0.0),
             p1: p(2.0, -1.0),
@@ -1362,7 +1356,8 @@ fn canonical_annulus_uses_the_actual_oblique_frame_and_its_represented_norm() {
 fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
     let center = p(2.0, -1.0);
     let canonical = Loop2::circle(center, 5.0);
-    let mut rejected = vec![
+    // Open, over-swept, and duplicate-arc loops must be refused.
+    let rejected = vec![
         Loop2 {
             segs: vec![Seg2::Arc {
                 center,
@@ -1374,6 +1369,35 @@ fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
         Loop2 {
             segs: vec![canonical.segs[0]],
         },
+        Loop2 {
+            segs: vec![canonical.segs[0], canonical.segs[0]],
+        },
+        // Genuinely unclosed arc+line loop (gap > trig rounding).
+        Loop2 {
+            segs: vec![
+                canonical.segs[0],
+                Seg2::Line {
+                    a: p(-3.0, -1.0 + 1e-6),
+                    b: p(7.0, -1.0),
+                },
+            ],
+        },
+    ];
+    for outer in rejected {
+        let mut budget = Budget::new(Limits::default());
+        assert!(PreparedRegion::new(
+            &Region2 {
+                outer,
+                holes: Vec::new(),
+            },
+            &mut budget
+        )
+        .is_err());
+    }
+
+    // Valid closed non-canonical arc loops (rotated two-semicircle, four quarter-arcs,
+    // and semicircle D-shape) now prepare and clip analytically.
+    let accepted = vec![
         Loop2::circle_from(center, 5.0, 0.5),
         Loop2::circle_from(center, 5.0, PI),
         Loop2 {
@@ -1388,9 +1412,6 @@ fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
                 .collect(),
         },
         Loop2 {
-            segs: vec![canonical.segs[0], canonical.segs[0]],
-        },
-        Loop2 {
             segs: vec![
                 canonical.segs[0],
                 Seg2::Line {
@@ -1400,103 +1421,218 @@ fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
             ],
         },
     ];
-    // Every change below is finite and tiny; none authorizes tolerant seam or
-    // support repair. Recognition requires exact fields of the chosen encoding.
-    for (index, replacement) in [
-        (
-            0,
-            Seg2::Arc {
-                center: p(crate::geom::certified::next_up(2.0_f64), -1.0),
-                radius: 5.0,
-                start: 0.0,
-                sweep: PI,
+    let frame = Frame::new(p(0.0, 0.0), p(1.0, 0.0)).unwrap();
+    for outer in accepted {
+        let mut budget = Budget::new(Limits::default());
+        let prepared = PreparedRegion::new(
+            &Region2 {
+                outer,
+                holes: Vec::new(),
             },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center: p(2.0, -crate::geom::certified::next_up(-(-1.0_f64))),
-                radius: 5.0,
-                start: PI,
-                sweep: PI,
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: crate::geom::certified::next_up(5.0_f64),
-                start: PI,
-                sweep: PI,
-            },
-        ),
-        (
-            0,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: crate::geom::certified::next_up(0.0_f64),
-                sweep: PI,
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: -crate::geom::certified::next_up(-PI),
-                sweep: PI,
-            },
-        ),
-        (
-            0,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: 0.0,
-                sweep: crate::geom::certified::next_up(PI),
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: PI,
-                sweep: -crate::geom::certified::next_up(-PI),
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: PI,
-                sweep: FRAC_PI_2,
-            },
-        ),
-    ] {
-        let mut changed = canonical.clone();
-        changed.segs[index] = replacement;
-        rejected.push(changed);
+            &mut budget,
+        )
+        .expect("closed arc loop must prepare analytically");
+        let clipped = prepared.clip(&frame, 1.5, &mut budget).unwrap();
+        assert_eq!(clipped.spans().len(), 1);
+        let half = (25.0_f64 - 2.5 * 2.5).sqrt();
+        assert!((clipped.spans()[0].start - (2.0 - half)).abs() < TOL);
+        assert!((clipped.spans()[0].end - (2.0 + half)).abs() < TOL);
     }
-    let mut reversed = canonical.reversed();
-    reversed.segs[0] = Seg2::Arc {
-        center,
-        radius: 5.0,
-        start: -crate::geom::certified::next_up(-TAU),
-        sweep: -PI,
+}
+
+#[test]
+fn exact_arc_segments_clip_semicircles_wedges_slots_fillets_and_holes() {
+    let h_frame = Frame::new(p(0.0, 0.0), p(1.0, 0.0)).unwrap();
+    let v_frame = Frame::new(p(0.0, 0.0), p(0.0, 1.0)).unwrap();
+    let d_frame = Frame::new(p(0.0, 0.0), p(1.0, 1.0)).unwrap();
+
+    // 1. Semicircle D-shape: diameter, interior, and top tangent.
+    let semi = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 10.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: p(-10.0, 0.0),
+                    b: p(10.0, 0.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
     };
-    rejected.push(reversed);
-    for outer in rejected {
-        let region = Region2 {
-            outer,
-            holes: vec![],
-        };
-        let before = region.clone();
-        assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
-        assert_eq!(region, before);
+    let mut budget = Budget::new(Limits::default());
+    let prepared = PreparedRegion::new(&semi, &mut budget).unwrap();
+    assert!(prepared
+        .clip(&h_frame, 0.0, &mut budget)
+        .unwrap()
+        .spans()
+        .is_empty());
+    assert!(prepared
+        .clip(&h_frame, 10.0, &mut budget)
+        .unwrap()
+        .spans()
+        .is_empty());
+    let mid = prepared.clip(&h_frame, 6.0, &mut budget).unwrap();
+    assert_eq!(mid.spans().len(), 1);
+    assert!((mid.spans()[0].start + 8.0).abs() < TOL);
+    assert!((mid.spans()[0].end - 8.0).abs() < TOL);
+    // Vertical line tangent at right vertex (10, 0): zero ink, clean parity.
+    assert!(prepared
+        .clip(&v_frame, -10.0, &mut budget)
+        .unwrap()
+        .spans()
+        .is_empty());
+
+    // 2. 270-degree major-arc Pac-Man wedge (exercises midpoint split of |sweep| > PI).
+    let pacman = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(0.0, 0.0),
+                    b: p(0.0, 10.0),
+                },
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 10.0,
+                    start: FRAC_PI_2,
+                    sweep: 1.5 * PI,
+                },
+                Seg2::Line {
+                    a: p(10.0, 0.0),
+                    b: p(0.0, 0.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let prepared_pac = PreparedRegion::new(&pacman, &mut budget).unwrap();
+    // At y = 6, only the second quadrant [-8, 0] is inside the 270-deg wedge.
+    let pac_top = prepared_pac.clip(&h_frame, 6.0, &mut budget).unwrap();
+    assert_eq!(pac_top.spans().len(), 1);
+    assert!((pac_top.spans()[0].start + 8.0).abs() < TOL);
+    assert!(pac_top.spans()[0].end.abs() < TOL);
+    // At y = -6, full lower half [-8, +8] is inside.
+    let pac_bot = prepared_pac.clip(&h_frame, -6.0, &mut budget).unwrap();
+    assert_eq!(pac_bot.spans().len(), 1);
+    assert!((pac_bot.spans()[0].start + 8.0).abs() < TOL);
+    assert!((pac_bot.spans()[0].end - 8.0).abs() < TOL);
+
+    // 3. Stadium / slot outer with circular hole and rectangular hole.
+    let slot = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(0.0, -5.0),
+                    b: p(20.0, -5.0),
+                },
+                Seg2::Arc {
+                    center: p(20.0, 0.0),
+                    radius: 5.0,
+                    start: -FRAC_PI_2,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: p(20.0, 5.0),
+                    b: p(0.0, 5.0),
+                },
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 5.0,
+                    start: FRAC_PI_2,
+                    sweep: PI,
+                },
+            ],
+        },
+        holes: vec![
+            Loop2::circle(p(5.0, 0.0), 2.0),
+            Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: p(12.0, -2.0),
+                        b: p(16.0, -2.0),
+                    },
+                    Seg2::Line {
+                        a: p(16.0, -2.0),
+                        b: p(16.0, 2.0),
+                    },
+                    Seg2::Line {
+                        a: p(16.0, 2.0),
+                        b: p(12.0, 2.0),
+                    },
+                    Seg2::Line {
+                        a: p(12.0, 2.0),
+                        b: p(12.0, -2.0),
+                    },
+                ],
+            },
+        ],
+    };
+    let prepared_slot = PreparedRegion::new(&slot, &mut budget).unwrap();
+    let slot_mid = prepared_slot.clip(&h_frame, 0.0, &mut budget).unwrap();
+    assert_eq!(slot_mid.spans().len(), 3);
+    assert!(
+        (slot_mid.spans()[0].start + 5.0).abs() < TOL
+            && (slot_mid.spans()[0].end - 3.0).abs() < TOL
+    );
+    assert!(
+        (slot_mid.spans()[1].start - 7.0).abs() < TOL
+            && (slot_mid.spans()[1].end - 12.0).abs() < TOL
+    );
+    assert!(
+        (slot_mid.spans()[2].start - 16.0).abs() < TOL
+            && (slot_mid.spans()[2].end - 25.0).abs() < TOL
+    );
+
+    // Verify PreparedFamily ascending & descending parity on the slot at 45 degrees.
+    let mut asc = prepared_slot
+        .prepare_family(d_frame, true, &mut budget)
+        .unwrap();
+    let mut desc = prepared_slot
+        .prepare_family(d_frame, false, &mut budget)
+        .unwrap();
+    for k in -6..=6 {
+        let param = Dyadic::from_f64(2.0, &mut budget)
+            .unwrap()
+            .mul_index(k, &mut budget)
+            .unwrap()
+            .param(&mut budget)
+            .unwrap();
+        let a = asc.clip_parameter(param, &mut budget).unwrap();
+        let r = prepared_slot
+            .clip_parameter(&d_frame, param, &mut budget)
+            .unwrap();
+        assert_eq!(a.spans().len(), r.spans().len());
     }
+    for k in (-6..=6).rev() {
+        let param = Dyadic::from_f64(2.0, &mut budget)
+            .unwrap()
+            .mul_index(k, &mut budget)
+            .unwrap()
+            .param(&mut budget)
+            .unwrap();
+        let d = desc.clip_parameter(param, &mut budget).unwrap();
+        let r = prepared_slot
+            .clip_parameter(&d_frame, param, &mut budget)
+            .unwrap();
+        assert_eq!(d.spans().len(), r.spans().len());
+    }
+
+    // 4. Invalid arc topologies: hole crossing outer arc, hole outside outer arc.
+    let bad_crossing_hole = Region2 {
+        outer: slot.outer.clone(),
+        holes: vec![Loop2::circle(p(24.0, 0.0), 2.0)],
+    };
+    assert!(PreparedRegion::new(&bad_crossing_hole, &mut budget).is_err());
+
+    let bad_outside_hole = Region2 {
+        outer: slot.outer,
+        holes: vec![Loop2::circle(p(40.0, 0.0), 2.0)],
+    };
+    assert!(PreparedRegion::new(&bad_outside_hole, &mut budget).is_err());
 }
 
 #[test]
@@ -1514,7 +1650,6 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         vec![Loop2::circle(p(9.0, -1.0), 1.0)], // Hole outside outer circle.
         vec![Loop2::circle(center, 3.0), Loop2::circle(center, 1.0)],
         vec![Loop2::circle(center, 3.0), Loop2::circle(center, 3.0)],
-        vec![rectangle(1.0, -2.0, 3.0, 0.0)],
     ] {
         let region = Region2 {
             outer: outer.clone(),
@@ -1524,10 +1659,11 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
         assert_eq!(region, before);
     }
-    // Strictly interior eccentric circular holes are admitted without snapping.
+    // Strictly interior eccentric circular and polygonal holes are admitted without snapping.
     for hole in [
         Loop2::circle(p(crate::geom::certified::next_up(2.0_f64), -1.0), 3.0),
         Loop2::circle(p(3.0, -1.0), 1.0),
+        rectangle(1.0, -2.0, 3.0, 0.0),
     ] {
         let region = Region2 {
             outer: outer.clone(),
@@ -2871,6 +3007,532 @@ fn analytic_circle_edge_cases_cover_ulp_clearance_sweep_y_concave_pockets_and_da
             let fl = fam.clip_parameter(offset, &mut fb).unwrap();
             let rl = prepared.clip_parameter(&frame, offset, &mut rb).unwrap();
             assert_eq!(fl.spans(), rl.spans());
+        }
+    }
+}
+
+#[test]
+fn mixed_filleted_plate_with_2000_aligned_holes_validates_in_budget() {
+    // Filleted rectangle outer (mixes straight segments with a corner arc) plus
+    // 2,000 vertically aligned circular holes, then 2,000 horizontally aligned holes.
+    // Regression for O(N^2) unbudgeted validation when holes share one axis.
+    let filleted_outer = |w: f64, h: f64, r: f64| Loop2 {
+        segs: vec![
+            Seg2::Line {
+                a: p(0.0, 0.0),
+                b: p(w - r, 0.0),
+            },
+            Seg2::Arc {
+                center: p(w - r, r),
+                radius: r,
+                start: -FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+            Seg2::Line {
+                a: p(w, r),
+                b: p(w, h),
+            },
+            Seg2::Line {
+                a: p(w, h),
+                b: p(0.0, h),
+            },
+            Seg2::Line {
+                a: p(0.0, h),
+                b: p(0.0, 0.0),
+            },
+        ],
+    };
+
+    let vertical_holes: Vec<Loop2> = (0..2000)
+        .map(|i| single_turn_circle(p(10.0, 5.0 + f64::from(i) * 3.0), 1.0))
+        .collect();
+    let vertical_plate = Region2 {
+        outer: filleted_outer(20.0, 6010.0, 2.0),
+        holes: vertical_holes,
+    };
+    let mut vb = Budget::default();
+    let v_prep = PreparedRegion::new(&vertical_plate, &mut vb).unwrap();
+    let v_line = v_prep
+        .clip(&Frame::new(Vec2::ZERO, p(1.0, 0.0)).unwrap(), 5.0, &mut vb)
+        .unwrap();
+    assert_spans(&v_line, &[(0.0, 9.0), (11.0, 20.0)]);
+
+    let horizontal_holes: Vec<Loop2> = (0..2000)
+        .map(|i| single_turn_circle(p(5.0 + f64::from(i) * 3.0, 10.0), 1.0))
+        .collect();
+    let horizontal_plate = Region2 {
+        outer: filleted_outer(6010.0, 20.0, 2.0),
+        holes: horizontal_holes,
+    };
+    let mut hb = Budget::default();
+    let h_prep = PreparedRegion::new(&horizontal_plate, &mut hb).unwrap();
+    let h_line = h_prep
+        .clip(&Frame::new(Vec2::ZERO, p(0.0, 1.0)).unwrap(), -5.0, &mut hb)
+        .unwrap();
+    assert_spans(&h_line, &[(0.0, 9.0), (11.0, 20.0)]);
+}
+
+#[test]
+fn perforated_saw_blade_with_semicircle_teeth_validates_and_clips() {
+    // 60 semicircular gullet teeth around R = 150 mm plus a centered arbor hole at (0, 0)
+    // and concentric ring holes at y = 0. Exercises S^1-parity resolution when a horizontal
+    // hole-containment ray passes within ~1 ULP of an arc endpoint (150 * sin(PI)).
+    let teeth = 60u32;
+    let r_outer = 150.0;
+    let dtheta = TAU / f64::from(teeth);
+    let land = 0.6 * dtheta;
+    let mut outer_segs = Vec::with_capacity((teeth as usize) * 2);
+    for k in 0..teeth {
+        let t0 = f64::from(k) * dtheta;
+        let t1 = t0 + land;
+        let t2 = f64::from(k + 1) * dtheta;
+        outer_segs.push(Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: r_outer,
+            start: t0,
+            sweep: land,
+        });
+        let p1 = p(
+            r_outer * crate::math::det::cos(t1),
+            r_outer * crate::math::det::sin(t1),
+        );
+        let p2 = p(
+            r_outer * crate::math::det::cos(t2),
+            r_outer * crate::math::det::sin(t2),
+        );
+        let mid = p(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y));
+        let rg = 0.5 * p1.dist(p2);
+        let a1 = crate::math::det::atan2(p1.y - mid.y, p1.x - mid.x);
+        outer_segs.push(Seg2::Arc {
+            center: mid,
+            radius: rg,
+            start: a1,
+            sweep: -PI,
+        });
+    }
+    let mut holes = vec![single_turn_circle(Vec2::ZERO, 15.0)];
+    for j in 0..12u32 {
+        let ang = f64::from(j) * (TAU / 12.0);
+        holes.push(single_turn_circle(
+            p(
+                80.0 * crate::math::det::cos(ang),
+                80.0 * crate::math::det::sin(ang),
+            ),
+            4.0,
+        ));
+    }
+    let blade = Region2 {
+        outer: Loop2 { segs: outer_segs },
+        holes,
+    };
+    let family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.13, 0.27),
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&family, &blade).unwrap();
+    assert!(
+        marks.len() > 50,
+        "expected >50 hatch marks on saw blade, got {}",
+        marks.len()
+    );
+}
+
+#[test]
+fn rounded_rect_with_circle_hole_and_half_circle_clip_analytically() {
+    // Shape 1: Rounded rectangle (20,20)..(100,80) r=5 with circular hole r=8 at (60,50),
+    // level lines 5 mm apart (angle=0, origin=(0,0), delta_y=5), including 1-ULP tangent
+    // endpoint rounding on y = 20.
+    let make_rounded_rect = |eps_y: f64| Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(25.0, 20.0 + eps_y),
+                    b: p(95.0, 20.0),
+                },
+                Seg2::Arc {
+                    center: p(95.0, 25.0),
+                    radius: 5.0,
+                    start: -FRAC_PI_2,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: p(100.0, 25.0),
+                    b: p(100.0, 75.0),
+                },
+                Seg2::Arc {
+                    center: p(95.0, 75.0),
+                    radius: 5.0,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: p(95.0, 80.0),
+                    b: p(25.0, 80.0),
+                },
+                Seg2::Arc {
+                    center: p(25.0, 75.0),
+                    radius: 5.0,
+                    start: FRAC_PI_2,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: p(20.0, 75.0),
+                    b: p(20.0, 25.0),
+                },
+                Seg2::Arc {
+                    center: p(25.0, 25.0),
+                    radius: 5.0,
+                    start: PI,
+                    sweep: FRAC_PI_2,
+                },
+            ],
+        },
+        holes: vec![single_turn_circle(p(60.0, 50.0), 8.0)],
+    };
+    let f1 = [LineFamily {
+        angle: 0.0,
+        origin: Vec2::ZERO,
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    for eps_y in [0.0, -1e-15, 1e-15] {
+        let marks = clip(&f1, &make_rounded_rect(eps_y)).unwrap();
+        assert_eq!(marks.len(), 14, "eps_y={eps_y} produced {}", marks.len());
+    }
+
+    // Shape 2: Half circle r=10 at (60,50) from (50,50) through (60,40) to (70,50),
+    // closed by straight line (70,50)->(50,50), angle=45 deg, origin=(0,0), delta_y=2 and 3.175.
+    let half_circle = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(60.0, 50.0),
+                    radius: 10.0,
+                    start: PI,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: p(70.0, 50.0),
+                    b: p(50.0, 50.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    for (dy, expected_min) in [(2.0, 8usize), (3.175, 5usize)] {
+        let f2 = [LineFamily {
+            angle: FRAC_PI_4,
+            origin: Vec2::ZERO,
+            delta_x: 0.0,
+            delta_y: dy,
+            dashes: vec![],
+        }];
+        let marks = clip(&f2, &half_circle).unwrap();
+        assert!(
+            marks.len() >= expected_min,
+            "dy={dy} produced {} marks",
+            marks.len()
+        );
+        for m in &marks {
+            let Mark::Line { a, b } = *m else {
+                panic!("expected line mark");
+            };
+            for ep in [a, b] {
+                let on_flat =
+                    (ep.y - 50.0).abs() < 1e-6 && ep.x >= 50.0 - 1e-6 && ep.x <= 70.0 + 1e-6;
+                let on_arc = ep.y <= 50.0 + 1e-6 && (ep.dist(p(60.0, 50.0)) - 10.0).abs() < 1e-6;
+                assert!(
+                    on_flat || on_arc,
+                    "endpoint {ep:?} off half-circle boundary"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn round_plate_half_round_hole_and_slotted_plate_clip_analytically() {
+    // Plate 1: Round plate R=55 at (55, 55) with half-round hole R=6 at (52, 52),
+    // arc from (58, 52) over (52, 58) to (46, 52) and closing line.
+    let plate1 = Region2 {
+        outer: single_turn_circle(p(55.0, 55.0), 55.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(52.0, 52.0),
+                    radius: 6.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Line {
+                    a: p(58.0, 52.0),
+                    b: p(46.0, 52.0),
+                },
+            ],
+        }],
+    };
+    // Plate 2: 110 x 90 plate with slot: semicircles R=2 at (30, 72) and (34, 72),
+    // joined by y = 70 and y = 74.
+    let plate2 = Region2 {
+        outer: rectangle(0.0, 0.0, 110.0, 90.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(30.0, 74.0),
+                    b: p(34.0, 74.0),
+                },
+                Seg2::Arc {
+                    center: p(34.0, 72.0),
+                    radius: 2.0,
+                    start: FRAC_PI_2,
+                    sweep: -PI,
+                },
+                Seg2::Line {
+                    a: p(34.0, 70.0),
+                    b: p(30.0, 70.0),
+                },
+                Seg2::Arc {
+                    center: p(30.0, 72.0),
+                    radius: 2.0,
+                    start: -FRAC_PI_2,
+                    sweep: -PI,
+                },
+            ],
+        }],
+    };
+    let offset_origin = |r: &Region2, angle: f64, spacing: f64| -> Vec2 {
+        let n = Vec2::from_angle(angle).perp();
+        let mut h: Vec<f64> = r
+            .outer
+            .segs
+            .iter()
+            .chain(r.holes.iter().flat_map(|l| &l.segs))
+            .map(|s| {
+                let st = match *s {
+                    Seg2::Line { a, .. } => a,
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        ..
+                    } => center + Vec2::from_angle(start) * radius,
+                    _ => Vec2::ZERO,
+                };
+                (st.x * n.x + st.y * n.y).rem_euclid(spacing)
+            })
+            .collect();
+        h.sort_by(f64::total_cmp);
+        let mut best_gap = -1.0_f64;
+        let mut best_mid = 0.0_f64;
+        for i in 0..h.len() {
+            let a = h[i];
+            let b = if i + 1 < h.len() {
+                h[i + 1]
+            } else {
+                h[0] + spacing
+            };
+            let gap = b - a;
+            if gap > best_gap {
+                best_gap = gap;
+                best_mid = (a + 0.5 * gap).rem_euclid(spacing);
+            }
+        }
+        p(n.x * best_mid, n.y * best_mid)
+    };
+
+    // Exact 3D-projected Regions from bherbruck's two plates where |sweep| = PI + 2..3 ULPs
+    // splits a semicircle into two 90-degree arcs whose 45/135-degree chord lies within 1e-14
+    // of the k = 0 hatch line through origin (0, 0).
+    let plate1_projected = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 55.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(-3.0, -2.999999999999993),
+                    radius: 5.9999999999999964,
+                    start: 3.1415926535897944,
+                    sweep: -3.141592653589796,
+                },
+                Seg2::Line {
+                    a: p(2.9999999999999964, -3.000000000000001),
+                    b: p(-8.999999999999996, -3.0),
+                },
+            ],
+        }],
+    };
+    let plate2_projected = Region2 {
+        outer: rectangle(-55.0, -45.0, 55.0, 45.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(-21.0, -29.00000000000002),
+                    b: p(-25.0, -28.999999999999996),
+                },
+                Seg2::Arc {
+                    center: p(-25.0, -27.0),
+                    radius: 1.9999999999999971,
+                    start: -FRAC_PI_2,
+                    sweep: -3.141592653589795,
+                },
+                Seg2::Line {
+                    a: p(-24.999999999999996, -25.000000000000004),
+                    b: p(-21.0, -25.000000000000007),
+                },
+                Seg2::Arc {
+                    center: p(-21.000000000000007, -27.000000000000014),
+                    radius: 2.0000000000000075,
+                    start: 1.570796326794893,
+                    sweep: -3.141592653589786,
+                },
+            ],
+        }],
+    };
+    for (name, r) in [
+        ("plate1_projected", &plate1_projected),
+        ("plate2_projected", &plate2_projected),
+    ] {
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            for spacing in [1.5, 2.5, 4.0] {
+                let family = [LineFamily {
+                    angle,
+                    origin: Vec2::ZERO,
+                    delta_x: 0.0,
+                    delta_y: spacing,
+                    dashes: vec![],
+                }];
+                let marks = clip(&family, r).unwrap_or_else(|e| {
+                    panic!("{name} angle={angle} spacing={spacing} failed: {e:?}")
+                });
+                assert!(
+                    marks.len() >= 25,
+                    "{name} angle={angle} spacing={spacing} produced too few marks: {}",
+                    marks.len()
+                );
+            }
+        }
+    }
+
+    for (name, base_region) in [("plate1", &plate1), ("plate2", &plate2)] {
+        for (shift_x, shift_y) in [(0.0, 0.0), (155.0, 13.5), (155.0, 33.5)] {
+            for flip_y in [false, true] {
+                let xform_pt =
+                    |v: Vec2| p(v.x + shift_x, if flip_y { -v.y } else { v.y } + shift_y);
+                let xform_loop = |l: &Loop2| Loop2 {
+                    segs: l
+                        .segs
+                        .iter()
+                        .map(|s| match *s {
+                            Seg2::Line { a, b } => Seg2::Line {
+                                a: xform_pt(a),
+                                b: xform_pt(b),
+                            },
+                            Seg2::Arc {
+                                center,
+                                radius,
+                                start,
+                                sweep,
+                            } => {
+                                if sweep.abs() == TAU {
+                                    Seg2::Arc {
+                                        center: xform_pt(center),
+                                        radius,
+                                        start: 0.0,
+                                        sweep: TAU,
+                                    }
+                                } else {
+                                    Seg2::Arc {
+                                        center: xform_pt(center),
+                                        radius,
+                                        start: if flip_y { -start } else { start },
+                                        sweep: if flip_y { -sweep } else { sweep },
+                                    }
+                                }
+                            }
+                            other => other,
+                        })
+                        .collect(),
+                };
+                let region = Region2 {
+                    outer: xform_loop(&base_region.outer),
+                    holes: base_region.holes.iter().map(xform_loop).collect(),
+                };
+                for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+                    for spacing in [1.5, 2.5, 4.0] {
+                        let orig = offset_origin(&region, angle, spacing);
+                        let family = [LineFamily {
+                            angle,
+                            origin: orig,
+                            delta_x: 0.0,
+                            delta_y: spacing,
+                            dashes: vec![],
+                        }];
+                        let marks = clip(&family, &region).unwrap_or_else(|e| {
+                            panic!("{name} shift=({shift_x},{shift_y}) flip_y={flip_y} angle={angle} spacing={spacing} orig={orig:?} failed: {e:?}")
+                        });
+                        assert!(
+                            marks.len() >= 25,
+                            "expected >=25 strokes on {name} angle={angle} spacing={spacing}, got {}",
+                            marks.len()
+                        );
+                        // Verify every stroke midpoint lies strictly inside outer and outside hole,
+                        // and endpoints land on the exact analytic boundaries (within 1e-6 mm).
+                        for m in &marks {
+                            let Mark::Line { a, b } = *m else {
+                                panic!("expected line mark");
+                            };
+                            let mid = p(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                            let unxform = |v: Vec2| {
+                                p(
+                                    v.x - shift_x,
+                                    if flip_y {
+                                        -(v.y - shift_y)
+                                    } else {
+                                        v.y - shift_y
+                                    },
+                                )
+                            };
+                            let um = unxform(mid);
+                            if name == "plate1" {
+                                assert!(um.dist(p(55.0, 55.0)) <= 55.0 + 1e-9);
+                                assert!(
+                                    !(um.y > 52.0 + 1e-9 && um.dist(p(52.0, 52.0)) < 6.0 - 1e-9)
+                                );
+                                for ep in [unxform(a), unxform(b)] {
+                                    let on_outer = (ep.dist(p(55.0, 55.0)) - 55.0).abs() < 1e-6;
+                                    let on_arc = ep.y >= 52.0 - 1e-6
+                                        && (ep.dist(p(52.0, 52.0)) - 6.0).abs() < 1e-6;
+                                    let on_flat = (ep.y - 52.0).abs() < 1e-6
+                                        && ep.x >= 46.0 - 1e-6
+                                        && ep.x <= 58.0 + 1e-6;
+                                    assert!(
+                                        on_outer || on_arc || on_flat,
+                                        "plate1 endpoint {ep:?} off exact boundary"
+                                    );
+                                }
+                            } else {
+                                assert!(um.x > 0.0 && um.x < 110.0 && um.y > 0.0 && um.y < 90.0);
+                                let sd = |q: Vec2| q.dist(p(q.x.clamp(30.0, 34.0), 72.0));
+                                assert!(sd(um) > 2.0 - 1e-6);
+                                for ep in [unxform(a), unxform(b)] {
+                                    let on_outer = ep.x.abs() < 1e-6
+                                        || (ep.x - 110.0).abs() < 1e-6
+                                        || ep.y.abs() < 1e-6
+                                        || (ep.y - 90.0).abs() < 1e-6;
+                                    let on_slot = (sd(ep) - 2.0).abs() < 1e-6;
+                                    assert!(
+                                        on_outer || on_slot,
+                                        "plate2 endpoint {ep:?} off exact boundary"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

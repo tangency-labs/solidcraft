@@ -396,11 +396,14 @@ fn all_negative_cycles_paint_nothing_instead_of_continuous_lines() {
 fn painting_nothing_does_not_bypass_pattern_or_region_validation() {
     let gap = family([0.0, 0.0], 0.0, 10.0, &[-1.0]);
     let p = [gap.clone()];
-    // Canonical full circles are supported; a different seam remains outside
-    // the admitted two-semicircle encoding, even for a gap-only pattern.
-    let curved = Region2 {
-        outer: Loop2::circle_from(Vec2::ZERO, 1.0, FRAC_PI_2),
-        holes: vec![],
+    // Lines and circular arcs are supported; higher-order spline curves remain
+    // refused, even for a gap-only pattern.
+    let mut curved = region(-1.0, -0.5, 1.0, 0.5);
+    curved.outer.segs[0] = Seg2::Cubic {
+        p0: Vec2::new(-1.0, -0.5),
+        p1: Vec2::new(-0.3, -0.8),
+        p2: Vec2::new(0.3, -0.8),
+        p3: Vec2::new(1.0, -0.5),
     };
     assert!(clip(&p, &curved).is_err());
     assert!(clip(&p, &Region2::default()).is_err());
