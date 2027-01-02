@@ -1,0 +1,56 @@
+{
+  "en": {
+    "dialog.extrude_need_targets": "Select at least one target body.",
+    "dialog.extrude_select_targets": "Select Bodies",
+    "dialog.extrude_visible_targets": "Visible Bodies Only",
+    "dialog.extrude_visible_targets_tip": "Visible Bodies Only skips hidden bodies. All includes them. SolidCraft remembers either choice. Select Bodies applies to this feature only."
+  },
+  "ar": {
+    "dialog.extrude_need_targets": "حدد جسمًا مستهدفًا واحدًا على الأقل.",
+    "dialog.extrude_select_targets": "تحديد الأجسام",
+    "dialog.extrude_visible_targets": "الأجسام المرئية فقط",
+    "dialog.extrude_visible_targets_tip": "يستبعد خيار الأجسام المرئية فقط الأجسام المخفية، ويشملها خيار الكل. يتذكر SolidCraft اختيارك. ينطبق تحديد الأجسام على هذه الميزة فقط."
+  },
+  "de": {
+    "dialog.extrude_need_targets": "Wählen Sie mindestens einen Zielkörper aus.",
+    "dialog.extrude_select_targets": "Körper auswählen",
+    "dialog.extrude_visible_targets": "Nur sichtbare Körper",
+    "dialog.extrude_visible_targets_tip": "„Nur sichtbare Körper“ lässt ausgeblendete Körper aus. „Alle“ schließt sie ein. SolidCraft merkt sich diese Wahl. „Körper auswählen“ gilt nur für dieses Element."
+  },
+  "he": {
+    "dialog.extrude_need_targets": "יש לבחור לפחות גוף יעד אחד.",
+    "dialog.extrude_select_targets": "בחירת גופים",
+    "dialog.extrude_visible_targets": "גופים גלויים בלבד",
+    "dialog.extrude_visible_targets_tip": "גופים גלויים בלבד מדלג על גופים מוסתרים. הכול כולל גם אותם. SolidCraft זוכרת את הבחירה. בחירת גופים חלה רק על פעולה זו."
+  },
+  "ja": {
+    "dialog.extrude_need_targets": "対象ボディを少なくとも 1 つ選択してください。",
+    "dialog.extrude_select_targets": "ボディを選択",
+    "dialog.extrude_visible_targets": "表示中のボディのみ",
+    "dialog.extrude_visible_targets_tip": "「表示中のボディのみ」は非表示のボディを除外し、「すべて」は含めます。SolidCraft はこの選択を記憶します。「ボディを選択」は今回のフィーチャーにのみ適用されます。"
+  },
+  "ko": {
+    "dialog.extrude_need_targets": "대상 바디를 하나 이상 선택하세요.",
+    "dialog.extrude_select_targets": "바디 선택",
+    "dialog.extrude_visible_targets": "표시된 바디만",
+    "dialog.extrude_visible_targets_tip": "표시된 바디만 선택하면 숨겨진 바디는 제외됩니다. 전체는 숨겨진 바디도 포함합니다. SolidCraft는 이 선택을 기억합니다. 바디 선택은 현재 피처에만 적용됩니다."
+  },
+  "ru": {
+    "dialog.extrude_need_targets": "Выберите хотя бы одно целевое тело.",
+    "dialog.extrude_select_targets": "Выбрать тела",
+    "dialog.extrude_visible_targets": "Только видимые тела",
+    "dialog.extrude_visible_targets_tip": "«Только видимые тела» исключает скрытые тела, «Все» включает их. SolidCraft запоминает этот выбор. Режим «Выбрать тела» действует только для текущей операции."
+  },
+  "vi": {
+    "dialog.extrude_need_targets": "Hãy chọn ít nhất một khối đích.",
+    "dialog.extrude_select_targets": "Chọn khối",
+    "dialog.extrude_visible_targets": "Chỉ các khối đang hiển thị",
+    "dialog.extrude_visible_targets_tip": "Chỉ các khối đang hiển thị bỏ qua các khối ẩn. Tất cả bao gồm cả các khối ẩn. SolidCraft ghi nhớ lựa chọn này. Chọn khối chỉ áp dụng cho tính năng hiện tại."
+  },
+  "zh": {
+    "dialog.extrude_need_targets": "请至少选择一个目标实体。",
+    "dialog.extrude_select_targets": "选择实体",
+    "dialog.extrude_visible_targets": "仅可见实体",
+    "dialog.extrude_visible_targets_tip": "“仅可见实体”会跳过隐藏实体，“全部”则包括隐藏实体。SolidCraft 会记住这一选择。“选择实体”仅适用于当前特征。"
+  }
+}
