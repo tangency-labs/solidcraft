@@ -1,0 +1,1 @@
+blend: a round that rolls over the end of a flat face builds beside another round across an opening in that face (#40914)

@@ -2128,7 +2128,7 @@ fn band_within_cylinder_face(
 ///
 /// [`SolidError::Unported`] and a cancellation from the evaluation; those of the topology
 /// queries.
-fn face_binormal(
+pub(crate) fn face_binormal(
     k: &Kernel,
     target: &mut Brep,
     filleted: EdgeId,
