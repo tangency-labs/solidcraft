@@ -5855,6 +5855,14 @@ mod native {
         f.run(&mut s).unwrap();
         refused(&mut s);
         assert!(s.changed_within.is_some(), "nor does it lift one");
+        // Run by an agent with folders of its own.
+        let exe = std::env::current_exe().unwrap();
+        let agent = solidcraft_io::vfs::PathScope::new([f.0.clone(), exe.parent().unwrap().to_path_buf()]);
+        assert!(agent.check(&exe.to_string_lossy()).is_ok());
+        let mut s = Session::default();
+        solidcraft_io::vfs::scoped(Some(agent), || f.run(&mut s)).unwrap();
+        let within = s.changed_within.clone().expect("the plugin's folders");
+        assert!(within.check(&exe.to_string_lossy()).is_err(), "not all of the agent's");
     }
 
     #[test]

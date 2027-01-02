@@ -7734,7 +7734,7 @@ impl Session {
             || (self.doc_generation != generation && (self.design_revision != revision || !self.design_token_is_current()));
         if out.is_ok() && changed {
             // What a plugin put in stays within its folders, whoever runs it.
-            self.changed_within = solidcraft_io::vfs::current_scope().or(inside);
+            self.changed_within = inside.or_else(solidcraft_io::vfs::current_scope);
             self.limited_inside = self.changed_within.clone().or(around);
         } else {
             // A refused command changed nothing, nor did what it ran.
