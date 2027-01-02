@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_io::Format;
 
 use super::easyprint::{Exported, export_bodies_as, sent_bodies};
+use super::print_face::ForPrint;
 use super::{export_laid_to, threads};
 use crate::apps;
 use crate::params::bad;
@@ -73,6 +74,8 @@ pub(super) struct Send<'a> {
     /// Only for [`Dest::Path`]; the slicer folder's file is always standard.
     pub quality: solidcraft_io::MeshOptions,
     pub dest: Dest<'a>,
+    /// Only for [`Dest::Path`]: the parts laid out beside each other (`side_by_side`).
+    pub side_by_side: bool,
     /// Only for [`Dest::Folder`]: the file's name without extension, already checked with
     /// `slicer_files::check_name`. `None` keeps the name made from the design and the bodies.
     pub name: Option<&'a str>,
@@ -105,15 +108,19 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
         return Err(bad(r.cmd, format!("{} does not take {}", target.name, format_name(r.format))));
     }
     let mut out = match r.dest {
-        Dest::Path(path) => match &r.threads {
-            None => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality)?,
-            Some(ask) => {
-                let made = threads::modelled(s, r.cmd, ask)?;
-                let mut out = export_laid_to(&made.copy, path, r.format, &r.bodies, &r.parts, r.quality)?;
-                made.report.add_to(&mut out);
-                out
+        Dest::Path(path) => {
+            let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
+            let write = |s: &Session| export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, None);
+            match &r.threads {
+                None => write(s)?,
+                Some(ask) => {
+                    let made = threads::modelled(s, r.cmd, ask)?;
+                    let mut out = write(&made.copy)?;
+                    made.report.add_to(&mut out);
+                    out
+                }
             }
-        },
+        }
         Dest::Folder => write_in_folder(s, &r)?,
     };
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -445,6 +452,7 @@ mod tests {
             format: Format::THREE_MF,
             quality: Default::default(),
             dest: Dest::Folder,
+            side_by_side: false,
             name: None,
             copy,
             single_instance: false,

@@ -309,6 +309,27 @@ pub(crate) fn described(app: &SolveApp) -> Vec<crate::ui_intent::Node> {
     app.session.status_items().iter().filter_map(|effect| description(app, effect).map(|(node, _)| node)).collect()
 }
 
+/// `free` without the sides where one of `panels` would lie under the statuses, a row of twice
+/// `half` centred at its top. All of `free` when nothing would be left.
+pub(crate) fn beside_panels(free: egui::Rect, half: f32, panels: &[egui::Rect]) -> egui::Rect {
+    let t = solidcraft_theme::Tokens::get();
+    let mut room = free;
+    // Room taken on one side moves the row towards the panels on the other.
+    for panel in panels.iter().chain(panels) {
+        let middle = egui::pos2(room.center().x, room.top() + t.space_8 + t.control_height / 2.0);
+        let row = egui::Rect::from_center_size(middle, egui::vec2(half * 2.0, t.control_height));
+        if !row.expand(t.space_8).intersects(*panel) {
+            continue;
+        }
+        if panel.center().x < free.center().x {
+            room.min.x = room.left().max(panel.right() + t.space_8);
+        } else {
+            room.max.x = room.right().min(panel.left() - t.space_8);
+        }
+    }
+    if room.is_positive() { room } else { free }
+}
+
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
     reconcile(app, ctx);
     // The Isolate pill shows with the analysis and section statuses off too; only it then.
@@ -347,11 +368,15 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     if !free.is_finite() || !free.is_positive() {
         return;
     }
-    // A navigation bar on the top edge keeps its place, and statuses that would cover it go under
-    // it (#28996). Before they are first drawn their width is unknown, so any of the row counts.
+    // Before the statuses are first drawn their width is unknown, so any of the row counts.
     let summary = app.preferences.viewport_status_summary && items.len() >= 3;
+    let half = ui_kit::viewport_status_width(ctx, summary).unwrap_or(free.width()) / 2.0;
+    // The panels beside the view, such as the Browser, keep their buttons free: statuses that would
+    // cover them stand in the room between the panels (#44905).
+    free = beside_panels(free, half, &crate::shell::side_panels(app));
+    // A navigation bar on the top edge keeps its place, and statuses that would cover it go under
+    // it (#28996).
     if let Some(bar) = app.viewport.layout.as_ref().map(|layout| layout.navigation) {
-        let half = ui_kit::viewport_status_width(ctx, summary).unwrap_or(free.width()) / 2.0;
         let reach = egui::Rangef::new(free.center().x - half, free.center().x + half);
         if bar.is_positive() && bar.center().y < free.center().y && bar.x_range().intersects(reach) {
             free.min.y = free.top().max(bar.bottom()).min(free.bottom());
