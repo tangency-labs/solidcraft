@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.extend_extent_targets_tip": "How far the edges go.\nTo Object: up to a plane, a face, a body, a point, or a curve of a sketch. Several curves of one sketch count as one where they join end to end.\nEach Other: the end edges of two faces, until the faces meet.\nBack to Bounds: the whole face back to its surface's own outline, undoing a trim. Its holes stay.",
+    "ui.extend_select_target": "select the plane, face, body, point or sketch curve to extend up to first"
+  },
+  "ar": {
+    "ui.extend_extent_targets_tip": "إلى أي مدى تمتد الحواف.\nإلى كائن: حتى مستوى أو وجه أو جسم أو نقطة أو منحنى من رسم تخطيطي. تُعد عدة منحنيات من رسم واحد منحنى واحدًا إذا اتصلت أطرافها.\nإلى بعضهما: الحافتان الطرفيتان لوجهين، حتى يلتقي الوجهان.\nالعودة إلى الحدود: يعود الوجه كله إلى الحدود الأصلية لسطحه، فيُلغى القص. تبقى ثقوبه.",
+    "ui.extend_select_target": "حدد أولًا المستوى أو الوجه أو الجسم أو النقطة أو منحنى الرسم التخطيطي الذي يصل إليه التمديد"
+  },
+  "de": {
+    "ui.extend_extent_targets_tip": "Wie weit die Kanten reichen.\nBis Objekt: bis zu einer Ebene, einer Fläche, einem Körper, einem Punkt oder einer Kurve einer Skizze. Mehrere Kurven einer Skizze zählen als eine, wenn sie an den Enden aneinander anschließen.\nZueinander: die Endkanten zweier Flächen, bis sich die Flächen treffen.\nZurück zu den Grenzen: die ganze Fläche zurück auf ihren ursprünglichen Umriss, das Trimmen wird aufgehoben. Ihre Löcher bleiben.",
+    "ui.extend_select_target": "zuerst die Ebene, die Fläche, den Körper, den Punkt oder die Skizzenkurve wählen, bis zu der verlängert wird"
+  },
+  "he": {
+    "ui.extend_extent_targets_tip": "עד כמה הקצוות מתקדמים.\nעד אובייקט: עד מישור, פאה, גוף, נקודה או עקומה של סקיצה. כמה עקומות של סקיצה אחת נחשבות לאחת כשהן מתחברות קצה לקצה.\nזה אל זה: קצוות הסיום של שתי פאות, עד שהפאות נפגשות.\nחזרה לגבולות: הפאה כולה חוזרת לקו המתאר המקורי של המשטח שלה, וכך הגיזום מתבטל. החורים שלה נשארים.",
+    "ui.extend_select_target": "יש לבחור תחילה את המישור, הפאה, הגוף, הנקודה או עקומת הסקיצה שעד אליהם מאריכים"
+  },
+  "ja": {
+    "ui.extend_extent_targets_tip": "エッジをどこまで延長するか。\nオブジェクトまで: 平面、面、ボディ、点、またはスケッチの曲線まで。1 つのスケッチの複数の曲線は、端どうしがつながっていれば 1 本として扱います。\n互いに: 2 つの面の端のエッジを、面どうしが出会うまで。\n境界まで戻す: 面全体をサーフェス本来の輪郭まで戻し、トリムを取り消します。穴は残ります。",
+    "ui.extend_select_target": "先に延長先の平面、面、ボディ、点、またはスケッチ曲線を選択してください"
+  },
+  "ko": {
+    "ui.extend_extent_targets_tip": "모서리를 어디까지 늘릴지 정합니다.\n객체까지: 평면, 면, 바디, 점 또는 스케치의 곡선까지. 한 스케치의 여러 곡선은 끝과 끝이 이어지면 하나로 봅니다.\n서로: 두 면의 끝 모서리를 두 면이 만날 때까지.\n경계로 되돌리기: 면 전체를 서피스 본래의 윤곽으로 되돌려 트림을 취소합니다. 구멍은 그대로 남습니다.",
+    "ui.extend_select_target": "먼저 연장할 대상인 평면, 면, 바디, 점 또는 스케치 곡선을 선택하십시오"
+  },
+  "vi": {
+    "ui.extend_extent_targets_tip": "Các cạnh kéo dài đến đâu.\nTới đối tượng: đến một mặt phẳng, một mặt, một khối, một điểm hoặc một đường cong của bản phác. Nhiều đường cong của cùng một bản phác được tính là một khi chúng nối đầu với nhau.\nVào nhau: cạnh cuối của hai mặt, cho đến khi hai mặt gặp nhau.\nTrở về giới hạn: cả mặt trở về đường biên gốc của mặt cong, hoàn tác việc cắt tỉa. Các lỗ được giữ lại.",
+    "ui.extend_select_target": "trước tiên hãy chọn mặt phẳng, mặt, khối, điểm hoặc đường cong phác để kéo dài tới"
+  },
+  "zh": {
+    "ui.extend_extent_targets_tip": "边缘延伸到哪里。\n到对象：直至平面、面、实体、点或草图的曲线。同一草图的多条曲线首尾相接时视为一条。\n相互：两个面的端部边缘，直至两个面相交。\n恢复到边界：整个面恢复到其曲面自身的轮廓，撤消修剪。孔会保留。",
+    "ui.extend_select_target": "请先选择要延伸到的平面、面、实体、点或草图曲线"
+  },
+  "es": {
+    "ui.extend_extent_targets_tip": "Hasta dónde llegan las aristas.\nHasta objeto: hasta un plano, una cara, un cuerpo, un punto o una curva de un boceto. Varias curvas de un mismo boceto cuentan como una si se unen por los extremos.\nEntre sí: las aristas finales de dos caras, hasta que las caras se encuentran.\nVolver a los límites: toda la cara de vuelta al contorno propio de su superficie, deshaciendo un recorte. Sus agujeros se conservan.",
+    "ui.extend_select_target": "seleccione primero el plano, la cara, el cuerpo, el punto o la curva de boceto hasta donde extender"
+  },
+  "fr": {
+    "ui.extend_extent_targets_tip": "Détermine jusqu’où prolonger les arêtes.\nJusqu’à l’objet : prolonge les arêtes jusqu’à un plan, une face, un corps, un point ou une courbe d’une esquisse. Plusieurs courbes d’une même esquisse comptent pour une si elles se rejoignent bout à bout.\nL’une jusqu’à l’autre : prolonge les arêtes d’extrémité de deux faces jusqu’à ce que les faces se rejoignent.\nRétablir le contour : annule l’ajustement en prolongeant toute la face jusqu’au contour de sa surface. Les trous sont conservés.",
+    "ui.extend_select_target": "sélectionnez d’abord le plan, la face, le corps, le point ou la courbe d’esquisse jusqu’où prolonger"
+  }
+}

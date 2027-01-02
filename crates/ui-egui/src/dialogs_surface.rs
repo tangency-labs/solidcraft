@@ -22,8 +22,8 @@ use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
-    AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
-    point_value as pt,
+    AXES, BODIES, CONSTRUCTION_POINTS, CURVES, EDGES, EXTERNAL_POINTS, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
+    SelectionExt as _, VERTICES, items, point_value as pt,
 };
 
 crate::dialog_descriptor::dialog_descriptors! {
@@ -45,8 +45,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             symmetric: bool = false => *symmetric,
             operation: usize = 0 => op_index(operation),
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
-        // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
-        // distance; `each_other`: the end edges of two faces at a corner are extended at each
+        // `to_object`: the edges go up to the plane, face, body, point or sketch curves in the To
+        // Object input, not a distance; `each_other`: the end edges of two faces at a corner are extended at each
         // other (Each Other, #31078), no distance either; `bounds`: the face goes back to its
         // surface's own bounds (Back to Bounds), with no distance, Type or Continuity to choose.
         // `mode`: how the surface goes on past its edges: 0 natural (the default, not sent), 1
@@ -665,8 +665,8 @@ const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
 /// Which holes Untrim takes away: every one, the picked ones, or none (the outer boundary only).
 const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 
-/// How far Extend goes: a distance, up to a picked plane, face or body, two faces' end edges at
-/// each other, or back to the surface's own bounds.
+/// How far Extend goes: a distance, up to a picked plane, face, body, point or sketch curve, two
+/// faces' end edges at each other, or back to the surface's own bounds.
 const EXTENTS: [&str; 4] = ["ui.distance", "ui.to_object", "ui.extend_each_other", "ui.extend_bounds"];
 
 /// Whether Extend's kept `up_to` (in the window's `extra`) is a plane, face or body the window
@@ -752,7 +752,98 @@ fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode, angle: Option<&st
 /// Extend's pick input for what the edges go up to: Extrude's To Object label, taking what
 /// `surface.extend`'s `up_to` takes.
 const EXTEND_TO: &str = "To Object";
-const EXTEND_TARGETS: crate::selection::Accept = PLANES | FACES | BODIES;
+const EXTEND_TARGETS: crate::selection::Accept =
+    PLANES | FACES | BODIES | VERTICES | SNAP_POINTS | CONSTRUCTION_POINTS | EXTERNAL_POINTS | SKETCH_LINES;
+
+/// What Edit Feature keeps of an Extend whose target To Object can't show as it is saved: `shown`,
+/// the picks it shows instead, and `send`, the saved target, sent while the box still shows those. A
+/// corner that has moved shows where it is now, and all the curves of a sketch show one by one.
+/// Never a command field itself.
+const EXTEND_KEPT_TARGET: &str = "saved_extend_target";
+
+/// Whether the input is Extend's To Object.
+pub(crate) fn is_extend_target(kind: &Kind, input: &SelInput) -> bool {
+    input.label == EXTEND_TO && matches!(kind, Kind::Surface(Surf::Extend { .. }))
+}
+
+/// A view pick into Extend's To Object. A plane, face, body or point is the one pick; curves of one
+/// sketch add up, and a curve clicked again goes, as they join into the one curve to extend up to.
+pub(crate) fn pick_extend_target(input: &mut SelInput, picked: Vec<Sel>) {
+    input.multi = picked.iter().any(|x| pick_sketch(x).is_some());
+    input.toggle(picked);
+    tidy_extend_target(input);
+}
+
+/// Extend's To Object holds one target: the last pick decides which, and it takes several picks only
+/// while they are curves of one sketch.
+fn tidy_extend_target(input: &mut SelInput) {
+    tidy_split_tool(&mut input.items);
+    input.multi = input.items.first().is_some_and(|x| pick_sketch(x).is_some());
+}
+
+/// Whether Extend goes up to curves picked in To Object: the surface is continued up to them, so
+/// there is no Type to choose, as with Each Other.
+fn extends_to_curves(inputs: &[SelInput]) -> bool {
+    inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first()).is_some_and(|x| pick_sketch(x).is_some())
+}
+
+/// The values an extension up to curves sends: a strip's Type, chosen for another target, waits
+/// unsent, and the Continuity row's level goes out. `None` where `k` is sent as it is.
+fn extend_continued(k: &Surf, inputs: &[SelInput]) -> Option<Surf> {
+    let Surf::Extend { to_object: true, mode, level, .. } = k else { return None };
+    if *mode < EXTEND_LAW || !extends_to_curves(inputs) {
+        return None;
+    }
+    let mut sent = k.clone();
+    if let Surf::Extend { mode, .. } = &mut sent {
+        *mode = *level;
+    }
+    Some(sent)
+}
+
+/// Picked points or sketch curves as Extend's `up_to`: a corner of a body as that vertex, which the
+/// extension follows; any other place (a middle, a centre, a sketch's or a construction point) as the
+/// point where it is now; curves by their sketch and ids. `None` for anything else.
+fn extend_place(s: &solidcraft_engine::Session, picks: &[Sel]) -> Option<Value> {
+    if let Some(Some(sketch)) = picks.first().and_then(pick_sketch) {
+        let curves: Vec<&str> = picks
+            .iter()
+            .filter_map(|x| match x {
+                Sel::ExternalSketchCurve { sketch: k, id } | Sel::SketchCurve { sketch: Some(k), id } if *k == sketch => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        return Some(json!({"sketch": sketch, "curves": curves}));
+    }
+    let at = match picks.first()? {
+        Sel::Vertex { body, point } => {
+            if crate::open_meshing::session_world(s).body(body).is_some_and(|b| solidcraft_engine::doc::VertexAt::picked(b, *point).is_some()) {
+                return Some(json!({"body": body, "vertex": pt(*point)}));
+            }
+            *point
+        }
+        // A component's own origin is no construction feature.
+        Sel::ConstructionPoint { name, feature: None } if s.origin_point(name).is_some() => s.origin_point(name)?,
+        Sel::ConstructionPoint { name, feature } => crate::dialogs::point_of_pick(s, name, *feature)?,
+        Sel::ExternalSketchPoint { sketch, id } => crate::dialogs::sketch_point_of_pick(s, *sketch, id)?,
+        _ => return None,
+    };
+    Some(json!({"point": pt(at)}))
+}
+
+/// The curves a saved extension goes up to, as To Object shows them: those it names, or, where it
+/// names none, all the command takes of the sketch.
+fn extend_curve_picks(s: &solidcraft_engine::Session, saved: &solidcraft_engine::doc::ExtendCurves) -> Vec<Sel> {
+    let sketch = saved.sketch.0;
+    let pick = |id: &String| Sel::ExternalSketchCurve { sketch, id: id.clone() };
+    if let Some(named) = &saved.curves {
+        return named.iter().map(pick).collect();
+    }
+    let st = crate::open_meshing::session_world(s);
+    let Some(shown) = st.sketch(sketch) else { return Vec::new() };
+    let planar: Vec<Sel> = shown.sketch.curves.iter().filter(|c| !c.construction).map(|c| pick(&c.id)).collect();
+    if planar.is_empty() { shown.sketch.wires.iter().map(|w| pick(&w.id)).collect() } else { planar }
+}
 
 /// How far a surface extrude goes: a distance, to a picked face or point, or to the first body
 /// in the way.
@@ -968,12 +1059,17 @@ pub(crate) fn rows(
             };
             render(
                 host,
-                [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO]).with_help(tr!("ui.extend_extent_tip"))],
+                [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO]).with_help(tr!("ui.extend_extent_targets_tip"))],
             );
             *to_object = extent == 1;
             *each_other = extent == 2;
             *bounds = extent == 3;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
+            if let Some(target) = inputs.iter_mut().find(|i| i.label == EXTEND_TO) {
+                tidy_extend_target(target);
+            }
+            // Each Other, and an extension up to a curve, only continue the surface.
+            let continues = *each_other || extends_to_curves(inputs);
             // Each Other has no distance: the two faces go as far as they need to meet. Nor has
             // Back to Bounds: the face goes as far as its surface does.
             if extent == 0 {
@@ -985,13 +1081,13 @@ pub(crate) fn rows(
             }
             // Type: the surface goes on, as the Continuity row says, a strip stands square to the
             // surface (Flip: on the other side), or a law strip leaves the edges at the Angle. Each
-            // shows its own row. Each Other only continues the faces: it has no Type row.
+            // shows its own row. Each Other, and a curve to extend up to, have no Type row.
             let mut kind = match *mode {
-                EXTEND_PERPENDICULAR if !*each_other => 1,
-                EXTEND_LAW if !*each_other => 2,
+                EXTEND_PERPENDICULAR if !continues => 1,
+                EXTEND_LAW if !continues => 2,
                 _ => 0,
             };
-            if !*each_other {
+            if !continues {
                 render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
             }
             // The Continuity chosen waits beside a strip's Type, and comes back with Continue.
@@ -1005,7 +1101,7 @@ pub(crate) fn rows(
                 *mode = EXTEND_LAW;
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             } else {
-                if *mode >= EXTEND_LAW && !*each_other {
+                if *mode >= EXTEND_LAW && !continues {
                     *mode = *level;
                 }
                 // The shared continuity picker, with Natural (the surface itself) first. With a
@@ -2097,14 +2193,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 items(inputs, 0).iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None }).unwrap_or_default();
             let edges: Vec<Value> = items(inputs, 0).edge_points().into_iter().map(pt).collect();
             let mut p = json!({"body": body, "edges": edges});
-            let picked = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
+            let target = inputs.iter().find(|i| i.label == EXTEND_TO).map_or(&[][..], |i| i.items.as_slice());
             // A plane or face kept from the feature (one the dialog can't pick); a null is one
             // Distance dropped. Distance drops a kept target, or a stored Each Other or Back to
             // Bounds.
             let kept = extra.get("up_to").is_some_and(extend_kept_target);
             let dropped = extra.get("up_to").is_some_and(extend_dropped_by_distance);
             // Back to Bounds and Each Other send their words, whatever was stored.
-            match (*each_other, *to_object, picked) {
+            match (*each_other, *to_object, target.first()) {
                 _ if *bounds => p["up_to"] = json!("bounds"),
                 (true, ..) => p["up_to"] = json!("each_other"),
                 (_, true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
@@ -2115,7 +2211,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     p["extend_target"] = json!(extend_target);
                 }
                 (_, true, None) if kept => {}
-                (_, true, _) => return Err("select the plane, face or body to extend up to first".into()),
+                // What Edit Feature showed for a target it can't show as saved: that target.
+                (_, true, Some(_)) if extra.get(EXTEND_KEPT_TARGET).is_some_and(|kept| kept["shown"] == json!(target)) => {
+                    p["up_to"] = extra.get(EXTEND_KEPT_TARGET).map_or(Value::Null, |kept| kept["send"].clone());
+                }
+                (_, true, _) => {
+                    p["up_to"] = extend_place(&app.session, target).ok_or_else(|| tr!(app, "ui.extend_select_target").to_string())?;
+                }
                 // A distance replaces the kept target, or the stored Each Other or Back to Bounds.
                 (_, false, _) if dropped => p["up_to"] = Value::Null,
                 (_, false, _) => {}
@@ -2305,7 +2407,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ("solid.split_face", p)
         }
     };
-    k.fill_simple_params(&mut p);
+    extend_continued(k, inputs).as_ref().unwrap_or(k).fill_simple_params(&mut p);
     if let Surf::Fillet { radius, .. } = k
         && p.get("hold").is_some()
         && let Value::Object(m) = &mut p
@@ -2333,6 +2435,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             !(cmd == "surface.ruled" && k.as_str() == "direction")
                 && k.as_str() != crate::dialogs_new_component::NAME
                 && k.as_str() != KEPT_TOOL
+                && k.as_str() != EXTEND_KEPT_TARGET
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
         }) {
@@ -2861,7 +2964,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
-            // The dialog edits the edges, the distance or the plane, face or body they go up to, the
+            // The dialog edits the edges, the distance or the object they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
             // Where a stored point on `name` is shown: kept in that body's frame (#32918), or in
@@ -2870,10 +2973,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
-            // The plane, face or body shows in the To Object input; one that can't be picked here is
-            // kept as stored.
+            // The plane, face, body, point or curves show in the To Object input; one that can't be
+            // picked here is kept as stored.
             let to_name = face_names.first().filter(|name| !name.is_empty());
-            let to_pick = match (up_to, to_name) {
+            let to_pick: Vec<Sel> = match (up_to, to_name) {
                 (Some(ExtendTo::Face(t)), Some(name)) => {
                     let saved = (!*picks_on_bodies).then_some(frame);
                     crate::dialogs::tool_face_refill(s, t.body.as_ref(), name, t.point.0, saved)
@@ -2883,7 +2986,29 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 (Some(ExtendTo::Plane(PlaneRef::Custom { .. })), _) => None,
                 (Some(ExtendTo::Plane(plane)), _) => crate::dialogs::plane_sel(s, plane),
                 (Some(ExtendTo::Body(name)), _) => Some(Sel::Body { name: name.to_string() }),
+                // A point shows as the place it is, on no body.
+                (Some(ExtendTo::Point(p)), _) => {
+                    Some(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p.0) })
+                }
+                // A vertex shows where its body has it now, and is sent back as it was saved; one
+                // that is gone is kept below, not turned into a point.
+                (Some(ExtendTo::Vertex(t)), _) => {
+                    let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
+                    let st = crate::open_meshing::session_world(s);
+                    let now = st.body(t.body.as_ref()).and_then(|b| t.find(b, at).ok());
+                    now.map(|(now, _)| {
+                        let shown = Sel::Vertex { body: t.body.to_string(), point: now };
+                        extra.insert(EXTEND_KEPT_TARGET.into(), json!({"shown": [&shown], "send": {"body": t.body, "vertex": pt(at)}}));
+                        shown
+                    })
+                }
                 _ => None,
+            }
+            .into_iter()
+            .collect();
+            let to_pick = match up_to {
+                Some(ExtendTo::Curves(c)) => extend_curve_picks(s, c),
+                _ => to_pick,
             };
             match up_to {
                 // Back to the bounds shows as Back to Bounds, and two faces at each other as Each
@@ -2894,7 +3019,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 Some(ExtendTo::EachOther) => {
                     extra.insert("up_to".into(), json!("each_other"));
                 }
-                _ if to_pick.is_some() => {}
+                // All of a sketch's curves show one by one: OK keeps them all, those added later too.
+                Some(ExtendTo::Curves(c)) if c.curves.is_none() && !to_pick.is_empty() => {
+                    extra.insert(EXTEND_KEPT_TARGET.into(), json!({"shown": &to_pick, "send": {"sketch": c.sketch.0}}));
+                }
+                _ if !to_pick.is_empty() => {}
                 // A named face that is gone is picked again: its old point may lie on another face.
                 Some(ExtendTo::Face(_)) if to_name.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
@@ -2913,18 +3042,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     let shown = s.doc.feature(feature.0).map(|f| json!(f.name)).unwrap_or_else(|| json!(feature.0));
                     extra.insert("up_to".into(), shown);
                 }
-                // A point or a vertex (#34040) has no pick here: kept as stored, in world coordinates
-                // as a new Extend gives them.
-                Some(ExtendTo::Point(p)) => {
-                    let at = solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p.0);
-                    extra.insert("up_to".into(), json!({"point": pt(at)}));
-                }
+                // A vertex (#34040) that is gone: as stored, in world coordinates as a new Extend
+                // gives it.
                 Some(ExtendTo::Vertex(t)) => {
                     let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
                     extra.insert("up_to".into(), json!({"body": t.body, "vertex": pt(at)}));
                 }
-                // Curves of a sketch have no pick here either: kept as stored, all of the sketch's as
-                // no list.
+                // Curves with none left to show: kept as stored, all of the sketch's as no list.
                 Some(ExtendTo::Curves(c)) => {
                     let up_to = match &c.curves {
                         Some(curves) => json!({"sketch": c.sketch.0, "curves": curves}),
@@ -2960,7 +3084,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let mut active = 0;
                 crate::dialogs::set_object_accepting(&mut ins, &mut active, EXTEND_TO, EXTEND_TARGETS, true);
                 if let Some(inp) = ins.iter_mut().find(|i| i.label == EXTEND_TO) {
-                    inp.items = to_pick.into_iter().collect();
+                    inp.items = to_pick;
+                    tidy_extend_target(inp);
                 }
             }
             return Some((Kind::Surface(k), ins, extra));
