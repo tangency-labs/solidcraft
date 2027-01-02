@@ -355,11 +355,14 @@ pub struct ViewportState {
     pub(crate) blocks_patched: u64,
     /// Each body mesh's box (the mesh held, so its address stays its own), from the last state.
     mesh_bounds: std::sync::Mutex<MeshBounds>,
-    /// Each shown body mesh's section index (the mesh held, so its address stays its own): a
-    /// Section Analysis dragged or tilted cuts through it.
+    /// The section index of each shown body mesh a section plane has come to (the mesh held, so
+    /// its address stays its own): a Section Analysis dragged or tilted cuts through it.
     section_index: std::sync::Mutex<
         std::collections::HashMap<usize, (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<solidcraft_engine::view::SectionIndex>)>,
     >,
+    /// [`SECTION_SORTED_A_FRAME`] in tests.
+    #[cfg(test)]
+    section_sorted_a_frame: Option<usize>,
     /// The section the open Section Analysis dialog would leave, with what it was worked out from
     /// ([`section_preview_state`]). The model's key, picking, the clip, the dialog's arrow, rings
     /// and panel all read it every frame: it is worked out once for each change (#28122).
@@ -5206,6 +5209,10 @@ fn build_scene_published(app: &SolveApp, st: &Arc<solidcraft_engine::doc::ModelS
     (sc, PublishedBlocks { blocks: draws, block_of, thin, lod, ..Default::default() })
 }
 
+/// How many triangles [`section_outlines`] sorts in one frame (a part is never split), a few
+/// milliseconds: the parts a section newly comes to are sorted over the next frames.
+const SECTION_SORTED_A_FRAME: usize = 20_000;
+
 /// Section: the outline of each body where each plane cuts what the section keeps, and where two
 /// planes' cuts meet, in the view's text colour (#4146), and the cut solid bodies' hatches by
 /// part on their palette entries.
@@ -5219,28 +5226,56 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
     let col = sc.color(c4(Tokens::view().text.gamma_multiply(0.9)));
     let mut kept = app.viewport.section_index.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
     let mut made = std::collections::HashMap::with_capacity(kept.len());
+    #[cfg(test)]
+    let budget = app.viewport.section_sorted_a_frame.unwrap_or(SECTION_SORTED_A_FRAME);
+    #[cfg(not(test))]
+    let budget = SECTION_SORTED_A_FRAME;
+    let mut sorted = 0;
     // The closed solid bodies the section cuts and where it cuts them: their hatches by part.
     let by_part = app.preferences.section_hatch == crate::prefs::SectionHatch::ByPart;
     let mut cuts: Vec<(&str, Vec<(Vec3, Vec3)>)> = Vec::new();
     for b in st.bodies.iter().filter(|b| app.body_drawn(&b.name)) {
         let display = app.display_opacity(&b.name);
+        // Most parts of an assembly lie clear of the cut, and sorting the triangles of them all
+        // holds the window. A part sorted before stays so, for when the plane comes back to it.
+        if !solidcraft_engine::view::section_reaches(&b.mesh_bounds(), &planes) {
+            if !kept.is_empty()
+                && let Some((key, cut)) = b.cached_mesh().and_then(|m| kept.remove_entry(&(std::sync::Arc::as_ptr(&m) as usize)))
+            {
+                made.insert(key, cut);
+            }
+            continue;
+        }
         let col = if display < 1.0 { sc.color(at_display(c4(Tokens::view().text.gamma_multiply(0.9)), display)) } else { col };
         let mesh = b.mesh();
         let key = std::sync::Arc::as_ptr(&mesh) as usize;
+        // Past the budget a part is cut triangle by triangle, with the same outline, until its
+        // turn comes in a later frame.
         let index = match kept.remove(&key).filter(|(m, _)| std::sync::Arc::ptr_eq(m, &mesh)) {
-            Some((_, index)) => index,
-            None => std::sync::Arc::new(solidcraft_engine::view::SectionIndex::new(&mesh)),
+            Some((_, index)) => Some(index),
+            None if sorted < budget => {
+                let index = solidcraft_engine::view::SectionIndex::new(&mesh);
+                sorted += index.sorted();
+                Some(std::sync::Arc::new(index))
+            }
+            None => None,
         };
+        let nudge = index.as_ref().map_or_else(|| solidcraft_engine::view::section_nudge(&mesh), |i| i.nudge());
         let mut segments = Vec::new();
         for (i, cut) in planes.iter().enumerate() {
-            let own = index.segments(&mesh, cut.origin, cut.normal);
-            let creases = solidcraft_engine::view::section_creases(&own, &planes, i, index.nudge());
+            let own = match &index {
+                Some(index) => index.segments(&mesh, cut.origin, cut.normal),
+                None => solidcraft_engine::view::section_segments(&mesh, cut.origin, cut.normal),
+            };
+            let creases = solidcraft_engine::view::section_creases(&own, &planes, i, nudge);
             for (a, c) in own.into_iter().filter_map(|(a, c)| solidcraft_engine::view::outline_part(a, c, &planes, i)).chain(creases) {
                 sc.line(a.to_f32(), c.to_f32(), col, 1.8, false);
                 segments.push((a, c));
             }
         }
-        made.insert(key, (mesh, index));
+        if let Some(index) = index {
+            made.insert(key, (mesh, index));
+        }
         let solid = b.is_closed() && !body_faded(app, b, &active_bodies) && s.doc.model_body_opacity(b) * display >= 0.999;
         if by_part && solid && !segments.is_empty() {
             cuts.push((b.name.as_str(), segments));
@@ -32680,6 +32715,97 @@ mod tests {
             build_scene(&app);
             assert_eq!(indexes(&app), first, "tilted {k}");
         }
+    }
+
+    /// Six blocks in a row, 20 mm apart along X, and a peg placed twice: a model with
+    /// parts a section cuts, touches and leaves alone.
+    fn blocks_in_a_row() -> solidcraft_engine::Session {
+        let mut s = solidcraft_engine_app::session();
+        for i in 0..6 {
+            s.execute("solid.box", &json!({"length": 10, "width": 30, "height": 20, "corner": [i * 20, 0, 0], "operation": "new"})).unwrap();
+        }
+        let c = s.execute("component.create", &json!({"name": "Peg"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 4, "height": 15, "base": [0, 60, 0]})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": c["component"], "translate": [70, 0, 5]})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s
+    }
+
+    /// Opening a section sorts the triangles of the parts its planes come to, not those of every
+    /// part shown; a part sorted once stays so when the plane leaves it and comes back.
+    #[test]
+    fn a_section_indexes_only_the_parts_it_cuts() {
+        let mut app = SolveApp::new(blocks_in_a_row(), crate::Services::default());
+        assert_eq!(app.session.world_state().unwrap().bodies.len(), 8);
+        let at = |x: f64| vec![SectionPlane { id: 1, origin: Vec3::new(x, 0.0, 0.0), normal: Vec3::X }];
+        let indexes = |app: &SolveApp| {
+            let held = app.viewport.section_index.lock().unwrap();
+            held.values().map(|(_, i)| std::sync::Arc::as_ptr(i) as usize).collect::<std::collections::BTreeSet<_>>()
+        };
+        app.session.section = at(45.0);
+        build_scene(&app);
+        let third = indexes(&app);
+        assert_eq!(third.len(), 1, "the plane goes through the third block alone");
+        app.session.section = at(25.0);
+        build_scene(&app);
+        let both = indexes(&app);
+        assert!(both.len() == 2 && both.is_superset(&third), "the second block's is made, the third's kept");
+        app.session.section = at(45.0);
+        build_scene(&app);
+        assert_eq!(indexes(&app), both, "nothing is sorted again on the way back");
+    }
+
+    /// A plane that comes to many parts at once sorts only some of them in each frame.
+    #[test]
+    fn a_section_sorts_the_parts_it_comes_to_over_several_frames() {
+        let mut app = SolveApp::new(blocks_in_a_row(), crate::Services::default());
+        app.viewport.section_sorted_a_frame = Some(1);
+        // Along the row, through all six blocks.
+        app.session.section = vec![SectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y }];
+        for frame in 1..=8 {
+            build_scene(&app);
+            assert_eq!(app.viewport.section_index.lock().unwrap().len(), frame.min(6), "frame {frame}");
+        }
+    }
+
+    /// The outlines are those of cutting every triangle of every part shown, for planes through
+    /// parts, on their faces, tilted, clear of all of them, and for two planes at once.
+    #[test]
+    fn section_outlines_are_those_of_every_part() {
+        let mut app = SolveApp::new(blocks_in_a_row(), crate::Services::default());
+        // Some parts sorted, the others cut triangle by triangle, in each frame.
+        app.viewport.section_sorted_a_frame = Some(1);
+        let plane = |id, o: [f64; 3], n: [f64; 3]| SectionPlane {
+            id,
+            origin: Vec3::new(o[0], o[1], o[2]),
+            normal: Vec3::new(n[0], n[1], n[2]).normalized().unwrap(),
+        };
+        let lines = |sc: &GpuScene| sc.clone().merged().lines;
+        let bare = build_scene(&app);
+        let mut cut_something = 0;
+        let mut sections: Vec<_> = (-2..26).map(|k| vec![plane(1, [f64::from(k) * 5.0, 0.0, 0.0], [1.0, 0.0, 0.0])]).collect();
+        sections.extend((0..8).map(|k| vec![plane(1, [35.0, 15.0, 0.0], [1.0, 0.2 * f64::from(k), 0.3])]));
+        sections.extend([0.0, 5.0, 20.0, 1e6].map(|z| vec![plane(1, [0.0, 0.0, z], [0.0, 0.0, -1.0])]));
+        sections.push(vec![plane(1, [25.0, 0.0, 0.0], [1.0, 0.0, 0.0]), plane(2, [0.0, 12.0, 0.0], [0.0, -1.0, 0.0])]);
+        for planes in sections {
+            app.session.section = planes.clone();
+            let mut want = bare.clone();
+            let col = want.color(c4(Tokens::view().text.gamma_multiply(0.9)));
+            for b in &app.session.world_state().unwrap().bodies {
+                let mesh = b.mesh();
+                for (i, cut) in planes.iter().enumerate() {
+                    let own = solidcraft_engine::view::section_segments(&mesh, cut.origin, cut.normal);
+                    let creases = solidcraft_engine::view::section_creases(&own, &planes, i, solidcraft_engine::view::section_nudge(&mesh));
+                    for (a, c) in own.into_iter().filter_map(|(a, c)| solidcraft_engine::view::outline_part(a, c, &planes, i)).chain(creases) {
+                        want.line(a.to_f32(), c.to_f32(), col, 1.8, false);
+                    }
+                }
+            }
+            let (got, want) = (lines(&build_scene(&app)), lines(&want));
+            cut_something += usize::from(want.len() > lines(&bare).len());
+            assert!(got == want, "{} bytes of lines, not {}: {planes:?}", got.len(), want.len());
+        }
+        assert!(cut_something > 20, "{cut_something} sections cut a part");
     }
 
     #[test]

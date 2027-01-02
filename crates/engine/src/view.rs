@@ -2099,6 +2099,14 @@ fn cut_triangle(m: &solidcraft_geom::Mesh, t: &[u32; 3], o: Vec3, n: Vec3, eps: 
     }
 }
 
+/// Whether one of `planes` can cut a mesh whose box is `bounds`: where none does,
+/// [`section_segments`] finds nothing in it. A plane that comes as near as the cut is nudged
+/// ([`section_nudge`]) counts as one that can.
+pub fn section_reaches(bounds: &solidcraft_geom::Aabb3, planes: &[SectionPlane]) -> bool {
+    let near = 1e-4 * (1.0 + bounds.diagonal());
+    planes.iter().any(|c| cad_geom::affine::aabb_straddles_plane(bounds.min.into(), bounds.max.into(), c.origin.into(), c.normal.into(), near))
+}
+
 /// A mesh's triangles sorted into the cells of a grid by where their boxes sit, each cell
 /// keeping the box around its triangles, so a cut with any plane looks only at the triangles of
 /// the cells the plane crosses: an imported part can have millions of triangles, and dragging a
@@ -2207,6 +2215,11 @@ impl SectionIndex {
             })
             .collect();
         SectionIndex { cells, tris, always, reach, eps: section_nudge(m), tol: section_tol(m) }
+    }
+
+    /// How many triangles it sorted: what making it cost.
+    pub fn sorted(&self) -> usize {
+        self.tris.len() + self.always.len()
     }
 
     /// How far its segments are nudged to the kept side ([`section_nudge`]).
