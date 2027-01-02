@@ -2142,6 +2142,39 @@ fn a_copy_turned_about_an_edge_with_a_body_of_another_placement_goes_as_before()
     assert!(s.world_state().unwrap().bodies.iter().any(there), "no copy of the post at {at:?}");
 }
 
+/// Copied together with a feature's bodies, which go by where they stand now: x 20 to 30 goes to 70 to
+/// 80, and to 50 to 60 once its part has moved by 20 mm. So it is too when the feature is added later.
+#[test]
+fn a_copy_turned_about_an_edge_with_a_features_bodies_goes_as_before() {
+    for (picked, later) in [(0, false), (1, false), (0, true)] {
+        let (mut s, [first, _], names) = block_twice_beside_a_post();
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let rib = json!({"length": 10, "width": 6, "height": 8, "corner": [20, 0, 0], "body_name": "Rib", "operation": "new", "name": "Rib box"});
+        let rib = run(&mut s, "solid.box", rib)["feature"].clone();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let about = json!({"edge": [50, 0, 2], "body": "Post"});
+        let mut p = json!({"bodies": [names[picked]], "origin": [50, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": about, "copy": true});
+        if !later {
+            p["body_features"] = json!([rib]);
+        }
+        let copy = run(&mut s, "solid.move", p)["feature"].clone();
+        if later {
+            run(&mut s, "timeline.edit", json!({"feature": copy, "set": {"body_features": [rib]}}));
+        }
+        for (by, x) in [(0, 70.0), (20, 50.0)] {
+            if by != 0 {
+                shift(&mut s, first, [by, 0, 0]);
+            }
+            let at = (Vec3::new(x, -6.0, 0.0), Vec3::new(x + 10.0, 0.0, 8.0));
+            let there = |b: &solidcraft_doc::ModelBody| b.body.exact_bounds().is_ok_and(|b| same_box((b.min, b.max), at));
+            assert!(
+                s.world_state().unwrap().bodies.iter().any(there),
+                "placement {picked}, added later {later}, moved {by}: no copy of the rib at {at:?}"
+            );
+        }
+    }
+}
+
 /// Edit Feature in a component that stands as far off as two posts are apart: the other post picked is
 /// the one the copy turns about.
 #[test]

@@ -6933,7 +6933,9 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
     let turn_line = match (&rotate_about, picked_line) {
-        (Some(about), Some(line)) if !copy_frames.is_empty() => {
+        // A feature's bodies have no captured placement: their copies go by where they stand now, and
+        // the one line of the Move has to be found there too.
+        (Some(about), Some(line)) if !copy_frames.is_empty() && body_features.is_empty() => {
             s.flush_deferred_edits();
             let names: Vec<BodyName> = bodies.iter().cloned().map(BodyName).collect();
             copy_turn_line(s, &names, &copy_frames, about, line)
