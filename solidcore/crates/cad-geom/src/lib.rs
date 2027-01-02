@@ -193,6 +193,7 @@ pub mod runs_along;
 pub mod scatter;
 pub mod seam_bead;
 pub mod seam_marks;
+pub mod seam_round;
 pub mod section_axes;
 pub mod section_line;
 pub mod section_path;
