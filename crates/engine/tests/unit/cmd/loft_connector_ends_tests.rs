@@ -420,7 +420,7 @@ fn connectors_turn_a_loft_between_closed_3d_sketch_loops() {
     ] {
         let mut s = s.scratch();
         loft(&mut s, "surface.loft", sections.clone(), json!({"connectors": connectors})).unwrap();
-        close(measured(&mut s, "area_mm2"), 1441.139_55, &sections.to_string());
+        close(measured(&mut s, "area_mm2"), 1_441.139_55, &sections.to_string());
         for i in 0..4 {
             assert!(has_edge(&s, corner(i, 0.0), corner(i + 1, HEIGHT)), "{sections}: corner {i}");
         }
