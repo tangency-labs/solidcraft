@@ -8971,7 +8971,7 @@ fn transform_face_retrims_two_tangent_step_rounds() {
 /// cylinders. The record writer labels a face with its definition only where the kernel keeps one
 /// on a spline net, as it does for a curvature fillet: that label is replaced by the net, which is
 /// all a file holds.
-fn read_back(b: &Body) -> (Body, usize, Vec<f64>) {
+fn read_back_with_nets(b: &Body) -> (Body, usize, Vec<f64>) {
     use solidcore_record::brep::Surface;
 
     let (mut record, _) = b.to_record().unwrap();
@@ -8990,13 +8990,14 @@ fn read_back(b: &Body) -> (Body, usize, Vec<f64>) {
 }
 
 /// A block of the size given from the origin, its top edge at the largest x rounded `r` by `kind`, as a
-/// STEP file carries it ([`read_back`]). A rolling ball's round along a straight edge between
-/// planes is an exact cylinder, written as one with no definition, and a file holds it as that.
+/// STEP file carries it ([`read_back_with_nets`]). A rolling ball's round along a straight edge
+/// between planes is an exact cylinder, written as one with no definition, and a file holds it as
+/// that.
 fn block_read_with_top_round(kind: Blend, [l, w, h]: [f64; 3], r: f64) -> Body {
     let b = make_box([0.0; 3], [l, w, h]).unwrap();
     let e = edge_at(&b, [l, 0.5 * w, h]);
     blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
-    let (read, nets, radii) = read_back(&b);
+    let (read, nets, radii) = read_back_with_nets(&b);
     let written = match kind {
         Blend::Curvature => (1, 0),
         Blend::Round => (0, 1),
@@ -9154,7 +9155,7 @@ fn a_curvature_fillet_slides_only_with_both_ends_on_upright_faces() {
         let got = volume(&b);
         assert!(rel(got, want) < 1e-8, "bored, moved {d}: {got} not {want}");
         assert_eq!(b.counts().unwrap(), counts, "bored, moved {d}");
-        let radii = read_back(&b).2;
+        let radii = read_back_with_nets(&b).2;
         assert_eq!(radii.len(), 1, "bored, moved {d}: the bore's wall");
         assert!(radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
         for (what, place) in places() {
@@ -9167,7 +9168,7 @@ fn a_curvature_fillet_slides_only_with_both_ends_on_upright_faces() {
             let got = volume(&b);
             assert!(rel(got, want) < 1e-8, "bored, {what}, moved {d}: {got}");
             assert_eq!(b.counts().unwrap(), counts, "bored, {what}, moved {d}");
-            let radii = read_back(&b).2;
+            let radii = read_back_with_nets(&b).2;
             assert_eq!(radii.len(), 1, "bored, {what}, moved {d}: the bore's wall");
             assert!(radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
         }
@@ -9294,7 +9295,7 @@ fn the_end_of_a_boss_takes_the_curvature_fillet_round_it_along() {
     let rim = edge_at(&boss, [0.0, 10.0, 20.0]);
     let kind = Blend::Curvature;
     blend(&boss, kind, &[rim], &[2.0], &[], Corners::Filled).unwrap();
-    let (boss, nets, walls) = read_back(&boss);
+    let (boss, nets, walls) = read_back_with_nets(&boss);
     assert!(nets > 0, "the fillet as written");
     assert!(!walls.is_empty(), "the wall as written");
     let (before, counts) = (volume(&boss), boss.counts().unwrap());
@@ -9306,7 +9307,7 @@ fn the_end_of_a_boss_takes_the_curvature_fillet_round_it_along() {
         let got = volume(&b);
         assert!(rel(got, want) < 1e-8, "moved {d}: {got} not {want}");
         assert_eq!(b.counts().unwrap(), counts, "moved {d}");
-        let radii = read_back(&b).2;
+        let radii = read_back_with_nets(&b).2;
         assert_eq!(radii.len(), walls.len(), "moved {d}: the boss's wall");
         assert!(radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
     }
@@ -9382,7 +9383,7 @@ fn a_curvature_fillet_round_a_bore_or_a_rim_of_arcs_goes_along() {
         edges.dedup();
         let sizes = vec![2.0; edges.len()];
         blend(&b, Blend::Curvature, &edges, &sizes, &[], Corners::Filled).unwrap();
-        let (read, nets, _) = read_back(&b);
+        let (read, nets, _) = read_back_with_nets(&b);
         assert!(nets > 0, "{what}: the fillet as written");
         let (before, counts) = (volume(&read), read.counts().unwrap());
         for d in [-5.0, 3.0] {
@@ -9409,7 +9410,7 @@ fn the_contact_lines_round_a_boss_are_proved_from_the_nets_rows() {
     let rim = edge_at(&boss, [0.0, 10.0, 20.0]);
     let kind = Blend::Curvature;
     blend(&boss, kind, &[rim], &[2.0], &[], Corners::Filled).unwrap();
-    let (boss, ..) = read_back(&boss);
+    let (boss, ..) = read_back_with_nets(&boss);
     let up = Point3::new(0.0, 0.0, 1.0);
     let end = Support::Plane {
         origin: Point3::new(0.0, 0.0, 20.0),
@@ -9455,7 +9456,7 @@ fn a_rolling_balls_round_on_a_boss_is_no_curvature_fillet() {
     let rim = edge_at(&boss, [0.0, 10.0, 20.0]);
     let kind = Blend::Round;
     blend(&boss, kind, &[rim], &[2.0], &[], Corners::Filled).unwrap();
-    let read = read_back(&boss).0;
+    let read = read_back_with_nets(&boss).0;
     for (what, b) in [("as built", boss), ("read back", read)] {
         let o = order(&b);
         let top = o.faces[through(&b, &o, [1.0, 2.0, 20.0])];
@@ -9499,7 +9500,7 @@ fn a_round_in_the_inside_corner_follows_beside_a_curvature_fillet_the_flat_still
         let e = edge_at(&b, at);
         blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
     }
-    let (b, nets, radii) = read_back(&b);
+    let (b, nets, radii) = read_back_with_nets(&b);
     assert_eq!((nets, radii.len()), (1, 1), "the fillets as written");
     let (before, counts) = (volume(&b), b.counts().unwrap());
     assert!(slides_flat(&b, [40.0, 20.0, 20.0], [0.0, 0.0, -1.0]).unwrap());
@@ -9536,7 +9537,7 @@ fn a_curvature_fillet_in_the_inside_corner_goes_up_with_its_flat_by_less_than_it
         .unwrap();
     let e = edge_at(&b, [20.0, 20.0, 20.0]);
     blend(&b, Blend::Curvature, &[e], &[4.0], &[], Corners::Filled).unwrap();
-    let (b, nets, _) = read_back(&b);
+    let (b, nets, _) = read_back_with_nets(&b);
     assert_eq!(nets, 1, "the fillet as written");
     let (before, counts) = (volume(&b), b.counts().unwrap());
     assert!(slides_flat(&b, [40.0, 20.0, 20.0], [0.0, 0.0, 2.0]).unwrap());
@@ -9664,7 +9665,7 @@ fn a_piece_of_round_cut_free_stops_the_flat_beside_a_curvature_fillet() {
         let e = edge_at(&b, at);
         blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
     }
-    let (b, nets, radii) = read_back(&b);
+    let (b, nets, radii) = read_back_with_nets(&b);
     assert_eq!((nets, radii.len()), (1, 1), "the fillets as written");
     let across = [10.0, 28.0]
         .into_iter()
@@ -9710,7 +9711,7 @@ fn a_piece_of_curvature_fillet_cut_free_stops_the_flat_beside_the_others() {
     let corner = edge_at(&b, [20.0, 20.0, 20.0]);
     let kind = Blend::Curvature;
     blend(&b, kind, &[corner], &[4.0], &[], Corners::Filled).unwrap();
-    let (b, nets, _) = read_back(&b);
+    let (b, nets, _) = read_back_with_nets(&b);
     assert_eq!(nets, 1, "the fillet as written");
     let across = [10.0, 28.0]
         .into_iter()
@@ -9752,7 +9753,7 @@ fn a_chamfer_across_the_flat_is_continued_as_its_curvature_fillet_goes_up() {
         let e = edge_at(&b, [x, 20.0, 30.0]);
         blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
     }
-    let (part, nets, _) = read_back(&b);
+    let (part, nets, _) = read_back_with_nets(&b);
     assert_eq!(nets, 1, "the fillet as written");
     let counts = part.counts().unwrap();
     assert_eq!(counts[0], 8);
@@ -9790,7 +9791,7 @@ fn a_chamfer_across_the_flat_is_cut_back_as_its_curvature_fillet_goes_down() {
             let e = edge_at(&b, [x, 20.0, 30.0]);
             blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
         }
-        let (b, nets, _) = read_back(&b);
+        let (b, nets, _) = read_back_with_nets(&b);
         assert_eq!(nets, 1, "the fillet as written");
         b
     };
@@ -9847,7 +9848,7 @@ fn a_bore_through_the_flat_stays_a_cylinder_beside_a_chamfer() {
         let e = edge_at(&b, [x, 20.0, 30.0]);
         blend(&b, kind, &[e], &[r], &[], Corners::Filled).unwrap();
     }
-    let (b, nets, _) = read_back(&b);
+    let (b, nets, _) = read_back_with_nets(&b);
     assert_eq!(nets, 1, "the fillet as written");
     let tool = make_cylinder([30.0, 20.0, -1.0], 6.0, 32.0).unwrap();
     let part = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
@@ -9864,12 +9865,12 @@ fn a_bore_through_the_flat_stays_a_cylinder_beside_a_chamfer() {
         let got = volume(b);
         assert!(rel(got, want(d)) < 1e-8, "{what}, moved {d}: {got}");
         assert_eq!(b.counts().unwrap(), counts, "{what}, moved {d}");
-        let radii = read_back(b).2;
+        let radii = read_back_with_nets(b).2;
         assert!(!radii.is_empty(), "{what}, moved {d}: the bore's wall");
         assert!(radii.iter().all(|r| (r - 6.0).abs() < 1e-9), "{radii:?}");
     };
     holds(&part, 0.0, "as made");
-    let walls = read_back(&part).2.len();
+    let walls = read_back_with_nets(&part).2.len();
     for (what, place) in places() {
         for d in [2.0, -6.0] {
             let b = part.copy().unwrap();
@@ -9878,7 +9879,7 @@ fn a_bore_through_the_flat_stays_a_cylinder_beside_a_chamfer() {
             let by = [0, 1, 2].map(|i| to[i] - from[i]);
             assert!(slides_flat(&b, carried(&place, [45.0, 20.0, 30.0]), by).unwrap());
             holds(&b, d, what);
-            assert_eq!(read_back(&b).2.len(), walls, "{what}, moved {d}");
+            assert_eq!(read_back_with_nets(&b).2.len(), walls, "{what}, moved {d}");
         }
     }
 
