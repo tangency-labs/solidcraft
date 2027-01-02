@@ -23,6 +23,7 @@ fn schemas_and_the_key_check_agree() {
             "about",
             "angle",
             "axis",
+            "between",
             "bodies",
             "body_features",
             "body_name",

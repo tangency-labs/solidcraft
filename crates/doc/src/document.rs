@@ -5515,6 +5515,12 @@ pub enum FeatureKind {
         /// (`format/pending/move-follows-bodies.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         follows_bodies: Option<[f64; 3]>,
+        /// The two points a Point to Point move was picked on (#45135), found again on each
+        /// evaluation: the bodies go by the way from one to the other as the earlier steps leave
+        /// them. `translate` is that way as it was picked, used when a point is not found. Older
+        /// moves have none and go by `translate` (`format/pending/move-between-points.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        between: Option<Box<crate::construct::PointPair>>,
     },
     /// A non-parametric base feature: bodies imported from a STEP file, or from a file read
     /// through cadmpeg as B-rep records. The STEP text or the records are kept in the design

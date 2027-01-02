@@ -442,6 +442,9 @@ fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, Strin
 
 pub(crate) const FROM_PIVOT: &str = "move_from_pivot";
 
+/// The saved points of an edited Point to Point move: where each is now (`at`) and its reference.
+const BETWEEN: &str = "between";
+
 fn pivot_selection(app: &SolveApp, d: &Dialog) -> Value {
     json!([app.session.model_revision(), items(d, 0)])
 }
@@ -522,6 +525,13 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         // At contact keep the distance reached, not the distance typed.
         _ if coordinates::active(d) || contact::active(app, d) => None,
         (TRANSLATE | FREE, _) if along_picked(&d.kind, &d.inputs) => picked_translation(app, d),
+        // An edited move between two points shows its distance, to type another.
+        (TRANSLATE | FREE, Kind::Move { mode: POINT_TO_POINT, .. }) if d.editing.is_some() && chain(d).is_none() && travel_mode(d) == 0 => {
+            match (sel_point(app, d, items(d, 1).first()), sel_point(app, d, items(d, 2).first())) {
+                (Some(from), Some(to)) => Some(<[f64; 3]>::from(to - from).map(|v| length(app, v))),
+                _ => None,
+            }
+        }
         (TRANSLATE, _) => unturned_free_translation(app, d),
         (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
@@ -2553,6 +2563,17 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 (from, travel_target(app, d, from, pick).map_err(message)?.0)
             };
             p["translate"] = point_delta(to - from);
+            // The bodies then follow the two points when an earlier step moves them (#45135).
+            if travel_mode(d) == 0
+                && chain(d).is_none()
+                && !d.extra.contains_key(FROM_PIVOT)
+                && placements(d).is_empty()
+                && p.get("occurrences").is_none()
+                && !contact::active(app, d)
+                && let (Some(a), Some(b)) = (items(d, 1).first(), items(d, 2).first())
+            {
+                p["between"] = json!({ "from": followed_point(app, d, a, from), "to": followed_point(app, d, b, to) });
+            }
         }
         _ => {
             let from = match need_point(1, "the point to move") {
@@ -2564,6 +2585,33 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
         }
     }
     Ok(Step::Made(p))
+}
+
+/// A From or To pick at `at` as solid.move's `between` takes it: the corner, rim, snap point, sketch
+/// or construction point it was picked on, or the fixed point where the pick has no point of its own
+/// (a spot on a face or a straight edge). A point of an edited move picked on nothing new is given
+/// back as it was saved.
+fn followed_point(app: &SolveApp, d: &Dialog, pick: &Sel, at: Vec3) -> Value {
+    let fixed = json!({ "point": <[f64; 3]>::from(at) });
+    if let Sel::Vertex { body, .. } = pick
+        && body.is_empty()
+        && let Some(saved) = d.extra.get(BETWEEN).and_then(Value::as_array)
+        && let Some(kept) = saved.iter().find(|s| s.get("at") == fixed.get("point"))
+    {
+        return kept.get("ref").cloned().unwrap_or(fixed);
+    }
+    let on = match pick {
+        Sel::Face { .. } => return fixed,
+        // Not a round edge: `sel_point` gave the spot picked, not a centre.
+        Sel::Edge { point, .. } if at == *point => return fixed,
+        Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body.as_str(),
+        _ => "",
+    };
+    let Ok(mut point) = crate::dialogs::construct_ref(app, pick) else { return fixed };
+    if !on.is_empty() {
+        point["body"] = json!(on);
+    }
+    point
 }
 
 /// The point the turn goes through when one is given: in Rotate the picked Pivot, else the typed
@@ -3315,7 +3363,9 @@ fn euler_from_rows(m: [[f64; 3]; 3]) -> (f64, f64, f64) {
     }
 }
 
-/// Reopen a translation in Translate and a turn about an origin axis in Rotate.
+/// Reopen a translation in Translate and a turn about an origin axis in Rotate. A move between two
+/// points (`points`: where they are now in the world, none when one is gone) reopens in Point to
+/// Point with both picked, or to be picked again.
 /// Free Move keeps combined moves and world-axis turns through a user-set pivot.
 pub fn for_feature(
     doc: &solidcraft_engine::doc::Document,
@@ -3323,6 +3373,7 @@ pub fn for_feature(
     feature: &solidcraft_engine::doc::FeatureKind,
     frame: &solidcraft_engine::doc::Mat,
     followed: Option<(Vec3, Vec<solidcraft_engine::doc::BodyName>)>,
+    points: Option<[Vec3; 2]>,
 ) {
     let solidcraft_engine::doc::FeatureKind::Move {
         bodies,
@@ -3336,6 +3387,7 @@ pub fn for_feature(
         carry,
         leave,
         follows_bodies,
+        between,
         ..
     } = feature
     else {
@@ -3380,7 +3432,9 @@ pub fn for_feature(
     };
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
-    let mode = if follows.is_some() {
+    let mode = if between.is_some() {
+        POINT_TO_POINT
+    } else if follows.is_some() {
         FREE
     } else if angle.is_some() && still && (world.is_none() || about.is_some() || at_origin) {
         ROTATE
@@ -3440,6 +3494,14 @@ pub fn for_feature(
     }
     d.kind = k;
     d.inputs = inputs(mode);
+    if let (Some(pair), Some(points)) = (between, points) {
+        let mut saved = Vec::new();
+        for ((input, at), point) in d.inputs.iter_mut().skip(1).zip(points).zip([&pair.from, &pair.to]) {
+            input.items = vec![Sel::Vertex { body: String::new(), point: at }];
+            saved.push(json!({ "at": <[f64; 3]>::from(at), "ref": point }));
+        }
+        d.extra.insert(BETWEEN.into(), json!(saved));
+    }
     if let Some(origin) = saved_pivot {
         show_saved_pivot(doc, d, origin, mode);
     }

@@ -1971,6 +1971,13 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub follow_bodies: Option<bool>,
+    /// The two points a move from point to point was picked on. The move finds them again when an
+    /// earlier step changes the model, and goes from one to the other. Needs `translate`, the way
+    /// between them now, used when a point is not found; takes no turn. Bodies alone follow the
+    /// points: components, and bodies in several placements, go by `translate`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MoveBetween")]
+    pub between: Option<MoveBetween>,
     /// Angle expression; default zero.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "AngleExpr")]
@@ -1996,6 +2003,15 @@ pub struct MoveParams {
     pub leave: Option<Vec<ConstructionRef>>,
     #[serde(flatten, deserialize_with = "super::feature_common")]
     pub common: super::FeatureCommon,
+}
+
+/// The points a move goes between: each a vertex, the centre of a round edge, a snap point, a
+/// sketch or construction point, or a fixed point.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveBetween {
+    pub from: GeoRefParam,
+    pub to: GeoRefParam,
 }
 
 /// A construction feature, by name or by feature id.

@@ -742,6 +742,13 @@ impl crate::construct::PlaneAttachment {
     }
 }
 
+impl crate::construct::GeoRef {
+    /// Take the points it was picked at into another frame.
+    pub fn place(&mut self, m: &Mat) {
+        map_geo_ref(m, self);
+    }
+}
+
 fn map_geo_ref(m: &Mat, g: &mut crate::construct::GeoRef) {
     g.map_points(&mut |p: &mut Vec3| *p = apply_point(m, *p), &mut |pl: &mut PlaneRef| map_plane_ref(m, pl));
 }

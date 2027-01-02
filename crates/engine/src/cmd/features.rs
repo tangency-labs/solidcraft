@@ -6296,8 +6296,8 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn move_matrix_params(p: &Value) -> Result<Option<Value>> {
     let Some(matrix) = p.get("matrix") else { return Ok(None) };
     let cmd = "solid.move";
-    if ["translate", "axis", "angle", "origin", "about"].iter().any(|k| p.get(k).is_some()) {
-        return Err(bad(cmd, "matrix cannot be combined with translate, axis, angle, origin or about"));
+    if ["translate", "axis", "angle", "origin", "about", "between"].iter().any(|k| p.get(k).is_some()) {
+        return Err(bad(cmd, "matrix cannot be combined with translate, axis, angle, origin, about or between"));
     }
     let m = super::component::matrix::rigid(matrix, super::component::matrix::tolerance(p, cmd)?, cmd)?;
     let (axis, angle) = super::component::matrix::axis_angle(&m);
@@ -6582,6 +6582,7 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
             let mut q = p.clone();
             if let Some(o) = q.as_object_mut() {
                 o.remove("follow_bodies");
+                o.remove("between");
             }
             q
         };
@@ -6832,6 +6833,64 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     Ok(Some(geo))
 }
 
+/// The points a Point to Point move goes between (`between`, #45135), kept so the move follows them.
+/// It needs `translate`, the way from one to the other now, used when a point is not found, and
+/// takes no turn. A pick is in the world; a reference as saved is in the move's own component.
+fn move_between(s: &Session, p: &Value, cmd: &str) -> Result<Option<Box<solidcraft_doc::construct::PointPair>>> {
+    let Some(v) = p.get("between").filter(|v| !v.is_null()) else { return Ok(None) };
+    if p.get("translate").is_none() {
+        return Err(bad(cmd, "`between` needs `translate`, used when a point is not found"));
+    }
+    if ["axis", "angle", "origin", "about"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad(cmd, "`between` moves without a turn: leave out `axis`, `angle`, `origin` and `about`"));
+    }
+    let from = move_point(s, v.get("from"), cmd, "between.from")?;
+    Ok(Some(Box::new(solidcraft_doc::construct::PointPair { from, to: move_point(s, v.get("to"), cmd, "between.to")? })))
+}
+
+/// One point of `between`. A corner or a snap point that is not found again where it was picked is
+/// kept as that fixed point, so a move never goes anywhere but where it was picked to.
+fn move_point(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
+    fn named(g: &GeoRef) -> bool {
+        match g {
+            GeoRef::Vertex { edges, .. } => edges.is_some(),
+            GeoRef::Edge { name, .. } | GeoRef::Face { name, .. } => name.is_some(),
+            GeoRef::Snap { of, .. } => named(of),
+            _ => true,
+        }
+    }
+    let saved = v.filter(|v| v.get("type").is_some()).and_then(|v| serde_json::from_value::<GeoRef>(v.clone()).ok()).is_some_and(|g| named(&g));
+    if saved {
+        return super::construct::geo(s, v, cmd, what);
+    }
+    let world = s.world_state()?;
+    // Named on the body it was picked on: two bodies that touch share the place.
+    let mut on_body = None;
+    if let Some(body) = v.and_then(|v| v.get("body")).and_then(Value::as_str).filter(|name| world.body(name).is_some()) {
+        let mut st = (*world).clone();
+        st.bodies.retain(|b| b.name == body);
+        on_body = Some(st);
+    }
+    let mut g = super::construct::geo_in(s, v, cmd, what, on_body.as_ref().unwrap_or(&world))?;
+    let found = solidcraft_doc::construct::picked_point(&s.doc, &world, &g);
+    match &g {
+        GeoRef::Vertex { at, .. } | GeoRef::Snap { at, .. } => {
+            if !found.is_ok_and(|p| p.dist(*at) <= 1e-6 * (1.0 + at.len())) {
+                g = GeoRef::Point { p: *at };
+            }
+        }
+        _ => {
+            found.map_err(|e| bad(cmd, format!("`{what}`: {e}")))?;
+        }
+    }
+    if s.active_component != 0 {
+        let frame = s.placed_document().component_transform(s.active_component);
+        let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the component's placement cannot be inverted"))?;
+        g.place(&inverse);
+    }
+    Ok(g)
+}
+
 /// What a turn about the bodies' own centre saves (`follow_bodies`): `origin` less the centre of
 /// the exact bounding box of the bodies as they stand. None without a turn, for a turn about an
 /// edge, which follows that edge, for an `origin` written with parameters, which goes where they
@@ -6878,6 +6937,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let mut origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
+    let between = move_between(s, p, cmd)?;
     let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
@@ -6930,6 +6990,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             carry: construction_ids(s, cmd, p, "carry")?,
             leave: construction_ids(s, cmd, p, "leave")?,
             follows_bodies,
+            between,
         },
     );
     // A Move that was refused leaves no hold for a later refresh.

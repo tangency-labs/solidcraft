@@ -229,7 +229,7 @@ mod tests {
     const KNOWN: [(&str, &str); 6] = [
         (
             "read by the walks over geometry (`stands_on`), as are the picks of every type that derives `Walk`",
-            "PlaneRef GeoRef AxisDef PointDef ScaleAbout.Pick.at MemberPair.a MemberPair.b PatternEnd.target \
+            "PlaneRef GeoRef AxisDef PointDef ScaleAbout.Pick.at MemberPair.a MemberPair.b PointPair.from PointPair.to PatternEnd.target \
              FeatureKind.Revolve.axis FeatureKind.SurfaceRevolve.axis FeatureKind.Coil.axis_ref \
              PlaneAttachment AttachmentDirection Revolve.axis",
         ),

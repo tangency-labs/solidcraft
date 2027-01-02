@@ -3426,6 +3426,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *follows_bodies = None;
     }
+    // A distance given by an edit is how far the move goes, no longer from one point to another.
+    if let FeatureKind::Move { between, .. } = &mut nf.kind
+        && sets_path(set, "translate")
+        && !sets_path(set, "between")
+    {
+        *between = None;
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.

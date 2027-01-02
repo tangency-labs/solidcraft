@@ -851,11 +851,13 @@ impl Writer<'_> {
 
     /// Bodies moved or copied by a Move.
     fn shifted(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
-        let FeatureKind::Move { bodies, translate, angle: turn, origin: pivot, rotate_about, follows_bodies, .. } = &f.kind else {
+        let FeatureKind::Move { bodies, translate, angle: turn, origin: pivot, rotate_about, follows_bodies, between, .. } = &f.kind else {
             return Ok(Vec::new());
         };
         let (t, origin, axis, angle) = move_motion(self.doc, vals, st, f, &mut None)?;
         let m = crate::rigid(t, origin, axis, angle);
+        // Between two points found again on the model, the distance is the one they have now.
+        let went = |t: Vec3| if between.is_some() { coordinates(t) } else { self.stays(vals, translate, t) };
         // A turn that follows a parameter is written as one, about its own line.
         let turn = turn.as_ref().map(|e| self.read(vals, e, Kind::Angle)).transpose()?.filter(Scad::follows);
         if let Some(turn) = turn {
@@ -864,13 +866,13 @@ impl Writer<'_> {
                 Some(pivot) => self.stays(vals, pivot, origin),
                 None => coordinates(origin),
             };
-            let (by, turn) = (self.stays(vals, translate, t), about(&there, axis, &turn));
+            let (by, turn) = (went(t), about(&there, axis, &turn));
             let head = if stands(&by) { turn } else { format!("translate({}) {turn}", list(&by)) };
             let shapes = bodies.iter().filter_map(|b| self.now.get(b.trim()));
             return Ok(shapes.filter_map(|(_, s)| s.under(&head, &m)).collect());
         }
         let [_, _, _, [x, y, z, _]] = m;
-        let at = self.stays(vals, translate, Vec3::new(x, y, z));
+        let at = went(Vec3::new(x, y, z));
         Ok(bodies.iter().filter_map(|b| self.now.get(b.trim())).filter_map(|(_, s)| s.placed(&at, &m)).collect())
     }
 

@@ -1121,6 +1121,26 @@ impl Walk for crate::frame::MemberPair {
     }
 }
 
+/// The two points a Point to Point move was picked on (#45135) walk as a frame member's pair does.
+impl Walk for crate::construct::PointPair {
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        self.from.walk_feature_refs(f, 0);
+        self.to.walk_feature_refs(f, 0);
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.from.walk_feature_refs_mut(f, 0);
+        self.to.walk_feature_refs_mut(f, 0);
+    }
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        f(Geo::Construct(&self.from));
+        f(Geo::Construct(&self.to));
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        f(Geo::Construct(&mut self.from));
+        f(Geo::Construct(&mut self.to));
+    }
+}
+
 impl Walk for PointDef {
     fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
         match self {

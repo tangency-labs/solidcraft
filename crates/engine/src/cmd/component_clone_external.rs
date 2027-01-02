@@ -39,7 +39,7 @@ struct Tier1Classification {
 fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
     match kind {
         FeatureKind::Hole { points: None, position_in_component: false, to: None, to_ref: None, .. }
-        | FeatureKind::Move { copy: false, rotate_about: None, .. }
+        | FeatureKind::Move { copy: false, rotate_about: None, between: None, .. }
         | FeatureKind::Remove { .. }
         | FeatureKind::Scale { about: None | Some(ScaleAbout::Centre), .. } => Some(KindFrameMode::BodyFrame),
 
@@ -85,7 +85,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::SplitFace { .. }
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Split { .. }
-        | FeatureKind::Move { copy: false, rotate_about: Some(_), .. }
+        | FeatureKind::Move { copy: false, .. }
         | FeatureKind::Scale { about: Some(ScaleAbout::Pick { .. }), .. }
         | FeatureKind::Hole { to: Some(_), to_ref: None, .. }
         | FeatureKind::Thread { up_to: Some(_), .. } => Some(KindFrameMode::MixedIdentityOnly),

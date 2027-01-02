@@ -1323,3 +1323,122 @@ fn a_move_that_gives_no_movement_says_nothing_moved() {
         assert!(!reply["warning"].as_str().unwrap_or_default().contains("nothing moved"), "{p}: {reply}");
     }
 }
+
+/// The low and high Z of a body in the world.
+fn z_span(s: &Session, name: &str) -> (f64, f64) {
+    let b = s.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap();
+    (b.min.z, b.max.z)
+}
+
+fn near(got: (f64, f64), want: (f64, f64)) {
+    assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{got:?}, not {want:?}");
+}
+
+/// A Ø20 cylinder 100 high as `Post`, its feature, and the move from the centre of its bottom rim
+/// to the centre of its top rim.
+fn post(s: &mut Session) -> (u64, Value) {
+    let made = run(s, "solid.cylinder", json!({"radius": 10, "height": 100, "body_name": "Post"}));
+    let between = json!({"from": {"edge": [0, 10, 0], "body": "Post"}, "to": {"edge": [0, 10, 100], "body": "Post"}});
+    (made["feature"].as_u64().unwrap(), json!({"bodies": ["Post"], "translate": [0, 0, 100], "between": between}))
+}
+
+/// #45135: a copy made from one end of a part to the other starts where the part ends, whatever its
+/// length: 100 long it is at 100..200, 50 long at 50..100. It is the same in the design read back.
+#[test]
+fn a_copy_between_two_points_follows_them() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let (cylinder, mut p) = post(&mut s);
+    p["copy"] = json!(true);
+    let copy = created(&run(&mut s, "solid.move", p));
+    near(z_span(&s, &copy), (100.0, 200.0));
+    run(&mut s, "timeline.edit", json!({"feature": cylinder, "set": {"height": "50 mm"}}));
+    near(z_span(&s, &copy), (50.0, 100.0));
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    near(z_span(&again, &copy), (50.0, 100.0));
+    run(&mut again, "timeline.edit", json!({"feature": cylinder, "set": {"height": "30 mm"}}));
+    near(z_span(&again, &copy), (30.0, 60.0));
+}
+
+/// The points are where the earlier steps leave them, so a body moved in place by its own length
+/// reads that length before it moves: 50 long it goes from 0..50 to 50..100.
+#[test]
+fn a_body_moved_between_its_own_points_follows_them() {
+    let mut s = Session::default();
+    let (cylinder, p) = post(&mut s);
+    run(&mut s, "solid.move", p);
+    near(z_span(&s, "Post"), (100.0, 200.0));
+    run(&mut s, "timeline.edit", json!({"feature": cylinder, "set": {"height": "50 mm"}}));
+    near(z_span(&s, "Post"), (50.0, 100.0));
+}
+
+/// In a component turned a quarter about X (its Z is the world's -Y) and moved 7 along Y, the points
+/// picked in the world are found in the component and the copy goes along the part: 100 long the part
+/// is at y -93..7 and the copy at -193..-93, 50 long at -43..7 and -93..-43. With the root active the
+/// feature is in the design and its body in the component, and the copy is the same.
+#[test]
+fn a_copy_between_two_points_follows_them_in_a_turned_component() {
+    for active in ["Part", "root"] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let (cylinder, _) = post(&mut s);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 7, 0], "axis": [1, 0, 0], "angle": "90 deg"}));
+        run(&mut s, "component.activate", json!({"component": active}));
+        let body = s.world_state().unwrap().bodies[0].name.clone();
+        let y = |s: &Session, name: &str| {
+            let b = s.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap();
+            (b.min.y, b.max.y)
+        };
+        near(y(&s, &body), (-93.0, 7.0));
+        let between = json!({"from": {"edge": [10, 7, 0], "body": body}, "to": {"edge": [10, -93, 0], "body": body}});
+        run(&mut s, "solid.move", json!({"bodies": [body], "translate": [0, -100, 0], "between": between, "copy": true}));
+        let copy = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| *n != body).unwrap();
+        near(y(&s, &copy), (-193.0, -93.0));
+        run(&mut s, "timeline.edit", json!({"feature": cylinder, "set": {"height": "50 mm"}}));
+        near(y(&s, &body), (-43.0, 7.0));
+        near(y(&s, &copy), (-93.0, -43.0));
+    }
+}
+
+/// A distance given later ends the following, and a point that is gone leaves the distance it had,
+/// with a warning, instead of going to another point.
+#[test]
+fn a_move_between_points_keeps_a_typed_distance_and_outlives_a_lost_point() {
+    let mut s = Session::default();
+    let (cylinder, mut p) = post(&mut s);
+    p["copy"] = json!(true);
+    let reply = run(&mut s, "solid.move", p);
+    let (id, copy) = (reply["feature"].as_u64().unwrap(), created(&reply));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"translate": ["0 mm", "0 mm", "120 mm"]}}));
+    run(&mut s, "timeline.edit", json!({"feature": cylinder, "set": {"height": "50 mm"}}));
+    near(z_span(&s, &copy), (120.0, 170.0));
+
+    let mut s = Session::default();
+    let (_, mut p) = post(&mut s);
+    p["between"]["to"] = json!({"type": "edge", "at": [0, 10, 100], "name": "F99:gone"});
+    p["copy"] = json!(true);
+    let reply = run(&mut s, "solid.move", p);
+    near(z_span(&s, &created(&reply)), (100.0, 200.0));
+    let id = reply["feature"].as_u64().unwrap();
+    let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
+    assert!(warning.as_deref().is_some_and(|w| w.contains("was not found")), "{warning:?}");
+}
+
+/// A corner that is not there is a fixed point, and a move that could not use the points is refused.
+#[test]
+fn between_keeps_a_fixed_point_and_refuses_a_turn() {
+    let mut s = Session::default();
+    let (_, p) = post(&mut s);
+    for (key, value) in [("angle", json!("10 deg")), ("axis", json!([0, 0, 1])), ("origin", json!([0, 0, 0]))] {
+        let mut q = p.clone();
+        q[key] = value;
+        assert!(s.execute("solid.move", &q).unwrap_err().to_string().contains("between"), "{key}");
+    }
+    let mut q = p.clone();
+    q.as_object_mut().unwrap().remove("translate");
+    assert!(s.execute("solid.move", &q).unwrap_err().to_string().contains("translate"));
+    let between = json!({"from": {"vertex": [3, 4, 5]}, "to": {"point": [3, 4, 25]}});
+    run(&mut s, "solid.move", json!({"bodies": ["Post"], "translate": [0, 0, 20], "between": between}));
+    near(z_span(&s, "Post"), (20.0, 120.0));
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["between"]["from"]["type"], "point", "{saved}");
+}
