@@ -4597,6 +4597,7 @@ fn sheet_eval_ending(
             // same values is read once.
             let mut place: Vec<usize> = Vec::with_capacity(edges.len());
             let mut gaps: Vec<(f64, f64)> = Vec::with_capacity(edges.len());
+            let mut parted_at: Vec<(usize, Vec<Vec2>)> = Vec::new();
             let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
                 let from = setback_from.get(k).copied().unwrap_or_default();
@@ -4640,8 +4641,9 @@ fn sheet_eval_ending(
                         )
                     });
                 }
-                // What an earlier flange leaves of its edge is an edge of the outline from here on.
-                sk.part_edge(&edge);
+                // What an earlier flange leaves of its edge is an edge of the outline while this
+                // one is laid on it.
+                parted_at.extend(sk.part_edge(&edge).map(|points| (edge.panel, points)));
                 picks.push((edge, runs));
                 place.push(k);
                 gaps.push(outside);
@@ -4847,6 +4849,9 @@ fn sheet_eval_ending(
                 return Err(DocError::Invalid(
                     "the junction cuts part the blank: a tear reaches an edge that another junction's cut already reaches; reduce a depth".into(),
                 ));
+            }
+            for (panel, points) in &parted_at {
+                sk.join_edge(*panel, points)?;
             }
             tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's

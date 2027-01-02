@@ -1025,8 +1025,9 @@ impl SurfaceSheet {
     }
 
     /// Parts the straight edge of `edge`'s panel that `edge` is a stretch of at `edge`'s ends, so
-    /// that `edge` is an edge of the outline. `None` where it lies on none.
-    pub(crate) fn part_edge(&mut self, edge: &FreeEdge) -> Option<()> {
+    /// that `edge` is an edge of the outline, and says at which points: [`SurfaceSheet::join_edge`]
+    /// takes them out again. `None` where it lies on no edge.
+    pub(crate) fn part_edge(&mut self, edge: &FreeEdge) -> Option<Vec<Vec2>> {
         let panel = self.sheet.panels.get(edge.panel)?;
         let (mut region, mut origins) = (panel.region.clone(), self.panel_origins(edge.panel));
         let [x, y] = solidcraft_feature_sheet_metal::flat::stretch_through(&region.outer, &region.holes, edge.a, edge.b)?;
@@ -1036,7 +1037,7 @@ impl SurfaceSheet {
         points.extend([edge.a, edge.b].into_iter().filter(|p| p.dist(x) > AT_CORNER && p.dist(y) > AT_CORNER));
         points.push(y);
         if points.len() == 2 {
-            return Some(());
+            return Some(Vec::new());
         }
         let parts: Vec<Seg2> = points.windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })).collect();
         let segs = if k == 0 { &mut region.outer.segs } else { &mut region.holes.get_mut(k - 1)?.segs };
@@ -1048,7 +1049,44 @@ impl SurfaceSheet {
             tags.splice(at..=at, std::iter::repeat_n(tag, parts.len()));
         }
         segs.splice(at..=at, parts);
-        self.set_panel_region(edge.panel, region, origins).ok()
+        self.set_panel_region(edge.panel, region, origins).ok()?;
+        points.pop();
+        points.remove(0);
+        Some(points)
+    }
+
+    /// Joins the straight edges of panel `i`'s outline that [`SurfaceSheet::part_edge`] parted at
+    /// `points`, where they still run on in one line. The outline is then as an edge flange that
+    /// moves nothing of it has always left it, and a hem or any other feature after the flange
+    /// reads it as before.
+    pub(crate) fn join_edge(&mut self, i: usize, points: &[Vec2]) -> Result<()> {
+        let Some(panel) = self.sheet.panels.get(i).filter(|_| !points.is_empty()) else { return Ok(()) };
+        let (mut region, mut origins) = (panel.region.clone(), self.panel_origins(i));
+        let mut joined = false;
+        for (k, l) in std::iter::once(&mut region.outer).chain(&mut region.holes).enumerate() {
+            let tags = if k == 0 { Some(&mut origins.outer) } else { origins.holes.get_mut(k - 1) };
+            let mut tags = tags.filter(|tags| tags.len() == l.segs.len());
+            for p in points {
+                let n = l.segs.len();
+                let found = (0..n).find_map(|at| {
+                    let next = (at + 1) % n;
+                    let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*l.segs.get(at)?, *l.segs.get(next)?) else { return None };
+                    let (way, on) = ((b - a).normalized()?, (d - c).normalized()?);
+                    let straight = way.cross(on).abs() <= AT_CORNER && way.dot(on) > 0.0;
+                    (at != next && straight && b.dist(*p) <= AT_CORNER && c.dist(*p) <= AT_CORNER).then_some((at, next, Seg2::Line { a, b: d }))
+                });
+                let Some((at, next, whole)) = found else { continue };
+                if let Some(s) = l.segs.get_mut(at) {
+                    *s = whole;
+                }
+                l.segs.remove(next);
+                if let Some(tags) = &mut tags {
+                    tags.remove(next);
+                }
+                joined = true;
+            }
+        }
+        if joined { self.set_panel_region(i, region, origins) } else { Ok(()) }
     }
 
     /// How far inside the whole edge it is a part of the free edge `edge` starts and ends, as

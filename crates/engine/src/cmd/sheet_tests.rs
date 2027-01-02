@@ -22662,4 +22662,18 @@ fn a_hem_beside_an_edge_flange_on_part_of_its_edge_is_as_before() {
             }
         }
     }
+    // With the flange in the middle of the edge, its bend is at the whole edge's middle. So it stays
+    // when a second flange takes the rest on one side: no hem runs into the first one.
+    for (position, up) in [("inside", true), ("inside", false), ("material_outside", true), ("tangent", true), ("tangent", false)] {
+        for (second, hem) in [(None, 40.0), (Some(160.0), 40.0), (Some(40.0), 160.0)] {
+            let what = format!("first {position}, up {up}, second at {second:?}");
+            let z = if up { 2.0 } else { 0.0 };
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (80.0, 120.0));
+            if let Some(x) = second {
+                run(&mut s, "sheet.flange", json!({"edges": [[x, 0, z]], "height": 30, "position": position}));
+            }
+            let refused = s.execute("sheet.hem", &json!({"edges": [[hem, 0, z]], "length": 12, "gap": 1})).err().map(|e| e.to_string());
+            assert!(refused.as_ref().is_some_and(|e| e.contains("that edge is the bend line of a flange")), "{what}: {refused:?}");
+        }
+    }
 }

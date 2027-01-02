@@ -3684,7 +3684,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
             s.flush_deferred_edits_checked()?;
             let before = s.model.state_before(id);
-            let mut names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &before, body, nf.component, &solidcraft_doc::plain(&points(a)));
+            let mut names = solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &before, body, nf.component, &solidcraft_doc::plain(&points(a)));
             // A point sent as it was saved means the pick's own edge while that edge is there, as
             // for the window (#31498): another edge may lie at the point by now.
             if let FeatureKind::SheetFlange { body: was, .. } = &f.kind
@@ -6250,7 +6250,7 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
         let mut resolved = match &f.kind {
             FeatureKind::SheetFlange { edges, body, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
-                return solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
+                return solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
             }
             FeatureKind::Hole { references, position, .. } if missing(references) => {
                 let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
