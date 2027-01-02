@@ -121,7 +121,7 @@ fn mean<const N: usize>(poles: &impl PoleFlags, nodes: [(u32, [f64; 2]); N]) -> 
 impl Refinement {
     /// [`flip`] on what [`refine`] left: its evaluated 3D positions and its sides, which it takes.
     pub(crate) fn flip(&mut self, s: &super::poles::Face, chord: impl ChordAt + Sync, poles: &Poles, uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
-        flip_with_pos(s, chord, poles, &self.pos, uv, tris, self.sides.take());
+        flip_with_pos(s, chord, poles, &self.pos, uv, tris, self.sides.take(), None);
     }
 
     /// Whether actual samples on triangles affected by a displaced held node miss the chord
@@ -703,12 +703,45 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
     }
-    let pos: Vec<Vec3> = uv
-        .iter()
+    flip_with_pos(s, tol, poles, &positions(s, fixed, uv), uv, tris, None, None);
+}
+
+/// Mend the triangles of a face with a pole that face against the surface, by [`flip`]'s own
+/// flips and no others, before [`refine`] splits their sides. A side into the pole is a straight
+/// line in (u, v) from one end of the pole's collapsed side, but in space it runs along the
+/// parameter line of its other end. A node between the two lies on one side of it in (u, v) and on
+/// the other in space, so its triangle is wound right in (u, v) and turned over in space. A split
+/// of that side stands on the parameter line in space, past the node in (u, v) too, and leaves
+/// triangles that no flip can mend. A face with no such triangle, or no pole, is left as it is.
+pub(crate) fn unfold(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
+    // Asked of the triangles at the pole alone: they are few, and the fold starts at one of them.
+    let pole: Vec<bool> = fixed.iter().zip(uv).map(|(_, q)| poles.at(*q).contains(&true)).collect();
+    if !pole.contains(&true) {
+        return;
+    }
+    let at = |i: u32| fixed.get(i as usize).copied().or_else(|| point_at(s, *uv.get(i as usize)?));
+    let turned = |&[a, b, c]: &[u32; 3]| -> Option<bool> {
+        let (qa, qb, qc) = (*uv.get(a as usize)?, *uv.get(b as usize)?, *uv.get(c as usize)?);
+        let area = (qb[0] - qa[0]) * (qc[1] - qa[1]) - (qb[1] - qa[1]) * (qc[0] - qa[0]);
+        let m = mean(poles, [(a, qa), (b, qb), (c, qc)]);
+        let (_, su, sv) = s.derivs(m[0], m[1]).map(crate::vec::k3)?;
+        let (pa, pb, pc) = (at(a)?, at(b)?, at(c)?);
+        Some((pb - pa).cross(pc - pa).dot(su.cross(sv)) * area < 0.0)
+    };
+    let at_pole = |t: &&[u32; 3]| t.iter().any(|&i| pole.get(i as usize) == Some(&true));
+    let folds: Vec<(u32, u32)> =
+        tris.iter().filter(at_pole).filter(|t| turned(t) == Some(true)).flat_map(|t| (0..3).map(|k| rot3(*t, k))).map(|[a, b, _]| key(a, b)).collect();
+    if !folds.is_empty() {
+        flip_with_pos(s, chord, poles, &positions(s, fixed, uv), uv, tris, None, Some(folds));
+    }
+}
+
+/// Every node's point: the held ones, then the surface's at the node's parameters.
+fn positions(s: &super::poles::Face, fixed: &[Vec3], uv: &[[f64; 2]]) -> Vec<Vec3> {
+    uv.iter()
         .enumerate()
         .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0)))
-        .collect();
-    flip_with_pos(s, tol, poles, &pos, uv, tris, None);
+        .collect()
 }
 
 /// A triangle against the surface at its centroid, evaluated once per triangle.
@@ -736,6 +769,8 @@ struct Flips<'a, P: PoleFlags, C: ChordAt> {
     poles: &'a P,
     pos: &'a [Vec3],
     uv: &'a [[f64; 2]],
+    /// Only a pair with a triangle facing against the surface is flipped ([`unfold`]).
+    only_folds: bool,
 }
 
 impl<P: PoleFlags, C: ChordAt> Flips<'_, P, C> {
@@ -815,7 +850,7 @@ impl<P: PoleFlags, C: ChordAt> Flips<'_, P, C> {
         let folded = |m: TriMetrics| m.dot_n.is_some_and(|v| v * sign < 0.0);
         let worse = if folded(ma) || folded(mb) { f64::INFINITY } else { ma.dev.max(mb.dev) };
         let degree = 1f64.to_radians();
-        if worse < degree {
+        if worse < degree || (self.only_folds && worse.is_finite()) {
             return None;
         }
         let m1 = self.metrics(n1);
@@ -912,8 +947,19 @@ struct Waiting {
 }
 
 /// [`flip`] with the evaluated 3D vertex positions `pos`, and with the triangles on every side
-/// where [`refine`] left them.
-fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: &Poles, pos: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]], sides: Option<Sides>) {
+/// where [`refine`] left them. `folds`: only the sides of triangles that face against the surface
+/// are flipped ([`unfold`]), starting from these.
+#[allow(clippy::too_many_arguments)] // the face, its triangulation and what is already known of it
+fn flip_with_pos(
+    s: &super::poles::Face,
+    chord: impl ChordAt + Sync,
+    poles: &Poles,
+    pos: &[Vec3],
+    uv: &[[f64; 2]],
+    tris: &mut [[u32; 3]],
+    sides: Option<Sides>,
+    folds: Option<Vec<(u32, u32)>>,
+) {
     let tol = chord.finest();
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
@@ -924,13 +970,21 @@ fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: &Pol
     for side in sides.values_mut().filter(|side| side.pair().is_some()) {
         side.on.sort_unstable();
     }
-    let mut waiting: Vec<Waiting> = sides.iter().filter_map(|(e, side)| Some(Waiting { side: *e, on: side.pair()?, settled: false })).collect();
+    let only_folds = folds.is_some();
+    // The sides round a flip are looked at next, before the ones still waiting for a first look.
+    let mut queue: Vec<(u32, u32)> = folds.unwrap_or_default();
+    queue.sort_unstable();
+    let mut waiting: Vec<Waiting> = if only_folds {
+        Vec::new()
+    } else {
+        sides.iter().filter_map(|(e, side)| Some(Waiting { side: *e, on: side.pair()?, settled: false })).collect()
+    };
     waiting.sort_unstable_by_key(|w| w.side);
     // Each triangle's centroid metrics, until it is flipped.
     let mut metrics_of: Vec<Option<TriMetrics>> = vec![None; tris.len()];
     // On a big face every triangle and every side is judged here, on the pool.
-    if let Some(known) = poles.known(uv, tris) {
-        let flips = Flips { s, chord, poles: &known, pos, uv };
+    if let Some(known) = (!only_folds).then(|| poles.known(uv, tris)).flatten() {
+        let flips = Flips { s, chord, poles: &known, pos, uv, only_folds };
         metrics_of = crate::par::runs("triangle turns", tris.len(), |run| {
             tris.get(run).unwrap_or_default().iter().map(|t| Some(flips.metrics(*t))).collect::<Vec<_>>()
         })
@@ -945,11 +999,9 @@ fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: &Pol
             w.settled = settled;
         }
     }
-    let flips = Flips { s, chord, poles, pos, uv };
+    let flips = Flips { s, chord, poles, pos, uv, only_folds };
     let mut changed = vec![false; tris.len()];
     let mut budget = tris.len().saturating_mul(8);
-    // The sides round a flip are looked at next, before the ones still waiting for a first look.
-    let mut queue: Vec<(u32, u32)> = Vec::new();
     loop {
         let e = match queue.pop() {
             Some(e) => e,
@@ -1156,7 +1208,7 @@ mod tests {
                 focus: Some(super::super::size::Focus { within, tol: 0.1, turn: None }),
             };
             let mut tris = old;
-            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None, None);
             tris != old
         };
         let mut everywhere = old;
@@ -1198,7 +1250,7 @@ mod tests {
             let reaches = |t: [u32; 3]| (&rules).turn_over(t.map(|i| pos[i as usize])).is_some();
             assert_eq!([old[0], old[1], [0, 3, 2], [3, 1, 2]].map(reaches), [false, false, true, false]);
             let mut tris = old;
-            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None, None);
             tris != old
         };
         assert!(flipped(35.0), "a box that takes the sides of 30 degrees");
