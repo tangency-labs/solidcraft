@@ -2162,6 +2162,21 @@ fn another_configuration_with_no_thread_has_its_mass_given_with_thread_symbols()
     assert_eq!((blank.as_str(), copies), ("0.61 kg", 1));
 }
 
+/// A thread the active configuration suppresses and the one shown has (#46919): the title block's mass is told of
+/// with the one of `Same`, its thread cut, as with the symbols the two would weigh the same.
+#[test]
+fn a_thread_only_another_configuration_has_is_told_of_with_thread_symbols() {
+    let (mut s, views, sheet) = threaded_rod();
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Blank"})));
+    show(&mut s, &views, "Same", [true, true]);
+    let (told, copies) = others_on(&s, &sheet);
+    let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+    let why = "its mass is \"0.61 kg\", from the active configuration `Blank`, but every view on the sheet shows `Same`, where it is";
+    assert!(block.starts_with(&format!("{why} \"{}\":", rod_by_hand(24.0))), "{block}");
+    assert!(list.starts_with("its mass in row 1 is ") && !list.contains("different"), "{list}");
+    assert_eq!(copies, 1);
+}
+
 /// A parts list that picks its rows by their mass has others with the threads uncut, so it isn't
 /// compared with a configuration shown only with thread symbols (#43638): `Same` has the same row, whether
 /// the filter is for the mass with the threads cut or for the one without. Beside a view with them cut it is.

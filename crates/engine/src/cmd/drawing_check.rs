@@ -774,13 +774,17 @@ fn filters_by_mass(table: &Table) -> bool {
 fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
-        // Each configuration its views show, by its row, with whether a view draws its threads as
-        // symbols; none where one shows the design's own. A view's position, exploded view and motion
-        // study are left out: the first two only move parts, and a study can change the model itself.
+        // Each configuration its views show, by its row and whether its threads are symbols; none where one shows the
+        // design's own. A position only moves parts, so its copy is read as it is; a motion study can
+        // change the model itself, so a view of one is read without it. Where the design as it is has no
+        // modelled thread, a configuration's are read cut: uncut, they would weigh what the design does (#46919).
         let views = d.views.iter().filter(|view| view.sheet == sheet.id);
         let shown: Option<BTreeSet<(u64, bool)>> = views
             .map(|view| {
-                let choice = sessions.choice(&d.resolve_view(view.id).ok()?);
+                let mut view = d.resolve_view(view.id).ok()?;
+                view.thread_symbols.value &= s.doc.has_modelled_threads();
+                let choice = sessions.choice(&view);
+                // (an exploded view only moves parts too)
                 Some((choice.row()?, choice.thread_symbols()))
             })
             .collect();
