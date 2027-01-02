@@ -1,5 +1,6 @@
 {
   "document.link_check_incomplete": "Kontrola prepojení návrhu {name} dosiahla limit. V skontrolovaných prepojeniach sa nenašiel cyklus. V práci na návrhu môžete pokračovať.",
+  "document.old_links_not_read": "Čísla súčiastok a množstvá môžu byť neaktuálne. Pri otvorení návrhu sa nepodarilo znova načítať všetky prepojené návrhy. Odstráňte problém a potom použite príkaz Aktualizovať prepojenia. {links}",
   "nav.arcball_orbit.help": "Pri otáčaní pohľadu použiť zaoblený režim Arcball z FreeCADu. Pohyb ukazovateľa pri rohu obrazovky nakláňa model.",
   "nav.arcball_orbit.label": "Zaoblený Arcball (FreeCAD)",
   "nav.buttons.as_preset": "Predvoľba",
