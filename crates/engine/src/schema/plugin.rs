@@ -106,6 +106,11 @@ pub struct RunResult {
     /// the run is accepted. Omitted when the plugin called none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<PluginView>,
+    /// The drawing commands the plugin called that change which sheets the window shows, in call
+    /// order. The window shows or closes those sheets after the run is accepted, as it does for
+    /// the same commands sent to it directly. Omitted when the plugin called none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawing_steps: Vec<PluginDrawingStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +118,20 @@ pub struct RunResult {
     /// The fuel and host calls the entry used, each beside its limit. Omitted when no entry ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<craft_plugin::RunUsage>,
+}
+
+/// A drawing command a plugin called (`drawing.open`, `drawing.create`, `drawing.sheet.add` or
+/// `drawing.close`), for the window to show or close its sheets after the run lands.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct PluginDrawingStep {
+    /// The command's id.
+    pub command: String,
+    /// The drawing it opened, made, added a sheet to or closed (its id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<String>,
+    /// The sheet it shows: the drawing's first sheet, or the sheet added. Omitted for a close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
 }
 
 /// A view command a plugin called, for the window to apply after the run lands.
