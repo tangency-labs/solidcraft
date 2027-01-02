@@ -3658,6 +3658,8 @@ fn opened_design(
     } else {
         Vec::new()
     };
+    // The bodies the design was saved with kept as saved, before the open keeps any of its own.
+    let saved_with: Vec<u64> = super::kept_body::kept_as_saved(&s.doc).iter().map(|k| k.base).collect();
     // Both on the kernel of the design just opened: the command runs on that of the design it
     // replaced.
     let runs_on = s.doc.runs_on.clone();
@@ -3669,6 +3671,8 @@ fn opened_design(
         (kept, solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model))
     });
     let as_saved = kept.is_empty();
+    // A body the design was saved with kept as saved is still kept: said as well, as when it was kept.
+    let still_kept = super::kept_body::said_on_open(s, &saved_with);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -3706,6 +3710,7 @@ fn opened_design(
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
                 .chain(kept)
+                .chain(still_kept)
                 .chain(kernel)
                 .collect(),
             stale_lock,
