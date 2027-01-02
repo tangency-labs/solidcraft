@@ -323,6 +323,118 @@ fn a_bracket_past_the_piece_cap_is_refused_naming_it() {
     }
 }
 
+/// The spline edge of #45388's body, as its extrusion holds it: the control point spline of its
+/// sketch in Bezier spans, on knots that the conversion left a hair off whole numbers.
+fn extruded_spline_edge() -> Curve {
+    let points = [
+        [0.0, -0.20746479352928476],
+        [1.6666666666666667, -1.6515384872098209],
+        [2.5, -0.5683710165412275],
+        [3.1944444444444446, -0.30456005877425707],
+        [3.8888888888888893, -0.040749101007286626],
+        [4.444444444444445, -0.5962946561419392],
+        [5.0, -0.5110951082135055],
+        [5.555555555555556, -0.42589556028507175],
+        [6.111111111111112, 0.30004909070644836],
+        [6.805555555555555, 0.8430728141902731],
+        [7.5, 1.386096537674098],
+        [8.333333333333334, 1.7461993336502273],
+        [10.0, -0.08011007599868808],
+    ]
+    .map(|[x, y]| [x, y, 2.5]);
+    let (third, last) = (3.0000000000000018, 4.000000000000004);
+    let mut knots = vec![0.0; 4];
+    for t in [1.0, 2.0, third] {
+        knots.extend([t; 3]);
+    }
+    knots.extend([last; 4]);
+    spline(&points, 3, &knots)
+}
+
+/// An interval that ends a few doubles past a knot, or starts a few before one, has a piece there
+/// whose chord is less than its rounding. It adds no more than that rounding: the bracket is as
+/// narrow as the one that ends on the knot (#45388).
+#[test]
+fn an_interval_ending_a_hair_past_a_knot_is_enclosed_as_the_one_ending_on_it() {
+    let k = Kernel::default();
+    for (label, c, knot, last) in [
+        ("cubic", extruded_spline_edge(), 2.0, 4.0),
+        ("rational arc", cone_arc(), 1.0, 1.25),
+    ] {
+        let first = c.natural_interval().min();
+        let bound = |a: f64, b: f64| c.length_bound(&k, &Extent1d::from_min_max(a, b), 1e-7);
+        let (before, after) = (bound(first, knot).unwrap(), bound(knot, last).unwrap());
+        for hair in [1, 2, 5, 40, 1000] {
+            let past = (0..hair).fold(knot, |t, _| t.next_up());
+            let short = (0..hair).fold(knot, |t, _| t.next_down());
+            for (b, on) in [(bound(first, past), before), (bound(short, last), after)] {
+                let b = b.unwrap_or_else(|e| panic!("{label}, {hair} off the knot: {e:?}"));
+                assert!(b.upper - b.lower <= 1e-7, "{label}, {hair}: {b:?}");
+                assert!(
+                    b.lower <= on.upper + 1e-9 && on.lower <= b.upper,
+                    "{label}, {hair}: {b:?} against {on:?}"
+                );
+            }
+            let from = Extent1d::from_min_max(short, last);
+            let most = c.proved_length_at_most(&k, &from, 0.5 * after.lower, MAX_PIECES);
+            assert_eq!(most.unwrap(), Some(false), "{label}, {hair}");
+        }
+    }
+}
+
+/// Places along #45388's edge: the search halves its parameters at 2.000000000000002, a hair past
+/// the knot 2. Each place is enclosed, its end too, and the length up to it is the one asked by a
+/// sum of chords.
+#[test]
+fn places_along_an_edge_whose_middle_is_a_hair_past_a_knot_are_enclosed() {
+    let k = Kernel::default();
+    let c = extruded_spline_edge();
+    let ivl = c.natural_interval();
+    let whole = c.length_bound(&k, &ivl, 1e-7).unwrap().mid();
+    for share in [0.25, 0.5, 1.0] {
+        let (found, bound) = c
+            .find_parameter_at_arc_length_within(&k, ivl.min(), whole * share, 1e-6)
+            .unwrap();
+        assert!(
+            found.converged && bound <= 1e-6,
+            "{share}: {found:?}, {bound}"
+        );
+        let n = 20_000_i32;
+        let at = |i: i32| {
+            let t = ivl.min() + (found.end_param - ivl.min()) * f64::from(i) / f64::from(n);
+            c.evaluate_point(&k, t).unwrap()
+        };
+        let chords: f64 = (0..n).map(|i| (at(i + 1) - at(i)).length()).sum();
+        assert!(
+            (chords - whole * share).abs() < 2e-6,
+            "{share}: {chords} of {whole}"
+        );
+    }
+}
+
+/// Weights so small that the squares of a hodograph's coefficients underflow: no bracket that
+/// misses the length. `x = 2t(1 - t)` goes to 0.5 and back, length 1, whatever its one weight is.
+#[test]
+fn weights_whose_squares_underflow_give_no_bracket_beside_the_length() {
+    let k = Kernel::default();
+    let mut wrong = Vec::new();
+    for w in [1.0, 1e-60, 1e-75, 1e-80, 1e-81, 1e-90, 1e-100, 1e-140] {
+        let cpts = [0.0, 1.0, 0.0].map(|x| CPoint::new(x * w, 0.0, 0.0, w));
+        let nurb = Nurb::new(cpts.to_vec(), 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let c = Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let b = c.length_bound(&k, &c.natural_interval(), 1e-7);
+        println!("LEN w={w:e}: {b:?}");
+        let holds = b.as_ref().map(|b| b.lower <= 1.0 && 1.0 <= b.upper);
+        if !holds.unwrap_or(w < 1e-60) {
+            wrong.push((w, b));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // (and a span whose points all coincide adds no more than that)
+    let still = spline(&[[3.0, 4.0, 5.0]; 3], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    assert_holds("one point", &still, &k, 0.0, 1e-7);
+}
+
 /// The cone frustum's top arc (`issue_2343`'s `cone_frustum_corner_is_a_setback_beside_the_cone`,
 /// as its corner meets it mid-session): a rational quadratic quarter circle of radius
 /// `10 - 6 tan 30` at z = 6 over `[1, 1.25]`, the knots `0.75, 1, 1.25` (a span of 0.25 whose
