@@ -6599,6 +6599,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "model.mesh",
         "model.faces",
         "model.edges",
+        "model.face_outlines",
         "document.inspect",
         "timeline.inspect",
         "inspect.classify_points",

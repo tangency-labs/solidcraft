@@ -45,6 +45,7 @@ pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TUR
 /// The iso grid's and the boundary surface's limits: kernel-api's values.
 pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_ISO_COUNT, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
+pub use solidcraft_kernel_api::{OutlineRegion, OutlineSegment, PlanarFaceOutline};
 
 use super::form_services::form_clearance::{Clearance, FormCage, Raises, Want};
 use super::{NO_KERNEL, unanswered};
@@ -2522,6 +2523,14 @@ pub fn whole_body_overlap_contradicted(_volume: f64, _centroid: Vec3, _volumes: 
 /// Always, in the stub build: it reads no face.
 pub fn planar_faces_on(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
     refused("planar faces on a plane")
+}
+
+/// One analytic planar face of `body` as exact 3D outline regions.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn planar_face_outline(_body: &Body, _face: usize) -> Result<PlanarFaceOutline> {
+    refused("planar face outline")
 }
 
 /// The seam edges `picks` mean.

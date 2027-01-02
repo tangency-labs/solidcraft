@@ -163,6 +163,7 @@ pub mod materials;
 pub mod measurements;
 pub mod mesh;
 pub mod metadata;
+pub mod model_queries;
 pub mod model_select;
 pub mod motion;
 pub mod motion_analysis;

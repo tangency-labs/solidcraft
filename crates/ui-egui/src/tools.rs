@@ -191,6 +191,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "model.face_outlines",
+            reason: "reads the outlines of flat faces for a program, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.fillet.edit",
             reason: "takes rounds already in the sketch and has no window yet",
         })

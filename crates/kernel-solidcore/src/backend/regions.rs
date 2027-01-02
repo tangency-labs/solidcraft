@@ -34,6 +34,10 @@ impl Regions for Solidcore {
         Ok(faces.into_iter().map(|f| PlanarFaceOn { face: f.face, outward: f.outward, regions: f.regions }).collect())
     }
 
+    fn planar_face_outline(&self, body: &Body, face: usize) -> Result<solidcraft_kernel_api::PlanarFaceOutline> {
+        crate::planar_face_outline(body, face)
+    }
+
     fn parallel_faces(&self, body: &Body, plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
         crate::parallel_faces(body, plane)
     }

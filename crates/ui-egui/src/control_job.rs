@@ -205,6 +205,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "drawing.view.snapshot",
     "model.mesh",
     "model.edges",
+    "model.face_outlines",
     "model.faces",
     "model.select",
     "plugin.inspect",
@@ -559,6 +560,7 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
     if matches!(
         id,
         "model.edges"
+            | "model.face_outlines"
             | "model.faces"
             | "model.select"
             | "inspect.measure"
@@ -709,6 +711,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.body_features",
     "model.edges",
+    "model.face_outlines",
     "model.faces",
     "model.select",
     "model.threads",
