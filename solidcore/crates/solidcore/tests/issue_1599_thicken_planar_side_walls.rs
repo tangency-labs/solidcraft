@@ -189,14 +189,14 @@ fn plane_sheet(k: &mut Kernel) -> Brep {
 }
 
 /// A 2 x 3 plane sheet thickened by 3 to 100 times the body's tolerance: the offset's
-/// seams are open at the body's tolerance, so the merge's stitch at that tolerance closes
-/// no region, and it widens as upstream's does (WR-455). The result is the slab, a
-/// manifold solid of six faces and volume 6 t. (Stitching at the body's tolerance alone,
-/// the former opt-in, left an open body; the default kernel widened already.) At 100
-/// times the tolerance the slab passes `check_brep` at every level. At 3 and 10 times the
-/// widened stitch joins the side walls' edges to the faces' without raising their
-/// tolerance over the gap (Test #4, an edge/surface gap above the edge's tolerance),
-/// as upstream's stitch does; that is the stitch's, not checked here.
+/// walls are ruled from the sheet's rim, which stays open at every tolerance until
+/// `shell_brep` merges the sheet in, so the merged offset is stitched once and not widened
+/// (WR-455 widens only a solid's or a closed sheet's), and the sheet's own stitch in
+/// `shell_brep` closes it. The result is the slab, a manifold solid of six faces and
+/// volume 6 t. At 100 times the tolerance the slab passes `check_brep` at every level. At 3
+/// and 10 times the stitch joins the side walls' edges to the faces' without raising their
+/// tolerance over the gap (Test #4, an edge/surface gap above the edge's tolerance), as
+/// upstream's stitch does; that is the stitch's, not checked here.
 #[test]
 fn thin_thickened_sheet_is_a_closed_slab() {
     for times in [3.0, 10.0, 100.0] {
