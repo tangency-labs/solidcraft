@@ -3,7 +3,9 @@
 
 use cad_geom::det::DetMath;
 
+pub mod bundle;
 pub mod shape;
+pub mod wire_table;
 
 use std::f64::consts::PI;
 
@@ -410,6 +412,28 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
     laid_path(pose, corners, false).map(|(path, _)| path)
 }
 
+/// [`laid_arcs`], with how far along it each anchor lies (mm): a rounded corner halfway round its
+/// arc.
+///
+/// # Errors
+///
+/// As [`laid_arcs`].
+pub fn laid_stations(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<(Vec<shape::PathSpan>, Vec<f64>), LaidError> {
+    let (split, places) = laid_path(pose, corners, true)?;
+    let mut starts = vec![0.0];
+    let mut run = 0.0;
+    for span in &split {
+        run += span.length().ok_or(LaidError::Invalid)?;
+        starts.push(run);
+    }
+    let start = |span: usize| starts.get(span).copied().unwrap_or(run);
+    let stations = places.iter().map(|place| match *place {
+        AnchorPlace::Joint(span) => start(span),
+        AnchorPlace::Arc(span) => 0.5 * (start(span) + start(span + 1)),
+    });
+    Ok((laid_arcs(pose, corners)?, stations.collect()))
+}
+
 /// Where an anchor lies on a path [`laid_path`] split at its anchors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnchorPlace {
@@ -439,7 +463,13 @@ fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Ve
             out.push(shape::PathSpan::Line { a, b });
         }
     };
+    // The last leg with a length: what the route arrives along at an anchor on its neighbour.
+    let mut arriving = Vec3::ZERO;
     for i in 1..pose.len() - 1 {
+        let leg = pose[i] - pose[i - 1];
+        if leg.len2() > EFF_ZERO_SQ {
+            arriving = leg;
+        }
         if let Some(arc) = built[i].take() {
             line_to(&mut out, from, arc.from);
             // The corner's arc: leaving where it meets the incoming span, along it, to where it meets
@@ -455,8 +485,9 @@ fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Ve
             from = arc.to;
             continue;
         }
-        // Not rounded: the route must pass straight on (or the anchor sit on a neighbour).
-        let turn = angle_between((pose[i] - pose[i - 1]).into(), (pose[i + 1] - pose[i]).into(), EFF_ZERO_SQ);
+        // Not rounded: the route must pass straight on. Where the next anchor sits on this one,
+        // the turn is checked at the last of them.
+        let turn = angle_between(arriving.into(), (pose[i + 1] - pose[i]).into(), EFF_ZERO_SQ);
         if turn.is_some_and(|t| t > 1e-9) {
             return Err(LaidError::Sharp { corner: i });
         }
@@ -1102,5 +1133,33 @@ mod tests {
         // Up to anchor 3 (full length): 30 + 5*pi/2.
         let full = super::prefix_length(&bent, &corners, 3).unwrap();
         assert!((full - (30.0 + 5.0 * PI / 2.0)).abs() < 1e-12, "{full}");
+    }
+
+    #[test]
+    fn stations_say_how_far_along_each_anchor_is() {
+        let (at, half_arc) = (|x, y| Vec3::new(x, y, 0.0), 2.5 * std::f64::consts::PI);
+        let pose = [at(0.0, 0.0), at(40.0, 0.0), at(100.0, 0.0), at(100.0, 100.0)];
+        let (path, stations) = super::laid_stations(&pose, &[(2, 10.0)]).unwrap();
+        // The straight anchor at 40 has a station but no joint of its own.
+        assert_eq!(path.len(), 3);
+        for (got, want) in stations.iter().zip([0.0, 40.0, 90.0 + half_arc, 180.0 + 2.0 * half_arc]) {
+            assert!((got - want).abs() < 1e-9, "{stations:?}");
+        }
+        assert_eq!(stations.len(), 4);
+        assert!(matches!(super::laid_stations(&pose, &[]), Err(super::LaidError::Sharp { corner: 2 })));
+    }
+
+    #[test]
+    fn a_turn_at_anchors_on_one_another_is_a_sharp_corner() {
+        let on_x = |xs: &[f64]| xs.iter().map(|x| Vec3::new(*x, 0.0, 0.0)).collect::<Vec<_>>();
+        // Turned back at a repeated anchor, whose leg has no direction of its own.
+        for (xs, corner) in [(&[0.0, 10.0, 10.0, 5.0][..], 2), (&[0.0, 10.0, 10.0, 10.0, 5.0], 3)] {
+            assert!(matches!(super::laid_stations(&on_x(xs), &[]), Err(super::LaidError::Sharp { corner: c }) if c == corner), "{xs:?}");
+            assert!(matches!(super::laid_arcs(&on_x(xs), &[]), Err(super::LaidError::Sharp { corner: c }) if c == corner), "{xs:?}");
+        }
+        // Going straight on past one is no corner, and the path is as long as its last station.
+        let (path, stations) = super::laid_stations(&on_x(&[0.0, 0.0, 10.0, 10.0, 25.0]), &[]).unwrap();
+        assert_eq!(stations, [0.0, 0.0, 10.0, 10.0, 25.0]);
+        assert_eq!(path.iter().filter_map(super::shape::PathSpan::length).sum::<f64>(), 25.0);
     }
 }

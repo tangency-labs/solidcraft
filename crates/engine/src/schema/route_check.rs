@@ -182,7 +182,8 @@ pub struct RouteCheckParams {
     #[serde(default)]
     pub radius: Option<f64>,
     /// The cable's outside diameter, in mm (above 0). A `wall` or `guide` holds the cable's
-    /// centreline half this distance from its surface. Defaults to the saved route's diameter.
+    /// centreline half this distance from its surface. Defaults to the saved route's diameter, with
+    /// its wires and sheath.
     #[serde(default)]
     pub od: Option<f64>,
     /// Check clearance against these parts and their descendants. Give `od` or use the saved
@@ -442,6 +443,15 @@ pub struct RouteClearance {
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
+    /// How thick a saved route with `wires` or a `sheath` is, in mm: what the folds are checked
+    /// at, unless the call gives `od`. Clearance without an `od` is checked at the thickest the
+    /// route gets, with its sheath's cuffs and a branch's wires where they come in from the
+    /// trunk's. Omitted for any other route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_od_mm: Option<f64>,
+    /// How many wires the saved route carries; omitted without `wires`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_count: Option<usize>,
     /// How many samples were taken. One for `current_pose`, at sample 0.
     pub samples: usize,
     /// The straight polyline's length through the anchors at every sample, in mm: the anchors'
@@ -450,8 +460,8 @@ pub struct RouteChecked {
     pub lengths_mm: Vec<f64>,
     /// The cable's length along the path the route lays at every sample, in mm, bends included:
     /// with lengths, the shape solved at the pose (`null` where it did not solve); with corners
-    /// marked `round`, the centreline with them rounded (`null` where the arcs do not fit); with
-    /// neither, the polyline, which is then the route's own path.
+    /// marked `round`, the centreline with them rounded (`null` where the arcs do not fit or a
+    /// corner folds the cable); with neither, the polyline, which is then the route's own path.
     pub routed_mm: Vec<Option<f64>>,
     /// The route's length envelope over the motion.
     pub length: RouteLength,

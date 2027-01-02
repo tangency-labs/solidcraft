@@ -1091,7 +1091,8 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         Vec::new()
     };
     // Pairs declared intended, for the session or saved in the design (#32248), or cable bodies
-    // meeting right at their shared branch split anchor (#32650), are listed apart.
+    // meeting right at their shared branch split anchor (#32650) or of one bundle (#42348), are
+    // listed apart.
     // A review names the contact that is the pair's decision.
     let (declared, reviewed) = (super::interference::Declared::new(s), pairs_asked.is_some());
     let cable_junctions = CableJunctions::new(s, &st);

@@ -224,6 +224,24 @@ impl Shape {
     /// the kernel's precision. Lines of no length (a span of none) are left out. `None` when
     /// the turn between two points is too great for a biarc ([`biarcs`]).
     pub fn arcs(&self, turn: f64) -> Option<Vec<PathSpan>> {
+        self.arcs_between_anchors(turn).map(|(out, _)| out)
+    }
+
+    /// [`Shape::arcs`], with how far along them each anchor lies (mm).
+    pub fn arcs_and_stations(&self, turn: f64) -> Option<(Vec<PathSpan>, Vec<f64>)> {
+        let (out, anchors) = self.arcs_between_anchors(turn)?;
+        let mut ends = vec![0.0];
+        let mut run = 0.0;
+        for span in &out {
+            run += span.length()?;
+            ends.push(run);
+        }
+        let stations = anchors.iter().map(|&a| ends.get(a).copied()).collect::<Option<Vec<f64>>>()?;
+        Some((out, stations))
+    }
+
+    /// [`Shape::arcs`], with how many of them lie before each anchor.
+    fn arcs_between_anchors(&self, turn: f64) -> Option<(Vec<PathSpan>, Vec<usize>)> {
         let turn = if turn > 0.0 { turn } else { 0.05 };
         let points = self.points();
         let segments: Vec<Vec3> = self.spans.iter().flat_map(|span| span.tangents.iter().copied()).collect();
@@ -264,6 +282,7 @@ impl Shape {
         let straight: Vec<bool> = turned.iter().map(|t| *t < 0.2 * turn).collect();
         let mut at = Vec::with_capacity(kept.len());
         let mut directions = Vec::with_capacity(kept.len());
+        let mut nodes = Vec::with_capacity(kept.len());
         for (i, &k) in kept.iter().enumerate() {
             let Some(&p) = points.get(k) else { continue };
             let chord = |a: usize, b: usize| match (kept.get(a).and_then(|&x| points.get(x)), kept.get(b).and_then(|&x| points.get(x))) {
@@ -288,9 +307,12 @@ impl Shape {
             if let Some(d) = along_line.or(along_cable) {
                 at.push(p);
                 directions.push(d);
+                nodes.push(k);
             }
         }
         let mut out = Vec::new();
+        // How many of the arcs lie before each node.
+        let mut before = vec![0];
         for (i, (p, d)) in at.windows(2).zip(directions.windows(2)).enumerate() {
             if straight.get(i).copied().unwrap_or(false) {
                 if (p[1] - p[0]).len() > 0.0 {
@@ -299,8 +321,17 @@ impl Shape {
             } else {
                 out.extend(biarcs(p, d)?);
             }
+            before.push(out.len());
         }
-        Some(out)
+        // Each anchor is a kept node, or for a span of no length the anchor before it is.
+        let mut node = 0;
+        let anchors = std::iter::once(0).chain(self.spans.iter().map(|span| {
+            node += span.tangents.len();
+            let kept = nodes.partition_point(|&k| k <= node);
+            before.get(kept.saturating_sub(1)).copied().unwrap_or(0)
+        }));
+        let anchors = anchors.collect();
+        Some((out, anchors))
     }
 
     /// The cable's length, mm.
@@ -3845,6 +3876,36 @@ mod tests {
         let arcs = solved.arcs(0.2).unwrap();
         assert!(!arcs.is_empty() && arcs.iter().all(|p| !matches!(p, PathSpan::Line { a, b } if a == b)), "{arcs:?}");
         assert_eq!(arcs.first().map(|p| end_of(p).0.y > 0.0), Some(true), "{arcs:?}");
+    }
+
+    #[test]
+    fn an_anchors_station_is_how_far_along_the_arcs_it_lies() {
+        // Spans that bend unlike each other are off their lengths by unlike amounts: one share
+        // for all would put the anchors between off the arcs' own joints. The third is of none.
+        let points = [v(0.0, 0.0, 0.0), v(8.0, 0.0, 0.0), v(60.0, 0.0, 0.0), v(60.0, 0.0, 0.0), v(70.0, 5.0, 0.0)];
+        let solved = shape(&points.map(tied), &[20.0, 53.0, 0.0, 30.0], None, ShapeOptions::default()).unwrap();
+        let (arcs, stations) = solved.arcs_and_stations(SWEEP_ARC_TURN).unwrap();
+        assert_eq!(stations.len(), points.len());
+        assert_eq!(stations[0], 0.0);
+        assert_eq!(stations[2], stations[3]);
+        for (p, station) in points.iter().zip(&stations).skip(1) {
+            let mut run = 0.0;
+            let joint = arcs.iter().find(|arc| {
+                run += arc.length().unwrap();
+                (run - station).abs() < 1e-9
+            });
+            let (end, _) = end_of(joint.unwrap_or_else(|| panic!("{station} is at no joint")));
+            assert!((end - *p).len() < 1e-9, "{station}: {end:?} against {p:?}");
+        }
+        // What one share for all came to.
+        let swept: f64 = arcs.iter().filter_map(PathSpan::length).sum();
+        let shared = 20.0 * swept / 103.0;
+        assert!((stations[1] - shared).abs() > 1e-5, "{} against {shared}", stations[1]);
+        // The route can start with a span of no length too.
+        let a = [tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 10.0, 0.0))];
+        let (arcs, stations) = shape(&a, &[0.0, 10.0], None, ShapeOptions::default()).unwrap().arcs_and_stations(0.2).unwrap();
+        let length: f64 = arcs.iter().filter_map(PathSpan::length).sum();
+        assert_eq!(stations, [0.0, 0.0, length]);
     }
 
     #[test]

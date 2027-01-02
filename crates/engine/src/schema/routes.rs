@@ -71,6 +71,109 @@ pub struct RouteCreateParams {
     /// Needs `od` and `lengths` or `cut_length`. Not with a ribbon `section`. Default: none.
     #[serde(default)]
     pub guide: Option<RouteGuideParam>,
+    /// The wires the route carries along its whole length, 1 to 1024. Its thickness then comes
+    /// from them, as `lay` runs them, and `od` is not read; `route.body` sweeps each wire as a
+    /// body of its own colour. Not with a ribbon `section`. Default: none (one cable of `od`).
+    #[serde(default)]
+    pub wires: Option<Vec<RouteWireParam>>,
+    /// How `wires` run along each other. Not read without them. Default: `{kind: "parallel"}`.
+    #[serde(default)]
+    pub lay: Option<RouteLayParam>,
+    /// What covers the wires, or the one cable of `od`: its wall adds to the route's thickness,
+    /// and `route.body` sweeps it. Not with a ribbon `section`. Default: none.
+    #[serde(default)]
+    pub sheath: Option<RouteSheathParam>,
+}
+
+/// One wire a route carries.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteWireParam {
+    /// What it is called, unlike the route's other wires. A branch's wire goes on from the
+    /// trunk's wire of the same id. Default: "W" and its place in the list (1 first).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Its conductor: `"22 AWG"` (0 to 36) or `"0.5 mm2"` (above 0, at most 60).
+    pub gauge: String,
+    /// Its insulation: silicone, PTFE, UL1007, UL1061, TXL, Cat6a or coax. Default: hookup PVC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insulation: Option<String>,
+    /// Its IEC 60757 colour code, such as `"RD"`, `"BK"` or `"GNYE"`. Default: `"BK"`.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Its outside diameter without any shield, in mm (above 0, at most 1000). Default: the
+    /// usual for its gauge and insulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_mm: Option<f64>,
+    /// Whether it has a shield of its own. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shielded: bool,
+}
+
+/// How a route's wires run along each other.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RouteLayParam {
+    /// Side by side.
+    Parallel,
+    /// Turning as one.
+    Twisted {
+        /// The length of one turn, in mm (above 0). Default: 26 for a pair, 64 for more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pitch_mm: Option<f64>,
+    },
+    /// Woven through each other.
+    Braided {
+        /// The length after which each wire is back in its place, in mm (above 0). Default: 54.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pitch_mm: Option<f64>,
+    },
+}
+
+/// What a sheath is, which sets its usual wall.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteSheathKindParam {
+    /// Expandable braided PET sleeving (0.6 mm).
+    #[default]
+    PetBraid,
+    /// Corrugated loom (1.5 mm).
+    CorrugatedLoom,
+    /// Heat-shrink tubing (0.5 mm).
+    Heatshrink,
+    /// Wrapped harness tape (0.25 mm).
+    Tape,
+    /// Extruded PVC or silicone sleeve (0.8 mm).
+    PvcSleeve,
+    /// Anything else (0.5 mm).
+    Custom,
+}
+
+/// What covers a route, and where along it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSheathParam {
+    /// Default: `pet_braid`.
+    #[serde(default)]
+    pub kind: RouteSheathKindParam,
+    /// Its wall thickness, in mm (0 to 100; modelled at least 0.01 thick). Default: the usual for
+    /// its kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_mm: Option<f64>,
+    /// Its IEC 60757 colour code. Default: dark grey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The lengths left bare at the route's start and end, in mm (0 or more). Default: `[0, 0]`.
+    #[serde(default)]
+    pub bare_ends_mm: [f64; 2],
+    /// Stretches peeled open to show what is inside, each `[from, to]` along the route in mm, at
+    /// most 64. Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_mm: Vec<[f64; 2]>,
+    /// The length of the heat-shrink cuff at each end of each sleeve, in mm (0: no cuffs).
+    /// Default: 0.
+    #[serde(default)]
+    pub cuff_mm: f64,
 }
 
 /// A cable's cross-section that is not round.
@@ -137,6 +240,20 @@ pub struct RouteEditParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<RouteGuideParam>")]
     pub guide: Option<Option<RouteGuideParam>>,
+    /// The route's new wires, replacing them all, as `route.create` takes them. `null` or `[]`
+    /// clears them (one cable of `od` again); omit to keep them.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<RouteWireParam>>")]
+    pub wires: Option<Option<Vec<RouteWireParam>>>,
+    /// How the wires run now, as `route.create` takes it. `null` clears it (side by side); omit
+    /// to keep it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<RouteLayParam>")]
+    pub lay: Option<Option<RouteLayParam>>,
+    /// The route's new sheath, as `route.create` takes it. `null` takes it off; omit to keep it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<RouteSheathParam>")]
+    pub sheath: Option<Option<RouteSheathParam>>,
 }
 
 /// List the saved routes. Takes an empty object.
@@ -156,6 +273,7 @@ pub struct RouteDeleteParams {
 /// Add the cable's body for a saved route to the timeline: a Cable feature that sweeps the
 /// route's outside diameter along the cable where the parts are placed, rebuilt whenever a joint
 /// or an edit moves a part the route is tied to, and seen by interference checks and exports.
+/// A route with `wires` or a `sheath` gives one body a wire, and one each sleeve and cuff.
 /// A route with lengths lays the cable as the shape `route.check` solves (solved afresh at each
 /// rebuild); one without, along its anchors with its rounded corners. Only in the top assembly.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -248,6 +366,13 @@ pub struct RouteCreated {
     pub name: String,
     /// How many anchors the route lists.
     pub anchors: usize,
+    /// How thick the route is with its wires and sheath, in mm, not counting cuffs. Omitted for
+    /// one plain cable of `od`, and where it has no size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_od_mm: Option<f64>,
+    /// How many wires the route carries; omitted without `wires`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_count: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -260,6 +385,13 @@ pub struct RouteEdited {
     pub route: u64,
     /// The route's name.
     pub name: String,
+    /// How thick the route is with its wires and sheath, in mm, not counting cuffs. Omitted for
+    /// one plain cable of `od`, and where it has no size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_od_mm: Option<f64>,
+    /// How many wires the route carries; omitted without `wires`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_count: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -380,6 +512,22 @@ pub struct RouteShown {
     /// standalone routes or when any anchor along the ancestor chain is broken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conductor_length_mm: Option<f64>,
+    /// How thick the route is with its wires and sheath, in mm, not counting cuffs. Omitted for
+    /// one plain cable of `od`, and where it has no size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_od_mm: Option<f64>,
+    /// How many wires the route carries; omitted without `wires`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_count: Option<usize>,
+    /// The wires it carries; omitted when none are saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wires: Vec<RouteWireParam>,
+    /// How its wires run; omitted when not saved (side by side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lay: Option<RouteLayParam>,
+    /// What covers it; omitted without a sheath.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheath: Option<RouteSheathParam>,
 }
 
 /// An accepted installation, as `route.list` reads it back.

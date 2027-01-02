@@ -140,6 +140,7 @@ pub(crate) fn evaluate(
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
         body.transferred = true;
+        body.as_laid = old.as_laid;
         body.separated_from = old.separated_from.clone();
         body.source_name = old.source_name.clone();
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();

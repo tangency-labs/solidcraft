@@ -4,6 +4,8 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_feature_route::bundle::{BundleSpec, CoveringKind, LayStyle, SheathPart, SheathSpec, WireSpec};
+use solidcraft_feature_route::wire_table::{InsulationType, WireGauge};
 use solidcraft_geom::Vec3Geom as _;
 
 use crate::Document;
@@ -128,7 +130,8 @@ pub struct CableRoute {
     /// anchors after the split.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<RouteBranch>,
-    /// The cable's outside diameter, in mm. `None`: not given.
+    /// The cable's outside diameter, in mm, inside any [`Self::sheath`]; not read where the route
+    /// carries [`Self::wires`]. `None`: not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od: Option<f64>,
     /// The cable's length on each span, in mm, one a span in order: what a cable cut to length
@@ -154,6 +157,209 @@ pub struct CableRoute {
     /// the cable is solved free of supports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support: Option<RouteSupport>,
+    /// The wires the route carries along its whole length (`format/pending/route-bundles.rs`),
+    /// at most [`solidcraft_feature_route::bundle::MAX_CONDUCTORS`]. Empty: one cable of
+    /// [`Self::od`]. With wires, the route's thickness comes from them ([`Self::effective_od`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wires: Vec<RouteWire>,
+    /// How [`Self::wires`] run along each other. `None`: side by side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lay: Option<RouteLay>,
+    /// What covers the wires, or the one cable of [`Self::od`]. `None`: nothing does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheath: Option<RouteSheath>,
+}
+
+impl CableRoute {
+    /// Whether its body is a bundle: several wires, a sheath, or both, rather than one tube.
+    pub fn is_bundle(&self) -> bool {
+        !self.wires.is_empty() || self.sheath.is_some()
+    }
+
+    /// Its wires and how they run, sized for laying; `None` without wires.
+    ///
+    /// # Errors
+    ///
+    /// A wire whose gauge cannot be read, by its id.
+    pub fn bundle(&self) -> Result<Option<BundleSpec>, String> {
+        if self.wires.is_empty() {
+            return Ok(None);
+        }
+        let wires = self.wires.iter().map(RouteWire::spec).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(BundleSpec { wires, lay: self.lay.map_or(LayStyle::Parallel, RouteLay::style) }))
+    }
+
+    /// The diameter of what runs inside its sheath (mm): the circle that holds its wires as they
+    /// are laid, whatever [`Self::od`] says, or without wires that `od`.
+    ///
+    /// # Errors
+    ///
+    /// Wires that cannot be sized, or neither wires nor an `od` above 0.
+    pub fn core_od(&self) -> Result<f64, String> {
+        match self.bundle()? {
+            Some(bundle) => bundle.core_od_mm().map_err(|e| e.to_string()),
+            None => self.od.filter(|d| d.is_finite() && *d > 0.0).ok_or_else(|| "it needs `wires` or the cable's outside diameter".to_string()),
+        }
+    }
+
+    /// How thick the route is (mm): [`Self::core_od`] with its sheath's wall on both sides, not
+    /// counting the sheath's cuffs. Just `od` for a route without wires and a sheath. `None` for
+    /// a ribbon, and where the core has no size.
+    pub fn effective_od(&self) -> Option<f64> {
+        if self.section.is_some() {
+            return None;
+        }
+        let wall = self.sheath.as_ref().map_or(0.0, |s| s.spec().effective_wall_mm());
+        self.core_od().ok().map(|core| core + 2.0 * wall)
+    }
+
+    /// How thick its bodies are at the thickest (mm): [`Self::effective_od`], or its sheath's cuffs
+    /// where it has them.
+    pub fn widest_od(&self) -> Option<f64> {
+        let od = self.effective_od()?;
+        let cuffs = self.sheath.as_ref().filter(|s| s.cuff_mm > 0.0).map(|s| s.spec());
+        let cuff = cuffs.and_then(|spec| Some(2.0 * spec.radii_mm(SheathPart::Cuff, self.core_od().ok()?).1));
+        Some(cuff.map_or(od, |cuff| cuff.max(od)))
+    }
+
+    /// Where its wires start, in the order of its wires, for a branch whose trunk `trunk` has its
+    /// own wires at `places`: each wire at the trunk wire of the same id, or else at the trunk
+    /// wire in the same place of the list if no other wire goes on from that one. Measured from
+    /// `from`, the branch's start; `None` for a wire the trunk does not carry.
+    pub fn wires_continued(&self, trunk: &CableRoute, places: &[Vec3], from: Vec3) -> Vec<Option<Vec3>> {
+        let by_id: std::collections::BTreeMap<&str, usize> = trunk.wires.iter().enumerate().rev().map(|(i, w)| (w.id.as_str(), i)).collect();
+        let mut taken = std::collections::BTreeSet::new();
+        let mut on: Vec<Option<usize>> = self.wires.iter().map(|w| by_id.get(w.id.as_str()).copied().filter(|&i| taken.insert(i))).collect();
+        for (slot, at) in on.iter_mut().enumerate() {
+            if at.is_none() && slot < trunk.wires.len() && taken.insert(slot) {
+                *at = Some(slot);
+            }
+        }
+        on.into_iter().map(|at| Some(*places.get(at?)? - from)).collect()
+    }
+}
+
+/// One wire a [`CableRoute`] carries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteWire {
+    /// What it is called. A branch's wire goes on from the trunk's wire of the same id.
+    pub id: String,
+    /// Its conductor, as [`WireGauge::parse`] reads it (`"22 AWG"`, `"0.5 mm²"`).
+    pub gauge: String,
+    /// Its insulation, such as `"silicone"` or `"UL1061"`
+    /// ([`InsulationType::infer_from_description`]). `None`: hookup PVC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insulation: Option<String>,
+    /// Its IEC 60757 colour code, such as `"RD"`.
+    #[serde(default = "RouteWire::black")]
+    pub color: String,
+    /// Its outside diameter without any shield, in mm. `None`: the usual for its gauge and
+    /// insulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_mm: Option<f64>,
+    /// Whether it has a shield of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shielded: bool,
+}
+
+impl RouteWire {
+    /// The colour of a wire that names none.
+    pub fn black() -> String {
+        "BK".to_string()
+    }
+
+    fn spec(&self) -> Result<WireSpec, String> {
+        let gauge = WireGauge::parse(&self.gauge).ok_or_else(|| format!("wire `{}` has a gauge that cannot be read: `{}`", self.id, self.gauge))?;
+        let insulation = self.insulation.as_deref().map(InsulationType::infer_from_description).unwrap_or_default();
+        Ok(WireSpec { gauge, insulation, od_mm: self.od_mm, shielded: self.shielded })
+    }
+}
+
+/// How a [`CableRoute`]'s wires run along each other.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RouteLay {
+    /// Side by side.
+    Parallel,
+    /// Turning as one, once in `pitch_mm` (`None`: 26 mm for a pair, 64 mm for more).
+    Twisted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pitch_mm: Option<f64>,
+    },
+    /// Woven, each wire back in its place after `pitch_mm` (`None`: 54 mm).
+    Braided {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pitch_mm: Option<f64>,
+    },
+}
+
+impl RouteLay {
+    fn style(self) -> LayStyle {
+        match self {
+            Self::Parallel => LayStyle::Parallel,
+            Self::Twisted { pitch_mm } => LayStyle::Twisted { pitch_mm },
+            Self::Braided { pitch_mm } => LayStyle::Braided { pitch_mm },
+        }
+    }
+}
+
+/// What a [`RouteSheath`] is, which sets its usual wall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SheathKind {
+    /// Expandable braided PET sleeving (0.6 mm).
+    #[default]
+    PetBraid,
+    /// Corrugated loom (1.5 mm).
+    CorrugatedLoom,
+    /// Heat-shrink tubing (0.5 mm).
+    Heatshrink,
+    /// Wrapped harness tape (0.25 mm).
+    Tape,
+    /// Extruded PVC or silicone sleeve (0.8 mm).
+    PvcSleeve,
+    /// Anything else (0.5 mm).
+    Custom,
+}
+
+/// What covers a [`CableRoute`], and where along it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouteSheath {
+    pub kind: SheathKind,
+    /// Its wall thickness, in mm. `None`: the usual for its kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_mm: Option<f64>,
+    /// Its IEC 60757 colour code. `None`: dark grey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The lengths left bare at the route's start and end, in mm.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub bare_ends_mm: [f64; 2],
+    /// Stretches peeled open to show what is inside, from and to along the route, in mm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_mm: Vec<[f64; 2]>,
+    /// The length of the heat-shrink cuff at each end of each sleeve, in mm. 0: no cuffs.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cuff_mm: f64,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl RouteSheath {
+    /// The sheath as it is sized and laid.
+    pub fn spec(&self) -> SheathSpec {
+        let kind = match self.kind {
+            SheathKind::PetBraid => CoveringKind::PetBraid,
+            SheathKind::CorrugatedLoom => CoveringKind::CorrugatedLoom,
+            SheathKind::Heatshrink => CoveringKind::Heatshrink,
+            SheathKind::Tape => CoveringKind::Tape,
+            SheathKind::PvcSleeve => CoveringKind::PvcSleeve,
+            SheathKind::Custom => CoveringKind::Custom,
+        };
+        SheathSpec { kind, wall_mm: self.wall_mm, bare_ends_mm: self.bare_ends_mm, windows_mm: self.windows_mm.clone(), cuff_mm: self.cuff_mm }
+    }
 }
 
 /// A saved route's rounded-edge support: the guide its cable was installed against. The
@@ -441,6 +647,14 @@ impl Document {
         }
     }
 
+    /// The corner radius the Cable feature along route `route` asks for.
+    pub fn cable_corner_radius(&self, route: u64) -> Option<f64> {
+        self.features.iter().filter(|f| !f.suppressed).find_map(|f| match f.kind {
+            crate::FeatureKind::CableBody { route: id, corner_radius } if id == route => corner_radius,
+            _ => None,
+        })
+    }
+
     /// Ancestor chain of `route`, closest parent first: `[(parent_id, split_anchor), ...]`,
     /// cycle-safe. Empty for standalone routes.
     pub fn route_ancestors(&self, route: &CableRoute) -> Vec<(u64, usize)> {
@@ -530,7 +744,20 @@ mod tests {
     }
 
     fn route(id: u64, name: &str, from: Option<RouteBranch>, anchors: Vec<RouteAnchor>) -> CableRoute {
-        CableRoute { id, name: name.into(), anchors, from, od: Some(4.0), lengths: None, section: None, support: None, accepted: None }
+        CableRoute {
+            id,
+            name: name.into(),
+            anchors,
+            from,
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            support: None,
+            accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
+        }
     }
 
     #[test]
@@ -638,5 +865,52 @@ mod tests {
         assert_eq!(moved_split(&cbc, &bc, (true, false), 2), Some(1), "the start taken away");
         assert_eq!(moved_split(&abc, &bc, (true, false), 0), None, "the split was the start taken away");
         assert_eq!(moved_split(&abc, &on(&[&c, &d, &c]), (true, true), 2), None, "own anchors changed: two could be it");
+    }
+
+    fn wire(id: &str, od_mm: f64) -> RouteWire {
+        RouteWire { id: id.into(), gauge: "22 AWG".into(), insulation: None, color: RouteWire::black(), od_mm: Some(od_mm), shielded: false }
+    }
+
+    #[test]
+    fn a_route_is_as_thick_as_its_wires_and_sheath() {
+        let plain = route(1, "Trunk", None, vec![pt(0.0, 0.0), pt(100.0, 0.0)]);
+        assert!(!plain.is_bundle());
+        assert_eq!(plain.effective_od(), Some(4.0));
+        let sheath = RouteSheath { kind: SheathKind::CorrugatedLoom, ..RouteSheath::default() };
+        let covered = CableRoute { sheath: Some(sheath), ..plain.clone() };
+        assert!(covered.is_bundle());
+        assert_eq!(covered.effective_od(), Some(7.0), "a loom of 1.5 mm round the 4 mm cable");
+        // Two wires of 2 mm and the gap between them; the `od` of 4 is not read.
+        let pair = CableRoute { wires: vec![wire("A", 2.0), wire("B", 2.0)], ..covered };
+        assert!((pair.core_od().unwrap() - 4.08).abs() < 1e-6);
+        assert!((pair.effective_od().unwrap() - 7.08).abs() < 1e-6);
+        let flat = CableRoute { section: Some(RouteSection::Ribbon { width: 8.0, thickness: 0.3 }), ..pair.clone() };
+        assert_eq!(flat.effective_od(), None);
+        // What only a file can hold is refused where it is read, never a panic.
+        let bad = |change: &dyn Fn(&mut RouteWire)| {
+            let mut route = pair.clone();
+            change(&mut route.wires[0]);
+            route.core_od()
+        };
+        assert!(bad(&|w| w.gauge = "thick".into()).is_err_and(|e| e.contains("wire `A`")));
+        for od in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(bad(&|w| w.od_mm = Some(od)).is_err(), "{od}");
+        }
+        assert!(CableRoute { wires: vec![wire("A", 2.0); 1025], ..pair }.core_od().is_err());
+        assert_eq!(CableRoute { od: None, ..plain }.effective_od(), None);
+    }
+
+    #[test]
+    fn a_branch_wire_goes_on_from_the_trunk_wire_of_its_id_or_else_its_place() {
+        let of = |ids: &[&str]| CableRoute { wires: ids.iter().map(|id| wire(id, 1.0)).collect(), ..route(1, "R", None, vec![]) };
+        let places = [Vec3::new(5.0, 1.0, 0.0), Vec3::new(5.0, 2.0, 0.0), Vec3::new(5.0, 3.0, 0.0)];
+        let y = |branch: &[&str]| {
+            let on = of(branch).wires_continued(&of(&["A", "B", "C"]), &places, Vec3::new(5.0, 0.0, 0.0));
+            on.iter().map(|at| at.map(|p| p.y)).collect::<Vec<_>>()
+        };
+        assert_eq!(y(&["C", "A"]), [Some(3.0), Some(1.0)], "by id, whatever the order");
+        assert_eq!(y(&["B", "X"]), [Some(2.0), None], "X's place is B's wire, which goes on already");
+        assert_eq!(y(&["X", "C", "Y", "Z"]), [Some(1.0), Some(3.0), None, None]);
+        assert_eq!(y(&["A", "A"]), [Some(1.0), Some(2.0)], "one wire goes on once");
     }
 }
