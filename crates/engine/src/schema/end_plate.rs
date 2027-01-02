@@ -2,6 +2,7 @@
 use super::edit::FeatureRef;
 use super::end_cap::Direction;
 use super::features::FeatureResult;
+use super::frame::{step_material, step_material_schema};
 use super::{FeatureCommon, LengthExpr, Point3, feature_common};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,16 @@ pub struct EndPlateParams {
     /// Default inward: the member is cut back by the plates' thickness.
     #[serde(default)]
     pub direction: Option<Direction>,
+    /// The material of the plates, by name (`material.list`); `member` (the default): each plate has its own member's;
+    /// a material of that name is given as `{"named": "member"}`. `null`:
+    /// not set, they weigh as the default. A redefine that leaves it out keeps the feature's.
+    #[serde(default, deserialize_with = "step_material")]
+    #[schemars(schema_with = "step_material_schema")]
+    pub material: Option<String>,
+    /// A library material entry's id (`library.entry.list`), in place of `material`: it is copied
+    /// into the design with a receipt in the same undo step.
+    #[serde(default)]
+    pub entry: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

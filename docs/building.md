@@ -51,9 +51,11 @@ Windows builds: `cargo xwin build --release --target x86_64-pc-windows-msvc -p s
 In the browser: `cd apps/solidcraft-web && trunk build --release --public-url ./` (WebGPU, or
 WebGL2 with `?webgl`; `?sample` opens the sample part).
 
-The release web build uses Cargo's `web-release` profile (root `Cargo.toml`), which builds most
-crates for size so that the WebAssembly file is smaller to download. The geometry, sketch solver
-and drawing crates stay built for speed.
+The release web build uses Cargo's `web-release` profile (root `Cargo.toml`), which builds
+third-party dependencies and cold workspace crates (command dispatch, schemas, IO, formatting,
+control, themes, UI chrome) for smallest size (`"z"`) with `codegen-units = 2` so that the
+WebAssembly file is smaller to download. The geometry, kernel, sketch solver, rendering and UI
+drawing crates stay built for speed (`opt-level = 3`), and core maths/view helpers stay at `"s"`.
 
 To build the documentation, put `mdbook` on `PATH` and run `cargo xtask book`
 from the repository root. This command generates the command reference and

@@ -74,6 +74,8 @@ pub struct HomeState {
     queued: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     rx: Option<std::sync::mpsc::Receiver<Made>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
     /// Building a selected sample must not wait for a cold recent file.
     #[cfg(not(target_arch = "wasm32"))]
     sample_rx: Option<std::sync::mpsc::Receiver<Made>>,
@@ -850,8 +852,7 @@ pub(crate) fn remember_source(h: &mut HomeState, s: &Session, key: &str) {
         let snapshot = s.scratch();
         let source = key.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new()
-            .name("saved-thumbnail".into())
+        if solidcraft_engine::kernel::kernel_thread("saved-thumbnail")
             .spawn(move || {
                 let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remember_at(&snapshot, &source, identity))).ok().flatten();
                 let _ = tx.send((source, img, None));
@@ -973,6 +974,12 @@ fn make_begun(key: &str, stop: &std::sync::Arc<solidcraft_engine::doc::progress:
     made.unwrap_or_else(|_| (key.to_string(), None, None))
 }
 
+/// What a card's design is built in. A sample's is the design a person gets when they open it
+/// ([`open_sample`]); a file's is only for its picture.
+fn empty_for(sample: Option<usize>) -> Session {
+    if sample.is_some() { Session::new_design("Sample") } else { Session::default() }
+}
+
 /// [`make`], with no picture once `stopped` says so: a build stopped part way is not the design,
 /// and its picture must not be cached as the design's. `begin` is asked right before a design is read, and `not_drawn` told
 /// that the renderer failed on its picture, or that its file can't be read just now.
@@ -984,7 +991,7 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool, begin: &dyn Fn() -> bool, 
     {
         return (key.to_string(), Some(img), None);
     }
-    let mut s = Session::default();
+    let mut s = empty_for(sample);
     // The file as it is before it is read: one saved over meanwhile does not take this picture as its own.
     #[cfg(not(target_arch = "wasm32"))]
     let identity = sample.is_none().then(|| cache_path(key)).flatten();
@@ -1109,12 +1116,14 @@ fn start_jobs(h: &mut HomeState) {
     let keys = std::mem::take(&mut h.queued);
     let (tx, rx) = std::sync::mpsc::channel();
     let (stop, budget) = (h.stop.clone(), h.cold.clone());
-    let spawned = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
+    let started = h.starter.start("thumbnails", keys, move |keys| {
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
         build_cold(cold, &tx, &stop, &budget);
     });
-    if spawned.is_ok() {
-        h.rx = Some(rx);
+    match started {
+        Ok(()) => h.rx = Some(rx),
+        // Asked for again once the starter has waited.
+        Err(keys) => h.queued = keys,
     }
 }
 
@@ -1203,8 +1212,7 @@ fn start_sample(h: &mut HomeState) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = h.sample_stop.clone();
-    if std::thread::Builder::new()
-        .name("selected-sample".into())
+    if solidcraft_engine::kernel::kernel_thread("selected-sample")
         .spawn(move || {
             let made = make_watched(&format!("sample:{i}"), &stop);
             let _ = tx.send(made);
@@ -1266,6 +1274,8 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         done.append(&mut remembered);
         if app.home.rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if let Some(wait) = app.home.starter.wait() {
+            ctx.request_repaint_after(wait);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -1525,7 +1535,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         interactive,
         back: Some(start_page::Back {
             template: template!(app, "home.back").into(),
-            document: app.session.doc.name.as_str().into(),
+            document: crate::i18n::tr_design_name(&crate::documents::tab_name(app, &app.session)).into(),
             shortcut: "Esc".into(),
             chosen: FileAction::Back,
             // The File view handles Escape above, after its own windows and questions.
@@ -2582,6 +2592,23 @@ mod tests {
         assert!(picture.is_some() && rebuilt.is_none());
         assert!(cached(&key).is_none(), "the portable picture did not rebuild the design");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Cards whose picture thread did not start stay asked for and get their answer at a later try (#44490).
+    #[test]
+    fn pictures_whose_thread_did_not_start_are_asked_for_again() {
+        let mut h = HomeState::default();
+        want(&mut h, "samplepic:0");
+        crate::worker::refused(|| start_jobs(&mut h));
+        assert!(h.rx.is_none());
+        start_jobs(&mut h);
+        assert!(h.rx.is_none(), "it waits before it tries again");
+        assert_eq!(h.queued, ["samplepic:0"]);
+        h.starter.waited();
+        start_jobs(&mut h);
+        assert!(h.queued.is_empty());
+        let (key, ..) = h.rx.take().unwrap().recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(key, "sample:0");
     }
 
     /// Closing the app with cold recent files still being imported for their pictures stops
@@ -3651,6 +3678,17 @@ mod tests {
         assert!(!app.home.open);
         assert_eq!(app.session.doc.name, "Sample Plate");
         assert!(!app.session.is_dirty());
+    }
+
+    /// A sample is a new design, on the kernel named for designs; a picture of a file is the program's work.
+    #[test]
+    fn a_sample_runs_on_the_designs_kernel() {
+        let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+        solidcraft_engine::kernel::held_kernel::with_for_designs(probe, || {
+            assert_eq!(empty_for(Some(0)).doc.runs_on.name(), Some("probe"));
+            assert_eq!(empty_for(None).doc.runs_on.name(), None);
+        });
+        assert_eq!(empty_for(Some(0)).doc.runs_on.name(), None, "no kernel is named for designs");
     }
 
     /// The gear, Ctrl+, and Home's own links open Preferences over Home, not after leaving it.

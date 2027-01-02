@@ -26,7 +26,7 @@ use solidcraft_engine::geom::{Mesh, Vec3Geom};
 use crate::SolveApp;
 use crate::context_menu::act;
 use crate::dialogs::Kind;
-use crate::prefs::{NavigatorPosition, NavigatorStyle, NavigatorTexture};
+use crate::prefs::{NavigatorPosition, NavigatorSize, NavigatorStyle, NavigatorTexture};
 use crate::selection::{BODIES, SelInput};
 use crate::ui_kit::Item;
 use solidcraft_engine::Sel;
@@ -408,7 +408,7 @@ fn snapshot(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, faces: &BTreeMap<u
 }
 
 /// The menu a right-click on the view navigator opens: Axes and Custom, the current one
-/// marked, the corner Position submenu, then Home. Custom opens the Custom View Navigator panel,
+/// marked, the Position and Size submenus, then Home. Custom opens the Custom View Navigator panel,
 /// which sets it on OK.
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
     let mut items: Vec<Item> = NavigatorStyle::ALL
@@ -436,8 +436,19 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
                 .key(if app.preferences.navigator_position == corner { "current" } else { "" })
         })
         .collect();
+    // How large it is drawn (#38988): Small, Normal (default), Large, Extra large.
+    let mut size = act("ui.navigatorSizeMenu", tr!(app, "navbar.custom.size"), "scale");
+    size.children = NavigatorSize::ALL
+        .into_iter()
+        .map(|step| {
+            act("ui.navigatorSize", app.tr_by_id(step.label_id()), "scale")
+                .with(json!({ "size": step }))
+                .key(if app.preferences.navigator_size == step { "current" } else { "" })
+        })
+        .collect();
     items.push(Item::sep());
     items.push(position);
+    items.push(size);
     // The design's own Home view (#19972): the camera as it is now, and back to the iso view.
     items.push(Item::sep());
     items.push(act("ui.setHome", "Set Current View as Home", "home"));
@@ -1039,11 +1050,12 @@ mod tests {
             }
             let rows = items(&h.app, &Target::ViewGizmo);
             let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-            // Test change: Set as (#6455) opens the navigator's menu and Position (#28233) sits between the types and Home.
+            // Test change: Set as (#6455) opens the navigator's menu, and Position (#28233) and Size (#38988) sit
+            // between the types and Home.
             assert_eq!(
                 labels,
-                ["Set as", "", "Axes", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
-                "Set as, the two types, Position, then Home"
+                ["Set as", "", "Axes", "Custom", "", "Position", "Size", "", "Set Current View as Home", "Reset Home View"],
+                "Set as, the two types, Position and Size, then Home"
             );
             let current: Vec<_> = rows.iter().filter(|i| i.shortcut == "current").collect();
             assert_eq!(current.len(), 1);
@@ -1106,6 +1118,47 @@ mod tests {
         assert!(centers[2].x < centers[3].x, "Bottom left is left of Bottom right");
         assert!(centers[0].y < centers[2].y, "Top left is above Bottom left");
         assert!(centers[1].y < centers[3].y, "Top right is above Bottom right");
+    }
+
+    /// #38988: the navigator's menu draws it Small, Normal, Large or Extra large at once, and the
+    /// pick is kept across restarts.
+    #[test]
+    fn the_navigator_menu_sizes_the_navigator() {
+        use crate::context_menu::{Target, items};
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.settle();
+        let current = |h: &crate::scenario::Harness| {
+            let rows = items(&h.app, &Target::ViewGizmo);
+            let size = rows.into_iter().find(|r| r.label == "Size").expect("Size submenu");
+            let labels: Vec<_> = size.children.iter().map(|c| c.label.clone()).collect();
+            assert_eq!(labels, ["Small", "Normal", "Large", "Extra large"]);
+            let current: Vec<_> = size.children.into_iter().filter(|c| c.shortcut == "current").map(|c| c.label).collect();
+            assert_eq!(current.len(), 1, "one size is marked: {current:?}");
+            current[0].clone()
+        };
+        assert_eq!(current(&h), "Normal");
+        for (label, expected, side) in [
+            ("Small", NavigatorSize::Small, 92.8),
+            ("Large", NavigatorSize::Large, 174.0),
+            ("Extra large", NavigatorSize::ExtraLarge, 232.0),
+            ("Normal", NavigatorSize::Normal, 116.0),
+        ] {
+            crate::context_menu::close(&mut h.app);
+            let c = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").center();
+            h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
+            assert_eq!(h.app.menu.target, Target::ViewGizmo);
+            assert_eq!(h.call("ui.menuPick", json!({"item": label}))["ok"], true, "pick {label}");
+            h.settle();
+            assert_eq!(h.app.preferences.navigator_size, expected);
+            assert_eq!(current(&h), label);
+            let drawn = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").size();
+            assert!((drawn - egui::Vec2::splat(side)).length() < 0.01, "{label}: {drawn:?}");
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&h.app.prefs());
+            assert_eq!(restored.preferences.navigator_size, expected, "{label} persists across restart");
+        }
     }
 
     /// The navigator's menu sets the camera as it is now as the design's Home view, and Home goes

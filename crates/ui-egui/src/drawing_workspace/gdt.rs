@@ -19,6 +19,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::doc::display_units::DecimalMarker;
 use solidcraft_engine::doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_engine::doc::drawing::gdt::{Controls, axis_takes, choices};
 use solidcraft_engine::doc::ids;
@@ -306,6 +307,11 @@ fn units_of(app: &SolveApp) -> String {
     app.session.drawing("drawing.inspect").map(|d| app.session.doc.drawing_units(d).to_owned()).unwrap_or_else(|_| "mm".to_owned())
 }
 
+/// The open drawing's decimal mark, which a frame on its sheet writes its numbers with.
+fn marker_of(app: &SolveApp) -> DecimalMarker {
+    app.session.drawing("drawing.inspect").map_or(DecimalMarker::Point, |d| d.decimal_marker())
+}
+
 /// Paints `layout` in `rect`, fitted and centred, in `ink`: #7362's strokes for a picker's symbol.
 pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
     let size = layout.size_mm;
@@ -480,7 +486,8 @@ pub(crate) fn on_sheet(
                         draft.surface_for = None;
                         draft.axis_lost = false;
                         draft.view = Some(picked.view);
-                        if fresh && draft.kind == Kind::Frame {
+                        // A type the user chose before the pick stays (#41117).
+                        if fresh && draft.kind == Kind::Frame && !draft.type_chosen {
                             draft.characteristic =
                                 if picked.feature == Feature::Surface { Characteristic::Flatness } else { Characteristic::Position };
                         }
@@ -496,7 +503,7 @@ pub(crate) fn on_sheet(
         return;
     }
     let standard = standard_of(app);
-    let units = units_of(app);
+    let numbers = (units_of(app), marker_of(app));
     let centre = |app: &SolveApp, view: u64| app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(view).ok());
     let Some(view) = draft.view else { return };
     let Some(view_centre) = centre(app, view) else { return };
@@ -509,7 +516,7 @@ pub(crate) fn on_sheet(
     let Some(local) = place else { return };
     // A frame's place is its lower-left corner and the pointer holds its left middle.
     let local = if placing && draft.kind == Kind::Frame { local - Vec2::new(0.0, drawing_scene::gdt::TEXT_HEIGHT_MM) } else { local };
-    if let Some(group) = preview(draft, standard, &units, view_centre + local) {
+    if let Some(group) = preview(draft, standard, (&numbers.0, numbers.1), view_centre + local) {
         let scene = Scene { size_mm: Vec2::new(5000.0, 5000.0), groups: vec![group], fonts: Vec::new(), clips: Vec::new() };
         at.paint_preview(painter, &Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM), Vec2::ZERO, Tokens::get().accent);
     }
@@ -523,11 +530,12 @@ pub(crate) fn on_sheet(
 }
 
 /// The draft as the sheet will draw it, with its corner at `corner` on paper: the frame or datum
-/// box, its numbers in `units`, and the leader to the pick while it is a new pick.
-fn preview(draft: &Draft, standard: Standard, units: &str, corner: Vec2) -> Option<Group> {
+/// box, its numbers in `units` with the decimal `marker`, and the leader to the pick while it is a new
+/// pick.
+fn preview(draft: &Draft, standard: Standard, (units, marker): (&str, DecimalMarker), corner: Vec2) -> Option<Group> {
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let layout = match draft.kind {
-        Kind::Frame => drawing_scene::gdt::frame_items_in(&draft.frame(standard).ok()?, units).ok()?,
+        Kind::Frame => drawing_scene::gdt::frame_items_in(&draft.frame(standard).ok()?, units, marker).ok()?,
         Kind::Datum => gdt::DatumIdentifier { standard, letters: draft.letters.clone() }.layout(style).ok()?,
     };
     let corner = match draft.kind {
@@ -1135,6 +1143,68 @@ mod tests {
         draft.feature = Feature::DiameterOfSize;
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⌰ | 0.05 | A");
         assert!(draft.controls_surface());
+    }
+
+    /// #41117: a type chosen before the first pick stays, on an edge and on a size dimension; one the
+    /// pick doesn't take stays too, and the panel says why. With none chosen a new frame starts as
+    /// flatness on an edge and as position on a size.
+    #[test]
+    fn a_type_chosen_before_the_first_pick_stays() {
+        use crate::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        // The front view at 1:2 stands from 115 to 165 and from 175 to 185 on paper.
+        let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+        let size = h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})).unwrap();
+        let corners: Vec<[f64; 2]> = serde_json::from_value(size["layout"]["text_boxes"][0].clone()).unwrap();
+        let on_size = corners.iter().fold([0.0, 0.0], |sum, p| [sum[0] + p[0] / 4.0, sum[1] + p[1] / 4.0]);
+        let on_edge = [150.0, 175.0];
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        for _ in 0..5_000 {
+            h.frame();
+            if h.call("ui.inspect", json!({}))["result"]["sheet_page"]["working"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        let press = |h: &mut Harness, name: &str| {
+            let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}")).center();
+            h.step(&json!({"click": [at.x, at.y]})).unwrap();
+            h.frames(4);
+        };
+        let cases = [
+            (Some(Characteristic::Parallelism), on_edge, Characteristic::Parallelism, Feature::Surface),
+            (Some(Characteristic::Perpendicularity), on_size, Characteristic::Perpendicularity, Feature::DerivedFeatureOfSize),
+            (Some(Characteristic::Roundness), on_size, Characteristic::Roundness, Feature::DerivedFeatureOfSize),
+            (None, on_edge, Characteristic::Flatness, Feature::Surface),
+            (None, on_size, Characteristic::Position, Feature::DerivedFeatureOfSize),
+        ];
+        for (chosen, at, characteristic, feature) in cases {
+            // Started again, the tool has forgotten the type chosen before.
+            assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+            h.frames(4);
+            if let Some(chosen) = chosen {
+                press(&mut h, "drawing:gdt:type");
+                h.step(&json!({"text": word(chosen)})).unwrap();
+                h.frames(4);
+                press(&mut h, &format!("drawing:gdt:type:{}", word(chosen)));
+            }
+            let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+            let click = [paper.left() + paper.width() * at[0] as f32 / 420.0, paper.bottom() - paper.height() * at[1] as f32 / 297.0];
+            h.step(&json!({"click": click})).unwrap();
+            h.frames(2);
+            let draft = h.app.drawing_workspace.gdt.as_ref().expect("the tool stays open");
+            assert!(draft.picked.is_some(), "{chosen:?}: picked at {at:?}");
+            assert_eq!((draft.characteristic, draft.feature), (characteristic, feature), "{chosen:?} chosen");
+            if chosen == Some(Characteristic::Roundness) {
+                let why = draft.problem(Standard::Iso1101_2017Iso5459_2024).expect("roundness is no size's");
+                assert_eq!(why, tr!("ui.drawing_gdt.why_needs_surface"));
+            }
+        }
     }
 
     /// #35507: a hole's rim or wall is its axis for position and concentricity, and the surface it

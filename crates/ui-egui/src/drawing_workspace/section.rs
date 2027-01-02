@@ -854,7 +854,7 @@ mod tests {
 
     /// A full section view's menu lines its cutting line up (#33230): Make Horizontal turns a slanted
     /// line level on the sheet about its middle, in one undo step; Make Vertical and Through View
-    /// Center are there too. A base view's menu has none of them.
+    /// Center are there too, all in its submenu Cutting line. A base view's menu has none of them.
     #[test]
     fn a_section_views_menu_lines_its_cutting_line_up() {
         let (mut h, _, front, _) = front_view();
@@ -864,7 +864,7 @@ mod tests {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
         let rows = |h: &mut Harness, object: u64| {
             h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
-            crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)
+            crate::context_menu::entries(&h.app, &crate::context_menu::Target::Viewport)
         };
         let lines_up = ["Make Horizontal", "Make Vertical", "Through View Center"];
         let menu = rows(&mut h, cut);
