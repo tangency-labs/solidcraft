@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/rib-short-of-slanted-wall-0.78.0.sc` | SolidCraft | made for the test, not from anyone's model: a rib drawn short of a slanted wall, saved with SolidCraft 0.78.0 (#31260) | MIT OR Apache-2.0 |
