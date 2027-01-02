@@ -1473,3 +1473,72 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
         assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
     }
 }
+
+/// #46681: a 48 x 78 boss 20 high on a 108 x 138 x 30 plate, or a pocket as deep in a block with 30
+/// (or 10) under its floor, with its top or floor edges, its upright corners or its foot chamfered.
+/// Its walls and its top or floor picked, or what of them and the corners leaves nothing but
+/// chamfers, take the whole of it: the plate, 108 * 138 * 30 = 447120, or the block, 745200 (or
+/// 447120), with 6 faces, and the pick says that more went along. The boss came out as a roof of its
+/// four chamfers (589444.667 for the first), the pocket as the same roof upside down, without a
+/// word; the picks with corners, a foot or a thin floor were refused.
+#[test]
+fn the_walls_and_top_of_a_chamfered_boss_take_all_of_it() {
+    let inside = |p: [f64; 3]| (-1e-6..=48.0 + 1e-6).contains(&p[0]) && (-1e-6..=78.0 + 1e-6).contains(&p[1]);
+    let (walls_and_end, corners_and_end, walls) = ([true, false, true], [false, true, true], [true, false, false]);
+    // (what, boss, under it, chamfers: corners, top or floor, foot, picked: walls, corners, top or floor)
+    for (what, boss, under, [corners, rim, foot], picked) in [
+        ("a boss's walls and top", true, 30, [0, 3, 0], walls_and_end),
+        ("the same, chamfered wider", true, 30, [0, 10, 0], walls_and_end),
+        ("the same with a chamfered foot", true, 30, [0, 2, 2], walls_and_end),
+        ("the same with chamfered corners", true, 30, [6, 3, 0], walls_and_end),
+        ("a pocket's walls and floor", false, 30, [0, 3, 0], walls_and_end),
+        ("the same over a thin floor", false, 10, [0, 3, 0], walls_and_end),
+        ("the same with a chamfered rim", false, 30, [0, 1, 3], walls_and_end),
+        ("a pocket's floor and corners", false, 30, [6, 3, 0], corners_and_end),
+        ("a pocket's four walls", false, 30, [6, 0, 0], walls),
+    ] {
+        let mut s = crate::session();
+        // The plate's or block's height and its underside; its top is the boss's foot, the pocket's rim.
+        let (high, low, op, top) = if boss { (under, -20 - under, "join", -20) } else { (under + 20, -under, "cut", 20) };
+        run(&mut s, "solid.box", json!({"length": 108, "width": 138, "height": high, "corner": [-30, -30, low], "body_name": "Part"}));
+        let corner = json!([0, 0, top.min(0)]);
+        run(&mut s, "solid.box", json!({"length": 48, "width": 78, "height": 20, "corner": corner, "operation": op, "targets": ["Part"]}));
+        if corners > 0 {
+            let edges: Vec<[i32; 3]> = [[0, 0], [48, 0], [48, 78], [0, 78]].map(|[x, y]| [x, y, top / 2]).to_vec();
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": corners, "body": "Part"}));
+        }
+        for (distance, z) in [(rim, 0), (foot, top)] {
+            if distance == 0 {
+                continue;
+            }
+            let mut edges = vec![[48, 39, z], [0, 39, z], [24, 0, z], [24, 78, z]];
+            if corners > 0 {
+                let c = corners / 2;
+                edges.extend([[c, c, z], [48 - c, c, z], [48 - c, 78 - c, z], [c, 78 - c, z]]);
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": distance, "body": "Part"}));
+        }
+        let listed = run(&mut s, "model.faces", json!({"body": "Part"}));
+        let xyz = |v: &Value| [0, 1, 2].map(|k| v[k].as_f64().unwrap_or(f64::NAN));
+        let kind = |p: [f64; 3], n: [f64; 3]| match (n[2].abs() < 1e-9, n.iter().any(|c| c.abs() > 1.0 - 1e-9)) {
+            (true, true) => Some(0),
+            (true, false) => Some(1),
+            (false, true) => (p[2].abs() < 1e-9).then_some(2),
+            (false, false) => None,
+        };
+        let pick = |f: &&Value| {
+            let (p, n) = (xyz(&f["point"]), xyz(&f["plane_normal"]));
+            inside(p) && kind(p, n).is_some_and(|k| picked[k])
+        };
+        let picks: Vec<Value> = listed["faces"].as_array().into_iter().flatten().filter(pick).map(|f| f["point"].clone()).collect();
+        assert_eq!(picks.len(), if picked == walls { 4 } else { 5 }, "{what}: the faces picked");
+        let r = run(&mut s, "face.delete", json!({"body": "Part", "faces": picks}));
+        let want = 108.0 * 138.0 * f64::from(high);
+        let got = volume(&mut s, "Part");
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, want {want}");
+        assert_eq!(faces(&s, "Part"), 6, "{what}");
+        let id = r["feature"].as_u64().unwrap();
+        let more = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|g| g.faces.len())).unwrap_or(0);
+        assert!(more > 0, "{what}: the rest goes along, and it is said");
+    }
+}

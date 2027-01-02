@@ -965,8 +965,10 @@ fn with_its_surfaces_kept(body: &Body, faces: &[usize], healed: &Body) -> Option
 }
 
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
-/// selection heals. The plain pick always runs first and its result is the answer (but for
-/// [`with_its_surfaces_kept`]), so no selection that heals on its own changes; if no rule heals, the plain refusal stands. A larger
+/// selection heals. The plain pick always runs first and its result is the answer, but for
+/// [`with_its_surfaces_kept`] and for the walls of a boss or a pocket picked with its top or floor
+/// ([`whole_feature`]), so no other selection that heals on its own changes; if no rule heals, the
+/// plain refusal stands. A larger
 /// selection heals only by the heals main had: where only the cone run on or the flat cap closes
 /// it, it does not count, so a pick never grows into a result those alone make.
 /// A cone that the plain heal ran on past a hole's floor is trimmed there as in [`delete_faces`].
@@ -975,10 +977,13 @@ fn with_its_surfaces_kept(body: &Body, faces: &[usize], healed: &Body) -> Option
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces_plain(body, faces) {
         Ok(healed) => {
+            if let Some(whole) = whole_feature_or_none(body, faces)? {
+                return Ok(whole);
+            }
             let body = with_its_surfaces_kept(body, faces, &healed).unwrap_or(healed);
             return Ok(Grown { body, added: Vec::new(), growth: None });
         }
-        Err(e) if ends_in_the_gap(&e) => return Err(e),
+        Err(e) if ends_in_the_gap(&e) => return whole_feature_or_none(body, faces)?.ok_or(e),
         Err(e) => e,
     };
     let Ok(rec) = crate::native::shared_brep_record(body) else { return Err(refused) };
@@ -989,16 +994,22 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     // Each rule gives the larger selections to try, in order; the first that heals wins.
     let continued = || vec![other_pieces(body, &rec, &del)];
     let enclosed = || vec![enclosed_faces(&rec, &del)];
-    let emptied = || emptied_rounds(body, &rec, &del);
+    let emptied = || emptied_rounds(body, &rec, &del, Gaps::Apart);
+    // (flat faces alone: rounds that leave several gaps are no pick of what lies between them)
+    let between = || {
+        let parts = if all_flat(&rec, &del) { guard("delete face", || Parts::of(body, &rec, &del)).ok() } else { None };
+        parts.map_or_else(Vec::new, |parts| parts.rounds(body))
+    };
     let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
     let lump = || fallen_lump(body, &rec, &del).into_iter().collect();
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
-    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 5] = [
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 6] = [
         (Growth::Continued, &continued),
         (Growth::Enclosed, &enclosed),
         (Growth::Stranded, &stranded),
         (Growth::Emptied, &emptied),
+        (Growth::Emptied, &between),
         (Growth::Lump, &lump),
     ];
     for (growth, sets) in rules {
@@ -1006,12 +1017,8 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
             if added.is_empty() {
                 continue;
             }
-            let with: Vec<usize> = del.iter().chain(&added).copied().collect();
-            let healed = heal_selection_with(body, &with, false)
-                .and_then(|healed| cone_past_floor(body, &with, healed))
-                .and_then(|healed| clear_of_the_rest(body, healed));
-            if let Ok(healed) = healed {
-                return Ok(Grown { body: healed.inherit_split_lines(&[body]), added, growth: Some(growth) });
+            if let Ok(healed) = heal_with_more(body, &del, &added) {
+                return Ok(Grown { body: healed, added, growth: Some(growth) });
             }
         }
     }
@@ -1043,6 +1050,192 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
         }
     }
     Err(refused)
+}
+
+/// `body` without the faces `del` and the ones a rule of [`delete_faces_grown`] adds to them.
+fn heal_with_more(body: &Body, del: &BTreeSet<usize>, added: &[usize]) -> Result<Body> {
+    let with: Vec<usize> = del.iter().chain(added).copied().collect();
+    let healed = cone_past_floor(body, &with, heal_selection_with(body, &with, false)?)?;
+    Ok(clear_of_the_rest(body, healed)?.inherit_split_lines(&[body]))
+}
+
+/// Whether the faces `del` are all flat.
+fn all_flat(rec: &Brep, del: &BTreeSet<usize>) -> bool {
+    del.iter().all(|&f| matches!(surf_of(rec, f), Some(Surf::Plane { .. })))
+}
+
+/// The pick `faces` with the faces between its parts, where it is the walls of a boss or a pocket
+/// and its top or floor, and the chamfers between those stay ([`Parts::between`]). Each part closes
+/// on its own there ([`beside_gaps`]), and the chamfers ran on to each other over the boss and down
+/// to the plate under it: a roof where the boss was. `None` for any other pick, or where no larger
+/// one heals.
+fn whole_feature(body: &Body, faces: &[usize]) -> Result<Option<Grown>> {
+    let rec = crate::native::shared_brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    if del.len() < 2 || !all_flat(&rec, &del) {
+        return Ok(None);
+    }
+    let parts = Parts::of(body, &rec, &del)?;
+    let between: BTreeSet<usize> = parts.between(&del).into_keys().collect();
+    if between.is_empty() {
+        return Ok(None);
+    }
+    for added in parts.rounds(body) {
+        if !added.iter().any(|f| between.contains(f)) {
+            continue;
+        }
+        match heal_with_more(body, &del, &added) {
+            Ok(healed) => return Ok(Some(Grown { body: healed, added, growth: Some(Growth::Emptied) })),
+            Err(e) if stopped() => return Err(e),
+            Err(e) => log::debug!("delete_faces: taking the faces between the picked ones along failed: {e}"),
+        }
+    }
+    Ok(None)
+}
+
+/// [`whole_feature`], `None` where looking for it fails; a stop is passed on.
+fn whole_feature_or_none(body: &Body, faces: &[usize]) -> Result<Option<Grown>> {
+    match guard("delete face", || whole_feature(body, faces)) {
+        Err(e) if !stopped() => {
+            log::debug!("delete_faces: looking for what lies between the picked faces failed: {e}");
+            Ok(None)
+        }
+        outcome => outcome,
+    }
+}
+
+/// A pick of flat faces as the parts of a boss or a pocket.
+struct Parts<'a> {
+    rec: &'a Brep,
+    del: &'a BTreeSet<usize>,
+    sides: crate::blend::Faces,
+    /// The picked faces that are walls: one turns one way at an edge on a face that stays and the
+    /// other way at another (out at a boss's top, in at its foot). A chamfer, a top and a floor turn
+    /// the same way at all of them.
+    walls: BTreeSet<usize>,
+    /// The faces at each vertex.
+    at: HashMap<u32, Vec<usize>>,
+}
+
+impl<'a> Parts<'a> {
+    fn of(body: &Body, rec: &'a Brep, del: &'a BTreeSet<usize>) -> Result<Parts<'a>> {
+        let mut at: HashMap<u32, Vec<usize>> = HashMap::new();
+        for e in &rec.edges {
+            for v in e.vertices {
+                at.entry(v).or_default().extend(faces_of(e));
+            }
+        }
+        let mut parts = Parts { rec, del, sides: crate::blend::Faces::of(body)?, walls: BTreeSet::new(), at };
+        let mut turns: BTreeMap<usize, BTreeSet<bool>> = BTreeMap::new();
+        for (e, _, gone) in parts.rim(del) {
+            turns.entry(gone).or_default().extend(parts.turn(e));
+        }
+        parts.walls = turns.into_iter().filter(|(_, ways)| ways.len() == 2).map(|(f, _)| f).collect();
+        Ok(parts)
+    }
+
+    /// Whether the faces at edge `e` turn outwards there.
+    fn turn(&self, e: usize) -> Option<bool> {
+        crate::blend::convex_at(&self.sides, e, self.rec.edges.get(e)?.vertices[0])
+    }
+
+    /// The edges between a face that stays without `set` and one of it: the edge and the two.
+    fn rim<'b>(&'b self, set: &'b BTreeSet<usize>) -> impl Iterator<Item = (usize, usize, usize)> + 'b {
+        self.rec.edges.iter().enumerate().filter_map(|(e, edge)| match faces_of(edge)[..] {
+            [a, b] if set.contains(&b) && !set.contains(&a) => Some((e, a, b)),
+            [a, b] if set.contains(&a) && !set.contains(&b) => Some((e, b, a)),
+            _ => None,
+        })
+    }
+
+    /// The faces that stay without `set` and have an edge on two of the gaps it leaves, one of them
+    /// on a wall; each with whether one of its edges is on a face of `set` that is no wall, in a gap
+    /// without that wall: it lies between the walls and the top or floor.
+    fn between(&self, set: &BTreeSet<usize>) -> BTreeMap<usize, bool> {
+        let gaps = gaps_of(self.rec.faces.len(), &self.at, set);
+        // Per face that stays, the gaps its edges are on: those on a wall, and the others.
+        let mut beside: BTreeMap<usize, [BTreeSet<usize>; 2]> = BTreeMap::new();
+        for (_, stays, gone) in self.rim(set) {
+            let [on_wall, on_other] = beside.entry(stays).or_default();
+            if let Some(&gap) = gaps.get(gone) {
+                if self.walls.contains(&gone) {
+                    on_wall.insert(gap)
+                } else {
+                    on_other.insert(gap)
+                };
+            }
+        }
+        beside
+            .into_iter()
+            .filter(|(_, [wall, other])| !wall.is_empty() && wall.union(other).count() > 1)
+            .map(|(f, [wall, other])| (f, other.difference(&wall).next().is_some()))
+            .collect()
+    }
+
+    /// The faces of [`Parts::between`] that lie between the walls and the top or floor.
+    fn ring(&self, set: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.between(set).into_iter().filter(|&(_, ring)| ring).map(|(f, _)| f).collect()
+    }
+
+    /// The larger picks to try, each as the faces it adds: round by round the faces the corners of
+    /// all gaps taken together leave nothing of ([`Gaps::Together`]), or else the whole ring of
+    /// faces between the walls and the top or floor; with such a ring, the chamfers at the walls'
+    /// other end as well ([`Parts::feet`]). A round that leaves a ring is none to try, for its faces
+    /// would run on to each other as they do without it.
+    fn rounds(&self, body: &Body) -> Vec<Vec<usize>> {
+        let ring = self.ring(self.del);
+        // Which way the walls turn at that ring.
+        let top = self.rim(self.del).find(|(_, stays, gone)| ring.contains(stays) && self.walls.contains(gone)).and_then(|(e, ..)| self.turn(e));
+        let mut set = self.del.clone();
+        let mut rounds = Vec::new();
+        for _ in 0..4 {
+            let mut more: BTreeSet<usize> =
+                emptied_rounds(body, self.rec, &set, Gaps::Together).into_iter().next().unwrap_or_default().into_iter().collect();
+            if more.is_empty() {
+                more = self.ring(&set);
+                // (only where nothing else lies beside that top or floor)
+                let ends = |f: &usize| self.del.contains(f) && !self.walls.contains(f);
+                if self.rim(&set).any(|(_, stays, gone)| ends(&gone) && !more.contains(&stays)) {
+                    break;
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            set.extend(more);
+            if self.ring(&set).is_empty() {
+                set.extend(top.map_or_else(BTreeSet::new, |top| self.feet(&set, top)));
+                if set.len() >= self.rec.faces.len() {
+                    break;
+                }
+                rounds.push(set.difference(self.del).copied().collect());
+            }
+        }
+        rounds
+    }
+
+    /// The chamfers beside `set` at the end of the walls away from the ring, where they turn the
+    /// other way than `top`: a boss's foot or a pocket's rim. Each is a strip that leans against the
+    /// wall and against the face on its other long side, and turns the same way at both. Left alone,
+    /// they would run on to each other over the boss.
+    fn feet(&self, set: &BTreeSet<usize>, top: bool) -> BTreeSet<usize> {
+        let leans = |f: usize, g: usize| match (surf_of(self.rec, f), surf_of(self.rec, g)) {
+            (Some(Surf::Plane { n, .. }), Some(Surf::Plane { n: m, .. })) => !cad_geom::vector::square_or_parallel_to_any(arr(n), &[arr(m)], 1e-6),
+            _ => false,
+        };
+        let strip = |&(e, f, wall): &(usize, usize, usize)| {
+            let on_loop = |e: usize| self.rec.edges.get(e).and_then(|x| x.uses.iter().find(|u| u.face as usize == f)).map(|u| u.r#loop);
+            let ends = |e: usize| self.rec.edges.get(e).map(|x| x.vertices);
+            self.turn(e) == Some(!top)
+                && leans(f, wall)
+                && crate::offset::face_edges(self.rec, f).into_iter().map(|x| x as usize).any(|x| {
+                    let apart = ends(e).zip(ends(x)).is_some_and(|(a, b)| a.iter().all(|v| !b.contains(v)));
+                    let across = self.rec.edges.get(x).and_then(|x| faces_of(x).into_iter().find(|&g| g != f));
+                    apart && on_loop(x) == on_loop(e) && self.turn(x) == Some(!top) && across.is_some_and(|g| !set.contains(&g) && leans(f, g))
+                })
+        };
+        self.rim(set).filter(strip).map(|(_, f, _)| f).collect()
+    }
 }
 
 /// The ways a refused selection may still heal, asked after every other,
@@ -1242,13 +1435,14 @@ fn rebound_loop(asm: &Assembly, rebuilt: &[(usize, AFace)], closing: &HashMap<u3
 }
 
 /// The faces [`Growth::Emptied`] adds, round by round (at most 3): each round the neighbours
-/// the corner solve of the selection so far leaves with fewer than three corners.
-fn emptied_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<Vec<usize>> {
+/// the corner solve of the selection so far, its gaps taken as `gaps`, leaves with fewer than
+/// three corners.
+fn emptied_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gaps: Gaps) -> Vec<Vec<usize>> {
     let size = body.size().max(1e-9);
     let mut set = del.clone();
     let mut rounds = Vec::new();
     for _ in 0..3 {
-        let Ok(gap) = guard("delete face", || Gap::new(rec, &set, size, body)) else { break };
+        let Ok(gap) = guard("delete face", || Gap::solve(rec, &set, size, body, gaps)) else { break };
         let more = gap.emptied(size);
         if more.is_empty() || set.len() + more.len() >= rec.faces.len() {
             break;
@@ -3242,10 +3436,23 @@ fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> b
 /// is beside it. The corners of one gap share its set. `vfaces` are the faces at each vertex, `n`
 /// the number of faces.
 fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> HashMap<u32, std::rc::Rc<BTreeSet<usize>>> {
+    let gaps = gaps_of(n, vfaces, del);
+    let of: HashMap<u32, usize> = vfaces.iter().filter_map(|(v, fs)| Some((*v, *gaps.get(*fs.iter().find(|f| del.contains(f))?)?))).collect();
+    let mut beside: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (v, gap) in &of {
+        beside.entry(*gap).or_default().extend(vfaces.get(v).into_iter().flatten().filter(|f| !del.contains(f)));
+    }
+    let beside: HashMap<usize, std::rc::Rc<BTreeSet<usize>>> = beside.into_iter().map(|(gap, faces)| (gap, std::rc::Rc::new(faces))).collect();
+    of.into_iter().filter_map(|(v, gap)| Some((v, std::rc::Rc::clone(beside.get(&gap)?)))).collect()
+}
+
+/// Per face, the gap it is in where it is one of `del`, as [`beside_gaps`] tells them apart: a face
+/// of that gap, the same for all of its faces.
+fn gaps_of(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> Vec<usize> {
     let mut gaps: Vec<usize> = (0..n).collect();
-    let deleted = |fs: &[usize]| fs.iter().copied().filter(|f| del.contains(f)).collect::<Vec<_>>();
     for fs in vfaces.values() {
-        for pair in deleted(fs).windows(2) {
+        let deleted: Vec<usize> = fs.iter().copied().filter(|f| del.contains(f)).collect();
+        for pair in deleted.windows(2) {
             let [a, b] = pair[..] else { continue };
             let (a, b) = (crate::heal::find(&mut gaps, a), crate::heal::find(&mut gaps, b));
             if let Some(root) = gaps.get_mut(a) {
@@ -3253,13 +3460,7 @@ fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize
             }
         }
     }
-    let of: HashMap<u32, usize> = vfaces.iter().filter_map(|(v, fs)| Some((*v, crate::heal::find(&mut gaps, *deleted(fs).first()?)))).collect();
-    let mut beside: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    for (v, gap) in &of {
-        beside.entry(*gap).or_default().extend(vfaces.get(v).into_iter().flatten().filter(|f| !del.contains(f)));
-    }
-    let beside: HashMap<usize, std::rc::Rc<BTreeSet<usize>>> = beside.into_iter().map(|(gap, faces)| (gap, std::rc::Rc::new(faces))).collect();
-    of.into_iter().filter_map(|(v, gap)| Some((v, std::rc::Rc::clone(beside.get(&gap)?)))).collect()
+    (0..n).map(|f| crate::heal::find(&mut gaps, f)).collect()
 }
 
 /// The straight edges [`heal`] closes mover loop `l`'s gap stretches with, between the moved
@@ -3360,8 +3561,21 @@ struct Gap {
     stuck: Option<usize>,
 }
 
+/// Which corners a gap may close on, where the pick leaves several gaps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gaps {
+    /// Those of the faces beside it ([`beside_gaps`]).
+    Apart,
+    /// Those of the faces beside any of them. Only to tell what the pick leaves nothing of.
+    Together,
+}
+
 impl Gap {
     fn new(rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> Result<Gap> {
+        Gap::solve(rec, del, size, body, Gaps::Apart)
+    }
+
+    fn solve(rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body, gaps: Gaps) -> Result<Gap> {
         let mut asm = Assembly::keeping_vertex_loops(rec)?;
         // Edge and vertex → faces.
         let mut efaces: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -3555,7 +3769,11 @@ impl Gap {
         // another gap is no corner of this one, however near it lies (the next pocket's floor, 1 mm
         // higher on the same wall planes, #38573; the next corner's wall, a wall's thickness away,
         // or the end of a round on the same cylinder, #38574).
-        let beside = beside_gaps(rec.faces.len(), &vfaces, del);
+        let mut beside = beside_gaps(rec.faces.len(), &vfaces, del);
+        if gaps == Gaps::Together {
+            let all: std::rc::Rc<BTreeSet<usize>> = std::rc::Rc::new(beside.values().flat_map(|own| own.iter().copied()).collect());
+            beside.values_mut().for_each(|own| *own = std::rc::Rc::clone(&all));
+        }
         let corners_at = |v: u32, on_all: &dyn Fn(Vec3) -> bool| -> Vec<Vec3> {
             let Some(own) = beside.get(&v) else { return Vec::new() };
             corners.iter().filter(|(c, by)| by.iter().all(|f| own.contains(f)) && on_all(*c)).map(|(c, _)| *c).collect()
