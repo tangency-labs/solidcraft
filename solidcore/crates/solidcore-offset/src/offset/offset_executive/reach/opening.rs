@@ -398,7 +398,7 @@ impl SplitAt<'_> {
         let (Some(faceuse), Some(wall)) = (eu::faceuse(b, open_use)?, wall) else {
             return Ok(false);
         };
-        let mut splits = BTreeSet::new();
+        let mut splits: BTreeSet<EdgeId> = BTreeSet::new();
         let mut ends = |piece: EdgeId, v: VertexId, edges: &[EdgeId]| -> Result<bool> {
             let found = self.ends(k, b, wall, piece, v, edges)?;
             splits.extend(&found);
