@@ -1,3 +1,5 @@
+//! Open patches from height samples ([`mesh_heights`]).
+//!
 //! Convert Mesh's rebuild at the record boundary: a source triangle mesh fitted by the kernel
 //! ([`solidcore::mesh_reconstruction`]) and its solid written as a record, and a damaged source
 //! mesh repaired toward a closed one ([`crate::faceted_exchange::repair`]). This module converts
@@ -8,6 +10,7 @@ use solidcore::mesh_reconstruction::{
     convert, MeshReconstruction as KernelReconstruction, ReconstructionError, Strips, MAX_TRIANGLES,
 };
 pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
+use solidcore::scan_mesh::{self, ScanMeshError};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -17,6 +20,87 @@ pub use crate::faceted_exchange::repair::RepairReport;
 use crate::faceted_exchange::repair::{self, RepairError};
 use crate::session::run;
 use crate::{Error, Result};
+
+/// Maximum number of input rows before duplicate removal.
+pub const MAX_HEIGHT_SAMPLES: usize = scan_mesh::MAX_SAMPLES;
+
+/// One edge-connected patch of the measured surface.
+#[derive(Debug)]
+pub struct HeightPatch {
+    /// Number of consecutive triangles in the patch.
+    pub faces: usize,
+    /// Oriented boundary walks over the original sample rows.
+    pub boundaries: Vec<Vec<u32>>,
+    /// Surface area in square millimetres.
+    pub area: f64,
+}
+
+/// An indexed open mesh or the rows that disagree in the chosen projection.
+#[derive(Debug)]
+pub enum HeightMesh {
+    /// Two different heights at one projected point.
+    Conflict([u32; 2]),
+    /// Triangles retained after checking their edges in 3D.
+    Patches {
+        /// Connected patches in triangle order.
+        patches: Vec<HeightPatch>,
+        /// Number of candidate triangles over the edge limit.
+        discarded: usize,
+        /// Input rows unused by any triangle, including duplicates.
+        unused: Vec<u32>,
+        /// Exact repeat measurements.
+        duplicates: Vec<u32>,
+        /// Original sample row of each vertex.
+        vertex_rows: Vec<u32>,
+        /// Three vertex indices per triangle in patch order.
+        indices: Vec<u32>,
+        /// Upper median of the shortest incident edges in millimetres.
+        spacing: Option<f64>,
+    },
+}
+
+/// Mesh height samples along `direction` with an edge limit in millimetres.
+///
+/// # Errors
+/// Invalid or oversized input, cancellation or a failure to triangulate or index the scan.
+pub fn mesh_heights(points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh> {
+    let too_many = |count: usize| {
+        Error::Mesh(format!("{count} samples exceed the limit of {MAX_HEIGHT_SAMPLES}").into())
+    };
+    if points.len() > MAX_HEIGHT_SAMPLES {
+        return Err(too_many(points.len()));
+    }
+    run("mesh height samples", |kernel| {
+        let samples = native_points(points);
+        let mesh = match scan_mesh::mesh_heights(kernel, &samples, vec3(direction), max_edge) {
+            Err(ScanMeshError::Kernel(error)) => return Err(error),
+            Err(ScanMeshError::TooManySamples { count }) => return Ok(Err(too_many(count))),
+            Err(ScanMeshError::ConflictingHeights { rows }) => {
+                return Ok(Ok(HeightMesh::Conflict(rows)));
+            }
+            Ok(mesh) => mesh,
+        };
+        let indexed = mesh.indexed(kernel, &samples)?;
+        let patches = mesh
+            .patches
+            .into_iter()
+            .map(|p| HeightPatch {
+                faces: p.triangle_count(),
+                boundaries: p.boundaries,
+                area: p.area,
+            })
+            .collect();
+        Ok(Ok(HeightMesh::Patches {
+            patches,
+            discarded: mesh.discarded,
+            unused: mesh.unused,
+            duplicates: mesh.duplicates,
+            vertex_rows: indexed.vertex_rows,
+            indices: indexed.indices,
+            spacing: indexed.spacing,
+        }))
+    })?
+}
 
 /// A converted source mesh at the record boundary.
 #[derive(Clone, Debug)]
@@ -394,6 +478,46 @@ mod tests {
             [3, 4, 7],
         ];
         (positions.to_vec(), triangles.to_vec())
+    }
+
+    /// A 10 mm cube with the faults of a decimated scan: one triangle missing (a hole of three
+    /// edges), one triangle given twice, one triangle of no area, and beside the cube a closed
+    /// speck 0.12 mm long and 3.6e-6 mm across (its corners as in solidcore-meshfit's
+    /// `a_speck_whose_corner_lies_on_two_of_its_sides_is_dropped_in_either_order`). The repair
+    /// fills the hole and drops the repeated triangle; the speck is closed, so it stays in the
+    /// repaired mesh, and conversion refused that mesh with "degenerate triangle". The speck
+    /// bounds no volume: the solid is the cube, 1000 mm3.
+    #[test]
+    fn a_cube_with_the_faults_of_a_decimated_scan_converts_after_repair() {
+        let (mut positions, mut triangles) = box_mesh([10., 10., 10.]);
+        triangles.remove(11);
+        triangles.push(triangles[0]);
+        triangles.push([4, 5, 5]);
+        let (c, a, d, m) = (8, 9, 10, 11);
+        positions.extend([
+            Vec3::new(20., 0., 0.),
+            Vec3::new(20.1, 3.6e-6, 0.),
+            Vec3::new(20.12, 0., 0.),
+            Vec3::new(20.05, 0., 0.),
+        ]);
+        triangles.extend([[a, c, d], [a, d, m], [a, m, c], [c, m, d]]);
+        assert!(reconstruct_mesh(&positions, &triangles, 0.05).is_err());
+
+        let repaired = repair_mesh(&positions, &triangles, &|| false).unwrap();
+        assert!(repaired.report.closed(), "{:?}", repaired.report);
+        assert_eq!(repaired.report.holes_filled, 1, "{:?}", repaired.report);
+        assert_eq!(repaired.report.facets_doubled, 1, "{:?}", repaired.report);
+        let (made, of) = reconstruct_repaired_mesh(
+            (&repaired.positions, &repaired.triangles),
+            (&positions, &triangles),
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(of, ConvertedMesh::Repaired);
+        assert_eq!(made.body.faces.len(), 6);
+        made.body.validate_built().unwrap();
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        assert!((body.mass_properties(1e-7).unwrap().volume - 1000.).abs() < 1e-7);
     }
 
     /// The mesh as given is converted only where the repaired one is refused for open edges, and

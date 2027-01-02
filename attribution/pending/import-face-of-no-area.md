@@ -1,1 +1,0 @@
-| crates/engine/src/tests/fixtures/import-face-of-no-area-0.77.0.sc | SolidCraft contributors | an original prism over a circular segment with a face of no area on its top rim, written as STEP by hand for this test, imported and saved by the SolidCraft 0.77.0 release CLI | MIT OR Apache-2.0 |
