@@ -1687,11 +1687,12 @@ mod tests {
         let parts = |b: &Body| crate::rounded_parts(b, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)).map(drop);
         let seams = |b: &Body| crate::seam_ends_set_apart(b).map(drop);
         let largest = |b: &Body| crate::chamfer_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, None).map(drop);
+        let largest_round = |b: &Body| crate::fillet_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, FilletTurn::Auto, None).map(drop);
         let largest_sides =
             |b: &Body| crate::chamfer_sides_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, crate::ChamferSide::Distance(20.0), true).map(drop);
         let rod = || crate::revolve_about_axis(Vec3::ZERO, v(0.0, 0.0, 1.0), &[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]]);
         let reduced = |b: &Body| crate::fillet_max_each_removing(b, &[v(5.0, 0.0, 10.0)], 20.0, FilletTurn::Auto, None).map(drop);
-        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 8] = [
+        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 9] = [
             ("fillet_max_each_removing", &reduced),
             ("weld", &weld),
             ("weld_among", &among),
@@ -1699,6 +1700,7 @@ mod tests {
             ("rounded_parts", &parts),
             ("seam_ends_set_apart", &seams),
             ("chamfer_max_why", &largest),
+            ("fillet_max_why", &largest_round),
             ("chamfer_sides_max_why", &largest_sides),
         ];
         probe.run(|| {

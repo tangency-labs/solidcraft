@@ -305,7 +305,11 @@ solidcraft-cli mcp --allow-path ~/designs --allow-path ~/exports   # only these,
 
 `--allow-any-path` lifts the limit again when `--allow-path` is given too, and changes nothing
 otherwise. `--require-allow-path` makes the server refuse to start when no `--allow-path` is given
-or none of the folders named can be used. stderr says at start-up which of the two applies.
+or none of the folders named can be used, so take it out as well when you remove the last
+`--allow-path`. stderr says at start-up which of the two applies.
+
+A design saved in the system's temporary folder is saved, with a note that the system may delete it
+there.
 
 SolidCraft writes these files itself, so a sandbox that the AI app puts around the agent's own commands
 does not limit where its SolidCraft tools save. `--allow-path` does.
@@ -495,6 +499,7 @@ solidcraft-cli mcp --all-tools
 - Each command runs as a `batch` step runs: the same parameter check, the same refusals (no tab changes, layout changes or checkpoints inside a script), the same `engine.execute`. Each step that keeps an undo step gets a delta (`deltas: false` turns them off). `steps: false` keeps the reply of a long script short: `steps` then lists only the steps with a problem or a warning (one that left the design invalid or could not be measured, or whose expectation did not hold). Every step is still measured and checked, unless `deltas: false` is given too, and `commands` counts them all.
 - **Checked:** the run stops at the first wrong step: an uncaught command error, a step whose expectation does not hold, `expect({...})` that does not hold, or a step that leaves the design invalid (a feature that fails now and did not before, a body that no longer encloses a volume; `allow_invalid: true` carries on). Expectations and invalid steps can't be caught by the script. The reply names the step in `failed_step` (step, line, command, why, measured and expected), gives `error` with the line and `source_line`, and `output` with what the script had printed, and the design goes back to the checkpoint taken before the script (`rollback: false` keeps what ran), unless someone else changed the design meanwhile (`rollback_refused` says so).
 - `dry_run: true` runs and measures every step, returns `steps`, and goes back, unless someone else changed the design meanwhile. It refuses every command outside the open design (files, documents, app settings, plugins), so it never writes a file.
+- `async` functions and `then` callbacks run after the script's last statement, under the same limits; a last expression that is a promise (`main()`) gives what it resolves to, and a rejection nobody handles fails the run like any uncaught error. There is no top-level `await`.
 - The sandbox has no file, network, process, module loader, clock or `Math.random`. `Math.sin` and the other transcendental functions are solidcore's deterministic ones. `**` is refused, since it would run the platform's `pow`: write `Math.pow`. Limits: an operation budget (deterministic), 256 MB of heap, a 1 MB stack, 20,000 command calls and two minutes, or the time `timeout_ms` gives (at most 600000, ten minutes; a command that is running when the time is up finishes first); a limit or a cancelled request ends the run with `type: "limit"` or `"cancelled"` and rolls back.
 - `engine.script_types {commands?: [ids or families]}` returns the TypeScript declarations (`.d.ts`) of the functions, generated from the same registry: each command's input schema as its parameter type and its output schema as its result type.
 - The bundled skill `solidcraft-modeling` has a guide with tested examples: `skill_reference {"skill": "solidcraft-modeling", "file": "code-mode.md"}`.
@@ -908,7 +913,9 @@ comparison by hand. The server reads the design before and after the command (`i
 An added body has `name`, `closed`, `volume_mm3`, `area_mm2`, `faces`, `edges` and `bbox`; a changed
 body has its `name` and only the figures that moved, each with its new value and its change
 (`volume_mm3` and `volume_change_mm3`, `area_mm2` and `area_change_mm2`, `faces` and `faces_change`,
-`edges` and `edges_change`, the new `center_of_mass` and `bbox`, `closed`). A body that could not be measured has its
+`edges` and `edges_change`, the new `center_of_mass` and `bbox`, `closed`). A headless session also lists a rebuilt body whose figures are all the same while
+its inertia tensor moved (by more than 1e-6 of its trace: holes moved apart evenly about its middle), as
+`inertia_changed: true`; bridged to the app, that edit still reads as unchanged. A body that could not be measured has its
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
@@ -1212,6 +1219,13 @@ older app (0.72 or before) it can take one, and push out your oldest: when the a
 internal checkpoints, or when 15 or more steps take one with `internal`. A checkpoint that a step
 takes stays after a successful batch. A rollback uses it up. An older app without checkpoints
 undoes as many steps as the batch added to its undo history.
+
+A `batch`, `run_script`, `check_parameters`, `cross_section` or `finalize_part` that names no
+`document` keeps to the design the app shows when it starts, also when someone turns to another tab
+before it is done. If that design is closed meanwhile, the reply says so and no other design is
+changed. Only a `batch`'s own steps can take it to another tab (`document.activate` or `doc.open`,
+with `rollback: false`). With two open tabs that hold copies of one file, which have the same id, the
+call acts on the tab in front, as single commands do.
 
 Someone may change the same design in the app's window while a `batch` or a `run_script` sends its
 steps one by one. Going back would remove that change too, so the design then stays as it is: the
@@ -1584,6 +1598,9 @@ resolution is used for tracing; this parameter is independent of SVG insertion's
 resolution option. Programmatic calls do not open the Trace Region card.
 For explicit regions, set `"keep_small_contours": true` to retain small
 contours. Omitting it or setting it to false preserves existing filtering.
+With `"shapes": "simple"` the sketch gets the shapes the picture was drawn with: sharp
+corners, lines, arcs and circles where the outline follows them within about a pixel, and
+few splines for the rest. Omitted, curves and corners are splines, as before.
 
 The interactive Trace Region card shares one tolerance by default. With
 **Set tolerance per region** on, the slider edits the active region and each

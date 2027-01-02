@@ -6,10 +6,15 @@ use solidcore_record::Vec3;
 
 pub mod pull;
 
+pub use kernel::bevel::{
+    Placed as BevelPlaced, Refusal as BevelRefusal, MIN_WIDTH as MIN_BEVEL_WIDTH,
+};
 pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::chain_curve::MAX_HANDLES as MAX_CURVE_HANDLES;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
+pub use kernel::inset::{InsetCut, InsetWay, InsetWidth, NoRoom};
 pub use kernel::projection::Projection;
+pub use kernel::slide::{SlideAmount, SlideRail, TooFar};
 pub use kernel::smooth::{SmoothLevel, Smoothing};
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
@@ -52,6 +57,32 @@ pub fn extrude(
     })
 }
 
+/// A beveled cage and the identity of its new controls.
+pub struct CageBevel {
+    /// Source controls and faces under their indices, then the new ones.
+    pub cage: CageGeometry,
+    /// The appended controls in index order.
+    pub placed: Vec<BevelPlaced>,
+}
+
+/// Bevel Edge: lay a band two faces wide along `edges`, with a new edge at `width` on each side
+/// of every beveled edge. Source controls keep index and position. The inner result tells why a
+/// well-formed selection cannot be beveled.
+pub fn bevel_edges(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    edges: &[[usize; 2]],
+    width: f64,
+) -> solidcore::Result<Result<CageBevel, BevelRefusal>> {
+    let points = checked_controls(points)?;
+    Ok(
+        kernel::bevel::bevel_edges(&points, faces, edges, width)?.map(|bevel| CageBevel {
+            cage: record_cage(bevel.cage),
+            placed: bevel.placed,
+        }),
+    )
+}
+
 /// Translate one control without exceeding the editable coordinate budget.
 pub fn displaced(point: Vec3, delta: Vec3) -> solidcore::Result<Vec3> {
     kernel::extrusion::displaced(vec3(point), vec3(delta)).map(record_vec3)
@@ -85,6 +116,39 @@ pub fn smooth_points(
         .into_iter()
         .map(|(id, point)| (id, record_vec3(point)))
         .collect())
+}
+
+/// Slide Edge: move each point of `rails` toward the next point on its way, along the curve
+/// through the point behind it where the rail names one. Returns each point with where it ends,
+/// or [`TooFar`] with the shortest edge for a distance that is not shorter than every edge.
+pub fn slide_points(
+    points: &[Vec3],
+    rails: &[SlideRail],
+    amount: SlideAmount,
+) -> solidcore::Result<Result<Vec<(usize, Vec3)>, TooFar>> {
+    let points = checked_controls(points)?;
+    let slid = kernel::slide::slide_points(&points, rails, amount)?;
+    Ok(slid.map(|moved| {
+        moved
+            .into_iter()
+            .map(|(id, point)| (id, record_vec3(point)))
+            .collect()
+    }))
+}
+
+/// Inset: the new point of each of `cuts`, in their order, the width along its edge or in from
+/// both sides of its corner; or [`NoRoom`] with the width that would close the narrowest place.
+///
+/// # Errors
+/// As the kernel's.
+pub fn inset_points(
+    points: &[Vec3],
+    cuts: &[InsetCut],
+    width: InsetWidth,
+) -> solidcore::Result<Result<Vec<Vec3>, NoRoom>> {
+    let points = checked_controls(points)?;
+    let placed = kernel::inset::inset_points(&points, cuts, width)?;
+    Ok(placed.map(|points| points.into_iter().map(record_vec3).collect()))
 }
 
 /// Where interpolated points end ([`interpolate`]).

@@ -12,7 +12,7 @@ use crate::surface_extend::ExtendNote;
 use crate::{ExtendLimit, ExtendMode, ExtendOptions, SplitTool, extend_surface, extend_surface_noted, measure, patch_region};
 
 fn extended(sheet: &Body, picks: &[Vec3], limit: ExtendLimit) -> crate::Result<Body> {
-    extend_surface(sheet, picks, &ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 })
+    extend_surface(sheet, picks, &ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0, face: None })
 }
 
 fn line(a: [f64; 2], b: [f64; 2]) -> Seg2 {
@@ -60,7 +60,7 @@ fn an_arc_side_that_curves_in_extends_up_to_a_target() {
 #[test]
 fn an_arc_side_that_curves_in_goes_to_a_sheet_it_stands_past() {
     let wall = upright(&[[50.0, -3.0], [90.0, -3.0]]);
-    let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::UpToBody(&wall), neighbours: true, angle: 0.0 };
+    let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::UpToBody(&wall), neighbours: true, angle: 0.0, face: None };
     let (out, notes) = extend_surface_noted(&over_an_arc(), &[Vec3::new(20.0, 5.0, 0.0)], &opts).unwrap();
     assert_area(&out, 1120.0);
     assert!((measure(&out).unwrap().bbox.min.y + 3.0).abs() < 1e-6);

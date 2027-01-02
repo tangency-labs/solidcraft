@@ -62,6 +62,46 @@ pub struct Piece {
     pub uv: [f64; 4],
 }
 
+/// Points whose convex hull, each coordinate widened by `widen`, holds a part of a surface.
+#[derive(Debug, Clone)]
+pub(crate) struct Hull {
+    pub(crate) points: Vec<[f64; 3]>,
+    /// The points' box, not widened.
+    pub(crate) lo: [f64; 3],
+    pub(crate) hi: [f64; 3],
+    pub(crate) widen: f64,
+}
+
+impl Hull {
+    /// The box that holds the part.
+    pub(crate) fn widened_box(&self) -> ([f64; 3], [f64; 3]) {
+        (
+            self.lo.map(|l| l - self.widen),
+            self.hi.map(|u| u + self.widen),
+        )
+    }
+
+    /// The certified range of `x . u` over the part, for a direction `u`: the least and largest of
+    /// its points', each moved out by the widening along `u` and the products' rounding.
+    pub(crate) fn extent_along(&self, u: [f64; 3]) -> (f64, f64) {
+        let size = self
+            .lo
+            .iter()
+            .chain(&self.hi)
+            .fold(0.0_f64, |m, v| m.max(v.abs()))
+            + self.widen;
+        let norm1 = u[0].abs() + u[1].abs() + u[2].abs();
+        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+        for e in &self.points {
+            let d = e[0] * u[0] + e[1] * u[1] + e[2] * u[2];
+            least = least.min(d);
+            most = most.max(d);
+        }
+        let slack = self.widen * norm1 + gamma(3) * size * norm1;
+        (least - slack, most + slack)
+    }
+}
+
 impl PartialEq for Piece {
     fn eq(&self, o: &Self) -> bool {
         self.lower.total_cmp(&o.lower) == Ordering::Equal
@@ -101,6 +141,18 @@ impl Piece {
         Ok((lo.map(|l| l - widen), hi.map(|u| u + widen)))
     }
 
+    /// Its Euclidean control points about the point, their box and what [`Self::widened_box`] widens
+    /// it by.
+    pub(crate) fn hull(&self) -> Result<Hull> {
+        let (lo, hi, widen) = euclid_box(&self.h, self.err)?;
+        Ok(Hull {
+            points: euclid_points(&self.h),
+            lo,
+            hi,
+            widen,
+        })
+    }
+
     /// Its centre's Euclidean point about the point, and the centre's parameters.
     pub(crate) fn centre(&self) -> ([f64; 3], [f64; 2]) {
         let [x, y, z, w] = &self.h;
@@ -120,17 +172,7 @@ impl Piece {
     /// largest of its Euclidean control points' (its hull), each moved out by the widening
     /// along `u` and the products' rounding.
     pub(crate) fn extent_along(&self, u: [f64; 3]) -> Result<(f64, f64)> {
-        let (lo, hi, widen) = euclid_box(&self.h, self.err)?;
-        let size = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs())) + widen;
-        let norm1 = u[0].abs() + u[1].abs() + u[2].abs();
-        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
-        for e in euclid_points(&self.h) {
-            let d = e[0] * u[0] + e[1] * u[1] + e[2] * u[2];
-            least = least.min(d);
-            most = most.max(d);
-        }
-        let slack = widen * norm1 + gamma(3) * size * norm1;
-        Ok((least - slack, most + slack))
+        Ok(self.hull()?.extent_along(u))
     }
 
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
