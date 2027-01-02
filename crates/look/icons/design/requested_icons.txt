@@ -414,6 +414,7 @@ suppress	false
 surface	false
 surface_blend	false
 surface_boundary	false
+surface_convert_to_nurbs	false
 surface_extend	false
 surface_extend_law	false
 surface_extrude	false

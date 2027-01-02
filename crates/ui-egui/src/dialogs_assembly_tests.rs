@@ -8016,6 +8016,13 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             }),
         ),
         (
+            "surface.convert_to_nurbs",
+            Box::new(move |h| {
+                block(h);
+                run("surface.convert_to_nurbs", json!({"body": "PB", "faces": [[30, 20, 20], [30, 0, 10]]}))(h)
+            }),
+        ),
+        (
             "surface.morph",
             Box::new(move |h| {
                 patch(h, "S", json!("XY"), [0, 0], [10, 10], "Base");

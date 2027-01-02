@@ -89,7 +89,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
     CommandSpec::new("surface.convert_to_nurbs", "Convert to NURBS", crate::checked!("surface.convert_to_nurbs", convert))
         .begins_edit()
-        .icon("surface_fair")
+        .at("SURFACE", "MODIFY")
+        .icon("surface_convert_to_nurbs")
         .contract(&CONVERT_CONTRACT)
         .output(output_schema_for::<ConvertResult>)
         .params(concat!(

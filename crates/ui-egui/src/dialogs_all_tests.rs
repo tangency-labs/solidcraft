@@ -3133,6 +3133,7 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
+form_case!(surface_convert_to_nurbs, "surface.convert_to_nurbs", []);
 /// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
 #[test]
 fn surface_fillet() {

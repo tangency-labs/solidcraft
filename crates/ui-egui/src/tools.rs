@@ -419,6 +419,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         let (boundary, modes) = crate::weld_part_definition::place()?;
         Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "weld.part.place", boundary, modes, inventory: None })
     },
+    crate::net_tool_definitions::convert,
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

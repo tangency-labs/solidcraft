@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Convert to NURBS</title>
+  <path d="M13.53 35.45Q22.73 30.13 32.5 56.43L56.5 42.57Q46.73 16.27 37.53 21.59Z" fill="#e2e8ef"/>
+  <path d="M7.5 42.43Q19.5 21.43 32.5 56.43L56.5 42.57Q46.73 16.27 37.53 21.59L13.53 35.45Q10.48 37.21 7.5 42.43" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.5 42.43L19.5 21.43L32.5 56.43L56.5 42.57L43.5 7.57L19.5 21.43" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="7.5" cy="42.43" r="4.6" fill="#ffffff"/>
+  <circle cx="7.5" cy="42.43" r="3.4" fill="#236ead"/>
+  <circle cx="19.5" cy="21.43" r="4.6" fill="#ffffff"/>
+  <circle cx="19.5" cy="21.43" r="3.4" fill="#236ead"/>
+  <circle cx="32.5" cy="56.43" r="4.6" fill="#ffffff"/>
+  <circle cx="32.5" cy="56.43" r="3.4" fill="#236ead"/>
+  <circle cx="43.5" cy="7.57" r="4.6" fill="#ffffff"/>
+  <circle cx="43.5" cy="7.57" r="3.4" fill="#236ead"/>
+  <circle cx="56.5" cy="42.57" r="4.6" fill="#ffffff"/>
+  <circle cx="56.5" cy="42.57" r="3.4" fill="#236ead"/>
+</svg>
