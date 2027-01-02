@@ -1250,3 +1250,21 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
     }
     assert_eq!(named.faces, kept.faces);
 }
+
+/// A stage whose faces only measuring tells apart is tried without measuring once, however many
+/// bodies or steps ask for its names, and has them as soon as they are measured (#46427).
+#[test]
+fn a_stage_that_has_to_be_measured_is_tried_without_measuring_once() {
+    use crate::eval::cost_tests::{measure, two_like_squares_sewn_to_an_arch};
+    let (_, model, sewn) = two_like_squares_sewn_to_an_arch();
+    let state = model.state();
+    let body = state.body(&sewn).unwrap();
+    let (o, lineage) = (body.names.origin.as_ref().unwrap(), body.names.lineage().unwrap());
+    assert_eq!(derive_exact_no_mesh(body, o, lineage).unwrap_err(), NotNamed::NeedsCentres);
+    let stage = crate::lineage::Stage { body: body.clone(), lineage: lineage.as_ref().clone(), names: LazyNames::default(), edge_names: false };
+    let stage = Operand::Stage(Box::new(stage));
+    let (_, work) = measure(|| (0..3).for_each(|_| assert!(OperandNames::new_no_mesh(&stage, o).is_none())));
+    assert_eq!(work.exact_namings, 1);
+    let measured = OperandNames::new(&stage, o).unwrap().names;
+    assert_eq!(OperandNames::new_no_mesh(&stage, o).unwrap().names.faces, measured.faces);
+}

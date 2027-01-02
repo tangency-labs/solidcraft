@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use cad_values::{Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Mesh};
 
-use crate::history_names::Names;
+use crate::history_names::{LazyNames, Names};
 use crate::lineage::Lineage;
 use crate::{Feature, FeatureKind, ModelBody, ModelState};
 
@@ -189,7 +189,7 @@ pub(crate) type LinesUnder = (Vec<usize>, crate::Mat, Arc<crate::lineage::DrawnL
 /// a weak handle to the face cell alone, which also identifies names in saved models.
 #[derive(Debug, Default)]
 struct NameCache {
-    faces: Arc<OnceLock<Arc<Names>>>,
+    faces: Arc<LazyNames>,
     /// Pair each index with its shape to guard in-place replacement of `ModelBody.body`.
     edges: OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>,
     vertices: OnceLock<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>,
@@ -327,7 +327,7 @@ impl NameCell {
     }
     /// Weak reference to the lazy names cell, for O(1) cache identity checks without computing
     /// or retaining names.
-    pub(crate) fn names_cell(&self) -> std::sync::Weak<OnceLock<Arc<Names>>> {
+    pub(crate) fn names_cell(&self) -> std::sync::Weak<LazyNames> {
         Arc::downgrade(&self.cache.faces)
     }
     /// The same origin, lineage and depth with nothing worked out yet: for a body given a new
@@ -360,8 +360,7 @@ impl NameCell {
         cell
     }
     fn shared(names: Arc<Names>) -> Self {
-        let cache = Arc::new(NameCache::default());
-        let _ = cache.faces.set(names);
+        let cache = Arc::new(NameCache { faces: Arc::new(LazyNames::given(names)), ..NameCache::default() });
         NameCell {
             origin: None,
             cached_construction: None,
@@ -1228,7 +1227,7 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
         let by_position = || Names::unverified((0..b.body.face_count()).map(|k| by_number(&b.name, k)).collect(), &[], None);
         let names = match b.names.lineage.as_ref().filter(|_| follows_history(&b.names, o)) {
             // What this can't work out here, [`names`] may still.
-            Some(lineage) => numbered_too(b, crate::history_names::derive_exact_no_mesh(b, o, lineage)?).unwrap_or_else(by_position),
+            Some(lineage) => numbered_too(b, b.names.cache.faces.derive_exact_no_mesh(b, o, lineage)?).unwrap_or_else(by_position),
             None => by_position(),
         };
         let names = Arc::new(names);
@@ -1236,7 +1235,7 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
         return Some(names);
     }
     let lineage = b.names.lineage.as_ref()?;
-    let derived = Arc::new(crate::history_names::derive_exact_no_mesh(b, o, lineage)?);
+    let derived = Arc::new(b.names.cache.faces.derive_exact_no_mesh(b, o, lineage)?);
     let _ = b.names.cache.faces.set(derived.clone());
     Some(derived)
 }

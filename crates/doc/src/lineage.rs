@@ -11,7 +11,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
@@ -20,6 +20,7 @@ use solidcraft_kernel::api::topology::TopoShell;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
 use crate::SolvedSketch;
+use crate::history_names::LazyNames;
 use crate::linked_face_numbers::FaceNumbers;
 
 /// Something a body's faces came from, and how its faces are named.
@@ -130,7 +131,7 @@ pub(crate) struct Stage {
     /// The whole body (a stand-in model body: its mesh is worked out once for every lump).
     pub body: crate::ModelBody,
     pub lineage: Lineage,
-    pub names: OnceLock<Arc<crate::history_names::Names>>,
+    pub names: LazyNames,
     /// Its edges are named after its faces' names (`F2:bore:base|F2:bore:side:0`), so that a blend
     /// of one is named after the edge it rounds: set by [`Traced::then`] in a pattern that blends
     /// its copies together (#27889). Otherwise its edges keep the names they had, as before.
@@ -446,7 +447,7 @@ impl Lineage {
             return vec![Some(lineage.clone()); pieces.len()];
         }
         let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
-        let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
+        let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: LazyNames::default(), edge_names: false })));
         pieces
             .iter()
             .map(|piece| {
@@ -472,7 +473,8 @@ impl Lineage {
             .map(|piece| {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
-                let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
+                let stage =
+                    Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: LazyNames::default(), edge_names: false })));
                 (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
             })
             .collect()
@@ -493,7 +495,7 @@ impl Lineage {
                     *operand = Arc::new(Operand::Stage(Box::new(Stage {
                         body: stage.body.clone(),
                         lineage,
-                        names: OnceLock::new(),
+                        names: LazyNames::default(),
                         edge_names: stage.edge_names,
                     })));
                 }
@@ -766,7 +768,7 @@ impl Traced {
                 return None;
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
-            let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
+            let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: LazyNames::default(), edge_names: named })));
             Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }

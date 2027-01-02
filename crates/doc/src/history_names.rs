@@ -48,6 +48,55 @@ pub struct Names {
     conversions: OnceLock<BTreeMap<String, String>>,
 }
 
+/// The names of a body, or of a stage of a feature, worked out at most once and shared by its clones.
+#[derive(Debug, Default)]
+pub(crate) struct LazyNames {
+    known: OnceLock<Arc<Names>>,
+    /// Exact history alone leaves pieces to order by where they lie ([`NotNamed::NeedsCentres`]).
+    /// What that rests on never changes, so nothing tries again without measuring (#46427).
+    needs_centres: OnceLock<()>,
+}
+
+impl LazyNames {
+    /// Names worked out already.
+    pub(crate) fn given(names: Arc<Names>) -> Self {
+        LazyNames { known: OnceLock::from(names), needs_centres: OnceLock::new() }
+    }
+
+    /// [`derive_exact_no_mesh`] for the body `b` whose names these are, `None` at once where it found
+    /// before that the body has to be measured. The caller keeps what it returns.
+    pub(crate) fn derive_exact_no_mesh(&self, b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
+        if self.needs_centres.get().is_some() {
+            return None;
+        }
+        match derive_exact_no_mesh(b, o, lineage) {
+            Ok(names) => Some(names),
+            Err(NotNamed::NeedsCentres) => {
+                let _ = self.needs_centres.set(());
+                None
+            }
+            Err(NotNamed::NotYet) => None,
+        }
+    }
+}
+
+impl std::ops::Deref for LazyNames {
+    type Target = OnceLock<Arc<Names>>;
+    fn deref(&self) -> &Self::Target {
+        &self.known
+    }
+}
+
+/// Why [`derive_exact_no_mesh`] gives no names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotNamed {
+    /// History does not name every face, or the names it builds on are not worked out: they may be later.
+    NotYet,
+    /// Every face has its name from history, but pieces nothing around them tells apart are numbered
+    /// by where they lie, which only measuring the body tells.
+    NeedsCentres,
+}
+
 /// What a face answers to besides its name, and how sure its name is.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FaceInfo {
@@ -593,20 +642,25 @@ fn part_shared_lent_names(mut names: Names, parents: &[(String, bool)], adjacent
 }
 
 /// Exact history face names for `b` without meshing, sampling geometry, or forcing uncomputed
-/// ancestor names. Returns `None` when any operand's names or cached edge names are not ready,
-/// when any face falls back to geometric naming, or when tied pieces require kernel face centres.
-pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
+/// ancestor names. [`NotNamed::NotYet`] when any operand's names or cached edge names are not ready
+/// or when any face falls back to geometric naming, [`NotNamed::NeedsCentres`] when tied pieces
+/// require kernel face centres. Ask through [`LazyNames`], which remembers the latter.
+pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Result<Names, NotNamed> {
     if b.body.is_mesh() {
-        return None;
+        return Err(NotNamed::NotYet);
     }
     let h = &lineage.history;
     // Former names taken from geometry need the mesh.
     if h.faces.len() != b.body.face_count() || h.edges.len() != b.body.edge_count() || !unnamed_before(lineage).is_empty() {
-        return None;
+        return Err(NotNamed::NotYet);
     }
-    let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
+    let operands: Option<Vec<OperandNames>> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect();
+    let operands = operands.ok_or(NotNamed::NotYet)?;
     let fid = o.feature.id;
-    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named: Option<Vec<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let named = named.ok_or(NotNamed::NotYet)?;
+    #[cfg(test)]
+    crate::eval::cost_tests::count(|c| c.exact_namings += 1);
     let named = stitched_places(named, b, o, h, &operands);
     let named = pushed_faces(named, o, h, &operands);
     let centres = PieceCentres::unmeasured();
@@ -618,7 +672,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         rim_names(&named, &adjacent, by_place(&o.feature, b, &centres), lineage, fid, ByPlace { feature: &o.feature, body: b, centres: &centres });
     let names = qualify_at(named, &adjacent, by_place(&o.feature, b, &centres));
     if centres.needed() {
-        return None;
+        return Err(NotNamed::NeedsCentres);
     }
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     let names = bent_from_edges(names, &parents, &edges);
@@ -628,7 +682,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     };
     let names = part_shared_former_names(keep_rim_names(names, rims), &adjacent, by_place(&o.feature, b, &centres));
     let names = part_shared_lent_names(names, &parents, &adjacent, by_place(&o.feature, b, &centres));
-    (!centres.needed()).then_some(names)
+    if centres.needed() { Err(NotNamed::NeedsCentres) } else { Ok(names) }
 }
 
 /// `named` (the faces of the body `b` feature `o` made), those of a Stitch also answering to their
@@ -1061,7 +1115,7 @@ impl<'a> OperandNames<'a> {
                 let names = match stage.names.get() {
                     Some(known) => known.clone(),
                     None => {
-                        let derived = Arc::new(derive_exact_no_mesh(body, o, &stage.lineage)?);
+                        let derived = Arc::new(stage.names.derive_exact_no_mesh(body, o, &stage.lineage)?);
                         let _ = stage.names.set(derived.clone());
                         derived
                     }
