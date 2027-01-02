@@ -2088,6 +2088,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.continuous_pipe_seat = continuous_pipe_seat;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
+        // Existing linked-face joins must keep their extrusion caps when edited (#4713).
+        f.sheet_rim_join = matches!(&f.kind, FeatureKind::Extrude {
+            operation: Operation::Join, profiles: ProfileSel::LinkedFaces { links }, thin: None, extent, ..
+        } if !links.is_empty() && extent.taper.is_none() && extent.taper2.is_none());
         f.network_face_history = network_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
         f.name_kept_by = picked_piece.or_else(|| solidcraft_doc::records_kept_piece(f).then(Vec::new));

@@ -8128,6 +8128,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         material: _,         // No geometry reads it.
         scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         plate_face_history,
+        sheet_rim_join,
         network_face_history,
         geometry_face_names,
         sheet_walls,
@@ -8185,6 +8186,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *profile_frame == b.profile_frame
         && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
+        && *sheet_rim_join == b.sheet_rim_join
         && *network_face_history == b.network_face_history
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls

@@ -1131,6 +1131,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            nf.sheet_rim_join = f.sheet_rim_join;
             // A copied Boundary Surface through a curve network names its face as its original does.
             nf.network_face_history = f.network_face_history;
             // A copied Stitch keeps its original's face naming mode (#44858).

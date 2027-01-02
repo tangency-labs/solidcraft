@@ -8431,6 +8431,10 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A new face Join may extend a sheet's panel instead of making a solid extrusion.
+    /// Earlier joins keep their solid faces: later sketches can name the extrusion cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_rim_join: bool,
     /// A Boundary Surface through a curve network names its face from history, by its place
     /// (`F<feature>:face:0`), so a sketch on a flat one keeps it. Set on such a feature when it is
     /// made; one without it (saved before then) names its face from geometry, as older builds did:
@@ -12558,6 +12562,7 @@ impl Document {
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
+            sheet_rim_join: false,
             network_face_history: false,
             geometry_face_names: false,
             closed_surface_models: reads_step,
