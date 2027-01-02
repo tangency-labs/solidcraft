@@ -432,6 +432,28 @@ fn a_weld_picked_by_one_face_slides_its_arrow_along_its_joint() {
     }
 }
 
+/// #46197: a pipe r 30 standing on a pipe r 100 along y, its bore r 25 through the wall, welded round its foot by one
+/// click on the big pipe 40 mm beside it: the bead round the foot and the
+/// arrow on it nearest the click, (0, 30, 100).
+#[test]
+fn an_arrow_of_a_pipe_on_a_pipe_picked_by_one_face_stands_on_the_foot() {
+    use solidcraft_kernel::{BoolOp, boolean, cylinder};
+    let z = [0.0, 0.0, 1.0];
+    let run = cylinder([0.0, -150.0, 0.0].into(), [0.0, 1.0, 0.0].into(), 100.0, 300.0).unwrap();
+    let branch = boolean(&cylinder([0.0; 3].into(), z.into(), 30.0, 200.0).unwrap(), &run, BoolOp::Cut).unwrap().unwrap();
+    let run = boolean(&run, &cylinder([0.0; 3].into(), z.into(), 25.0, 200.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let click = [0.0, 70.0, 100.0];
+    let side = pick(None, Some(click), Some("base"), Some(run.nearest_face(click.into()).unwrap().1));
+    // (outside the branch, not in the bore under it)
+    let beads = crate::weld_build::build_weld(&one_click("fillet", "line", side.clone()), &[("base", &run), ("plate", &branch)]).unwrap().bodies;
+    let reach = beads.iter().map(|b| b.exact_bounds().unwrap().max.y).fold(f64::NEG_INFINITY, f64::max);
+    assert!(reach > 30.5, "{reach}");
+    for kind in ["fillet", "tack"] {
+        let at = tie_of(&one_click(kind, "line", side.clone()), &run, &branch).unwrap().resolve(&Placement::default()).arrow;
+        assert!(at.iter().zip([0.0, 30.0, 100.0]).all(|(a, b)| (a - b).abs() < 0.01), "{kind}: {at:?}");
+    }
+}
+
 /// W555: a rod r 10 picked with the plate it stands on: the arrow on its foot below the click, not 40 mm up its
 /// side. The tee made one part, its corner picked by the two faces: along the corner, 40 mm.
 #[test]
