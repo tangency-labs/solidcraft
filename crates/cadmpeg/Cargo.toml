@@ -44,15 +44,15 @@ quick-xml = { workspace = true }
 # cadmpeg's other codecs for commercial formats (f3d, sldprt, inventor, catia, nx, ...) and its
 # ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
 # `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
-cadmpeg-core = "=0.7.13"
-cadmpeg-container = "=0.7.13"
-cadmpeg-ir = "=0.7.13"
-cadmpeg-codec-creo = "=0.7.13"
-cadmpeg-codec-freecad = "=0.7.13"
-cadmpeg-codec-iges = "=0.7.13"
-cadmpeg-codec-rhino = "=0.7.13"
-cadmpeg-codec-step = "=0.7.13"
-cadmpeg-codec-usd = "=0.7.13"
+cadmpeg-core = "=0.7.18"
+cadmpeg-container = "=0.7.18"
+cadmpeg-ir = "=0.7.18"
+cadmpeg-codec-creo = "=0.7.18"
+cadmpeg-codec-freecad = "=0.7.18"
+cadmpeg-codec-iges = "=0.7.18"
+cadmpeg-codec-rhino = "=0.7.18"
+cadmpeg-codec-step = "=0.7.18"
+cadmpeg-codec-usd = "=0.7.18"
 
 [dev-dependencies]
 png = { workspace = true }

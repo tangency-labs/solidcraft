@@ -92,7 +92,7 @@ struct Storey {
 /// The storeys and buildings of `ir` that have a shape, and members with shapes. One that holds
 /// itself (a damaged file) is left out: it would be a copy of its own shape.
 fn storeys(ir: &CadIr, work: &WorkBudget) -> Vec<Storey> {
-    let Some(objects) = ir.native.namespace("fcstd").and_then(|n| n.arenas().get("objects")) else { return Vec::new() };
+    let Some(objects) = ir.native.namespace_any("fcstd").and_then(|n| n.arenas().get("objects")) else { return Vec::new() };
     let text = |v: Option<serde_json::Value>| v.and_then(|v| v.as_str().map(str::to_string));
     // The members of each group and storey, and which are storeys. An object goes by the key of its
     // id, its name as ids spell it (`fcstd:native:object#<key>`).
