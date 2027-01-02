@@ -118,6 +118,7 @@ mod outline_rims;
 mod overflow_first;
 mod own_sections;
 pub use own_sections::{chains_by_own_sections, without_own_sections};
+mod past_split_faces;
 mod piecewise;
 mod planar_bands;
 mod planned_end;

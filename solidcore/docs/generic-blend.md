@@ -859,6 +859,14 @@ found by its point alone: the rail's two ends are the pair whose section runs be
 (`ends_on_one_pass`). Test:
 `a_rim_round_to_a_sharp_corner_of_a_closed_wall_builds_wherever_the_part_stands`.
 
+**An End past a line that splits the wall and its end face together.** A bend line on an unfolded
+sheet crosses the wall's edge in one vertex of four edges, and the rail leaves the wall's near strip
+and the end face's near piece there at once. The End then lies on both pieces and has no cap of its
+own: the whole body cuts the round. It is built only where the blend is refused every other way
+(`then_past_split_faces` in `solidcore-ops/src/blend.rs`), and only where the faces that go are the
+blended walls' and the end faces' own (`fillet_executive/session/past_split_faces.rs`); otherwise
+the first refusal stands. Tests: `solidcore-ops/tests/blend_end_past_split_faces.rs`.
+
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
 *Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the

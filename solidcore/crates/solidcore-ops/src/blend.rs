@@ -2967,6 +2967,9 @@ fn pass_at_its_tolerance(
         s.set_roll_over_at_joints(p.trim.at_joints == JointSides::RolledOver);
         // read as the features in the bands are kept: the caller joins a tube back (#39741)
         s.set_tubes_left_to_caller(band_features::bores_unread());
+        // read as the rails' ends are found: past a line that splits a wall and an end face
+        // together, only on a refused blend's second try (#46261, [`then_past_split_faces`])
+        s.set_ends_past_split_faces(SPLIT_FACES.with(std::cell::Cell::get) == SplitFaces::Past);
         // read as the blends are prepared
         if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
@@ -3142,6 +3145,11 @@ fn pass_at_its_tolerance(
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
+        }
+        if s.met_split_faces()
+            && SPLIT_FACES.with(std::cell::Cell::get) == SplitFaces::Watching(false)
+        {
+            SPLIT_FACES.with(|c| c.set(SplitFaces::Watching(true)));
         }
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
@@ -5342,19 +5350,24 @@ fn blend_impl(
             },
         )
     };
-    let made = if kind == Blend::Chamfer {
-        // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
-        // only with that face's derivatives from the basis functions there too
-        // (tangency-labs/solidcraft#40024)
-        or_differenced_otherwise(
-            body,
-            DifferencedSpans::None,
-            |_, sliver| sliver,
-            || then_at_end_rims(tried, ends_the_work),
-        )
-    } else {
-        then_at_end_rims(tried, ends_the_work)
-    };
+    let made = then_past_split_faces(
+        || {
+            if kind == Blend::Chamfer {
+                // a chamfer beside a sliver of a spline face's knots, refused in all these ways:
+                // some build only with that face's derivatives from the basis functions there too
+                // (tangency-labs/solidcraft#40024)
+                or_differenced_otherwise(
+                    body,
+                    DifferencedSpans::None,
+                    |_, sliver| sliver,
+                    || then_at_end_rims(tried, ends_the_work),
+                )
+            } else {
+                then_at_end_rims(tried, ends_the_work)
+            }
+        },
+        ends_the_work,
+    );
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -7283,6 +7296,68 @@ pub fn then_at_end_rims<T, E>(
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     END_RIMS.with(|c| c.set(EndRims::Trimmed));
+    match run() {
+        Err(e) if !stops(&e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        done => done,
+    }
+}
+
+/// (not upstream, tangency-labs/solidcraft#46261) Whether this thread's blends may end past a line
+/// that splits a wall and the end face together ([`FilletSession::set_ends_past_split_faces`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitFaces {
+    /// Outside [`then_past_split_faces`]: no.
+    Off,
+    /// No, on the first try; `true` once a session's rail came to such a line
+    /// ([`FilletSession::met_split_faces`]).
+    Watching(bool),
+    /// Yes: the second try.
+    Past,
+}
+
+thread_local! {
+    static SPLIT_FACES: std::cell::Cell<SplitFaces> =
+        const { std::cell::Cell::new(SplitFaces::Off) };
+}
+
+/// `run` as it is, its blends ending as they always did; only where all of it is refused, and a
+/// blend's end came to a vertex where a line may split its wall and its end face together, `run`
+/// again with the ends past such lines. Where that does not build either, the first refusal
+/// stands. So those ends change no blend that builds without them: a caller with ways of its own
+/// past a blend's refusal runs them all inside this, as in [`then_at_end_rims`], which goes inside
+/// it too. The second time `run` has all its ways again. `stops`: whether an error is no refusal
+/// but the end of the work (a cancellation).
+///
+/// # Errors
+/// `run`'s.
+pub fn then_past_split_faces<T, E>(
+    run: impl Fn() -> std::result::Result<T, E>,
+    stops: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = SPLIT_FACES.try_with(|c| c.set(SplitFaces::Off));
+        }
+    }
+    if SPLIT_FACES.with(std::cell::Cell::get) != SplitFaces::Off {
+        return run();
+    }
+    let _restore = Restore;
+    SPLIT_FACES.with(|c| c.set(SplitFaces::Watching(false)));
+    let refused = match run() {
+        Err(e) if !stops(&e) => e,
+        done => return done,
+    };
+    if SPLIT_FACES.with(std::cell::Cell::get) != SplitFaces::Watching(true) {
+        return Err(refused);
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    SPLIT_FACES.with(|c| c.set(SplitFaces::Past));
     match run() {
         Err(e) if !stops(&e) => {
             crate::session::note_back(note);
@@ -18487,7 +18562,7 @@ pub fn fillet_two_distances(
     let [a, b] = distances;
     let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
     let contract = Contract::Closed;
-    or_with_trace_ends_closed(|| {
+    let tried = || {
         ConcaveTrim::run_or_retry(|trim| {
             with_body("fillet_two_distances", body, |k, b| {
                 let picked = match each_once(b.edge_list(), edges) {
@@ -18510,7 +18585,8 @@ pub fn fillet_two_distances(
                 done(k, b, expect, contract)
             })?
         })
-    })
+    };
+    then_past_split_faces(|| or_with_trace_ends_closed(tried), ends_the_work)
 }
 
 /// Record edges `edges` of `body`, taken through `order`, rounded by `radius` with sections that
@@ -18668,9 +18744,32 @@ enum Along<'a> {
 }
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
-/// [`sides_turned_over_in_turns`]; refused, built once more as [`or_with_swept_walls`] does.
+/// [`sides_turned_over_in_turns`]: [`chamfer_sides_in_its_ways`], and where that is refused, once
+/// more past lines that split its faces ([`then_past_split_faces`]).
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    then_past_split_faces(
+        || {
+            chamfer_sides_in_its_ways(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        },
+        ends_the_work,
+    )
+}
+
+/// [`chamfer_sides_impl`]'s chamfer; refused, built once more as [`or_with_swept_walls`] does.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_in_its_ways(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],

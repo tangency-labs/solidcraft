@@ -1846,6 +1846,140 @@ fn a_reduced_round_that_left_a_sliver_is_kept_as_saved_by_0_70_0() {
     stays_as_saved_until_its_size_changes("narrow-strip-round-reduce-0.70.0.sc", "Top round", 20.36, saved, now);
 }
 
+/// A plate 40 x 30 x 5 with the lines x = `lines` across its wall y = 0, its top and its bottom, as
+/// bend lines lie on an unfolded sheet (#46261). Its corner at the origin is nearer to them than a
+/// round of 8 reaches.
+fn plate_split_near_its_corner(lines: &[f64]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+    for &x in lines {
+        let line = json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
+        run(&mut s, "solid.split_face", json!({"faces": [[39, 0, 2], [39, 29, 5], [39, 29, 0]], "plane": line}));
+    }
+    s
+}
+
+/// What is left of that plate by a round of 8 on its corner.
+const PLATE_ROUNDED: f64 = 6000.0 - 8.0 * 8.0 * (1.0 - PI / 4.0) * 5.0;
+
+/// A round of 8 past one of those lines or two, which may be made smaller, is whole: it fits.
+#[test]
+fn a_round_past_split_lines_that_may_be_smaller_takes_the_radius_asked() {
+    for lines in [&[3.0][..], &[2.0, 5.0]] {
+        for fit in ["reduce", "taper"] {
+            let mut s = plate_split_near_its_corner(lines);
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5]], "radius": 8, "fit": fit, "name": "Corner round"}));
+            let got = volume(&mut s);
+            assert!((got - PLATE_ROUNDED).abs() < 1e-6, "{lines:?}, {fit}: {got} vs {PLATE_ROUNDED}");
+            assert_eq!(warning(&s, "Corner round"), "", "{lines:?}, {fit}");
+        }
+    }
+}
+
+/// `corner-round-past-split-lines-reduce-0.80.0.sc`, saved by SolidCraft 0.80.0: that plate with the
+/// line x = 3 and a round of 8 with fit reduce, which got 3, the distance to the line. The saved
+/// round keeps its size, and has 8 once it is given another and then 8 again.
+#[test]
+fn a_round_reduced_to_a_split_line_by_0_80_0_keeps_its_size() {
+    let saved = 6000.0 - 3.0 * 3.0 * (1.0 - PI / 4.0) * 5.0;
+    stays_as_saved_until_its_size_changes("corner-round-past-split-lines-reduce-0.80.0.sc", "Corner round", 3.0, saved, PLATE_ROUNDED);
+}
+
+/// `corner-round-past-split-lines-taper-0.80.0.sc`, saved by SolidCraft 0.80.0: that plate with the
+/// lines x = 2 and x = 5 and a round of 8 with fit taper, which got a tenth less than the 2 to the
+/// nearer line. A tapered round keeps no size, so the rebuild has the 8 asked for: it says that the
+/// plate came out differently and keeps it as saved, and Undo gives the whole round.
+#[test]
+fn a_round_tapered_beside_split_lines_by_0_80_0_says_it_came_out_differently() {
+    let saved_volume = 5996.523466824526;
+    let (mut s, said) = opened_as_saved("corner-round-past-split-lines-taper-0.80.0.sc");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved_volume).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - PLATE_ROUNDED).abs() < 1e-6, "rebuilt: {} vs {PLATE_ROUNDED}", volume(&mut s));
+}
+
+/// What was built past such lines before is as it was: that plate with a line across its wall alone,
+/// upright or slanted, and with the line x = 3 on all three faces and a nick in the wall's top edge, 2
+/// long, 1.5 deep and 1 high, from x = 7 past the end of the blend's contact line at x = 8. In the nick
+/// the blend finds nothing where the round takes `8 - √(64 - (8 - x)²)` and the chamfer `8 - x`.
+#[test]
+fn a_blend_past_a_line_across_the_wall_alone_or_ending_in_a_nick_is_as_before() {
+    let whole = [("solid.fillet", "radius", 8.0 * 8.0 * (1.0 - PI / 4.0) * 5.0), ("solid.chamfer", "distance", 160.0)];
+    for (command, size, taken) in whole {
+        for slant in [0.0, 0.5, -1.0] {
+            let mut s = plate_split_near_its_corner(&[]);
+            let line = json!({"origin": [3, 0, 2.5], "normal": [1, 0, slant]});
+            run(&mut s, "solid.split_face", json!({"faces": [[39, 0, 2]], "plane": line}));
+            run(&mut s, command, json!({"edges": [[0, 0, 2.5]], size: 8}));
+            has_volume(&mut s, 6000.0 - taken, &format!("{command}, slant {slant}"));
+            let faces = run(&mut s, "model.faces", json!({"body": "Plate"}));
+            let mut names: Vec<&str> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+            names.sort_unstable();
+            let want = ["F1:+x", "F1:+y", "F1:+z", "F1:-x", "F1:-y#[F2:split:+]", "F1:-z", "F3:blend(F1:-x|F1:-y#[F2:split:-])"];
+            assert_eq!(names, want, "{command}, slant {slant}");
+        }
+    }
+    let of_the_nick = [8.0 - (63f64.sqrt() + 64.0 * 0.125f64.det_asin()) / 2.0, 0.5];
+    for ((command, size, taken), of_the_nick) in whole.into_iter().zip(of_the_nick) {
+        let mut s = plate_split_near_its_corner(&[3.0]);
+        let nick = json!({"corner": [7, -1, 4], "length": 2, "width": 2.5, "height": 5, "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.box", nick);
+        has_volume(&mut s, 5997.0, "nicked");
+        run(&mut s, command, json!({"edges": [[0, 0, 2.5]], size: 8}));
+        has_volume(&mut s, 5997.0 - taken + of_the_nick, command);
+        assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"], 13, "{command}");
+    }
+}
+
+/// What a round of 8 on that plate's corner takes, seen from above, between x = `from` and x = `to`, of
+/// a strip along the wall `wide` wide: the lesser of `8 - √(64 - (8 - x)²)` and `wide`, summed.
+fn rounded_off_beside_the_wall(from: f64, to: f64, wide: f64) -> f64 {
+    let within = |u: f64| 8.0 * u - (u * (64.0 - u * u).sqrt() + 64.0 * (u / 8.0).det_asin()) / 2.0;
+    // (up to there the round takes the strip's whole width)
+    let whole_to = (8.0 - (64.0 - (8.0 - wide) * (8.0 - wide)).sqrt()).clamp(from, to);
+    wide * (whole_to - from) + within(8.0 - whole_to) - within(8.0 - to)
+}
+
+/// With a line across the top alone, a round on that plate's corner takes what stands on the top
+/// flush with the wall as it takes the wall, and as it did before rounds were built past lines
+/// across both: a rib, the same with its upright edges chamfered, one over a hole through it, a post
+/// less deep than the round, and a lip along the wall.
+#[test]
+fn a_round_past_a_line_on_the_top_alone_takes_what_is_flush_with_the_wall_as_before() {
+    let block = |operation: &str, [x, y, z]: [f64; 3], [length, width, height]: [f64; 3]| {
+        let at = json!([x, y, z]);
+        ("solid.box", json!({"corner": at, "length": length, "width": width, "height": height, "operation": operation, "targets": ["Plate"]}))
+    };
+    let chamfered = ("solid.chamfer", json!({"edges": [[4, 0, 5.5], [5, 0, 5.5]], "distance": 0.3}));
+    let rib = || block("join", [4.0, 0.0, 5.0], [1.0, 12.0, 1.0]);
+    let over_rib = rounded_off_beside_the_wall(4.0, 5.0, 8.0);
+    let cases = [
+        ("rib", vec![rib()], 12.0, over_rib),
+        ("chamfered rib", vec![rib(), chamfered], 12.0 - 0.09, over_rib - 0.09),
+        (
+            "rib over a hole",
+            vec![block("join", [4.0, 0.0, 5.0], [1.0, 12.0, 2.0]), block("cut", [3.0, 0.3, 5.0], [3.0, 0.25, 0.5])],
+            24.0 - 0.125,
+            2.0 * over_rib - 0.125,
+        ),
+        ("post", vec![block("join", [4.0, 0.0, 5.0], [1.0, 0.7, 1.0])], 0.7, rounded_off_beside_the_wall(4.0, 5.0, 0.7)),
+        ("lip", vec![block("join", [3.5, 0.0, 5.0], [3.5, 1.0, 1.0])], 3.5, rounded_off_beside_the_wall(3.5, 7.0, 1.0)),
+    ];
+    for (name, steps, stands, taken) in cases {
+        let mut s = plate_split_near_its_corner(&[]);
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        let line = json!({"origin": [3, 0, 0], "normal": [1, 0, 0]});
+        run(&mut s, "solid.split_face", json!({"faces": [[39, 29, 5]], "plane": line}));
+        has_volume(&mut s, 6000.0 + stands, name);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5]], "radius": 8}));
+        has_volume(&mut s, PLATE_ROUNDED + stands - taken, &format!("{name}, rounded"));
+    }
+}
+
 /// `boss-foot-round-reduce-turned-0.70.0.sc`, saved by SolidCraft 0.70.0: the body of
 /// `boss-foot-round-reduce-0.69.0.sc` with the small boss at 45 degrees and the foot picked opposite
 /// it, asked for 1.5 and rounded 0.999. The foot is then one edge whose round meets itself behind

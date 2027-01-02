@@ -195,7 +195,7 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
     body.require_brep("G2 fillet")?;
     checked()?;
     let tried = |body: &Body, radius: f64| {
-        then_at_end_rims(|| {
+        let build = || -> Result<(Body, Vec<Vec3>)> {
             let mut gone = Vec::new();
             let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
                 .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
@@ -208,7 +208,8 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
             let plain = plain.and_then(|made| straight(body, made));
             let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
             Ok((b, gone))
-        })
+        };
+        then_past_split_faces(|| then_at_end_rims(build))
     };
     let sized = |radius: f64| crate::blend_smlib::fillet_g2_removing(body, edges, radius).map(drop);
     let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
@@ -400,8 +401,10 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
     let tried = |b: &Body, radius: f64| {
-        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
-        or_corners_used_up(out, b, edges, &vec![radius; edges.len()], turn)
+        then_past_split_faces(|| {
+            let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
+            or_corners_used_up(out, b, edges, &vec![radius; edges.len()], turn)
+        })
     };
     let sized = |radius: f64| crate::blend_smlib::fillet_removing(body, edges, radius, turn).map(drop);
     let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
@@ -454,13 +457,29 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 /// every way the application has past SMLib's refusal, so a round one of them builds stays the
 /// one it was. Refused both times: the first refusal, with its code.
 pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    keeping_codes(build, |build| solidcore_ops::then_at_end_rims(build, |_| cancelled()))
+}
+
+/// `build`, and only where all of it is refused, `build` again with its ends past the lines that
+/// split a wall and an end face together ([`solidcore_ops::then_past_split_faces`], #46261). As
+/// [`then_at_end_rims`], which goes inside it, `build` holds every way the application has past
+/// SMLib's refusal. Refused both times: the first refusal, with its code.
+pub(crate) fn then_past_split_faces<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    keeping_codes(build, |build| solidcore_ops::then_past_split_faces(build, |_| cancelled()))
+}
+
+/// A refusal with the code it had when it was made.
+type Coded<T> = std::result::Result<T, Box<(KernelError, Option<crate::failure::ErrorCode>)>>;
+
+/// What `tries` makes of `build`, a refusal it gives back with the code that one had.
+fn keeping_codes<T>(build: impl Fn() -> Result<T>, tries: impl FnOnce(&dyn Fn() -> Coded<T>) -> Coded<T>) -> Result<T> {
     let coded = || {
         build().map_err(|e| {
             let code = crate::failure::code_for(&e);
             Box::new((e, code))
         })
     };
-    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|refused| {
+    tries(&coded).map_err(|refused| {
         let (e, code) = *refused;
         crate::failure::remember(e, code)
     })
@@ -3498,14 +3517,16 @@ pub fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fi
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
-    if let Some(r) = radii.first().filter(|r| radii.iter().all(|x| x.to_bits() == r.to_bits())) {
-        body.require_brep("fillet")?;
-        let out = crate::blend_smlib::fillet_removing(body, edges, *r, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
-        return or_corners_used_up(out, body, edges, radii, turn);
-    }
     body.require_brep("fillet")?;
-    let out = crate::blend_smlib::fillet_each_removing(body, edges, radii, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
-    or_corners_used_up(out, body, edges, radii, turn)
+    let one = radii.first().filter(|r| radii.iter().all(|x| x.to_bits() == r.to_bits()));
+    then_past_split_faces(|| {
+        let out = match one {
+            Some(r) => crate::blend_smlib::fillet_removing(body, edges, *r, turn),
+            None => crate::blend_smlib::fillet_each_removing(body, edges, radii, turn),
+        };
+        let out = out.and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
+        or_corners_used_up(out, body, edges, radii, turn)
+    })
 }
 
 /// The edges a blend picks at `pts` (each point's nearest edge), in groups whose rounds may meet:
@@ -3876,7 +3897,8 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     let mut op = attempts::begin("app.chamfer");
     op.note("picks", &edges.len());
     op.note("distance", &distance);
-    let out = or_hole_named(body, edges, ("chamfer", distance), |b| chamfer_carrying_face_tried(b, edges, distance), |e| e);
+    let tried = |b: &Body| then_past_split_faces(|| chamfer_carrying_face_tried(b, edges, distance));
+    let out = or_hole_named(body, edges, ("chamfer", distance), tried, |e| e);
     op.end(&out);
     out
 }
@@ -4005,7 +4027,8 @@ fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
     let reach = chamfer_reach(d1, side);
-    let out = or_hole_named(body, edges, ("chamfer", reach), |b| chamfer_sides_carrying_face_tried(b, edges, d1, side, first), |e| e);
+    let tried = |b: &Body| then_past_split_faces(|| chamfer_sides_carrying_face_tried(b, edges, d1, side, first));
+    let out = or_hole_named(body, edges, ("chamfer", reach), tried, |e| e);
     op.end(&out);
     out
 }

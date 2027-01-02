@@ -443,6 +443,20 @@ impl FilletSession<'_> {
                 BlendFailure::NoRoom(crate::error::blend::NoRoomReason::CutsThePart),
             ));
         }
+        // not the fork's (#46261): an End past a line that splits its wall and its end face, made
+        // only where the blend is refused without it, takes the blends' own faces and no others
+        if !self.takes_its_own_faces_only(k, &selected_deleted)? {
+            self.executive.error.note_error(
+                FilletErrorType::BadMerge,
+                Some(
+                    "Fillet Error: an end past a line that splits its faces would cut what stands there (the trim leaks)",
+                ),
+            );
+            return Err(SolidError::blend(
+                OP_TRIM_LEAK,
+                BlendFailure::TrimLoopDoesNotSeparate,
+            ));
+        }
         // An End whose sides do not lie on the same extended face builds a free cap
         // bounded by its end rib and side edges. Its own trimmed face is part of the
         // blend even when the strip and the cap still have separate uses of the rib.
