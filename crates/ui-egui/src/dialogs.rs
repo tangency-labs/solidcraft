@@ -3968,10 +3968,15 @@ impl Dialog {
                 }
             }
         }
+        // Extend's To Object: one plane, face, body or point, or the curves of one sketch.
         // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
         // before 3D curves (clicking it again keeps it, and the dialog moves on); 3D curves add up,
         // and the input takes several picks while they are its picks.
-        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) && self.active == crate::dialogs_surface::SPLIT_TOOL {
+        if crate::dialogs_surface::is_extend_target(&self.kind, inp) {
+            crate::dialogs_surface::pick_extend_target(inp, picked);
+        } else if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && self.active == crate::dialogs_surface::SPLIT_TOOL
+        {
             // Curves of the open sketch named by its id, as the view names them.
             let mut picked = picked;
             crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut picked);
@@ -3984,8 +3989,6 @@ impl Dialog {
                 crate::dialogs_surface::tidy_split_tool(&mut inp.items);
             }
             inp.multi = crate::dialogs_surface::split_tool_takes_several(s, &inp.items);
-        } else if crate::dialogs_surface::is_extend_target(&self.kind, inp) {
-            crate::dialogs_surface::pick_extend_target(inp, picked);
         } else {
             inp.toggle(picked);
         }

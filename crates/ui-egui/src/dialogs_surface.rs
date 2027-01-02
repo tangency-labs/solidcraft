@@ -22,8 +22,8 @@ use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
-    AXES, BODIES, CONSTRUCTION_POINTS, CURVES, EDGES, EXTERNAL_POINTS, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
-    SelectionExt as _, VERTICES, items, point_value as pt,
+    AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
+    point_value as pt,
 };
 
 crate::dialog_descriptor::dialog_descriptors! {
@@ -753,7 +753,7 @@ fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode, angle: Option<&st
 /// `surface.extend`'s `up_to` takes.
 const EXTEND_TO: &str = "To Object";
 const EXTEND_TARGETS: crate::selection::Accept =
-    PLANES | FACES | BODIES | VERTICES | SNAP_POINTS | CONSTRUCTION_POINTS | EXTERNAL_POINTS | SKETCH_LINES;
+    PLANES | FACES | BODIES | VERTICES | SNAP_POINTS | crate::selection::CONSTRUCTION_POINTS | crate::selection::EXTERNAL_POINTS | SKETCH_LINES;
 
 /// What Edit Feature keeps of an Extend whose target To Object can't show as it is saved: `shown`,
 /// the picks it shows instead, and `send`, the saved target, sent while the box still shows those. A
@@ -2964,7 +2964,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
-            // The dialog edits the edges, the distance or the object they go up to, the
+            // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
             // Where a stored point on `name` is shown: kept in that body's frame (#32918), or in
@@ -2973,10 +2973,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
-            // The plane, face, body, point or curves show in the To Object input; one that can't be
-            // picked here is kept as stored.
+            // The plane, face or body shows in the To Object input; one that can't be picked here is
+            // kept as stored.
             let to_name = face_names.first().filter(|name| !name.is_empty());
-            let to_pick: Vec<Sel> = match (up_to, to_name) {
+            let to_pick = match (up_to, to_name) {
                 (Some(ExtendTo::Face(t)), Some(name)) => {
                     let saved = (!*picks_on_bodies).then_some(frame);
                     crate::dialogs::tool_face_refill(s, t.body.as_ref(), name, t.point.0, saved)
@@ -3003,12 +3003,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     })
                 }
                 _ => None,
-            }
-            .into_iter()
-            .collect();
-            let to_pick = match up_to {
+            };
+            // Several picks for the curves of a sketch, one for anything else.
+            let to_pick: Vec<Sel> = match up_to {
                 Some(ExtendTo::Curves(c)) => extend_curve_picks(s, c),
-                _ => to_pick,
+                _ => to_pick.into_iter().collect(),
             };
             match up_to {
                 // Back to the bounds shows as Back to Bounds, and two faces at each other as Each
