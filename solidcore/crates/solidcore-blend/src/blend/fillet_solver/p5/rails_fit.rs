@@ -397,13 +397,15 @@ fn first_edge_on_the_way(
         if e == filleted || !edge::faces(target, e, None)?.iter().any(|&f| f != face) {
             continue;
         }
-        let Some(curve) = edge::curve(target, e)? else {
+        // the evaluation copy carries the edge's tolerance, which the crossing of an edge that is
+        // not straight reads; the edge's own curve has none recorded
+        let Some(curve) = edge::evaluation_curve(target, e)? else {
             continue;
         };
         // an edge that lies in the plane has no crossing of its own
         let crossings = crate::error::ignored(curve_plane_parameters(
             k,
-            curve,
+            &curve,
             &edge::interval(target, e)?,
             from,
             normal,
@@ -1563,7 +1565,7 @@ impl FilletSolver {
                     continue;
                 };
                 let (Some(curve), Some(face)) = (
-                    edge::curve(fillets.brep(), rail)?,
+                    edge::evaluation_curve(fillets.brep(), rail)?,
                     fillets.fillet_edge(rail)?.original_face(),
                 ) else {
                     continue;
@@ -1571,8 +1573,9 @@ impl FilletSolver {
                 // the rail's point in the section plane, nearest the edge's middle
                 let mut contact: Option<(f64, Point3)> = None;
                 let whole = curve.natural_interval();
-                let crossings =
-                    crate::error::ignored(curve_plane_parameters(k, curve, &whole, middle, along))?;
+                let crossings = crate::error::ignored(curve_plane_parameters(
+                    k, &curve, &whole, middle, along,
+                ))?;
                 for t in crossings.unwrap_or_default() {
                     let p = curve.evaluate_point(k, t)?;
                     let far = (p - middle).length();

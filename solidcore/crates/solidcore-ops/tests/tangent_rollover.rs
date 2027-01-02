@@ -15847,6 +15847,82 @@ mod low_wall_on_a_sphere {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// Two ends that lean towards each other and nearly meet inside the round: the floor is hollowed
+    /// to a cylinder along the edge, and the ball's contact with it in the plane square to the edge
+    /// lies past the line the ends meet in, so off the foot. The ends cut the round off before it
+    /// gets there. The edge between the floor and an end is then a part of an ellipse.
+    ///
+    /// The round touches the hollow round all along, so its section is the same all along: the
+    /// ball's centre lies `floor` - r from the floor's axis and `hollow` + r from the hollow
+    /// round's. What it takes off is that section's height times the foot's width at each x.
+    #[test]
+    fn a_round_rolls_on_between_ends_that_nearly_meet_inside_it() {
+        fixes();
+        let (wall, hollow, floor, lean, r) = (2.0, 4.0, 20.0, 0.3, 5.0);
+        let apex = 1.0 / lean;
+        let width = |x: f64| 2.0 - 2.0 * lean * x;
+        let under = wall + hollow;
+        let bar = |x0: f64, z0: f64, z1: f64| {
+            let side = width(x0) / 2.0;
+            let q = [[x0, -side, z0], [apex, 0.0, z0], [x0, side, z0]];
+            let sides: Vec<Curve> = (0..3)
+                .map(|i| Curve::Line {
+                    start: q[i],
+                    end: q[(i + 1) % 3],
+                })
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            extrude(&sides, up, z1 - z0, 0.0, DraftCorner::default(), true).unwrap()
+        };
+        let b = boolean(
+            bar(0.0, -1.0, under + 2.0),
+            bar(-6.0, under, under + 2.0),
+            BooleanOp::Union,
+        );
+        let b = b.unwrap().unwrap();
+        let corner = edge_at(&b, [0.0, 0.0, under]);
+        blend(&b, Blend::Round, &[corner], &[hollow], &[], Corners::Filled).unwrap();
+        let circle = Curve::Arc {
+            center: [0.0, -10.0, floor],
+            axis: [0.0, 1.0, 0.0],
+            reference: [0.0, 0.0, 1.0],
+            radius: floor,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let along = [0.0, 1.0, 0.0];
+        let rod = extrude(&[circle], along, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+        let b = boolean(b, rod, BooleanOp::Intersect).unwrap().unwrap();
+
+        // the ball's centre, from the hollow round's axis (-hollow, wall) and the floor's (0, floor)
+        let (dx, dz) = (hollow, floor - wall);
+        let apart = dx * dx + dz * dz;
+        let reach = (hollow + r).powi(2);
+        let s = (reach - (floor - r).powi(2) + apart) / (2.0 * apart);
+        let h = (reach / apart - s * s).sqrt();
+        let (cx, cz) = (-hollow + s * dx + h * dz, wall + s * dz - h * dx);
+        let ball = |x: f64| cz - (r * r - (x - cx).powi(2)).sqrt();
+        let on_the_hollow = -hollow + (cx + hollow) * hollow / (hollow + r);
+        assert!(cz > wall && cx * floor / (floor - r) > apex);
+        let over_the_floor = simpson(0.0, apex, 200, |x| {
+            width(x) * (ball(x) - (floor - (floor * floor - x * x).sqrt()))
+        });
+        let over_the_hollow = simpson(0.0, det::acos(1.0 + on_the_hollow / hollow), 200, |v| {
+            let x = -hollow * (1.0 - det::cos(v));
+            width(x) * (ball(x) - wall - hollow * det::sin(v)) * hollow * det::sin(v)
+        });
+        let want = over_the_floor + over_the_hollow;
+        assert!((want - 6.123_975).abs() < 1e-6, "by hand {want}");
+
+        let before = b.volume(1e-9).unwrap();
+        let edge = edge_at(&b, [0.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report}");
+        let off = before - b.volume(1e-9).unwrap();
+        assert!((off - want).abs() < 1e-5, "took {off}, by hand {want}");
+    }
+
     /// Between leaning ends the ball's contact in the plane square to the edge at its end can lie
     /// beside the hollow round's trimmed face, though the end face cuts the round off before it
     /// gets there. Such a round rolls on where its contact line, as cut off, is proved on the hollow
