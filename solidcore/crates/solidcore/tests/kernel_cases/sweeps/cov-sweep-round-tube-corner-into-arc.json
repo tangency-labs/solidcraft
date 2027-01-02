@@ -1,0 +1,270 @@
+{
+  "area": "sweeps",
+  "bodies": {
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b8": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "sweep",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "frame": "follow",
+        "path": [
+          {
+            "line": {
+              "end": [
+                23.178946671634037,
+                0.0,
+                0.0
+              ],
+              "start": [
+                -20.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ],
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "center": [
+                -20.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 3.0,
+              "reference": [
+                0.0,
+                1.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "sweep",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "cap": true,
+        "frame": "follow",
+        "path": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                17.38678841830866,
+                24.863047384206833,
+                0.0
+              ],
+              "end": 0.8252895676630934,
+              "radius": 25.000000000000004,
+              "reference": [
+                -0.022436228978012732,
+                -0.9997482761321702,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ],
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.9997482761321703,
+                -0.022436228978012007,
+                0.0
+              ],
+              "center": [
+                16.825882693858343,
+                -0.13065951909742246,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 3.0,
+              "reference": [
+                0.022436228978012007,
+                0.9997482761321703,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1",
+        "b2"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b6"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b2",
+        "b1"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b8"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b1",
+        "b2"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b11",
+        "b6"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b12",
+        "b9"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "cov-sweep-round-tube-corner-into-arc",
+  "expected": {
+    "body_count": 1,
+    "face_count": 4,
+    "method": "the circle is centred on the path, so V = A (40 + 25 theta) by Pappus on both runs, A = 9 pi, theta = 40 degrees: V = 1624.454. Two walls and two caps: 4 faces.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#41193"
+    ],
+    "volume_mm3": 1624.4535753467933,
+    "what": "a radius 3 circle swept along a 40 mm line, then a radius 25 arc leaving it at a 6 degree corner and turning 40 degrees (the arc's tube ended in a straight stub: a sliver face and a small flat face)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 7,
+      "faces": 4,
+      "vertices": 5
+    }
+  },
+  "records": "cov-sweep-round-tube-corner-into-arc.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b13"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 1139.5174717555553,
+      "body_count": 1,
+      "edges": 5,
+      "faces": 4,
+      "vertices": 3,
+      "volume_mm3": 1624.4533912310835
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#41193"
+  ],
+  "traced_ops": [
+    "sweep",
+    "sweep",
+    "boolean",
+    "copy",
+    "boolean",
+    "copy",
+    "boolean",
+    "boolean",
+    "boolean"
+  ],
+  "ungraded": [],
+  "what": "a radius 3 circle swept along a 40 mm line, then a radius 25 arc leaving it at a 6 degree corner and turning 40 degrees (the arc's tube ended in a straight stub: a sliver face and a small flat face)",
+  "why_not": []
+}
