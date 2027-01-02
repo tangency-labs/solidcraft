@@ -5788,7 +5788,7 @@ mod tests {
     fn the_design_s_weld_standard_is_chosen_in_document_settings_w42() {
         use solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
         let mut h = crate::scenario::Harness::new();
-        crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+        let id = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
         let menu = items(&h.app, &Target::WeldStandard);
         if solidcraft_engine::find_command("weld.standard").is_none() {
             assert!(menu.is_empty(), "nothing is offered that cannot be set");
@@ -5799,22 +5799,39 @@ mod tests {
         for name in ["jis_z_3021_2016", "gb_t_324_2008", "gost_2_312_72"] {
             assert!(offered.contains(&name), "{name}");
         }
-        for name in SYMBOL_STANDARDS {
+        for &name in SYMBOL_STANDARDS {
             let all = |h: &crate::scenario::Harness| h.app.session.doc.welds.iter().map(|w| w.settings.symbol_standard.clone()).collect::<Vec<_>>();
             let before = all(&h);
             h.app.status = None;
-            match h.app.run("weld.standard", json!({ "standard": name })) {
-                Ok(reply) => {
-                    assert!(all(&h).iter().all(|own| own == name), "{name}");
-                    if *name == "gost_2_312_72" {
-                        assert!(reply["notes"].as_array().is_some_and(|n| !n.is_empty()), "{reply}");
-                        let status = h.app.status.as_ref().expect("GOST notice shown in status");
-                        assert!(status.0.contains("W1") && status.0.contains(*name) && !status.2, "{status:?}");
-                    }
+            let result = h.app.run("weld.standard", json!({ "standard": name }));
+            if matches!(name, "jis_z_3021_2016" | "gb_t_324_2008" | "gost_2_312_72") {
+                let reply = result.unwrap_or_else(|why| panic!("{name} must accept the switch: {why}"));
+                assert!(all(&h).iter().all(|own| own == name), "{name}");
+                if name == "gost_2_312_72" {
+                    assert!(reply["notes"].as_array().is_some_and(|n| !n.is_empty()), "{reply}");
+                    let status = h.app.status.as_ref().expect("GOST notice shown in status");
+                    assert!(status.0.contains("W1") && status.0.contains("GOST 2.312-72") && !status.2, "{status:?}");
                 }
-                Err(why) => assert_eq!(all(&h), before, "{name}: {why}"),
+            } else {
+                match result {
+                    Ok(_) => assert!(all(&h).iter().all(|own| own == name), "{name}"),
+                    Err(why) => assert_eq!(all(&h), before, "{name}: {why}"),
+                }
             }
         }
+        // Status notice is localized in the active UI language and keeps a custom weld label literal as typed.
+        h.app.run("weld.rename", json!({ "id": id, "name": "Body1" })).unwrap();
+        h.app.run("weld.standard", json!({ "standard": "iso2553_2019_a" })).unwrap();
+        h.app.preferences.language = "de".into();
+        h.app.status = None;
+        h.app.run("weld.standard", json!({ "standard": "gost_2_312_72" })).unwrap();
+        let status = h.app.status.as_ref().expect("localized GOST notice shown in status");
+        assert_eq!(
+            status.0,
+            "Body1 hat kein Symbol nach GOST 2.312-72: die Nummer der Verbindungsnorm und die Schweißnahtbezeichnung sind nicht angegeben."
+        );
+        assert!(!status.2, "{status:?}");
+        h.app.preferences.language = "en".into();
     }
 
     #[test]

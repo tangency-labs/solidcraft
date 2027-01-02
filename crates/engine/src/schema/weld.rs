@@ -832,6 +832,48 @@ mod tests {
         assert!(tail(&s).contains("tack 4\u{d7}5") && !tail(&s).contains("5(4)"), "AWS tail must not keep JIS text: {}", tail(&s));
         assert_eq!(s.doc.welds[0].symbol, s.doc.welds[0].settings.symbol().ok());
     }
+    /// W42: switching standards (`ISO → JIS → GOST`) while an exploded view is active refreshes
+    /// assembled weld notices so a cut-row intermittent fillet is still reported under GOST,
+    /// without disturbing the exploded view's display placements or showing beads there.
+    #[test]
+    fn weld_standard_exploded_view_refreshes_assembled_notices_without_disturbing_display() {
+        let mut s = Session::default();
+        for (name, size, corner) in [("Plate", [200, 60, 8], [-100, -30, -8]), ("Stem", [40, 8, 40], [-20, -4, 0])] {
+            s.execute("component.create", &json!({"name":name,"activate":true})).unwrap();
+            let p = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new"});
+            s.execute("solid.box", &p).unwrap();
+            s.execute("component.activate", &json!({"component":0})).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let stem = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().max.z > 30.0).unwrap();
+        let (edge, _) = stem.body.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        let picks = json!({"line":[{"body":stem.name,"index":edge,"edge":[0,-4,0]}]});
+        // 40 mm joint with 15 mm lengths at 50 mm pitch: only 1 length fits on the assembled joint
+        let id = s
+            .execute(
+                "weld.create",
+                &json!({"weld_type":"fillet","size":{"z":"5 mm"},"spans":{"count":3,"length_mm":15,"pitch_mm":50},"details":{"joint_standard":"5264-80","weld_code":"Т1"},"picks":picks}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let lifted = s.doc.occurrences.last().unwrap().id;
+        s.execute("explode.create", &json!({"name":"Apart","moves":[{"occurrence":lifted,"translate":[0,0,50]}]})).unwrap();
+        s.execute("explode.show", &json!({"view":"Apart"})).unwrap();
+        assert!(s.shown_apart() && s.weld_beads().is_empty(), "exploded view hides beads");
+        let exploded_moves = s.pending_moves.clone();
+
+        let jis = s.execute("weld.standard", &json!({"standard":"jis_z_3021_2016"})).unwrap();
+        assert!(jis.get("notes").is_none(), "JIS draws the cut row cleanly: {jis}");
+        let gost = s.execute("weld.standard", &json!({"standard":"gost_2_312_72"})).unwrap();
+        let notes: Vec<&str> = gost["notes"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(notes.len(), 1, "assembled cut-row notice still fires in exploded view: {gost}");
+        assert!(notes[0].contains("W1") && notes[0].contains("no form"), "{notes:?}");
+        let _ = s.refresh_assembled_weld_beads(s.world_state().unwrap());
+        assert!(s.shown_apart() && s.weld_beads().is_empty(), "exploded view still hides beads");
+        assert_eq!(s.pending_moves, exploded_moves, "exploded display placements untouched");
+        assert_eq!(s.weld_symbol_text(id), None);
+    }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
     /// repeated weld is refused.

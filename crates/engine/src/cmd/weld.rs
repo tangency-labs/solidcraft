@@ -2556,14 +2556,12 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let convention = solidcraft_feature_weld::symbol_drawing::Convention::named(name).map_err(|e| bad(CMD, e.to_string()))?;
             if tells_not_refuses(convention) {
-                // refresh out-of-date beads (e.g. after an earlier standard switch or part edit) so
-                // `undrawn_under` sees current builder notices before `s.doc` is updated
-                if !welds.is_empty()
-                    && let Ok(world) = s.world_state()
-                {
-                    let _ = s.with_weld_beads(world);
-                }
-                notes = undrawn_under(s, &welds, name);
+                // refresh out-of-date beads on the assembled model once (e.g. after an earlier
+                // standard switch, part edit, or while an exploded view is shown) so
+                // `undrawn_under` sees current builder notices before `s.doc` is updated and reuses
+                // the assembled world across every weld
+                let assembled = (!welds.is_empty()).then(|| s.world_state().ok()).flatten().map(|world| s.refresh_assembled_weld_beads(world));
+                notes = undrawn_under(s, &welds, name, assembled.as_deref());
             } else if let Some(why) = no_form_under(&welds, name) {
                 return Err(bad(CMD, why));
             }
@@ -2625,11 +2623,11 @@ fn tells_not_refuses(convention: solidcraft_feature_weld::symbol_drawing::Conven
 /// stake seams, shut holes and cut intermittent rows), before `s.doc` is updated so cached bead
 /// notices still match. Suppressed welds and welds with deleted symbols are skipped, matching
 /// `weld.create` and `weld.status`. Empty when every shown weld can be drawn under `name`.
-fn undrawn_under(s: &Session, welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Vec<String> {
+fn undrawn_under(s: &Session, welds: &[solidcraft_doc::weld::WeldRecord], name: &str, state: Option<&solidcraft_doc::ModelState>) -> Vec<String> {
     welds
         .iter()
         .filter_map(|w| {
-            let (settings, built, notices, unit) = s.weld_symbol_as_drawn(w, true)?;
+            let (settings, built, notices, unit) = s.weld_symbol_as_drawn(w, true, state)?;
             let symbol = settings.symbol_set_by_hand(built);
             let why = no_drawn_callout(&settings, &symbol, notices.as_deref().unwrap_or_default(), unit)?;
             Some(format!("{} has no symbol under {name}: {why}.", w.name()))
