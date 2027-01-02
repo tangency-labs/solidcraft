@@ -36160,6 +36160,68 @@ fn a_turned_step_of_flat_faces_thickens_with_one_face_on_each_side() {
     }
 }
 
+/// solidcraft#45613: a pipe whose bend is as tight as the pipe is thick, as the app built it along
+/// a line, a quarter arc and a line, shelled with its starting end open. The bend is a horn torus:
+/// its tube touches the bend's axis. The app keeps such a face as its NURBS (a record's torus is a
+/// ring torus), so the shell finds the axis again from the face's circles, and whether it built
+/// hung on where the path started: the coordinates there decide how the touch rounds. The first
+/// two bodies were refused ("the generatrix's profile is not proved off the axis"), the last built.
+///
+/// Volume: the section is the same all along the middle line, so the walls are the ring
+/// `pi (r^2 - (r - w)^2)` times the lines' and the arc's length (Pappus: the section's middle is on
+/// the middle line), and the closed end adds the disc of radius `r - w` and thickness `w`.
+///
+/// Walls to the outside grow the tube to `R = r + w`, past the bend's axis: the shell is refused or
+/// has this volume. In the slice at height `z` the grown tube is `2 s` wide, `s = sqrt(R^2 - z^2)`,
+/// and reaches `h = s - r` past the axis where `s > r`. There the bend keeps a quarter of the whole
+/// disc of radius `r + s`, which is `pi h^2 / 4` more than Pappus gives, and the two lines' tubes
+/// share a square of side `h` beside the axis. So the grown pipe with its closed end is
+/// `pi R^2 (length + w) - (1 - pi / 4) J`, `J` the integral of `h^2` over `|z| < c`,
+/// `c = sqrt(R^2 - r^2)`: `J = 2 ((R^2 + r^2) c - c^3 / 3) - 2 r (c r + R^2 asin(c / R))`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form of the expected value, not ops geometry
+fn a_pipe_bent_as_tightly_as_it_is_thick_shells_wherever_it_starts() {
+    all_fixes();
+    // the body, its radius and wall, the y its path starts at, and the two lines' length
+    let cases = [
+        ("5_from_minus_10", 5.0, 0.5, -10.0, 40.0),
+        ("7_from_minus_12", 7.0, 0.8, -12.0, 50.0),
+        ("5_from_0", 5.0, 0.5, 0.0, 40.0),
+    ];
+    let mut misses = Vec::new();
+    for (name, r, wall, start, lines) in cases {
+        let along = lines + PI / 2.0 * r;
+        let solid = PI * r * r * along;
+        let inner = r - wall;
+        let inward = PI * (r * r - inner * inner) * along + PI * inner * inner * wall;
+        let grown: f64 = r + wall;
+        let c = (grown * grown - r * r).sqrt();
+        let past = 2.0 * ((grown * grown + r * r) * c - c * c * c / 3.0)
+            - 2.0 * r * (c * r + grown * grown * (c / grown).asin());
+        let outward = PI * grown * grown * (along + wall) - (1.0 - PI / 4.0) * past - solid;
+        // every case is tried before the test fails
+        for (thickness, want) in [(-wall, inward), (wall, outward)] {
+            let (b, o) = saved_body(&format!("issue_45613_pipe_{name}"));
+            assert!(rel(volume(&b), solid) < 1e-9, "{name}: {}", volume(&b));
+            let open = face(&b, &o, |bx| bx.max().y < start + 1e-6);
+            if let Err(e) = shell(&b, &o, &[open], thickness) {
+                if thickness < 0.0 {
+                    misses.push(format!("{name}, wall {thickness}: {e}"));
+                }
+                continue;
+            }
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            let got = volume(&b);
+            if !b.is_manifold_solid().unwrap() || failures != 0 || rel(got, want) >= 1e-7 {
+                misses.push(format!(
+                    "{name}, wall {thickness}: {failures} check failures, volume {got} for {want}"
+                ));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
 /// solidcraft#39735: a pipe of radius 10 bent along the rim of a disc of radius 50 (its middle
 /// line a circle of radius 56 about the disc's axis, over 80 degrees), both ends of the pipe open.
 /// The pipe reaches 4 into the disc, and its wall meets the rim along two inside edges, 8 above and

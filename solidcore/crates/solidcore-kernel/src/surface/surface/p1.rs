@@ -192,7 +192,9 @@ use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, 
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
-use crate::nurbs::certificate::{axis_foot, meridian_collapse, on_circle, Collapse, OnCircle};
+use crate::nurbs::certificate::{
+    axis_foot, meridian_collapse, on_circle, planar_meridian_collapse, Collapse, OnCircle,
+};
 use crate::nurbs::knots::Side;
 use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
@@ -3101,14 +3103,21 @@ impl Surface {
         // everywhere), and its radius of curvature less the offset must be below `tol` at
         // every point, or at least `tol` at every point ([`meridian_collapse`]: a tilted
         // circle's radius is not where its offset folds, its profile's is). Anything else is
-        // refused.
+        // refused. A generatrix in a plane through the axis is moved within that plane, so it may
+        // touch the axis to the tolerance; any other is offset by the surface's own normals,
+        // which turn away beside the axis ([`planar_meridian_collapse`]).
         let Some(nurb) = gen.b_spline_base().and_then(|b| b.gw_nurb()) else {
             return Err(SolidError::Unsupported {
                 operation: OP_REV_COLLAPSE,
                 reason: "the generatrix has no exact NURB form to bound its curvature",
             });
         };
-        match meridian_collapse(
+        let decide = if s.planar_generator() {
+            planar_meridian_collapse
+        } else {
+            meridian_collapse
+        };
+        match decide(
             k,
             nurb,
             axis.origin(),
