@@ -2243,6 +2243,23 @@ mod tests {
     use super::*;
     use crate::math::det;
 
+    /// #38726: the curves before and after the ones taken out stay, and a list that holds fewer
+    /// than the others loses only what it has of them.
+    #[test]
+    fn removed_curves_leave_the_others_in_order() {
+        let mut out = InteriorCurves {
+            curve_types: vec![TsectCurveType::Tangent, TsectCurveType::NearTangent],
+            deviations: vec![0.0, 1.0, 2.0, 3.0],
+            ..InteriorCurves::default()
+        };
+        out.remove(1, 3);
+        assert_eq!(out.deviations, [0.0, 3.0]);
+        assert!(matches!(out.curve_types[..], [TsectCurveType::Tangent]));
+        out.remove(1, 1);
+        out.remove(5, 7);
+        assert_eq!(out.deviations, [0.0, 3.0]);
+    }
+
     #[test]
     fn audit_483_singularity_alignment_skips_a_failed_angle() {
         let s = plane();
