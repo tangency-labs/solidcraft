@@ -1883,6 +1883,56 @@ fn double_click_edits_a_dimensions_or_a_notes_text_in_place() {
     assert!(!crate::dim_view::editing() && crate::drawing_workspace::inspector_visible(&h.app));
 }
 
+/// A note of the sheet's format is read-only (#46832): a double-click on it, one line or several, and
+/// the menu's Edit open neither the text box nor its options and say why, and a click that selects it
+/// opens nothing either. A note of the drawing's own still opens.
+#[test]
+fn a_note_of_the_sheets_format_opens_no_editor_and_says_why() {
+    let (mut h, _) = plate_sheet();
+    let decode = |note: &serde_json::Value| solidcraft_engine::doc::ids::decode(note["note"].as_str().unwrap()).unwrap();
+    let mut add = |at: [f64; 2], content: &str| {
+        decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": at, "content": content})).unwrap())
+    };
+    let [one_line, lines, own] = [add([300.0, 230.0], "WORKSHOP COPY"), add([300.0, 200.0], "KEEP DRY\nTHIS SIDE UP"), add([300.0, 170.0], "DEBURR")];
+    let mut drawing = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    for note in [one_line, lines] {
+        let index = drawing.notes.index_of(note).unwrap();
+        Arc::make_mut(&mut drawing.notes[index]).format = true;
+    }
+    h.app.session.doc_mut().put_drawing(Arc::new(drawing));
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let middle = |note: u64| {
+        let bounds = view.objects.iter().find(|object| object.object == note).unwrap().bounds_mm;
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let (x, y) = ((bounds.min.x + bounds.max.x) / 2.0, (bounds.min.y + bounds.max.y) / 2.0);
+        [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
+    };
+    let undo = h.app.session.undo.len();
+    for note in [one_line, lines] {
+        h.app.status = None;
+        h.step(&json!({"click": middle(note)})).unwrap();
+        h.frames(4);
+        assert!(!crate::drawing_workspace::inspector_visible(&h.app), "a click opens no options");
+        assert_eq!(status(&h), None, "and has nothing to refuse");
+        h.step(&json!({"click": middle(note), "double": true})).unwrap();
+        h.frames(4);
+        assert!(!crate::dim_view::editing() && !crate::drawing_workspace::inspector_visible(&h.app), "a double-click opens nothing");
+        assert!(status(&h).is_some_and(|said| said.contains("is part of its sheet's format")), "{:?}", status(&h));
+        h.app.status = None;
+        let [x, y] = middle(note);
+        crate::drawing_workspace::edit(&mut h.app, note, egui::pos2(x, y));
+        h.frames(4);
+        assert!(!crate::dim_view::editing() && !crate::drawing_workspace::inspector_visible(&h.app), "the menu's Edit opens nothing");
+        assert!(status(&h).is_some_and(|said| said.contains("is part of its sheet's format")), "{:?}", status(&h));
+    }
+    assert_eq!(h.app.session.undo.len(), undo, "nothing changed");
+    h.step(&json!({"click": middle(own), "double": true})).unwrap();
+    h.frames(4);
+    assert!(crate::dim_view::editing(), "the drawing's own note still opens its text box");
+}
+
 /// The one thing selected shows its options in the right panel, where a tool shows its own, and
 /// one Esc clears the selection and the panel with it, as in a sketch. A dimension's options apply:
 /// its offset changes in one undo step.

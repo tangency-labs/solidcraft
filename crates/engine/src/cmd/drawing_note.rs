@@ -305,7 +305,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Refuses `note` when it is part of its sheet's format (#3875): only a template changes that.
-pub(super) fn refuse_format(note: &Note, cmd: &str) -> Result<()> {
+pub fn refuse_format(note: &Note, cmd: &str) -> Result<()> {
     if note.format {
         return Err(bad(
             cmd,

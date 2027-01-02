@@ -817,9 +817,13 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    // A table opens nothing when picked: its editor waits for a double-click.
+    // A table opens nothing when picked: its editor waits for a double-click. Nor does a note of the
+    // sheet's format, which is read-only.
     let kind = one
-        .and_then(|object| kinds::editor(app.session.drawing("drawing.inspect").ok()?, object))
+        .and_then(|object| {
+            let drawing = app.session.drawing("drawing.inspect").ok()?;
+            kinds::editor(drawing, object).filter(|_| !drawing.notes.by_id(object).is_some_and(|note| note.format))
+        })
         .filter(|editor| editor.opens_on_select())
         .map(kinds::Editor::page);
     if let (Some(object), Some(kind)) = (one, kind) {
@@ -1050,7 +1054,7 @@ pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
 /// A double-click on a dimension or a one-line note edits its text where it is, in the box a
 /// sketch dimension's value is typed in (true: the box opened at `at`). Anything else (a view, a
 /// table, a chain dimension, a note with fields or several lines) has no single text: its options
-/// open instead ([`edit_object`]).
+/// open instead ([`edit_object`], which refuses a note of the sheet's format).
 pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> bool {
     use crate::dim_view::SheetText;
     use solidcraft_engine::geom::cell::Part;
@@ -1068,7 +1072,7 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
             return false;
         }
         (SheetText::Dimension(object), "ui.drawing_panel.dimension", text.to_owned())
-    } else if let Some(note) = drawing.notes.by_id(object) {
+    } else if let Some(note) = drawing.notes.by_id(object).filter(|note| !note.format) {
         let text = note.content.0.iter().map(|part| if let Part::Text(text) = part { Some(text.as_str()) } else { None }).collect::<Option<String>>();
         let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
         (SheetText::Note(object), "ui.drawing_panel.note", text)
@@ -1154,6 +1158,10 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
     let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
     let Some(editor) = kinds::editor(drawing, object).filter(|editor| editor.page() == kind) else { return };
     let (command, receiver) = editor.command();
+    // A note of the sheet's format is read-only: said before anything opens, not after typing (#46832).
+    if let Some(Err(error)) = drawing.notes.by_id(object).map(|note| solidcraft_engine::cmd::refuse_format_note(note, command)) {
+        return say_refused(app, command, &error.to_string());
+    }
     let params = serde_json::Value::Object(serde_json::Map::from_iter([
         (receiver.into(), serde_json::json!(solidcraft_engine::doc::ids::encode(object))),
         ("set".into(), serde_json::json!({})),
