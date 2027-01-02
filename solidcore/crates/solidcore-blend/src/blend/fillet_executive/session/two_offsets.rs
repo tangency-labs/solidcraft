@@ -19,7 +19,7 @@
 
 use super::own_sections::{own_sections, Member, OffsetLaws, OwnOffsets};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
-use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
+use crate::blend::blend_refusal::{chains_and_run_on_ends, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section::{self, AskedFeet};
 use crate::blend::chamfer_side::{
     narrowest_wedge_station, sides_kept_along_chains, widest_wedge_at_points, widest_wedge_bound,
@@ -43,7 +43,7 @@ use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize, 
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{self as eu3, evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, EdgeId, EdgeuseId};
+use crate::topology::{edge, EdgeId, EdgeuseId, VertexId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
 /// The operation path of [`FilletSession::prepare_per_edge_two_offsets`]'s errors.
@@ -770,6 +770,54 @@ fn planar_anchor_within_tolerance(
         }
     }
     Ok(anchor.map(|(w, _)| w))
+}
+
+/// The sine of the angle under which the faces beside an edge count as touching at a vertex.
+const PINCH_SIN: f64 = 1.0e-3;
+
+/// Whether edge `id` ends in a pinch of its closed rim: a vertex where it runs on into no other
+/// edge of the rim (`run_on` says where it does) and its two faces have one normal line, as where
+/// two crossed pipes touch on one side (#31668). The setback of a chamfer there is that of a
+/// wedge that opens to a half turn, so none of one size goes round the corner. A corner between
+/// faces that meet at an angle, a teardrop hole's, is no pinch, nor is one whose normals cannot
+/// be read.
+///
+/// # Errors
+///
+/// Those of the topology reads; an unported evaluation or a cancellation.
+fn ends_in_a_pinch(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    run_on: impl Fn(VertexId) -> bool,
+) -> Result<bool> {
+    let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(false);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(false);
+    };
+    let (Some(f0), Some(f1)) = (eu1::face(b, u0)?, eu1::face(b, u1)?) else {
+        return Ok(false);
+    };
+    let (start, end) = edge::start_end_vertices(b, id)?;
+    for v in [start, end].into_iter().flatten().filter(|v| !run_on(*v)) {
+        let at = b.vertex(v)?.point;
+        let mut normals = [None; 2];
+        for (slot, face) in normals.iter_mut().zip([f0, f1]) {
+            *slot = match crate::query::continuity::principal_curvatures(k, b, face, at) {
+                Ok(p) => p.and_then(|p| p.normal.unitize().ok()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+        }
+        if let [Some(n0), Some(n1)] = normals {
+            if n0.cross(n1).length() <= PINCH_SIN {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the measured wedges of an unanchored chamfer chain require equal-setback offsets
@@ -2376,7 +2424,7 @@ impl FilletSession<'_> {
     /// distances, a distance and an angle, or a chord. Each edge's sizes are converted to
     /// its two offsets at the wedge between its faces (the angle between the directions
     /// into them, [`ChamferDefinition::offsets`]); the edges of one size on a tangent chain
-    /// ([`chains_among`]) are one chamfer, measured at the wedge of its edges between planes
+    /// ([`crate::blend::blend_refusal::chains_among`]) are one chamfer, measured at the wedge of its edges between planes
     /// (at their middles), else at the narrowest of its edges' wedges: on a closed chain
     /// where each is narrowest along its edge ([`narrowest_wedge`], not where its vertices
     /// put its middle, #25530), on an open one at their middles; moved up to where no station
@@ -2558,7 +2606,7 @@ impl FilletSession<'_> {
             between_planes.push(on_plane(target, u0)? && on_plane(target, u1)?);
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
-        let chains = chains_among(k, target, edges, TANGENCY)?;
+        let (chains, run_on) = chains_and_run_on_ends(k, target, edges, TANGENCY)?;
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -2566,7 +2614,7 @@ impl FilletSession<'_> {
         for index in 0..edges.len() {
             let size = value(OP_ALONG, sizes, index)?;
             let mut anchored = false;
-            let mut ends: Vec<Option<crate::topology::VertexId>> = Vec::new();
+            let mut ends: Vec<Option<VertexId>> = Vec::new();
             for other in 0..edges.len() {
                 if chains.get(index) != chains.get(other)
                     || knife.get(other).copied().unwrap_or(false)
@@ -2811,6 +2859,15 @@ impl FilletSession<'_> {
                     (size, wedge),
                 )?
             {
+                // No chamfer of one size goes round a pinch, and the search for one that is held
+                // at every station took up to a minute to say so (#31668).
+                let id = edges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                if ends_in_a_pinch(k, target, id, |v| run_on.contains(&(index, v)))? {
+                    return Err(size_invalid(id));
+                }
                 // Where the walls meet in creases it is counted as the chains below are, so a
                 // blend that fails with it held is tried once more on one offset, the narrowest
                 // wedge's, as before #30528: at the foot of a loft from a circle to a polygon

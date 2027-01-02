@@ -1,0 +1,1 @@
+offset: a chamfer put back round a rim that ends in a pinch is refused at once instead of searched (#31668)

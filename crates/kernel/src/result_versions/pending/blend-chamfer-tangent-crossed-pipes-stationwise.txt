@@ -1,0 +1,1 @@
+blend: a chamfer round a rim that ends in a pinch, as where two crossed pipes touch, is refused at once instead of searched (#31668)
