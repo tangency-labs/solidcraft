@@ -5286,7 +5286,7 @@ fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
     assert!(saved.get("corners").is_none(), "{saved}");
 }
 
-/// An Angle strip's reference face (#35407) has no row in the Extend window. OK keeps it while an
+/// An Angle strip's saved reference face (#35407) is in Measure from. OK keeps it while an
 /// edge round it is picked: off a 20 mm box's top back edge from the top, unchanged, and moved to
 /// the top front edge. With the bottom front edge, which it isn't beside, the face is dropped and
 /// the strip built, 20 × 10 = 200 mm², where it would be refused.
@@ -6187,6 +6187,42 @@ fn extend_dialog_measures_a_strips_angle_from_the_picked_face() {
     assert!(row_shown(MEASURE_FROM), "the edge can still take either face");
     press_ok(&mut h);
     assert!(last_extend(&h).get("face").is_none(), "cleared, it stays cleared");
+}
+
+/// A saved face leaves Measure from as the last edge round it goes, and waits while no edge is
+/// picked. One picked in the window stays: only the saved one goes with its edges.
+#[test]
+fn extend_dialog_empties_measure_from_when_its_edges_leave_the_saved_face() {
+    let mut h = extend_on_a_box_edge();
+    choose_in(&mut h, "Type", "ui.angle");
+    let face = |h: &crate::scenario::Harness, at: Vec3| crate::dialogs::face_sel_on(&h.app.session, Some("Box"), at).expect("a face of the box");
+    let edge = |h: &crate::scenario::Harness, at: Vec3| crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), at).expect("the box's edge");
+    let pick = face(&h, Vec3::new(10.0, 10.0, 20.0));
+    pick_into(&mut h, MEASURE_FROM, pick);
+    press_ok(&mut h);
+
+    edit_last(&mut h);
+    let faces = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        d.inputs.iter().find(|i| i.label == MEASURE_FROM).map_or(0, |i| i.items.len())
+    };
+    let pick_edges = |h: &mut crate::scenario::Harness, edges: Vec<Sel>| {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = edges;
+        h.frames(2);
+    };
+    assert_eq!(faces(&h), 1);
+    pick_edges(&mut h, Vec::new());
+    assert_eq!(faces(&h), 1, "no edge yet: it waits");
+    let (front_top, front_bottom) = (edge(&h, Vec3::new(10.0, 0.0, 20.0)), edge(&h, Vec3::new(10.0, 0.0, 0.0)));
+    pick_edges(&mut h, vec![front_top]);
+    assert_eq!(faces(&h), 1, "the top is beside this edge too");
+    pick_edges(&mut h, vec![front_bottom]);
+    assert_eq!(faces(&h), 0);
+    assert!(row_shown(MEASURE_FROM), "empty: Automatic");
+    assert!(extend_sent(&h).get("face").is_none());
+    let pick = face(&h, Vec3::new(10.0, 0.0, 10.0));
+    pick_into(&mut h, MEASURE_FROM, pick);
+    assert_eq!(extend_sent(&h)["face"], json!([10.0, 0.0, 10.0]));
 }
 
 /// Two strips off neighbouring edges can have a round corner (#34043). Corners shows with two edges
