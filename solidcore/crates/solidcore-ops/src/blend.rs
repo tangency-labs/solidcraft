@@ -18472,7 +18472,7 @@ fn held_or_one_offset_as_placed<T>(
                 | Error::TooLarge { .. }
                 | Error::BlendFailed { .. }
                 | Error::NotSolid
-                | Error::NotSolidBecause(_)
+                | Error::NotSolidBecause(..)
         );
     if !stationwise && !by_the_geometry {
         return Err(refused);
@@ -20400,7 +20400,7 @@ fn fillet_variable_once(
                                         error,
                                         Error::BlendFailed { .. }
                                             | Error::NotSolid
-                                            | Error::NotSolidBecause(_)
+                                            | Error::NotSolidBecause(..)
                                     ) =>
                             {
                                 closing
