@@ -145,12 +145,14 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("parameters.users", "Parameter Users", crate::checked!("parameters.users", users))
         .icon("graph")
         .noundo()
+        .read_only()
         .contract(&USERS_CONTRACT)
         .output(output_schema_for::<ParamUsersResult>)
         .params("name → users (parameters, feature inputs, dimensions, sketches on drawing sheets) and the features it drives"),
     CommandSpec::new("parameters.graph", "Parameter Graph", crate::checked!("parameters.graph", graph))
         .icon("graph")
         .noundo()
+        .read_only()
         .contract(&GRAPH_CONTRACT)
         .output(output_schema_for::<ParamGraphResult>)
         .params("→ nodes, edges [user, used] (users include Feature:<name> and Drawing:<name>), cycles, errors"),
@@ -190,6 +192,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("parameters.complete", "Complete Expression", crate::checked!("parameters.complete", complete))
         .icon("params")
         .noundo()
+        .read_only()
         .doc_only()
         .contract(&COMPLETE_CONTRACT)
         .output(output_schema_for::<ExprCompletions>)
