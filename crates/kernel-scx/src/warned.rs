@@ -1,7 +1,7 @@
 //! The words for scx's warnings: a body is never handed on with something about it unsaid.
 
-use scx_brep::Brep;
-use scx_brep::op::{Mm, Removal, Removed, Warning, WarningKind};
+use scx_brep::op::{LeftAtEnd, Mm, NotHonoured, Removal, Removed, Warning, WarningKind};
+use scx_brep::{Brep, EdgeId, Entity, VertexId};
 use solidcraft_kernel_api::{BackendError, Note, Place, PlaceOn, Vec3};
 
 use crate::body::ScxBody;
@@ -76,7 +76,7 @@ pub(crate) fn notes(
             Some(Said::Quiet) => continue,
             Some(Said::Note(note)) => note,
             None if quiet(&w.kind) => continue,
-            None => note(&w.kind).ok_or_else(|| unsaid(what, w))?,
+            None => note(&w.kind).or_else(|| note_on(what, w, made, operands.first().copied())).ok_or_else(|| unsaid(what, w))?,
         };
         if !notes.contains(&note) {
             notes.push(note);
@@ -143,13 +143,134 @@ fn note(kind: &WarningKind) -> Option<Note> {
     })
 }
 
+/// The words for what only an operation on one body's own faces and edges brings, `given`, or the
+/// making of a body from its faces. The note's places are the faces and edges meant.
+fn note_on(what: &str, w: &Warning, made: &Brep, given: Option<&ScxBody>) -> Option<Note> {
+    let of_given = |entities: &[Entity]| given.map_or_else(Vec::new, |body| entities.iter().filter_map(|e| place_on(body, *e)).collect());
+    let of_made = |faces: &[Entity]| faces.iter().filter_map(|f| place_made(made, *f)).collect();
+    let (text, at) = match w.kind {
+        WarningKind::BlendLeftLand { length, .. } => (
+            format!(
+                "the {what} of {} cuts off the corner where two other picked edges met, and leaves a sharp edge {} mm long between their ends. To {what} that edge too, pick it in a feature after this one",
+                edge(given, w.entity),
+                mm(length.mm())
+            ),
+            of_given(&[w.entity]),
+        ),
+        WarningKind::RimBallTooLarge { asked, fits } => {
+            let most = if fits.mm() > 0.0 { format!("A radius up to {} mm does", down(fits.mm())) } else { "No radius does".to_owned() };
+            (
+                format!(
+                    "the {what}: a ball of radius {} mm doesn't roll along the short edge where the rounds of the rim meet, so the upright edge was rounded first and the rim's round goes about the new corner. {most}",
+                    mm(asked.mm())
+                ),
+                of_made(&[w.entity]),
+            )
+        }
+        WarningKind::HollowOnWall { wall } => (
+            "a hollow of the body touches the wall it lies in: the wall has no thickness there and the hollow is open to the outside. The volume is right, but a later feature may fail there".to_owned(),
+            of_made(&[w.entity, Entity::Face(wall)]),
+        ),
+        WarningKind::PartOfFaceGone { at, after, by } => {
+            let less = after.map_or_else(String::new, |after| format!(". Moved by less than {} mm, the face leaves it there", down(after.mm())));
+            let mut places = vec![Place { on: PlaceOn::Operand(0), point: Some(vector(at)), edge: None, face: None }];
+            places.extend(of_given(&[w.entity, Entity::Face(by)]));
+            (format!("the {what}: a part of the face beside the moved one went at once near {}, and the body ends flat there{less}", shown(at)), places)
+        }
+        WarningKind::EndNotDecided => (
+            format!(
+                "the {what}: it couldn't be told whether the moved face goes past the end of a face beside it, so something may be left standing there or a gap left open. Look at its ends"
+            ),
+            of_given(&[w.entity]),
+        ),
+        WarningKind::StoppedAtEnd { beside, past, left } => {
+            let stays = match left {
+                LeftAtEnd::Stock => "what lies beyond that end is left standing",
+                LeftAtEnd::Gap => "the gap beyond that end stays open",
+            };
+            (
+                format!("the {what} takes the moved face past the end of the face beside it, and it stops where that one ends: {stays}"),
+                of_given(&[w.entity, Entity::Face(beside), Entity::Face(past)]),
+            )
+        }
+        WarningKind::PickNotHonoured { why: NotHonoured::EndPlaneDropped { vertex, joint, by } } => (
+            format!(
+                "the {what} ends flat at {}, but only as far as the corner at {}: past that corner it takes more than on a straight edge, up to {} mm behind the flat end",
+                corner(given, vertex),
+                corner(given, joint),
+                mm(by.mm())
+            ),
+            of_given(&[w.entity, Entity::Vertex(vertex), Entity::Vertex(joint)]),
+        ),
+        _ => return None,
+    };
+    Some(Note { text, at })
+}
+
+/// Where `entity` is on `body`, the call's first operand.
+fn place_on(body: &ScxBody, entity: Entity) -> Option<Place> {
+    let place = Place { on: PlaceOn::Operand(0), point: None, edge: None, face: None };
+    match entity {
+        Entity::Face(f) => Some(Place { face: Some(body.ids().face(f).ok()?), ..place }),
+        Entity::Edge(e) => Some(Place { edge: Some(body.ids().edge(e).ok()?), point: middle(body, e), ..place }),
+        Entity::Vertex(v) => Some(Place { point: Some(point(body, v)?), ..place }),
+        _ => None,
+    }
+}
+
+/// Where the face `entity` is on the body made, whose ids are the places in scx's order.
+fn place_made(made: &Brep, entity: Entity) -> Option<Place> {
+    let Entity::Face(face) = entity else { return None };
+    let at = (0..).zip(made.faces()).find(|(_, f)| f.id() == face)?.0;
+    Some(Place { on: PlaceOn::Made, point: None, edge: None, face: Some(at) })
+}
+
+fn middle(body: &ScxBody, edge: EdgeId) -> Option<Vec3> {
+    scx_bodyq::edge_middle(body.brep(), edge).map(|p| Vec3::new(p.x, p.y, p.z))
+}
+
+fn point(body: &ScxBody, vertex: VertexId) -> Option<Vec3> {
+    body.brep().vertex(vertex).map(|v| v.point()).map(|p| Vec3::new(p.x, p.y, p.z))
+}
+
+/// The edge `entity` of the body `given`, in words.
+fn edge(given: Option<&ScxBody>, entity: Entity) -> String {
+    let at = if let (Some(body), Entity::Edge(e)) = (given, entity) { middle(body, e) } else { None };
+    at.map_or_else(|| "a picked edge".to_owned(), |p| format!("the edge at {}", shown([p.x, p.y, p.z].map(Mm::new))))
+}
+
+/// The corner `vertex` of the body `given`, in words.
+fn corner(given: Option<&ScxBody>, vertex: VertexId) -> String {
+    given.and_then(|body| point(body, vertex)).map_or_else(|| "a corner".to_owned(), |p| shown([p.x, p.y, p.z].map(Mm::new)))
+}
+
+/// A length for a note: to a millionth, without zeros at its end.
+fn mm(length: f64) -> String {
+    let all = format!("{length:.6}");
+    all.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// [`mm`] of the largest length that still does, never rounded up.
+fn down(length: f64) -> String {
+    mm((length * 1e6).floor() / 1e6)
+}
+
+fn vector(at: [Mm; 3]) -> Vec3 {
+    let [x, y, z] = at.map(Mm::mm);
+    Vec3::new(x, y, z)
+}
+
+/// A place in a note's words.
+fn shown(at: [Mm; 3]) -> String {
+    // A coordinate that shows as zero is shown without a sign.
+    let [x, y, z] = at.map(|c| if c.mm().abs() < 5e-4 { 0.0 } else { c.mm() });
+    format!("({x:.3}, {y:.3}, {z:.3})")
+}
+
 /// The note `text` about the place `at` of the body made: `{at}` in it is that place.
 pub(crate) fn note_at(text: &str, at: [Mm; 3]) -> Note {
-    let [x, y, z] = at.map(|c| c.mm());
-    let place = Place { on: PlaceOn::Made, point: Some(Vec3::new(x, y, z)), edge: None, face: None };
-    // A coordinate that shows as zero is shown without a sign.
-    let [x, y, z] = [x, y, z].map(|c| if c.abs() < 5e-4 { 0.0 } else { c });
-    Note { text: text.replace("{at}", &format!("({x:.3}, {y:.3}, {z:.3})")), at: vec![place] }
+    let place = Place { on: PlaceOn::Made, point: Some(vector(at)), edge: None, face: None };
+    Note { text: text.replace("{at}", &shown(at)), at: vec![place] }
 }
 
 fn unsaid(what: &str, w: &Warning) -> BackendError {
