@@ -5013,10 +5013,17 @@ impl OffsetExecutive {
                 }
             }
         }
-        // Not upstream (WR-346, tangency-labs/solidcore#397): an inset face whose offset
-        // collapses (a convex round thinner than the wall) gets no offset face; the faces
-        // beside it are mated across it in `do_extended_offset`, as at a sharp edge.
-        if extended && surface.is_none() && self.inset() && self.extend_convex_edges() {
+        // Not upstream (WR-346, tangency-labs/solidcore#397, solidcraft#42250): a face whose
+        // offset collapses gets no offset face: a convex round shrinks on an inset, a
+        // concave round on an outset. In either direction `do_extended_offset` mates the
+        // neighbours across it and squeezes out its end edges, refusing if they cannot meet.
+        // A sheet thickened outward keeps its refusal: its caller turns the sheet over and
+        // thickens it inward instead (solidcraft#13704).
+        if extended
+            && surface.is_none()
+            && self.extend_convex_edges()
+            && (self.inset() || !self.create_offset_solid())
+        {
             self.collapsed_faces.push(id);
             // the sign `OffsetGeometryCreation` offsets the surface with
             let sense = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
@@ -12031,6 +12038,168 @@ mod tests {
             (volume - expected).abs() < 1e-6 * expected,
             "volume {volume}"
         );
+    }
+
+    fn round_upright_edge(k: &mut Kernel, b: &mut Brep, at: Vec3, radius: f64) {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::topology::edge;
+        let edges: Vec<_> = bp1::edges(b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let curve = edge::curve(b, e).unwrap().unwrap();
+                let interval = edge::interval(b, e).unwrap();
+                curve
+                    .evaluate_point(k, interval.mid())
+                    .unwrap()
+                    .distance(at)
+                    < 1e-9
+            })
+            .collect();
+        assert_eq!(edges.len(), 1, "the upright edge at {at:?}");
+        fillet_edges(k, b, &edges, radius, 1, 1, 1.0).unwrap();
+    }
+
+    fn assert_sharp_offset(
+        k: &mut Kernel,
+        b: &mut Brep,
+        expected: f64,
+        counts: (usize, usize, usize),
+    ) {
+        assert!(brep_is_manifold_solid(b).unwrap());
+        for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {
+            let checked = check_brep(k, b, level).unwrap();
+            assert!(checked.is_valid(), "{level:?}: {:?}", checked.lines());
+        }
+        assert_eq!(
+            (
+                bp1::faces(b, None).unwrap().len(),
+                bp1::edges(b, None).unwrap().len(),
+                bp1::vertices(b, None).unwrap().len(),
+            ),
+            counts,
+            "no zero-width round or end edge remains"
+        );
+        let store = AttributeStore::default();
+        let attributes = crate::mass::integrator::properties::PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let volume =
+            crate::mass::integrator::properties::brep_volume(k, b, 1e-9, &attributes).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "volume {volume}, expected {expected}"
+        );
+    }
+
+    /// #42250: outward by d, the 60 x 60 x 30 L loses its r3 inside round at d = 3.
+    /// Its sharp section is (60 + 2d)^2 - 35^2: the notch's sides move with the outer
+    /// sides, keeping its width 35. Before collapse the round adds (1 - pi/4)(3 - d)^2
+    /// to that section. The height is 30 + 2d. At and past collapse it is an ordinary
+    /// six-sided prism: 8 faces, 18 edges, 12 vertices, including exactly at d = 3.
+    #[test]
+    fn outset_consumes_inside_round_at_and_past_its_radius() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let block = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 60.0, 60.0, 30.0).unwrap();
+        let notch = create_box(&mut k, Vec3::new(25.0, 25.0, -1.0), 40.0, 40.0, 32.0).unwrap();
+        let mut part = crate::boolean::api_brep::boolean_difference(&mut k, block, notch).unwrap();
+        round_upright_edge(&mut k, &mut part, Vec3::new(25.0, 25.0, 15.0), 3.0);
+        for d in [2.0_f64, 2.99, 3.0, 3.0001, 4.0] {
+            let mut source = part.clone_standing_for_self_keeping_definitions().unwrap();
+            let mut result = offset_brep_simple(
+                &mut k,
+                &mut source,
+                OffsetOptions {
+                    distance: d,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+            )
+            .unwrap_or_else(|e| panic!("d {d}: {e}"));
+            let side = 60.0 + 2.0 * d;
+            let radius = (3.0 - d).max(0.0);
+            let expected =
+                (side * side - 35.0 * 35.0 + (1.0 - PI / 4.0) * radius * radius) * (30.0 + 2.0 * d);
+            let counts = if d < 3.0 { (9, 21, 14) } else { (8, 18, 12) };
+            assert_sharp_offset(&mut k, &mut result, expected, counts);
+        }
+    }
+
+    /// The existing inward case: a 30 x 20 x 20 box, one upright edge rounded r2.
+    /// Until d = 2 its inset loses a square less a quadrant, (1 - pi/4)(2 - d)^2,
+    /// over height 20 - 2d. At d >= 2 the round is gone: (30 - 2d)(20 - 2d)^2,
+    /// hence 24 x 14 x 14 = 4704 at d = 3, with exactly a box's topology.
+    #[test]
+    fn inset_consumes_outside_round_without_changing_its_result() {
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut part = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Vec3::new(0.0, 0.0, 0.0),
+            30.0,
+            20.0,
+            20.0,
+        )
+        .unwrap();
+        round_upright_edge(&mut k, &mut part, Vec3::new(0.0, 0.0, 10.0), 2.0);
+        for d in [1.0_f64, 2.0, 3.0] {
+            let mut source = part.clone_standing_for_self_keeping_definitions().unwrap();
+            let mut result = offset_brep_simple(
+                &mut k,
+                &mut source,
+                OffsetOptions {
+                    distance: -d,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+            )
+            .unwrap();
+            let radius = (2.0 - d).max(0.0);
+            let expected = ((30.0 - 2.0 * d) * (20.0 - 2.0 * d)
+                - (1.0 - PI / 4.0) * radius * radius)
+                * (20.0 - 2.0 * d);
+            let counts = if d < 2.0 { (7, 15, 10) } else { (6, 12, 8) };
+            assert_sharp_offset(&mut k, &mut result, expected, counts);
+        }
+    }
+
+    /// The r1.5 through hole's wall collapses on an outset, but the plate's top and
+    /// bottom are parallel and cannot meet across it. This must remain a refusal,
+    /// rather than dropping the wall and returning a body with holes.
+    #[test]
+    fn outset_collapse_without_meeting_neighbours_is_refused() {
+        use crate::error::Reason;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        for d in [1.5, 2.0] {
+            let mut part = plate_with_hole_near_side(&mut k);
+            let error = offset_brep_simple(
+                &mut k,
+                &mut part,
+                OffsetOptions {
+                    distance: d,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error.root_cause().failure().map(|f| &f.reason),
+                    Some(Reason::Offset(OffsetFailure::Collapses { .. }))
+                ),
+                "d {d}: {error}"
+            );
+        }
     }
 
     /// Adds to `b` the six faces of the box `lo..hi`, each a separate face of the infinite

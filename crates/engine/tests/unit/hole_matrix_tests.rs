@@ -1515,6 +1515,71 @@ fn a_far_seat_comes_out_of_the_bodies_the_hole_cuts() {
     assert!((body_volume(&mut s, "Lower") - lower).abs() < 1e-6, "the lower plate is left whole");
 }
 
+/// A hole centred on the seam of two butted plates, or on an edge or a corner of one plate, has its
+/// axis inside no body, and still comes out of them: it takes a far seat, with a counterbore of its
+/// own or not, through all or to a depth of the plate's thickness, and a bridged counterbore. They
+/// were refused as a hole that does not come out, and as layers that do not fit.
+#[test]
+fn a_hole_on_a_seam_or_an_edge_takes_a_far_seat_and_a_bridge() {
+    let far = json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3});
+    // The share of the hole that lies in the plates.
+    for (at, seam, share) in [([30, 20, 10], true, 1.0), ([30, 0, 10], true, 0.5), ([0, 20, 10], false, 0.5), ([0, 0, 10], false, 0.25)] {
+        for (kind, want) in [
+            (json!({"far": far}), cyl(5.0, 3.0) + cyl(3.0, 7.0)),
+            (json!({"far": far, "depth": 10}), cyl(5.0, 3.0) + cyl(3.0, 7.0)),
+            (json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3, "far": "same"}), cyl(5.0, 6.0) + cyl(3.0, 4.0)),
+        ] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Left"})).unwrap();
+            if seam {
+                let right = json!({"length": 30, "width": 40, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Right"});
+                run(&mut s, "solid.box", right).unwrap();
+            }
+            let (before, _) = measure(&mut s).unwrap();
+            let mut p = json!({"position": at, "direction": [0, 0, -1], "diameter": 6});
+            p.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+            run(&mut s, "solid.hole", p).unwrap();
+            let (after, _) = measure(&mut s).unwrap();
+            assert!((before - after - share * want).abs() < 1e-3, "{at:?} {kind}: {} taken, want {}", before - after, share * want);
+        }
+        // Two 0.2 mm layers under a 3 mm counterbore fit in the 10 mm plate, and not under 9.8 mm.
+        for (cb_depth, fits) in [(3.0, true), (9.8, false)] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Left"})).unwrap();
+            if seam {
+                let right = json!({"length": 30, "width": 40, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Right"});
+                run(&mut s, "solid.box", right).unwrap();
+            }
+            let p = json!({"position": at, "direction": [0, 0, -1], "diameter": 6, "type": "counterbore", "cb_diameter": 10, "cb_depth": cb_depth, "bridge": 0.2});
+            match run(&mut s, "solid.hole", p) {
+                Ok(_) => assert!(fits, "{at:?}: layers under a {cb_depth} mm counterbore are taken"),
+                Err(e) => assert!(!fits && e.contains("bridge layers"), "{at:?}, {cb_depth} mm: {e}"),
+            }
+        }
+    }
+}
+
+/// Two plates, one 10 mm under the other, the axis on a side of the upper one. A hole that ends in
+/// the lower plate does not come out of the part, though it leaves the upper one; and bridge layers
+/// in the gap, under a counterbore through the upper plate, have nothing to hold them.
+#[test]
+fn a_hole_on_an_edge_that_goes_on_into_another_plate_is_refused_a_far_seat_and_a_loose_bridge() {
+    let seat = json!({"depth": 25, "far": {"type": "counterbore", "cb_diameter": 10, "cb_depth": 3}});
+    let bridged = json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 19.6, "bridge": 0.2});
+    // Where the lower plate starts along X: the axis is inside it, or on its side too.
+    for (lower, hole, why) in [(-15, &seat, "far-side seat"), (0, &seat, "far-side seat"), (0, &bridged, "bridge layers")] {
+        let mut s = crate::session();
+        for (x, z, name) in [(0, 20, "Upper"), (lower, 0, "Lower")] {
+            let plate = json!({"length": 30, "width": 40, "height": 10, "corner": [x, 0, z], "operation": "new", "body_name": name});
+            run(&mut s, "solid.box", plate).unwrap();
+        }
+        let mut p = json!({"position": [0, 20, 30], "direction": [0, 0, -1], "diameter": 6});
+        p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+        let e = run(&mut s, "solid.hole", p).unwrap_err();
+        assert!(e.contains(why), "{lower} {hole}: {e}");
+    }
+}
+
 /// #17908: a patterned hole with a far seat whose copy misses the part is a miss, as it is
 /// without a seat: the pattern builds, and the copy that does reach the plate has its seat.
 #[test]

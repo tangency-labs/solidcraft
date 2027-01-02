@@ -4,9 +4,12 @@
 
 use solidcraft_kernel::{Body, Contour, FaceSurface, FillOptions};
 
-use super::{FACE_HEIGHT, GAP_SLACK, Picked, TOUCH, dot, face_as_faces, face_surface, over_corner, parts_beside, picked, vsub};
+use super::{
+    FACE_HEIGHT, GAP_SLACK, Picked, TOUCH, comes_out, dot, face_as_faces, face_surface, groove_shape_for, on_face, over_corner, parts_beside, picked,
+    vsub,
+};
 use crate::weld::{FLARE_GROOVES, WeldSettings};
-use crate::weld_flare::{FlareBead, OpenEnd, round_and_flat, rounds_side_by_side};
+use crate::weld_flare::{FlareBead, FlareV, OpenEnd, round_and_flat, rounds_side_by_side};
 
 /// The corners two flat parallel faces of two parts make, each with the part beside it: a lap's two
 /// toe faces both, a lap's two tops the one on the lower sheet. `None` where the faces are not
@@ -24,16 +27,49 @@ pub(super) fn own_corners(picks: [(&Picked, [f64; 3]); 2], parts: &[(&str, &Body
 }
 
 /// Whether `picks` are the sides of two round bars lying side by side, touching or no further
-/// apart than a flare-V bridges, both picked on the side of one channel between them.
+/// apart than a flare-V bridges, both picked on the side of one channel between them. The rounded edges of two plates are, too.
 pub(super) fn rods(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
-    picks.iter().all(|p| matches!(face_surface(parts[p.part].1, p.index), Some(FaceSurface::Cylinder { .. }))) && channel(picks, parts)
+    picks.iter().all(|p| matches!(face_surface(parts[p.part].1, p.index), Some(FaceSurface::Cylinder { .. }))) && between(picks, parts).is_some()
 }
 
 /// Whether two faces picked, on two parts, lie beside a flare-V: its rounds, or the flats that run on from
 /// them (the flanges of two bent channels back to back, B8-6), touching or no further apart than it bridges.
 pub(super) fn channel(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
-    let [a, b] = picks else { return false };
-    !a.edge && !b.edge && between_rounds([*a, *b], parts).is_some()
+    between(picks, parts) == Some("flare_v")
+}
+
+/// The groove between two faces picked as [`channel`] has them: the flare-V, or, where two plates with rounded edges stand there with a gap
+/// between them, the one through that gap. `None` for any other picks.
+fn between(picks: &[Picked], parts: &[(&str, &Body)]) -> Option<&'static str> {
+    let [a, b] = picks else { return None };
+    let flare = between_rounds([*a, *b], parts).filter(|_| !a.edge && !b.edge)?;
+    let plates = flare.gap > TOUCH && solid([a, b], flare.radii, parts);
+    Some(plates.then(|| through(picks, parts)).flatten().unwrap_or("flare_v"))
+}
+
+/// Whether the metal behind each of `picks` is at least as thick as the round beside it reaches, of the radius in `radii`: a bar, or a
+/// plate with its edge rounded. A bend is not, whose sheet is thinner than its outer radius, nor a tube's wall.
+fn solid(picks: [&Picked; 2], radii: [f64; 2], parts: &[(&str, &Body)]) -> bool {
+    picks.into_iter().zip(radii).all(|(p, radius)| {
+        let body = parts[p.part].1;
+        let thick = p.at.and_then(|at| {
+            let (_, out) = on_face(body, p.index, at, TOUCH)?;
+            Some(comes_out(body, at, out.map(|c| -c))?.0)
+        });
+        thick.is_some_and(|thick| thick >= radius - TOUCH)
+    })
+}
+
+/// The groove the plates' own reader makes of two plates with rounded edges at the faces picked, which it takes for the walls of a U or
+/// a J: with a gap between them they are filled through it, not between their edges alone (W237). `None` where it reads another one.
+fn through(picks: &[Picked], parts: &[(&str, &Body)]) -> Option<&'static str> {
+    let named: Vec<_> = picks.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
+    groove_shape_for(parts, &named).filter(|read| curved(Some(read)))
+}
+
+/// Whether the plates' own reader made a groove with a round wall of the picks.
+fn curved(read: Option<&str>) -> bool {
+    matches!(read, Some("u" | "uu" | "j" | "jj"))
 }
 
 /// A flare weld's plain fill, to read its joint with.
@@ -45,13 +81,13 @@ fn bridged(groove: &str, gap: f64) -> bool {
     crate::weld_joints::max_gap(&flare, None).is_none_or(|limit| gap <= limit.mm + GAP_SLACK)
 }
 
-/// How far apart the rounds beside two picks on two parts stand, where a flare-V bridges them.
-fn between_rounds([a, b]: [Picked; 2], parts: &[(&str, &Body)]) -> Option<f64> {
+/// The flare-V between the rounds beside two picks on two parts, where it bridges the gap between them.
+fn between_rounds([a, b]: [Picked; 2], parts: &[(&str, &Body)]) -> Option<FlareV> {
     if a.part == b.part {
         return None;
     }
     let v = rounds_side_by_side([parts[a.part].1, parts[b.part].1], [a.at?, b.at?], &PLAIN, false).ok()?;
-    bridged("flare_v", v.gap).then_some(v.gap)
+    bridged("flare_v", v.gap).then_some(v)
 }
 
 /// The flare-bevel beside two picks on two parts, a round of one lying on a flat of the other.
@@ -90,11 +126,11 @@ pub(super) fn flare_shape(read: Option<&str>, picks: &[Picked], parts: &[(&str, 
     let round = |p: &Picked| !p.edge && matches!(face_surface(parts[p.part].1, p.index), Some(FaceSurface::Cylinder { .. }));
     // (one click names the round itself: a flat one may mean any seam beside it)
     let named = picks.len() > 1 || picks.iter().any(round);
-    let curved = matches!(read, Some("u" | "uu" | "j" | "jj"));
+    let curved = curved(read);
     // (plates with rounded edges and a gap are filled through the gap, not between their edges alone)
     let fits = |gap: f64| named && (read.is_none() || (curved && gap <= TOUCH));
     pairs(picks, parts).into_iter().find_map(|pair| {
-        if (read.is_none() || curved) && named && between_rounds(pair, parts).is_some_and(fits) {
+        if (read.is_none() || curved) && named && between_rounds(pair, parts).is_some_and(|flare| fits(flare.gap)) {
             return Some("flare_v");
         }
         let bead = on_flat(pair, parts)?;
@@ -105,7 +141,7 @@ pub(super) fn flare_shape(read: Option<&str>, picks: &[Picked], parts: &[(&str, 
 /// The flare-V weld a fillet picked on two round bars side by side, or a butt weld of another groove picked
 /// beside such a channel ([`channel`]), is made as (AlexanderMech, 22 Dec: the type switches to it). `None` for any other weld. The bars
 /// give its size, so a fillet's legs, throat, end shapes and blended toes stay behind; all around it
-/// fills both channels.
+/// fills both channels. A fillet picked on the rounded edges of two plates with a gap between them is the butt weld through that gap (W237).
 pub fn rods_as_flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
     let group = match s.weld_type.as_str() {
         "fillet" => "line",
@@ -116,12 +152,13 @@ pub fn rods_as_flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSe
         return None;
     }
     let picks = picked(s, group, parts).ok()?;
+    let groove = between(&picks, parts)?;
     // (a fillet beside a rod on the flat next to a box section's corner lies on that flat, B19-20)
-    let beside = if group == "line" { rods(&picks, parts) && over_corner::read(&picks, parts).is_none() } else { channel(&picks, parts) };
+    let beside = if group == "line" { rods(&picks, parts) && over_corner::read(&picks, parts).is_none() } else { groove == "flare_v" };
     if !beside {
         return None;
     }
-    let mut flare = WeldSettings { groove: "flare_v".into(), ..s.clone() };
+    let mut flare = WeldSettings { groove: groove.into(), ..s.clone() };
     if group == "line" {
         flare.weld_type = "butt".into();
         flare.penetration = "full".into();

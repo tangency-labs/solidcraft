@@ -779,6 +779,10 @@ To configure a client by hand instead, these are the entries. OpenCode (`opencod
 }
 ```
 
+OpenCode V2 reads that too, and also keeps servers under `mcp.servers`, with `"disabled": true` in
+place of `enabled`. Where that list is there, setup uses it: a `solidcraft` entry in it is the one
+checked and refreshed, and a new one is added there.
+
 Claude Code (project `.mcp.json`, or `claude mcp add solidcraft -- solidcraft-cli mcp`; a setup
 added under the previous name keeps working, see the [compatibility notes](https://github.com/bherbruck/solidcraft/blob/main/docs/compatibility.md#mcp)):
 
