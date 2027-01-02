@@ -252,6 +252,12 @@ const NO_READ_BACK: &[&str] = &[];
 /// face and rounds less. Measured as the exports' text of the two builds, only line #8 differs:
 /// `thin_plate_spline_round.step` by -6.2e-13, `thread_crest_band.step` by -1.7e-13 and
 /// `torus_ring_flat_one_loop.step` by -2.3e-14.
+///
+/// Both `rod_doubled_edge.step` exports and `issue_38224.step` move with #45773, whose gap proof sums
+/// a spline's derivatives one direction at a time and so rounds differently. Measured as the exports'
+/// text with and without it, only line #8 differs: 0.214283057298345 -> 0.2142830572983462 and
+/// 0.0726708984398965 -> 0.07267089843979703. The second has a closed form: its edges bow 0.0363 mm
+/// off a face, and 2 x 0.0363 x (1 + 1/1024) = 0.0726708984375, which both cover.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "cd62af0b1f0f6132"),
@@ -262,7 +268,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f5811bd6d80e9a6b"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step", "cd70e3c221083ef9"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "f57f0918bda6f4d4"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "415c6e6b30885a31"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "1888321fe30c9f7c"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     // Then only that line again, to 4.263145094738702E-5 mm: it is twice the widest edge's proved
@@ -342,13 +348,14 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "747677f61238e15d"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
-    ("tests/step-regressions/issue_38224.step", "f64ff653c229f0d8"),
+    ("tests/step-regressions/issue_38224.step", "fae6bc3373c3072e"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
+    ("tests/step-regressions/pipe_spline_bore_without_a_seam.step", "9cbda4a6cce50aa8"),
     ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
-    ("tests/step-regressions/rod_doubled_edge.step", "415c6e6b30885a31"),
+    ("tests/step-regressions/rod_doubled_edge.step", "1888321fe30c9f7c"),
     ("tests/step-regressions/rounded_cylinder_spline_8_digits.step", "d14adf8ecd40cb93"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),

@@ -49,6 +49,7 @@ fn schemas_and_the_key_check_agree() {
             "head_clearance",
             "head_gap",
             "measure_from",
+            "min_wall",
             "mirror_outward",
             "modeled",
             "name",

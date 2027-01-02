@@ -197,8 +197,9 @@ mod smlib {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the other ways now, and so is one that may be wrong however it is judged, for two
             // crossings kept apart
-            let ((made, apart), written) =
-                solidcore_ops::session::noting_written_cylinders(|| solidcore_ops::session::noting_grazes(|| attempt(None)));
+            let (((made, apart), written), far) = solidcore_ops::session::noting_far_planes(|| {
+                solidcore_ops::session::noting_written_cylinders(|| solidcore_ops::session::noting_grazes(|| attempt(None)))
+            });
             match &made {
                 Ok(_) if apart => {}
                 Ok(Some(body)) => {
@@ -213,8 +214,8 @@ mod smlib {
                 Ok(None) => return made,
                 Err(e) if stopped(e) => return made,
                 // the first of the ways below, already made; made again where two crossings were
-                // kept apart, which only the run below notes
-                Err(_) if apart => {}
+                // kept apart or planes of far faces met, which only the run below notes
+                Err(_) if apart || far => {}
                 Err(_) => refused = Some((made, written)),
             }
         }
@@ -513,19 +514,22 @@ mod smlib {
     /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
     /// ([`solidcore_ops::session::settling_latitudes`]). Where one of them is one whole ball and none
     /// of those passes, it is tried last with the ball turned about its centre, its poles and seam
-    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271).
+    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271). All of that is done once
+    /// more at the bodies' own tolerances where it still fails and parallel planes of far faces gave a
+    /// finer one ([`solidcore_ops::session::settling_far_planes`], #39015). Where that fails too, the
+    /// first answer is the one returned.
     ///
     /// `attempt` makes the operation, with its whole balls turned as it is told ([`turned`]).
     fn settled<T>(operands: &[&Body], mut attempt: impl FnMut(Option<BallTurn>) -> T, passes: impl Fn(&T) -> bool) -> T {
-        if !operands.iter().any(|b| has_ball_face(b)) {
-            return attempt(None);
-        }
-        let made = solidcore_ops::session::settling_latitudes(|| attempt(None), &passes);
-        if operands.iter().any(|b| is_whole_ball(b)) {
-            solidcore_ops::session::settling_turned_balls(made, |turn| attempt(Some(turn)), passes)
-        } else {
-            made
-        }
+        let (ball, whole_ball) = (operands.iter().any(|b| has_ball_face(b)), operands.iter().any(|b| is_whole_ball(b)));
+        let once = || {
+            if !ball {
+                return attempt(None);
+            }
+            let made = solidcore_ops::session::settling_latitudes(|| attempt(None), &passes);
+            if whole_ball { solidcore_ops::session::settling_turned_balls(made, |turn| attempt(Some(turn)), &passes) } else { made }
+        };
+        solidcore_ops::session::settling_far_planes(once, &passes)
     }
 
     /// `operand`, turned about its centre by `turn` where it is one whole ball. A turned copy keeps

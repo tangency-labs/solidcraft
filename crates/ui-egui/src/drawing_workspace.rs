@@ -3195,6 +3195,44 @@ mod tests {
         h.frames(2);
         assert_eq!((own(&h).thread_symbols, own(&h).tangent_edges), (Some(true), None));
     }
+    /// Edit View offers Follow Hide Edge Lines only when the design has a body set to Hide Edge Lines,
+    /// unticked as before (#37057): the tick and OK set it, on that view alone.
+    #[test]
+    fn a_views_panel_follows_hidden_edge_lines() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"})).unwrap();
+        let label = json!({"length": 10, "width": 1, "height": 0.5, "corner": [10, 5, 2], "operation": "new", "body_name": "Label"});
+        h.app.run("solid.box", label).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top"})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let own = |h: &Harness| h.app.session.drawing("test").unwrap().view(base).unwrap().settings.follow_edge_lines;
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(h.step(&json!({"widget": "Follow Hide Edge Lines"})).is_err(), "no body hides its edge lines");
+        h.app.run("body.edge_lines", json!({"body": "Label", "show": false})).unwrap();
+        h.frames(4);
+        assert_eq!(own(&h), None, "off as before");
+        h.step(&json!({"widget": "Follow Hide Edge Lines"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(own(&h), Some(true));
+        assert_eq!(h.app.session.drawing("test").unwrap().view(base).unwrap().settings.tangent_edges, None, "nothing else is set");
+
+        // Another design's hidden edge lines can't be read: a view of one isn't offered them.
+        h.app.run("drawing.view.edit", json!({"view": made["view"], "set": {"follow_edge_lines": null}})).unwrap();
+        let mut linked = (**h.app.session.drawing("test").unwrap()).clone();
+        linked.sources[0].path = Some("other.sc".into());
+        h.app.session.doc_mut().put_drawing(std::sync::Arc::new(linked));
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(h.step(&json!({"widget": "Follow Hide Edge Lines"})).is_err(), "a linked design's view");
+    }
 
     /// Edit View turns a view's automatic centre marks on (#32487): the tick shows the kinds and
     /// limits, a kind unticked makes the kinds the view's own, and OK with Tangent edges ticked too

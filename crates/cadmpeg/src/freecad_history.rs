@@ -1,10 +1,11 @@
 //! A FreeCAD file's design history (sketches, features, parameters, placements) read from
 //! cadmpeg's decoded model in its wire form, for `crates/io` to rebuild as SolidCraft features.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cad_values::Vec3;
 use cadmpeg_core::decode::{DecodeDepth, WorkBudget};
+use cadmpeg_ir::NativeRecord;
 use cadmpeg_ir::design::refs::{Evaluated, Member, Position};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
@@ -226,6 +227,7 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         .collect();
     let types =
         features.iter().filter_map(|f| Some((f.get("id")?.as_str()?.to_string(), objects.get(f.get("native_ref")?.as_str()?)?.clone()))).collect();
+    let hidden_sketches = hidden_sketches(ir, &features);
     Ok(Arenas {
         features,
         bodies,
@@ -239,8 +241,106 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         edge_points: HashMap::new(),
         faces: ir.geometry.faces.len(),
         drawings_note: None,
+        hidden_sketches,
         stored: crate::StoredShapes::default(),
     })
+}
+
+/// Whether `property`, of an object or of its view, says that the object is hidden.
+fn says_hidden(property: &NativeRecord) -> bool {
+    let is = |field: &str, text: &str| property.field(field).is_some_and(|v| v == text);
+    is("name", "Visibility")
+        && is("type_name", "App::PropertyBool")
+        && property.field("values").is_some_and(|values| {
+            let value = values.pointer("/0/attributes/value").and_then(Value::as_str);
+            values.pointer("/0/tag").is_some_and(|tag| tag == "Bool") && value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        })
+}
+
+/// Whether an object of FreeCAD type `kind` is built from the sketches its `property` names, as a
+/// pad is from its profile. A sketch that another object is attached to, measured from, offset from
+/// or copied by is not used up by it, nor is one that some other type of object names.
+fn builds_from(kind: &str, property: &str) -> bool {
+    match kind {
+        "PartDesign::Pad"
+        | "PartDesign::Pocket"
+        | "PartDesign::Revolution"
+        | "PartDesign::Groove"
+        | "PartDesign::Hole"
+        | "PartDesign::AdditiveHelix"
+        | "PartDesign::SubtractiveHelix" => property == "Profile",
+        "PartDesign::AdditiveLoft" | "PartDesign::SubtractiveLoft" => matches!(property, "Profile" | "Sections"),
+        "PartDesign::AdditivePipe" | "PartDesign::SubtractivePipe" => {
+            matches!(property, "Profile" | "Sections" | "Spine" | "Path" | "AuxiliarySpine")
+        }
+        "Part::Extrusion" => property == "Base",
+        "Part::Revolution" => property == "Source",
+        "Part::Loft" => property == "Sections",
+        "Part::Sweep" => matches!(property, "Sections" | "Spine" | "Path"),
+        "Part::Cut" | "Part::Fuse" | "Part::Common" => matches!(property, "Base" | "Tool"),
+        "Part::MultiFuse" | "Part::MultiCommon" => property == "Shapes",
+        "Part::Compound" | "Part::Compound2" => property == "Links",
+        _ => false,
+    }
+}
+
+/// Whether hiding an object of FreeCAD type `kind` hides what its `property` lists. Hiding a plain
+/// folder does not.
+fn hides_what_it_holds(kind: &str, property: &str) -> bool {
+    match kind {
+        "PartDesign::Body" => matches!(property, "Group" | "Model"),
+        "App::Part" | "Assembly::AssemblyObject" | "Assembly::AssemblyLink" => property == "Group",
+        _ => false,
+    }
+}
+
+/// The sketches among `features` that FreeCAD does not show ([`Arenas::hidden_sketches`]).
+fn hidden_sketches(ir: &CadIr, features: &[Value]) -> HashSet<String> {
+    let Some(native) = ir.native.namespace("fcstd").map(|n| n.arenas()) else { return HashSet::new() };
+    let records = |arena: &str| native.get(arena).into_iter().flatten();
+    let text = |r: &NativeRecord, field: &str| r.field(field).and_then(|v| v.as_str().map(str::to_string));
+    // The object each view shows; none in a file saved without a window.
+    let views: HashMap<String, String> = records("gui_view_providers").filter_map(|r| Some((r.id().to_string(), text(r, "object")?))).collect();
+    let window = !views.is_empty();
+    let stated = records(if window { "gui_properties" } else { "properties" }).filter(|p| says_hidden(p)).filter_map(|p| text(p, "owner"));
+    let mut hidden: HashSet<String> = if window { stated.filter_map(|view| views.get(&view).cloned()).collect() } else { stated.collect() };
+    if hidden.is_empty() {
+        return HashSet::new();
+    }
+    let kinds: HashMap<String, String> = records("objects").filter_map(|r| Some((r.id().to_string(), text(r, "type_name")?))).collect();
+    // What each object holds (with a window) or is built from (without one).
+    let mut named: HashMap<String, Vec<String>> = HashMap::new();
+    for property in records("properties") {
+        let (Some(name), Some(owner)) = (text(property, "name"), text(property, "owner")) else { continue };
+        let kind = kinds.get(&owner).map_or("", String::as_str);
+        let follows = if window { hides_what_it_holds(kind, &name) } else { builds_from(kind, &name) };
+        if !follows {
+            continue;
+        }
+        let links = property.field("links").and_then(|l| l.as_array().cloned()).unwrap_or_default();
+        // Not an object of another file.
+        let here = links.iter().filter(|l| l.get("document").is_none_or(Value::is_null));
+        named.entry(owner).or_default().extend(here.filter_map(|l| l.get("object")?.as_str().map(str::to_string)));
+    }
+    if window {
+        // What a hidden object holds is out of sight too, and what that holds; each is followed once.
+        let mut next: Vec<String> = hidden.iter().cloned().collect();
+        while let Some(object) = next.pop() {
+            for held in named.remove(&object).into_iter().flatten() {
+                if hidden.insert(held.clone()) {
+                    next.push(held);
+                }
+            }
+        }
+    } else {
+        let used: HashSet<&String> = named.values().flatten().collect();
+        hidden.retain(|object| used.contains(object));
+    }
+    let sketches = features.iter().filter(|f| f.pointer("/definition/operation/kind").is_some_and(|kind| kind == "sketch"));
+    sketches
+        .filter(|f| f.get("native_ref").and_then(Value::as_str).is_some_and(|object| hidden.contains(object)))
+        .filter_map(|f| f.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect()
 }
 
 /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.

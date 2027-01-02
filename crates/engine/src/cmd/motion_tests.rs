@@ -2378,17 +2378,18 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     };
     let dir = out_dir("explode");
     let gif = dir.join("apart.gif");
-    let frames = |p: Value| {
+    let render = |p: Value, width: usize, height: usize| {
         let mut p = p;
         p["path"] = json!(gif.to_string_lossy());
-        p["width"] = json!(24);
-        p["height"] = json!(16);
+        p["width"] = json!(width);
+        p["height"] = json!(height);
         let r = super::animation::export_with(&s, &p, Some(&record)).unwrap();
         let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(r["frames"].as_u64(), Some(seen.len() as u64), "{r}");
-        assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (24, 16, seen.len()));
+        assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (width, height, seen.len()));
         seen
     };
+    let frames = |p| render(p, 24, 16);
     let lows = |seen: &[(Vec<[i64; 2]>, solidcraft_viewport::Camera)]| seen.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
     // A at x 0, B at x 20: each moves 10 mm out, at a steady pace.
     let at = |x: i64| vec![[x * 1000, 0], [(20 - x) * 1000, 0]];
@@ -2402,6 +2403,16 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     let mut framed = solidcraft_viewport::Camera::default();
     framed.fit(&solidcraft_render::view_bounds(&solidcraft_geom::Aabb3 { min: Vec3::new(-10.0, 0.0, 0.0), max: Vec3::new(40.0, 10.0, 10.0) }));
     assert!(round[0].1.target.dist(framed.target) < 1e-9 && (round[0].1.distance - framed.distance).abs() < 1e-9, "{:?}", round[0].1);
+    // A tall image must fit the horizontal excursion too, even on the way back.
+    let portrait = render(json!({"view":"Apart","back":true,"samples":5}), 16, 64);
+    assert_eq!(lows(&portrait), lows(&round));
+    assert!(portrait.iter().all(|(_, c)| *c == portrait[0].1));
+    assert!(portrait[0].1.target.dist(framed.target) < 1e-9);
+    assert!((portrait[0].1.distance - framed.distance * 4.0).abs() < 1e-9);
+    let partial = render(json!({"view":"Apart","samples":3,"camera":{"yaw":0.5}}), 16, 64);
+    assert!(partial.iter().all(|(_, c)| (c.distance - framed.distance).abs() < 1e-9 && (c.yaw - 0.5).abs() < 1e-9));
+    let keyed = render(json!({"view":"Apart","samples":3,"camera_keys":[{"at":0.0,"yaw":0.0},{"at":1.0,"yaw":1.0}]}), 16, 64);
+    assert!(keyed.iter().all(|(_, c)| (c.distance - framed.distance).abs() < 1e-9));
     // Without samples: 41 frames, or 81 with back (the middle one exploded).
     assert_eq!(frames(json!({"view": "Apart"})).len(), 41);
     let long = frames(json!({"view": "Up", "back": true}));
@@ -2419,6 +2430,30 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     );
     assert_eq!(r["frames"], 3, "{r}");
     assert_eq!((&*s.doc, &s.pending_moves, s.undo.len(), s.is_dirty()), (&*doc, &pending, undo, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exploded view whose moving parts are hidden, suppressed or deleted says that nothing moves.
+#[test]
+fn an_exploded_view_that_moves_no_shown_part_says_its_frames_stand_still() {
+    let dir = out_dir("explode-still");
+    let still = |s: &Session, name: &str, back: bool| {
+        let path = dir.join(name).to_string_lossy().to_string();
+        let p = json!({"view": "Away", "back": back, "path": path, "samples": 3, "width": 40, "height": 30});
+        let r = super::animation::export_with(s, &p, Some(&cpu)).unwrap();
+        r["warning"].as_str().is_some_and(|w| w.contains("moves no part that is shown"))
+    };
+    let mut s = rail();
+    run(&mut s, "explode.create", json!({"name": "Away", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    assert!(!still(&s, "shown.gif", false), "B shows and moves");
+    assert!(!still(&s, "shown-back.gif", true), "B shows and moves there and back");
+    let body = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).next_back().unwrap();
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": [body]}));
+    assert!(still(&s, "hidden.gif", false), "the moved part is hidden");
+    assert!(still(&s, "hidden", true), "the same as PNG frames");
+    run(&mut s, "browser.visibility", json!({"visible": true, "items": [body]}));
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    assert!(still(&s, "deleted.apng", false), "the moved part is deleted");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

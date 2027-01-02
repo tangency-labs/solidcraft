@@ -167,6 +167,8 @@ pub(super) fn own_corners(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<V
         let walls = seam.joint.on.map(|(_, face)| face);
         corner.picks.iter().any(|&k| super::corner_fill::runs_up_from(parts, part, walls, Some(&picks[k])))
     };
+    // (a bend's end lies on one corner alone: where the sheet is torn it meets its own wall's end too, W219)
+    let one_end = |a: &Own, b: &Own| a.picks.iter().any(|k| b.picks.contains(k) && super::corner_fill::names_a_corner(parts, &picks[*k]));
     let one_run = |a: usize, b: usize| {
         let (a, b) = (&corners[a], &corners[b]);
         ends_on(a, b)
@@ -175,6 +177,7 @@ pub(super) fn own_corners(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<V
             || cut_corner(parts, &a.joint, &b.joint)
             || runs_on(a, b)
             || runs_on(b, a)
+            || one_end(a, b)
     };
     let runs = grouped(corners.len(), one_run);
     if runs.len() < 2 {

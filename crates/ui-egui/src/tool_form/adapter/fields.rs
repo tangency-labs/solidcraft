@@ -319,7 +319,8 @@ impl Panel {
                 | A::WeldTexture { label, note: s, .. }
                 | A::SavedChoice { label, display: s, .. }
                 | A::Removable { label, summary: s, .. }
-                | A::Catalog { label, current: s, .. },
+                | A::Catalog { label, current: s, .. }
+                | A::Grouped { label, current: s, .. },
             )
             | E::Control(K::Pick { label, text: s, .. }) => NodeKind::Readout { label: text(label), value: Text::User((*s).to_owned()) },
             E::Accessory(A::GeometryPick(p, ..)) => deferred(p.label),
@@ -348,7 +349,7 @@ impl Panel {
                 A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. } | A::Drawing(_) | A::Tiles { .. } | A::Buttons { .. },
             )
             | E::Content(C::Report(_))
-            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. }) => deferred(field.id),
+            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results(_)) => deferred(field.id),
         };
         if before != self.phase
             && matches!(field.element, E::Content(C::Multiline { .. }) | E::Control(K::TimeSlider { .. } | K::Slider { .. } | K::Scrub { .. }))
