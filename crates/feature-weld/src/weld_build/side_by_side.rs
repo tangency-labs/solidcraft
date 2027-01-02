@@ -27,17 +27,24 @@ pub(super) fn own_corners(picks: [(&Picked, [f64; 3]); 2], parts: &[(&str, &Body
 }
 
 /// Whether `picks` are the sides of two round bars lying side by side, touching or no further
-/// apart than a flare-V bridges, both picked on the side of one channel between them.
+/// apart than a flare-V bridges, both picked on the side of one channel between them. The rounded edges of two plates are, too.
 pub(super) fn rods(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
-    picks.iter().all(|p| matches!(face_surface(parts[p.part].1, p.index), Some(FaceSurface::Cylinder { .. }))) && channel(picks, parts)
+    picks.iter().all(|p| matches!(face_surface(parts[p.part].1, p.index), Some(FaceSurface::Cylinder { .. }))) && between(picks, parts).is_some()
 }
 
 /// Whether two faces picked, on two parts, lie beside a flare-V: its rounds, or the flats that run on from
 /// them (the flanges of two bent channels back to back, B8-6), touching or no further apart than it bridges.
 pub(super) fn channel(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
-    let [a, b] = picks else { return false };
-    let Some(flare) = between_rounds([*a, *b], parts).filter(|_| !a.edge && !b.edge) else { return false };
-    flare.gap <= TOUCH || !(solid([a, b], flare.radii, parts) && through(picks, parts))
+    between(picks, parts) == Some("flare_v")
+}
+
+/// The groove between two faces picked as [`channel`] has them: the flare-V, or, where two plates with rounded edges stand there with a gap
+/// between them, the one through that gap. `None` for any other picks.
+fn between(picks: &[Picked], parts: &[(&str, &Body)]) -> Option<&'static str> {
+    let [a, b] = picks else { return None };
+    let flare = between_rounds([*a, *b], parts).filter(|_| !a.edge && !b.edge)?;
+    let plates = flare.gap > TOUCH && solid([a, b], flare.radii, parts);
+    Some(plates.then(|| through(picks, parts)).flatten().unwrap_or("flare_v"))
 }
 
 /// Whether the metal behind each of `picks` is at least as thick as the round beside it reaches, of the radius in `radii`: a bar, or a
@@ -53,11 +60,11 @@ fn solid(picks: [&Picked; 2], radii: [f64; 2], parts: &[(&str, &Body)]) -> bool 
     })
 }
 
-/// Whether two plates with rounded edges stand at the faces picked, which the plates' own reader takes for the walls of a U or a J:
-/// with a gap between them they are filled through it, not between their edges alone (W237).
-fn through(picks: &[Picked], parts: &[(&str, &Body)]) -> bool {
+/// The groove the plates' own reader makes of two plates with rounded edges at the faces picked, which it takes for the walls of a U or
+/// a J: with a gap between them they are filled through it, not between their edges alone (W237). `None` where it reads another one.
+fn through(picks: &[Picked], parts: &[(&str, &Body)]) -> Option<&'static str> {
     let named: Vec<_> = picks.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
-    curved(groove_shape_for(parts, &named))
+    groove_shape_for(parts, &named).filter(|read| curved(Some(read)))
 }
 
 /// Whether the plates' own reader made a groove with a round wall of the picks.
@@ -134,7 +141,7 @@ pub(super) fn flare_shape(read: Option<&str>, picks: &[Picked], parts: &[(&str, 
 /// The flare-V weld a fillet picked on two round bars side by side, or a butt weld of another groove picked
 /// beside such a channel ([`channel`]), is made as (AlexanderMech, 22 Dec: the type switches to it). `None` for any other weld. The bars
 /// give its size, so a fillet's legs, throat, end shapes and blended toes stay behind; all around it
-/// fills both channels.
+/// fills both channels. A fillet picked on the rounded edges of two plates with a gap between them is the butt weld through that gap (W237).
 pub fn rods_as_flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
     let group = match s.weld_type.as_str() {
         "fillet" => "line",
@@ -145,12 +152,13 @@ pub fn rods_as_flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSe
         return None;
     }
     let picks = picked(s, group, parts).ok()?;
+    let groove = between(&picks, parts)?;
     // (a fillet beside a rod on the flat next to a box section's corner lies on that flat, B19-20)
-    let beside = if group == "line" { rods(&picks, parts) && over_corner::read(&picks, parts).is_none() } else { channel(&picks, parts) };
+    let beside = if group == "line" { rods(&picks, parts) && over_corner::read(&picks, parts).is_none() } else { groove == "flare_v" };
     if !beside {
         return None;
     }
-    let mut flare = WeldSettings { groove: "flare_v".into(), ..s.clone() };
+    let mut flare = WeldSettings { groove: groove.into(), ..s.clone() };
     if group == "line" {
         flare.weld_type = "butt".into();
         flare.penetration = "full".into();

@@ -1743,6 +1743,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
             let flare = state.panel.weld_type == WeldType::Fillet && built.from.0.weld_type == "butt";
+            let between_bars = built.from.0.groove == "flare_v";
             let turned: Vec<([f64; 3], &'static str)> = built.beads.as_ref().map_or(Vec::new(), |preview| {
                 preview.corners.iter().filter(|c| c.2).map(|&(at, now, _, rounds)| (at, state.panel.corner_next(now, rounds))).collect()
             });
@@ -1836,7 +1837,11 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             if flare {
                 state.panel.pick_type(WeldType::Butt);
                 state.told_type = Some(WeldType::Butt);
-                app.set_status("Two round bars side by side: switched to a butt weld with a flare-V groove.", false);
+                if between_bars {
+                    app.set_status("Two round bars side by side: switched to a butt weld with a flare-V groove.", false);
+                } else {
+                    app.set_status(tr!(app, "ui.weld.switched_through_gap").to_string(), false);
+                }
             }
             let read = built.groove;
             state.panel.groove_read = read.is_some();

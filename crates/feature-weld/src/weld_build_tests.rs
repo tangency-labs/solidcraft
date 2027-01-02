@@ -650,7 +650,8 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
 
 /// W237: two plates whose top edges are rounded by 4, butted with a gap: filled through the whole gap, as with a bevel, and not
 /// only between the roundings, as the flare-V of two bars side by side is. By hand the thickness times the gap, and outside each
-/// rounding 4² (1 - π/4), along 300. With no gap it is the flare-V between them.
+/// rounding 4² (1 - π/4), along 300. With no gap it is the flare-V between them. A fillet picked on the two roundings is made as the same
+/// weld, as far apart as a flare-V bridges them (3 mm).
 #[test]
 fn plates_with_rounded_edges_are_filled_through_their_gap_w237() {
     use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -694,6 +695,20 @@ fn plates_with_rounded_edges_are_filled_through_their_gap_w237() {
             assert_eq!(s.groove, if gap == 0.0 { "flare_v" } else { "u" }, "{t} thick, gap {gap}");
             let (got, want) = (volume_of(&built(&s, &parts)), (t * gap + outside) * 300.0);
             assert!((got - want).abs() < 1e-5 * want, "{t} thick, gap {gap}: {got} against {want}");
+        }
+        // (half way round each rounding)
+        let half = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let [p, q] = [1.0, -1.0].map(|side| [150.0, side * (gap / 2.0 + 4.0 - half), t - 4.0 + half]);
+        let line = vec![face("a", a.nearest_face(p.into()).unwrap().1, p), face("b", b.nearest_face(q.into()).unwrap().1, q)];
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
+        let made = super::rods_as_flare(&s, &parts);
+        assert_eq!(made.is_some(), gap <= 3.0, "{t} thick, gap {gap}: a fillet on the roundings");
+        if let Some(s) = made {
+            assert_eq!((s.weld_type.as_str(), s.groove.as_str()), ("butt", if gap == 0.0 { "flare_v" } else { "u" }), "{t} thick, gap {gap}");
+            s.validate().unwrap();
+            assert!(s.symbol().is_ok(), "its symbol is drawn");
+            let (got, want) = (volume_of(&built(&s, &parts)), (t * gap + outside) * 300.0);
+            assert!((got - want).abs() < 1e-5 * want, "{t} thick, gap {gap}, from a fillet: {got} against {want}");
         }
     }
 }

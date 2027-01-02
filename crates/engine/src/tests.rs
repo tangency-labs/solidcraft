@@ -2104,6 +2104,31 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
     }
+    /// W237: a fillet asked on the rounded top edges (r 4) of two plates 100 x 300 x 8, 2 mm apart, is saved as the butt weld through the gap
+    /// between them, and the reply says so. With a flat face 300 (8 x 2 + 2 x 4² (1 - π/4)) = 6860.18 mm³.
+    #[test]
+    fn a_fillet_on_two_rounded_edges_is_saved_as_the_weld_through_their_gap_w237() {
+        let mut s = Session::default();
+        for (name, from, edge) in [("A", -101.0, -1.0), ("B", 1.0, 1.0)] {
+            s.execute("solid.box", &json!({"corner":[from,-150,0],"length":100,"width":300,"height":8,"operation":"new","body_name":name})).unwrap();
+            s.execute("solid.fillet", &json!({"edges":[[edge,0,8]],"radius":4,"body":name})).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let half = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let pick = |name: &str, side: f64| {
+            let at = [side * (5.0 - half), 0.0, 4.0 + half];
+            let (_, index) = world.body(name).unwrap().body.nearest_face(at.into()).unwrap();
+            json!({"body":name,"index":index,"face":at})
+        };
+        let p = json!({"weld_type":"fillet","face":"flat","size":{"a":3},"picks":{"line":[pick("A", -1.0), pick("B", 1.0)]}});
+        let r = s.execute("weld.create", &p).unwrap();
+        let told = |words: &str| r["notes"].as_array().is_some_and(|n| n.iter().any(|n| n.as_str().is_some_and(|n| n.contains(words))));
+        assert!(told("through the gap between them, not a fillet") && !told("two round bars"), "{r}");
+        let saved = &s.doc.welds[0];
+        assert_eq!((saved.settings.weld_type.as_str(), saved.settings.groove.as_str()), ("butt", "u"));
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+    }
     /// W646 (his ruling, 19 Dec: one weld and symbol per connected run): two stems 40 long on a plate, both feet
     /// in one weld.create: a weld each, a4 flat = 16 mm² by 40 = 640 mm³, in one undo step. Two feet that meet at a
     /// stem's corner are one weld. With one of the two welded already nothing is made. weld.like does the same.
