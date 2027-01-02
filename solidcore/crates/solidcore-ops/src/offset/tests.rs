@@ -27156,6 +27156,41 @@ fn a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck() {
     }
 }
 
+/// solidcraft#37994: a corner is named where its own two walls meet, not where the same walls do
+/// elsewhere. The 60 x 40 x 40 block with a notch 15 x 15 and 6 high in one upright, the part of that
+/// upright over the notch rounded `3 + d`, as a closed shell of 3: the round inside is kept, and
+/// under the notch the same two walls meet in a sharp edge.
+///
+/// The notched block has 10 faces, 24 edges and 16 vertices, a round adds 1, 3 and 2, and the hollow
+/// has as many as the outside. In the hollow the notch is 15 x 15 and 12 high, 11 under its top.
+#[test]
+fn a_shell_does_not_name_a_round_kept_above_a_sharp_corner_of_the_same_walls() {
+    crate::test_corpus::rig_fixes();
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    for d in [5e-5, 1e-4] {
+        let case = format!("{d} over the wall");
+        let block = make_box([0.0; 3], [60.0, 40.0, 40.0]).unwrap();
+        let notch = make_box([45.0, 25.0, 17.0], [20.0, 20.0, 6.0]).unwrap();
+        let block = crate::boolean::boolean(block, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let upright = edge_at(&block, [60.0, 40.0, 32.0]);
+        let r = 3.0 + d;
+        blend(&block, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        let (shelled, o) = block.copy_with_order(&order(&block)).unwrap();
+        let notes =
+            super::shell_noted(&shelled, &o, &[], -3.0, Contract::Closed, ShellRules::Usual)
+                .unwrap();
+        assert!(shelled.check(crate::CheckLevel::All).unwrap().is_valid());
+        assert_eq!(shelled.counts().unwrap(), [22, 54, 36], "{case}");
+        let outside = 96_000.0 - 1350.0 - 17.0 * corner(r);
+        let hollow = 54.0 * 34.0 * 34.0 - 2700.0 - 11.0 * corner(d);
+        let (got, want) = (volume(&shelled), outside - hollow);
+        assert!(rel(got, want) < 1e-12, "{case}: {got:.13} want {want:.13}");
+        assert!(notes.sharp_inside.is_empty(), "{case}: {notes:?}");
+    }
+}
+
 /// A boss of [`footed_boss`]: its outline, counter-clockwise, and which of its corners are
 /// rounded.
 struct Boss {
@@ -28867,6 +28902,38 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         );
         // one shell: the outer wall and the cavity's meet at the opening
         assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "wall {t}");
+    }
+}
+
+/// solidcraft#37994: nor does a cavity made on each side of the open plane take a round off.
+/// [`crossed_cut_and_join_cylinders`], its upright at (0, 57.5) rounded `1/2 + d`, shelled 1/2: the
+/// round inside is dropped at 0.00001 and named, and kept at 0.00005. The round is 10 high, its
+/// inside 1/2 less, and each adds a face, 3 edges and 2 vertices to the shell of
+/// [`crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face`].
+#[test]
+fn a_shell_names_a_round_dropped_from_a_cavity_cut_at_the_open_plane() {
+    all_fixes();
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let t = 0.5;
+    for (d, rounds) in [(1e-5, 1), (5e-5, 2)] {
+        let case = format!("{d} over the wall");
+        let (body, ..) = crossed_cut_and_join_cylinders();
+        let upright = edge_at(&body, [0.0, 57.5, 5.0]);
+        let r = t + d;
+        blend(&body, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        let inner = if rounds == 2 { corner(d) } else { 0.0 };
+        let want = volume(&body) - volume(&crossed_cylinders_cavity(t)) + (10.0 - t) * inner;
+        let (shelled, notes) = noted_shell(&body, [5.0, 50.0, 0.0], t, &case);
+        let counts = [34 + rounds, 87 + 3 * rounds, 57 + 2 * rounds];
+        assert_eq!(shelled.counts().unwrap(), counts, "{case}");
+        let got = volume(&shelled);
+        assert!(rel(got, want) < 1e-9, "{case}: {got} against {want}");
+        assert_eq!(notes.sharp_inside.len(), 2 - rounds, "{case}: {notes:?}");
+        for c in &notes.sharp_inside {
+            assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+            let [x, y, _] = c.at.unwrap();
+            assert!(x < r && y > 57.5 - r, "{case}: {c:?}");
+        }
     }
 }
 
