@@ -519,6 +519,12 @@ pub(super) fn carried_on_by_margin(
             return extended_as(k, base, Some(&wall), margin, runs);
         }
     }
+    if round.balls == RunOn::Round {
+        // (it has no runs to hold)
+        if let Some(ball) = turned_ball(k, base)? {
+            return arc_carried_on(k, base, &ball, margin);
+        }
+    }
     if !round.takes(k, base)? {
         return extended_by_margin(k, base, margin, runs);
     }
@@ -675,6 +681,38 @@ fn arc_of(k: &Kernel, base: &Surface, tol: f64) -> Result<Option<Implicit>> {
         Err(e) if e.is_cancelled() => Err(e),
         found => Ok(found.ok().flatten()),
     }
+}
+
+/// (solidcraft#45631) The sphere without its label that `base`, or the surface it is the offset
+/// of, is, as the arc its definition turns about its axis: a torus whose centre circle is a point.
+/// [`arc_of`] names none, as no axis can be read off a sphere. `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of reading the surface's form.
+fn turned_ball(k: &Kernel, base: &Surface) -> Result<Option<Implicit>> {
+    let mut carrier = base;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    let SurfaceKind::SurfOfRevolution(turned) = carrier.kind() else {
+        return Ok(None);
+    };
+    let Some(Implicit::Sphere { centre, radius }) = analytic_of(k, carrier, 0.0)?
+        .filter(|found| found.exact)
+        .map(|found| found.implicit)
+    else {
+        return Ok(None);
+    };
+    let place = turned.position();
+    let axis = place.z_axis();
+    let off = (centre - place.origin()).cross(axis).length();
+    Ok((off <= ARC_TOL).then_some(Implicit::Torus {
+        centre,
+        axis,
+        major: 0.0,
+        minor: radius,
+    }))
 }
 
 /// Whether `a` and `b` are readings of one torus, whichever way their axes point.
@@ -921,6 +959,14 @@ fn stays_on(k: &Kernel, surface: &Surface, arc: &Implicit, margin: f64) -> Resul
     Ok(true)
 }
 
+/// How a wall goes on past its side: straight along its end, or round the surface it is a part of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunOn {
+    #[default]
+    Straight,
+    Round,
+}
+
 /// Which of the walls that stay a local operation carries on round their arcs
 /// ([`carried_on_by_margin`]).
 #[derive(Debug, Clone, Default)]
@@ -934,6 +980,8 @@ pub struct Rounds {
     arcs_straight: bool,
     /// Whether this is a local operation's, not a shell's, whose walls are extended as they are held.
     local: bool,
+    /// How the spheres without a label run on ([`Self::carry_balls_on`]).
+    balls: RunOn,
 }
 
 impl Rounds {
@@ -943,12 +991,19 @@ impl Rounds {
         only: Vec::new(),
         arcs_straight: false,
         local: true,
+        balls: RunOn::Straight,
     };
 
     /// Runs the revolved arcs that are not proved tori on straight, as [`extended_by_margin`]
     /// does; the tori still carry on round their tubes.
     pub(super) fn run_arcs_straight(&mut self) {
         self.arcs_straight = true;
+    }
+
+    /// Carries a sphere without a label on round itself ([`turned_ball`]), as one with its label is,
+    /// not straight along its ends.
+    pub(super) fn carry_balls_on(&mut self) {
+        self.balls = RunOn::Round;
     }
 
     /// Whether the wall `base` carries on round its arc.
@@ -1032,6 +1087,7 @@ pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Resul
         only,
         arcs_straight: false,
         local: true,
+        balls: RunOn::Straight,
     })
 }
 
@@ -1814,8 +1870,8 @@ fn corner_of(a: Tangent, b: Tangent, c: Tangent, tangent_sine: f64) -> Option<Ve
 /// `tan_angle = 0`) or a sphere, as [`Implicit`] holds them, a bare B-spline net or the offset
 /// of one ([`net::Net`]), or a torus ([`Implicit::Torus`]), whose sections are quartics: it is
 /// bounded beside a plane ([`plane_torus_piece`]), beside a quadric or another torus and at a
-/// corner with a plane and a quadric ([`quadric::meet`]), and its move where it is a ring
-/// ([`torus_distance`]); refused anywhere else.
+/// corner with a plane and a quadric ([`quadric::meet`]), and its move ([`torus_move`]); refused
+/// anywhere else.
 #[derive(Debug, Clone)]
 enum Exact {
     Plane(Tangent),
@@ -1838,7 +1894,8 @@ fn exact_class(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<E
 /// [`exact_class`]; with `tori`, a net proved to be a torus to its rounding ([`analytic_of`],
 /// exact) is that torus and not a net (#38089). A torus's wall an earlier move carried on round
 /// its tube is held as such a net, one that runs on past the wall's edges, so they lie along its
-/// inner knots, where a meeting on a net is not bounded.
+/// inner knots, where a meeting on a net is not bounded. So is a ball without its label that is
+/// carried on round itself ([`turned_ball`]).
 ///
 /// # Errors
 ///
@@ -1851,8 +1908,18 @@ fn exact_class_reading(
 ) -> Result<Option<Exact>> {
     if tori && AnalyticSupport::of(surface).is_none() {
         if let Some(found) = analytic_of(k, surface, 0.0)? {
-            if found.exact && matches!(found.implicit, Implicit::Torus { .. }) {
-                return Ok(Some(Exact::Torus(found.implicit)));
+            match found.implicit {
+                torus @ Implicit::Torus { .. } if found.exact => {
+                    return Ok(Some(Exact::Torus(torus)));
+                }
+                // (solidcraft#45631) the corner of three equal rounds, where it is carried on
+                // round ([`turned_ball`]); another ball runs on straight, off its sphere
+                ball @ Implicit::Sphere { .. }
+                    if found.exact && turned_ball(k, surface)?.is_some() =>
+                {
+                    return Ok(Some(Exact::Quadric(ball)));
+                }
+                _ => {}
             }
         }
         // an arc whose centre is past the axis too, its `major` negative: the meeting is
@@ -2163,6 +2230,9 @@ struct TangentCircle {
 /// within `g` of its extreme are within `√(2 r g)` of the circle across, hence every meeting
 /// is within `√(2 r g) + g` of it.
 fn tangent_circle(ring: &Implicit, flat: &Exact, tolerance: f64) -> Option<TangentCircle> {
+    if let Some(end) = end_circle(ring, flat, tolerance) {
+        return Some(end);
+    }
     let Implicit::Torus {
         centre,
         axis,
@@ -2173,9 +2243,12 @@ fn tangent_circle(ring: &Implicit, flat: &Exact, tolerance: f64) -> Option<Tange
         return None;
     };
     // (a NaN fails the test)
-    if !(minor > 0.0 && major > minor) {
+    if !(minor > 0.0 && major > 0.0) {
         return None;
     }
+    // (solidcraft#45631) a torus whose tube passes its axis has its top, bottom and outer side
+    // where a ring has them, and no inner side
+    let (slack, ring) = tube_slack(axis, major, minor)?;
     let (big, r, two) = (Ivl::from(major), Ivl::from(minor), Ivl::from(2.0));
     let far = big + r;
     let c = Dv::constant(centre);
@@ -2184,7 +2257,7 @@ fn tangent_circle(ring: &Implicit, flat: &Exact, tolerance: f64) -> Option<Tange
         let (n, a) = (Dv::constant(n), Dv::constant(axis));
         length(n.cross(a)) / (length(n) * length(a))
     };
-    let slack = Ivl::from(torus_axis_slack(axis, major, minor)?);
+    let slack = Ivl::from(slack);
     let (radius, height, side, off) = match flat {
         Exact::Plane(plane) => {
             let n = Dv::constant(plane.raw);
@@ -2218,8 +2291,10 @@ fn tangent_circle(ring: &Implicit, flat: &Exact, tolerance: f64) -> Option<Tange
             let (outer_off, inner_off) = (Ivl::from(*radius) - outer, Ivl::from(*radius) - inner);
             let (at, side, off) = if outer_off.mag() <= inner_off.mag() {
                 (outer, 1.0, outer_off)
-            } else {
+            } else if ring {
                 (inner, -1.0, inner_off)
+            } else {
+                return None;
             };
             let off = Ivl::from(off.mag()) + past + own + two * far * sine(*along);
             (at, Ivl::from(0.0), side, off)
@@ -2239,6 +2314,143 @@ fn tangent_circle(ring: &Implicit, flat: &Exact, tolerance: f64) -> Option<Tange
         height,
         side,
         spread,
+    })
+}
+
+/// How far from where they touch two surfaces whose radii are at most `r`, parted by `g` there, can
+/// cross: `√(2 r g) + g`, rounded up.
+fn tangent_spread(r: Ivl, g: Ivl) -> f64 {
+    let g = Ivl::from(g.hi);
+    round_up(((Ivl::from(2.0) * r * g).sqrt() + g).hi)
+}
+
+/// How far from the circle where they touch a torus of tube radius `r`, its points at most `far`
+/// from its axis, and the cylinder that carries its tube on can cross, parted by `g` there, rounded
+/// up.
+///
+/// A point of the cylinder `s` along it from the circle's plane, over the outer half of the tube,
+/// is `A ≤ far` from the torus's axis within that plane, so `δ = √(A² + s²) − A` further from it
+/// than the circle is. That moves it off the torus by at least `√(r² + δ²) − r`. Where the two
+/// cross that is at most `g`, hence `δ² ≤ g (2 r + g)` and `s ≤ √(δ (2 far + δ))`: at the tube's top
+/// and bottom they part with the fourth power of `s` only. Over the inner half they also cross
+/// along another curve, which leaves the circle at the tube's top and bottom; a crossing next to
+/// the circle is within the same length.
+fn bend_spread(r: Ivl, far: Ivl, g: Ivl) -> f64 {
+    let (g, two) = (Ivl::from(g.hi), Ivl::from(2.0));
+    let out = (g * (two * r + g)).sqrt();
+    round_up(((out * (two * far + out)).sqrt() + g).hi)
+}
+
+/// (solidcraft#45631) The circle of its tube the torus `bend` touches the cylinder `flat` along
+/// where the one carries the other on round a corner (the round along a top's edge beside the one
+/// over the upright round at its end): the cylinder as wide as the tube, its axis a tangent of the
+/// torus's centre circle. `None` for any other pair, and where the two are not proved within
+/// `tolerance` of that.
+///
+/// The circle is about the point `c` of the centre circle nearest the cylinder's axis, square to
+/// that axis. A point of it is at the cylinder's radius but for the difference of the radii, the
+/// distance from `c` to the axis, and on the torus but for how far the axis leans out of the
+/// plane square to the torus's: each surface passes it within their sum `g`, and [`bend_spread`] is
+/// how far from it they can cross.
+fn end_circle(bend: &Implicit, flat: &Exact, tolerance: f64) -> Option<TangentCircle> {
+    let (
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        },
+        Exact::Quadric(Implicit::Cone {
+            origin,
+            axis: along,
+            radius,
+            tan_angle: 0.0,
+        }),
+    ) = (*bend, flat)
+    else {
+        return None;
+    };
+    // (a NaN fails the test)
+    if !(minor > 0.0 && major > 0.0) {
+        return None;
+    }
+    let length = |v: Dv| v.dot(v).v.sqrt();
+    let (a, d) = (axis.unitize().ok()?, along.unitize().ok()?);
+    let foot = *origin + d * (centre - *origin).dot(d);
+    let across = (foot - centre) - a * (foot - centre).dot(a);
+    let c = centre + across.unitize().ok()? * major;
+    let (at, d) = (Dv::constant(c), Dv::constant(d));
+    let on_axis = length(at.sub(Dv::constant(*origin)).cross(d)) / length(d);
+    let on_circle = torus_circle2(centre, axis, major, at).v.sqrt();
+    let leans = |n: Vec3| {
+        let n = Dv::constant(n);
+        Ivl::from((d.dot(n).v / (length(n) * length(d))).mag())
+    };
+    let own = cylinder_axis_slack(
+        match flat {
+            Exact::Quadric(q) => q,
+            _ => return None,
+        },
+        at,
+        minor,
+    )?;
+    let (slack, _) = tube_slack(axis, major, minor)?;
+    let wide = Ivl::from((Ivl::from(*radius) - Ivl::from(minor)).mag());
+    let far = Ivl::from(major) + Ivl::from(minor);
+    let size = Ivl::from(2.0) * far;
+    let gap = wide
+        + on_axis
+        + on_circle
+        + size * (leans(a) + leans(across))
+        + Ivl::from(own)
+        + Ivl::from(slack);
+    // (a NaN fails the test)
+    (gap.hi <= tolerance && gap.hi < minor).then_some(TangentCircle {
+        centre: c,
+        axis: *along,
+        radius: Ivl::from(minor),
+        height: Ivl::from(0.0),
+        side: 1.0,
+        spread: bend_spread(Ivl::from(minor), far, gap),
+    })
+}
+
+/// (solidcraft#45631) The circle a sphere and a cylinder, `a` and `c` in either order, touch along:
+/// a ball as wide as the cylinder with its centre on the axis, the corner of three equal rounds
+/// beside one of them. `None` for any other pair, and where the two are not proved within
+/// `tolerance` of that. Two tubes that part by `g` there cross within [`tangent_spread`] of it.
+fn ball_circle(a: &Implicit, c: &Implicit, tolerance: f64) -> Option<TangentCircle> {
+    let (Implicit::Sphere { centre, radius }, cylinder) = (match a {
+        Implicit::Sphere { .. } => (*a, c),
+        _ => (*c, a),
+    }) else {
+        return None;
+    };
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius: wide,
+        tan_angle: 0.0,
+    } = *cylinder
+    else {
+        return None;
+    };
+    // (a NaN fails the test)
+    if !(radius > 0.0 && wide > 0.0) {
+        return None;
+    }
+    let (at, d) = (Dv::constant(centre), Dv::constant(axis));
+    let length = |v: Dv| v.dot(v).v.sqrt();
+    let off = length(at.sub(Dv::constant(origin)).cross(d)) / length(d);
+    let own = cylinder_axis_slack(cylinder, at, radius)?;
+    let gap = Ivl::from((Ivl::from(wide) - Ivl::from(radius)).mag()) + off + Ivl::from(own);
+    (gap.hi <= tolerance && gap.hi < radius).then_some(TangentCircle {
+        centre,
+        axis,
+        radius: Ivl::from(radius),
+        height: Ivl::from(0.0),
+        side: 1.0,
+        spread: tangent_spread(Ivl::from(radius), gap),
     })
 }
 
@@ -2316,6 +2528,30 @@ fn tangent_round(
     given: &[&[(FaceId, &Surface)]],
     tolerance: f64,
 ) -> Result<Option<TangentCircle>> {
+    if let (
+        [Some(f), Some(g)],
+        [Exact::Quadric(first @ Implicit::Sphere { .. }), Exact::Quadric(second)]
+        | [Exact::Quadric(first), Exact::Quadric(second @ Implicit::Sphere { .. })],
+    ) = (faces, classes)
+    {
+        let Some(after) = ball_circle(first, second, tolerance) else {
+            return Ok(None);
+        };
+        let old = |face: FaceId| -> Result<Option<Implicit>> {
+            Ok(match crate::topology::face::p2::surface(b, face)? {
+                Some(s) => match exact_class_reading(k, s, tolerance, true)? {
+                    Some(Exact::Quadric(q)) => Some(q),
+                    _ => None,
+                },
+                None => None,
+            })
+        };
+        let before = match (old(f)?, old(g)?) {
+            (Some(first), Some(second)) => ball_circle(&first, &second, tolerance),
+            _ => None,
+        };
+        return Ok(before.map(|_| after));
+    }
     let (round, flat, flat_class) = match (faces, classes) {
         (
             [Some(f), Some(g)],
@@ -2741,14 +2977,14 @@ fn edge_hull_radius(
 
 /// A certified upper bound on the distance from `x` to the surface of class `c` at a point
 /// (a moved surface's move at a vertex); `None` for a net, whose move is bounded by the
-/// meetings on it, and for a torus whose distance is not known ([`torus_distance`]: one
-/// that is not a ring, or a point on its axis or its centre circle).
+/// meetings on it, and for a torus whose distance is not known ([`torus_move`]: a point on its
+/// axis or its centre circle).
 fn point_distance(x: Vec3, c: &Exact) -> Option<f64> {
     match c {
         Exact::Plane(t) => Some(plane_distance(x, *t)),
         Exact::Quadric(q) => Some(round_up(quadric_gap(q, Dv::constant(x)).hi)),
         Exact::Torus(t) => {
-            let far = round_up(quadric_gap(t, Dv::constant(x)).hi);
+            let far = round_up(torus_move(t, Dv::constant(x))?.v.mag());
             far.is_finite().then_some(far)
         }
         Exact::Net(_) => None,
@@ -4120,6 +4356,65 @@ fn torus_distance(torus: &Implicit, x: Dv) -> Option<Di> {
     })
 }
 
+/// (solidcraft#45631) The signed distance from the points `x` to a point of the torus, and its
+/// rate along the edge: [`torus_distance`] for a ring. A torus whose tube passes its axis
+/// (`R <= r`, the corner where a small upright round meets the round along a top) has the same
+/// point at `r` from `c0` on the ray through `x`: where that ray passes the axis, the point is on
+/// the tube's circle in the opposite half-plane, which the equation holds too. It may have a
+/// nearer point there, so this bounds a move and never a clearance. The stored axis's defect `δ`
+/// shifts it by at most [`spindle_slack`].
+fn torus_move(torus: &Implicit, x: Dv) -> Option<Di> {
+    let Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = *torus
+    else {
+        return None;
+    };
+    let (slack, ring) = tube_slack(axis, major, minor)?;
+    if ring {
+        return torus_distance(torus, x);
+    }
+    let signed = torus_circle2(centre, axis, major, x).sqrt() - Di::constant(minor);
+    Some(Di {
+        v: signed.v + Ivl::new(-slack, slack),
+        d: signed.d,
+    })
+}
+
+/// How far the torus's equation on its stored axis can lie from it, and whether it is a ring whose
+/// inner side that is known for too: [`torus_axis_slack`], or else [`spindle_slack`]. A ring whose
+/// tube all but touches its axis (an upright round twice as wide as the one along the top) has only
+/// the second.
+fn tube_slack(axis: Vec3, major: f64, minor: f64) -> Option<(f64, bool)> {
+    if major > minor {
+        if let Some(slack) = torus_axis_slack(axis, major, minor) {
+            return Some((slack, true));
+        }
+    }
+    spindle_slack(axis, major, minor).map(|slack| (slack, false))
+}
+
+/// [`torus_axis_slack`] for a torus whose tube passes its axis, and for any other, rounded up:
+/// `|δ| r + √(2 |δ|) r`. Its height differs by at most `r |δ|` as there, and two lengths with
+/// `|ρ² − ρ̃²| = |δ| h² <= 2 |δ| r²` differ by at most the root of that. `None` for radii that
+/// are not positive, `|δ| > 1/2` or a defect that is not known.
+fn spindle_slack(axis: Vec3, major: f64, minor: f64) -> Option<f64> {
+    let delta = quadric::norm_defect(axis)?.mag();
+    // (a NaN fails the test)
+    if !(major > 0.0 && minor > 0.0 && delta <= 0.5) {
+        return None;
+    }
+    if delta == 0.0 {
+        return Some(0.0);
+    }
+    let (delta, r) = (Ivl::from(delta), Ivl::from(minor));
+    let slack = (delta * r + (Ivl::from(2.0) * delta).sqrt() * r).hi;
+    slack.is_finite().then(|| round_up(slack))
+}
+
 /// The distance from every point of `x` to the surface `c`, from below: a plane's height
 /// over its normal's length; a cylinder's, a sphere's and a ring's distance
 /// ([`quadric_gap`], a cylinder's less [`cylinder_axis_slack`]). 0 (nothing known) for a cone, whose own nappe that distance is not
@@ -4137,6 +4432,20 @@ fn surface_gap(c: &Exact, x: Dv) -> f64 {
                 return 0.0;
             };
             far - Ivl::from(slack)
+        }
+        Exact::Torus(Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        }) if tube_slack(*axis, *major, *minor).is_some_and(|(_, ring)| !ring) => {
+            // outside the tube of a torus that passes its axis, as of a ring: the tube's circle in
+            // the opposite half-plane is no nearer. Inside it nothing is known
+            let Some((slack, _)) = tube_slack(*axis, *major, *minor) else {
+                return 0.0;
+            };
+            let out = torus_circle2(*centre, *axis, *major, x).v.sqrt() - Ivl::from(*minor);
+            Ivl::new(out.lo.max(0.0), out.hi.max(0.0)) - Ivl::from(slack)
         }
         Exact::Quadric(q @ Implicit::Sphere { .. }) | Exact::Torus(q) => quadric_gap(q, x),
         Exact::Quadric(_) | Exact::Net(_) => return 0.0,
@@ -5149,7 +5458,7 @@ fn quadric_distance_piece(over: Dv, mid: Dv, dt: Ivl, quadric: &Implicit) -> Pie
                 let v = p.sub(Dv::constant(centre));
                 Some((v.dot(v).sqrt() - Di::constant(radius), 1.0))
             }
-            Implicit::Torus { .. } => torus_distance(quadric, p).map(|g| (g, 1.0)),
+            Implicit::Torus { .. } => torus_move(quadric, p).map(|g| (g, 1.0)),
             Implicit::Plane { .. } => None,
         }
     };
@@ -6831,9 +7140,12 @@ pub fn local_extension_reach_across(
     // bound sees. Its new surface is proved clear of every such face's surface
     // ([`moved_face_clear`]), or the move stays refused, as it was.
     if let Some((own, s)) = own_face.and_then(|face| moved.iter().find(|(f, _)| *f == face)) {
-        if let Some(new @ (Exact::Torus(_) | Exact::Quadric(Implicit::Sphere { .. }))) =
-            exact_class(k, s, tolerance)?
-        {
+        // (solidcraft#45631) a ball without its label too; a torus without it is not asked
+        let new = match exact_class_reading(k, s, tolerance, tori)? {
+            Some(Exact::Torus(_)) => exact_class(k, s, tolerance)?,
+            new => new,
+        };
+        if let Some(new @ (Exact::Torus(_) | Exact::Quadric(Implicit::Sphere { .. }))) = new {
             if !moved_face_clear(k, b, *own, &new, moved, kept, tolerance)? {
                 return Err(uncertified());
             }
@@ -8253,6 +8565,72 @@ struct Corner {
     tolerance: f64,
 }
 
+/// (solidcraft#45631) How far from the vertex `p` the new surfaces `three` of three faces touch
+/// again, where the faces, on `were` before the move, have one tangent plane at it: a corner of
+/// rounds that run on into each other and into the flat faces, all moved by one distance. Three
+/// surfaces that touch at a point cross nowhere there, which no crossing's proof decides. The
+/// point is the foot of `p` on one of them that is no torus; every one of them must pass it
+/// within the tolerance ([`point_distance`]) and have one tangent plane there. Where they pass it
+/// by a gap, they cross within [`tangent_spread`] of it, and with a torus among them within
+/// [`bend_spread`]. `None` otherwise.
+fn touch_again(
+    p: Vec3,
+    were: [Option<Implicit>; 3],
+    three: [&Exact; 3],
+    at: &Corner,
+) -> Option<f64> {
+    let normal = |q: &Implicit, x: Vec3| quadric::value_and_normal(q, x)?.1.unitize().ok();
+    let one_plane = |normals: [Vec3; 3]| {
+        let [n, m, o] = normals;
+        n.cross(m).length() <= at.tangent_sine && n.cross(o).length() <= at.tangent_sine
+    };
+    let normals = |of: [Implicit; 3], x: Vec3| {
+        let [a, c, d] = of;
+        Some([normal(&a, x)?, normal(&c, x)?, normal(&d, x)?])
+    };
+    let [a, c, d] = were;
+    if !one_plane(normals([a?, c?, d?], p)?) {
+        return None;
+    }
+    let equation = |c: &Exact| match c {
+        Exact::Plane(t) => Some(crossing::plane_of(t)),
+        Exact::Quadric(q) | Exact::Torus(q) => Some(*q),
+        Exact::Net(_) => None,
+    };
+    let (on, flat) = three.iter().find_map(|c| match c {
+        Exact::Torus(_) => None,
+        c => Some((*c, equation(c)?)),
+    })?;
+    let (height, _) = quadric::value_and_normal(&flat, p)?;
+    let far = point_distance(p, on)?;
+    let foot = p - normal(&flat, p)? * if height > 0.0 { far } else { -far };
+    let [x, y, z] = three;
+    let (mut gap, mut wide) = (0.0_f64, 0.0_f64);
+    for c in three {
+        gap = gap.max(point_distance(foot, c)?);
+        wide = wide.max(match c {
+            Exact::Quadric(Implicit::Cone { radius, .. } | Implicit::Sphere { radius, .. }) => {
+                radius.abs()
+            }
+            Exact::Torus(Implicit::Torus { major, minor, .. }) => major.abs() + minor.abs(),
+            _ => 0.0,
+        });
+    }
+    // (a NaN fails the test)
+    let met = gap <= at.tolerance;
+    (met && one_plane(normals([equation(x)?, equation(y)?, equation(z)?], foot)?)).then(|| {
+        // (each passes the point on either side of it, so two of them part by twice the gap)
+        let (wide, gap) = (Ivl::from(wide), Ivl::from(2.0) * Ivl::from(gap));
+        let bends = three.iter().any(|c| matches!(c, Exact::Torus(_)));
+        let spread = if bends {
+            bend_spread(wide, wide, gap)
+        } else {
+            tangent_spread(wide, gap)
+        };
+        round_up(round_up(far + spread) + at.tolerance)
+    })
+}
+
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
@@ -8385,6 +8763,16 @@ fn corner(
             // cylinder along the whole edge, and their line with it has no certified plan)
             if !(is_moved(at.own) || is_moved(Some(*fc)) || is_moved(Some(*fd))) {
                 continue;
+            }
+            if nets.is_empty() {
+                let mut were = [None; 3];
+                for (was, f) in were.iter_mut().zip([at.own, Some(*fc), Some(*fd)]) {
+                    *was = standing(b, f)?;
+                }
+                if let Some(reach) = touch_again(p, were, three, at) {
+                    found.reach = found.reach.max(reach);
+                    continue;
+                }
             }
             // (solidcraft#39008) the three as they stand, in the order of the new ones above, a
             // plane's normal turned as its new one's
@@ -11172,10 +11560,10 @@ mod tests {
         x >= want - 1e-9 && x <= want * 1.0625
     }
 
-    /// A torus that is not a ring (its tube passes its axis) has no distance bound here:
-    /// moved, it stays refused.
+    /// A torus that is not a ring (its tube passes its axis) has no distance by
+    /// [`torus_distance`]; [`torus_move`] bounds its move.
     #[test]
-    fn a_moved_torus_that_is_no_ring_stays_uncertified() {
+    fn torus_distance_is_known_for_a_ring_only() {
         let ring = |major: f64, minor: f64| Implicit::Torus {
             centre: Point3::ZERO,
             axis: Vec3::Z,
@@ -11219,6 +11607,150 @@ mod tests {
         let on_axis = quadric_gap(&ring(30.0, 8.0), Dv::constant(Vec3::new(0.0, 0.0, 1.0)));
         assert!(!on_axis.hi.is_finite());
         assert!(point_distance(Vec3::new(0.0, 0.0, 1.0), &Exact::Torus(ring(30.0, 8.0))).is_none());
+    }
+
+    /// solidcraft#45631: a torus whose tube passes its axis, circle 2 and tube 3 about z, moves the
+    /// point 6 out on its equator by 1, and the point 1 past the axis, whose ray from the centre
+    /// circle runs 3 to there, by 0: the surface there is the tube's other half. From outside the
+    /// tube it is as far as a ring is, and from inside nothing is known of it.
+    #[test]
+    fn a_torus_whose_tube_passes_its_axis_bounds_a_move_and_a_gap_from_outside() {
+        let spindle = Implicit::Torus {
+            centre: Point3::ZERO,
+            axis: Vec3::Z,
+            major: 2.0,
+            minor: 3.0,
+        };
+        let holds = |found: Ivl, want: f64| {
+            assert!(
+                found.lo <= want && want <= found.hi && found.hi - found.lo < 1e-12,
+                "{found:?}, not {want}"
+            );
+        };
+        let at = |x: f64, z: f64| Dv::constant(Vec3::new(x, 0.0, z));
+        holds(torus_move(&spindle, at(6.0, 0.0)).unwrap().v, 1.0);
+        // the centre circle's point 2 out and this one are 5 apart: 3 and 4
+        holds(torus_move(&spindle, at(5.0, 4.0)).unwrap().v, 2.0);
+        holds(torus_move(&spindle, at(1.0, 0.0)).unwrap().v, -2.0);
+        let gap = |x: f64, z: f64| surface_gap(&Exact::Torus(spindle), at(x, z));
+        assert!((1.0 - 1e-12..=1.0).contains(&gap(6.0, 0.0)));
+        assert!((2.0 - 1e-12..=2.0).contains(&gap(5.0, 4.0)));
+        assert!(gap(1.0, 0.0) <= 0.0 && gap(4.0, 0.0) <= 0.0);
+        // on the centre circle there is no direction to the tube
+        assert!(point_distance(Vec3::new(2.0, 0.0, 0.0), &Exact::Torus(spindle)).is_none());
+        // a ring keeps its own distance, and an axis far from unit length has no bound
+        let ring = Implicit::Torus {
+            centre: Point3::ZERO,
+            axis: Vec3::Z,
+            major: 30.0,
+            minor: 8.0,
+        };
+        holds(torus_move(&ring, at(38.5, 0.0)).unwrap().v, 0.5);
+        assert!(spindle_slack(Vec3::new(0.0, 0.0, 2.0), 2.0, 3.0).is_none());
+        assert!(spindle_slack(Vec3::Z, 2.0, 3.0).is_some_and(|s| s <= 0.0));
+        assert!(spindle_slack(Vec3::Z, 0.0, 3.0).is_none());
+        // a tube that all but touches its axis, a rounding off unit length: a ring's bound has no
+        // answer, and the other one is a rounding's root
+        let third = 1.0 / 3.0_f64.sqrt();
+        let (slack, ring) = tube_slack(Vec3::new(third, third, third), 1.0, 1.0 - 1e-15).unwrap();
+        assert!(!ring && slack < 1e-7, "{slack}");
+    }
+
+    /// solidcraft#45631: the round along a straight edge ends on a circle across its tube, beside
+    /// the torus that carries it on round a corner and beside the ball three equal rounds meet in.
+    /// The circle is found where the two are one tube there, and not for a tube that is wider, set
+    /// off or turned by more than the tolerance.
+    #[test]
+    fn the_end_circle_of_a_round_beside_the_next_one_is_found_where_they_touch() {
+        let bend = |major: f64| Implicit::Torus {
+            centre: Point3::ZERO,
+            axis: Vec3::Z,
+            major,
+            minor: 3.0,
+        };
+        let tube = |radius: f64, off: Vec3, axis: Vec3| Implicit::Cone {
+            origin: Point3::ZERO + off,
+            axis,
+            radius,
+            tan_angle: 0.0,
+        };
+        let leaning = Vec3::new(0.01, 1.0, 0.0).unitize().unwrap();
+        // the corner's circle larger than its tube, and smaller
+        for major in [5.0, 2.0] {
+            let out = Vec3::new(major, 0.0, 0.0);
+            let beside = |radius: f64, off: Vec3, axis: Vec3| {
+                tangent_circle(&bend(major), &Exact::Quadric(tube(radius, off, axis)), 1e-5)
+            };
+            let end = beside(3.0, out + Vec3::new(0.0, 7.0, 0.0), Vec3::Y).unwrap();
+            assert!(
+                (end.centre - (Point3::ZERO + out)).length() < 1e-12,
+                "{end:?}"
+            );
+            assert!(end.axis.cross(Vec3::Y).length() < 1e-12, "{end:?}");
+            // (the fourth root of a rounding)
+            assert!(end.spread < 1e-2, "{end:?}");
+            // a tube narrower by 1e-7 crosses the torus at its top, z = 3 - 1e-7, where the torus
+            // is √(9 - z²) further from the axis than its centre circle
+            let z: f64 = 3.0 - 1e-7;
+            let past = (9.0 - z * z).sqrt();
+            let crossing = (past * (2.0 * major + past)).sqrt();
+            let spread = beside(z, out, Vec3::Y).unwrap().spread;
+            assert!(
+                crossing > 0.05 && (crossing..2.0 * crossing).contains(&spread),
+                "{spread}, {crossing}"
+            );
+            assert!(beside(3.001, out, Vec3::Y).is_none());
+            assert!(beside(3.0, out + Vec3::new(0.0, 0.0, 0.001), Vec3::Y).is_none());
+            assert!(beside(3.0, out, leaning).is_none());
+        }
+        // the corner where the plane on top, the round and the torus touch: the plane and the round
+        // both lower by 1e-7, the three cross 0.088 from it
+        let z: f64 = 3.0 - 1e-7;
+        let plane = |origin: Vec3| Implicit::Plane {
+            origin,
+            normal: Vec3::Z,
+        };
+        let out = Vec3::new(5.0, 0.0, 0.0);
+        let top = Vec3::new(5.0, 0.0, 3.0);
+        let were = [bend(5.0), tube(3.0, out, Vec3::Y), plane(top)].map(Some);
+        let lowered = Exact::Plane(Tangent {
+            point: Vec3::new(5.0, 0.0, z),
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        });
+        let (round, torus) = (
+            Exact::Quadric(tube(z, out, Vec3::Y)),
+            Exact::Torus(bend(5.0)),
+        );
+        let at = Corner {
+            vertex: crate::topology::VertexId::from_index(0),
+            own: None,
+            tangent_sine: 1e-3,
+            tolerance: 1e-5,
+        };
+        let past = (9.0 - z * z).sqrt();
+        let crossing = (past * (10.0 + past)).sqrt();
+        let reach = touch_again(top, were, [&torus, &round, &lowered], &at).unwrap();
+        assert!((crossing..0.3).contains(&reach), "{reach}, {crossing}");
+        let ball = Implicit::Sphere {
+            centre: Point3::ZERO,
+            radius: 3.0,
+        };
+        let along = tube(3.0, Vec3::new(0.0, 7.0, 0.0), Vec3::Y);
+        for end in [
+            ball_circle(&ball, &along, 1e-5),
+            ball_circle(&along, &ball, 1e-5),
+        ] {
+            let end = end.unwrap();
+            assert!((end.centre - Point3::ZERO).length() < 1e-12 && end.spread < 1e-6);
+        }
+        for other in [
+            tube(3.001, Vec3::ZERO, Vec3::Y),
+            tube(3.0, Vec3::new(0.0, 0.0, 0.001), Vec3::Y),
+            ball,
+        ] {
+            assert!(ball_circle(&ball, &other, 1e-5).is_none());
+        }
     }
 
     /// The distance from a cylinder is bounded on its equation with the axis as stored. On an

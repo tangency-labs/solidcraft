@@ -237,6 +237,45 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     sound(&s);
 }
 
+/// #45631: a 70 x 44 x 14 block with its four upright edges rounded 5 and its top rim rounded 3
+/// after them, shelled outside with its bottom open, and closed. Both were refused for a wall of any
+/// thickness ("the face can't be moved by this amount"). The shell is the part grown by the wall,
+/// less the part. At the depth `d` inside its outline, a part with the sides `l` and `w` and the
+/// corner radius `a` has the section `(l - 2 d)(w - 2 d) - (4 - pi)(a - d)²`, which is
+/// `A - P d + pi d²` for the outline's area `A` and length `P`; the rim's round of radius `b` is at
+/// the depths `b (1 - sin s)`, over the heights `b (1 - cos s)`, so its layer holds
+/// `b (A - P b (1 - pi / 4) + pi b² (5 / 3 - pi / 2))`. Equal radii make the corners balls, and
+/// upright rounds exactly twice as wide make them tubes that touch their axis.
+#[test]
+fn an_outside_shell_of_a_block_rounded_up_its_corners_and_round_its_top_builds() {
+    use std::f64::consts::PI;
+    let part = |[l, w, h]: [f64; 3], a: f64, b: f64| {
+        let (area, length) = (l * w - (4.0 - PI) * a * a, 2.0 * (l + w) - (8.0 - 2.0 * PI) * a);
+        area * (h - b) + b * (area - length * b * (1.0 - PI / 4.0) + PI * b * b * (5.0 / 3.0 - PI / 2.0))
+    };
+    for (a, b) in [(5.0, 3.0), (3.0, 3.0), (2.0, 1.0)] {
+        for (open, t) in [(true, 1.0), (true, 0.1), (false, 1.0)] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 70, "width": 44, "height": 14}));
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 7], [70, 0, 7], [70, 44, 7], [0, 44, 7]], "radius": a}));
+            run(&mut s, "solid.fillet", json!({"edges": [[35, 0, 14]], "radius": b, "tangent_chain": true}));
+            let solid = volume(&s);
+            assert!((solid - part([70.0, 44.0, 14.0], a, b)).abs() < 1e-3, "{solid}");
+            let faces = if open { json!([[35, 22, 0]]) } else { json!([]) };
+            run(&mut s, "solid.shell", json!({"faces": faces, "thickness": t, "direction": "outside"}));
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{a} {b} {open} {t}: {errors:?}");
+            let body = &s.model.state().bodies[0].body;
+            assert!(body.validity().is_empty(), "{a} {b} {open} {t}: {:?}", body.validity());
+            assert_eq!(body.shell_count(), if open { 1 } else { 2 });
+            let high = 14.0 + if open { t } else { 2.0 * t };
+            let want = part([70.0 + 2.0 * t, 44.0 + 2.0 * t, high], a + t, b + t) - part([70.0, 44.0, 14.0], a, b);
+            let got = volume(&s);
+            assert!((got - want).abs() < 1e-3, "{a} {b} {open} {t}: volume {got}, want {want}");
+        }
+    }
+}
+
 /// A 40 × 30 × 10 plate with a 3 mm hole, through or 6 deep, grown an
 /// outside shell of 2 with no face open: the wall fills the hole, so the shell is the 44 × 34 × 14
 /// block less the plate. The through hole's was refused; the blind hole came back with no wall in

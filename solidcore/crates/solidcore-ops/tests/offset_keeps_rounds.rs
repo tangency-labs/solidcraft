@@ -7,6 +7,10 @@ mod common;
 
 use std::f64::consts::PI;
 
+use solidcore::curve::curve::Curve;
+use solidcore::primitive::api_curves::create_line_segment;
+use solidcore::sweep::api_brep::create_taper_extrude;
+use solidcore::Vec3;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
@@ -425,6 +429,175 @@ fn a_pocket_wall_moved_past_touching_rounds_is_refused_without_undercut() {
                 "path1 d={d}: {refused}"
             );
             assert!((copy.volume(1e-10).unwrap() - before).abs() < 1e-9 * before);
+        }
+    }
+}
+
+/// The prism of the polygon `outline` (counter-clockwise) from z = 0 to `high`, each upright edge
+/// rounded with its radius and then the whole top rim with `top`, and the edges' tangent points:
+/// the closed-form volume of it grown by `t` on every side, the bottom too or not.
+struct RoundedPrism {
+    outline: Vec<[f64; 2]>,
+    upright: Vec<f64>,
+    top: f64,
+    high: f64,
+}
+
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+impl RoundedPrism {
+    /// At each corner: the corner, the unit direction to the next one, half the angle inside it
+    /// and how far along its two sides its round begins.
+    fn corners(&self) -> Vec<([f64; 2], [f64; 2], f64, f64)> {
+        let n = self.outline.len();
+        let to = |a: [f64; 2], b: [f64; 2]| {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = d[0].hypot(d[1]);
+            [d[0] / l, d[1] / l]
+        };
+        (0..n)
+            .map(|i| {
+                let at = self.outline[i];
+                let next = to(at, self.outline[(i + 1) % n]);
+                let last = to(at, self.outline[(i + n - 1) % n]);
+                let half = (next[0] * last[0] + next[1] * last[1]).acos() / 2.0;
+                (at, next, half, self.upright[i] / half.tan())
+            })
+            .collect()
+    }
+
+    fn build(&self) -> Body {
+        let n = self.outline.len();
+        let outline = self.outline.clone();
+        let high = self.high;
+        let b = common::built(move |k| {
+            let mut sides = Vec::new();
+            for i in 0..n {
+                let [a, c] = [outline[i], outline[(i + 1) % n]];
+                sides.push(Curve::from(create_line_segment(
+                    Vec3::new(a[0], a[1], 0.0),
+                    Vec3::new(c[0], c[1], 0.0),
+                )?));
+            }
+            let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+            create_taper_extrude(k, &sides, high, 0.0, 3, false)
+        });
+        let corners = self.corners();
+        let upright: Vec<usize> = corners
+            .iter()
+            .map(|(at, ..)| common::edge_at(&b, [at[0], at[1], high / 2.0]))
+            .collect();
+        blend(
+            &b,
+            Blend::Round,
+            &upright,
+            &self.upright,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        // the straight pieces of the rim, each picked at its middle: the round runs on over the rest
+        let mut rim = Vec::new();
+        for i in 0..n {
+            let (at, along, half, begins) = corners[i];
+            let (to, .., ends) = corners[(i + 1) % n];
+            let length = (to[0] - at[0]).hypot(to[1] - at[1]);
+            let s = (begins + length - ends) / 2.0;
+            rim.push(common::edge_at(
+                &b,
+                [at[0] + along[0] * s, at[1] + along[1] * s, high],
+            ));
+            // and the arc at the corner, at its middle
+            let last = corners[(i + n - 1) % n].1;
+            let inward = [along[0] - last[0], along[1] - last[1]];
+            let l = inward[0].hypot(inward[1]);
+            let far = self.upright[i] / half.sin() - self.upright[i];
+            let middle = [at[0] + inward[0] / l * far, at[1] + inward[1] / l * far];
+            rim.push(common::edge_at(&b, [middle[0], middle[1], high]));
+        }
+        let radii = vec![self.top; rim.len()];
+        blend(&b, Blend::Round, &rim, &radii, &[], Corners::Filled).unwrap();
+        b
+    }
+
+    /// The section `d` inside the rounded outline of area `A` and length `P` is `A - P d + pi d²`:
+    /// the outline is smooth and turns once. Below the rim's round the part is `A (high - top)`.
+    /// In it, at the angle `a` from its foot, `d = top (1 - sin a)` and the height grows by
+    /// `top sin a da`, which over a quarter turn is
+    /// `top (A - P top (1 - pi / 4) + pi top² (5 / 3 - pi / 2))`. Grown by `t`, the outline has the
+    /// area `A + P t + pi t²` and the length `P + 2 pi t`, and the round the radius `top + t`.
+    fn grown(&self, t: f64, bottom: bool) -> f64 {
+        let n = self.outline.len();
+        let (mut area, mut length) = (0.0, 0.0);
+        for (i, (at, along, half, begins)) in self.corners().into_iter().enumerate() {
+            let next = self.outline[(i + 1) % n];
+            area += (at[0] * next[1] - at[1] * next[0]) / 2.0;
+            length += (next[0] - at[0]).hypot(next[1] - at[1]);
+            // a corner's round takes its two lengths to the tangent points and puts its arc there,
+            // and the area between them is gone, or added at a corner that turns in
+            let last = self.corners()[(i + n - 1) % n].1;
+            let turns_out = last[0] * along[1] - last[1] * along[0] > 0.0;
+            let (r, arc) = (self.upright[i], PI - 2.0 * half);
+            length -= 2.0 * begins - r * arc;
+            let gone = begins * r - r * r * arc / 2.0;
+            area -= if turns_out { gone } else { -gone };
+        }
+        let (area, length) = (area + length * t + PI * t * t, length + 2.0 * PI * t);
+        let (top, high) = (self.top + t, self.high + if bottom { 2.0 * t } else { t });
+        let round =
+            area - length * top * (1.0 - PI / 4.0) + PI * top * top * (5.0 / 3.0 - PI / 2.0);
+        area * (high - top) + top * round
+    }
+}
+
+/// solidcraft#45631: a prism whose upright edges are rounded and whose top rim is rounded after
+/// them moves all its faces by one distance, the bottom with them or not, out and in: a box with
+/// wide and with narrow corners (the rim's round over a narrow one turns about a circle smaller
+/// than itself), with corners as round as the rim (each is then a piece of a ball), one turning in,
+/// walls at other angles, and corners exactly twice as wide as the rim, whose tube touches its
+/// axis. All of them were refused: at the end of each round three faces touch and cross nowhere.
+/// Each has the volume of the same part built at its new size ([`RoundedPrism::grown`]).
+#[test]
+fn a_prism_rounded_up_its_corners_and_round_its_top_moves_whole() {
+    common::all_fixes();
+    let block = vec![[0.0, 0.0], [70.0, 0.0], [70.0, 44.0], [0.0, 44.0]];
+    let bent = vec![
+        [0.0, 0.0],
+        [71.0, 3.0],
+        [69.0, 26.0],
+        [31.0, 24.0],
+        [28.0, 60.0],
+        [0.0, 57.0],
+    ];
+    let parts = [
+        (&block, vec![5.0; 4], 3.0, 14.0),
+        (&block, vec![3.0; 4], 3.0, 14.0),
+        (&block, vec![4.0, 2.0, 7.0, 2.0], 2.0, 5.0),
+        (&bent, vec![6.0, 2.5, 8.0, 4.5, 2.5, 3.0], 2.5, 20.0),
+        (&bent, vec![3.4, 3.4, 3.4, 7.0, 3.4, 3.4], 1.7, 20.0),
+    ];
+    for (outline, upright, top, high) in parts {
+        let part = RoundedPrism {
+            outline: outline.clone(),
+            upright,
+            top,
+            high,
+        };
+        for (t, bottom) in [(-1.5, true), (0.01, false), (4.0, false)] {
+            let b = part.build();
+            let (record, order) = b.to_record().unwrap();
+            let floor = b.face_at(&order, [15.0, 12.0, 0.0], 1e-6).unwrap();
+            let faces: Vec<usize> = (0..record.faces.len())
+                .filter(|&f| bottom || Some(f) != floor)
+                .collect();
+            offset_faces(&b, &order, &faces, t).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+            let (got, want) = (b.volume(1e-10).unwrap(), part.grown(t, bottom));
+            let of = (&part.upright, top, t, bottom);
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{of:?}: {got}, not {want}"
+            );
         }
     }
 }

@@ -1,0 +1,196 @@
+{
+ "area": "shell",
+ "bodies": {
+  "b17": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b25": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b26": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b17"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b18"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b18"
+   ],
+   "op": "offset_faces",
+   "outputs": [
+    "b19"
+   ],
+   "params": {
+    "distance": 1.0,
+    "faces": {
+     "kind": "face",
+     "picked": [
+      {
+       "at": [],
+       "index": 0
+      },
+      {
+       "at": [],
+       "index": 1
+      },
+      {
+       "at": [],
+       "index": 2
+      },
+      {
+       "at": [],
+       "index": 3
+      },
+      {
+       "at": [],
+       "index": 4
+      },
+      {
+       "at": [],
+       "index": 5
+      },
+      {
+       "at": [],
+       "index": 6
+      },
+      {
+       "at": [],
+       "index": 7
+      },
+      {
+       "at": [],
+       "index": 8
+      },
+      {
+       "at": [],
+       "index": 9
+      },
+      {
+       "at": [],
+       "index": 11
+      },
+      {
+       "at": [],
+       "index": 12
+      },
+      {
+       "at": [],
+       "index": 13
+      },
+      {
+       "at": [],
+       "index": 14
+      },
+      {
+       "at": [],
+       "index": 15
+      },
+      {
+       "at": [],
+       "index": 16
+      },
+      {
+       "at": [],
+       "index": 17
+      }
+     ]
+    }
+   }
+  },
+  {
+   "inputs": [
+    "b25",
+    "b26"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b27"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  }
+ ],
+ "case": "shell-outside-over-rounded-corners-and-a-rounded-rim",
+ "expected": {
+  "body_count": 1,
+  "method": "The wall is the part grown by 1 mm, its bottom left where it is, less the part. At the depth d inside its outline a part of area A and outline length P has the section A - P d + pi d^2. The rim's round of radius b is at the depths b (1 - sin s), where its height grows by b sin s ds, so the part holds A (h - b) + b (A - P b (1 - pi/4) + pi b^2 (5/3 - pi/2)). The part: A = 70 x 44 - (4 - pi) 5^2, P = 228 - (8 - 2 pi) 5, h = 14, b = 3: 42403.905891. Grown: A = 72 x 46 - (4 - pi) 6^2, P = 236 - (8 - 2 pi) 6, h = 15, b = 4: 48460.768806. V = 6056.862914 mm3.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#45631"
+  ],
+  "tolerance": {
+   "rel": 1e-08
+  },
+  "volume_mm3": 6056.862914,
+  "what": "a block with its four upright edges rounded 5 mm and its top rim 3 mm after them, shelled 1 mm outward with its bottom open: at each end of a round over a corner three faces touch and cross nowhere"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 80,
+   "faces": 35,
+   "vertices": 48
+  }
+ },
+ "records": "shell-outside-over-rounded-corners-and-a-rounded-rim.bodies.json.gz",
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b27"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 12338.377742943763,
+   "body_count": 1,
+   "edges": 80,
+   "faces": 35,
+   "vertices": 48,
+   "volume_mm3": 6056.86291432594
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#45631"
+ ],
+ "traced_ops": [
+  "extrude",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "merge_faces_keeping_edges",
+  "tagged",
+  "offset_faces",
+  "tagged",
+  "merge_faces_keeping_edges",
+  "tagged",
+  "offset_faces",
+  "boolean_tagged"
+ ],
+ "ungraded": [],
+ "what": "a block with its four upright edges rounded 5 mm and its top rim 3 mm after them, shelled 1 mm outward with its bottom open: at each end of a round over a corner three faces touch and cross nowhere",
+ "why_not": []
+}
