@@ -601,3 +601,31 @@ fn a_view_that_cant_be_numbered_still_places_its_list() {
     assert!(s.doc.assembly.item_numbers.is_empty());
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
 }
+
+#[test]
+fn table_fonts_match_the_faces_and_glyphs_of_the_individual_words() {
+    use solidcraft_geom::paper::{ObjectKind, Scene};
+    use solidcraft_sketch::TextStyle;
+
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let d = s.drawing("test").unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let record = d.tables.by_id(table).unwrap();
+    let placed = place(&s, d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let mut expected = Scene::new(Vec2::new(420.0, 297.0), Vec::new());
+    let mut count = 0;
+    let cells = std::iter::once(&placed.layout.heading).chain(&placed.layout.rows).flat_map(|row| &row.cells);
+    for line in cells.flat_map(|cell| &cell.lines) {
+        let word = lettering.lines(&line.text, record.table.cap_mm, None, &TextStyle::default()).unwrap();
+        if let Some((_, fonts)) = word.set(line.at, 0.0).unwrap() {
+            count += fonts.len();
+            expected.add_fonts(fonts);
+        }
+    }
+    assert!(!expected.fonts.is_empty() && count > expected.fonts.len());
+    let paper = placed.paper(table, ObjectKind::PartsList, record.table.cap_mm, &lettering);
+    assert_eq!(paper.fonts, expected.fonts);
+    assert_eq!(paper.why, None);
+}
