@@ -132,8 +132,45 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
             .map_err(|e| SketchError::Invalid(format!("font file `{name}` is not a TrueType/OpenType font: {e}")))?;
         return Ok(FontData { bytes: FontBytes::File(path, bytes), index, weight: None, heavier: false });
     }
-    find_family_in(&font_dirs(), name)?
-        .ok_or_else(|| SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path")))
+    find_family_in(&font_dirs(), name)?.ok_or_else(|| unknown_font(&font_dirs(), name))
+}
+
+/// Why no installed family is called `name`. macOS also lists fonts in its old suitcase format:
+/// a file without an extension whose font is in the resource fork, so that it reads as empty
+/// (#44163). One of those is installed, only not readable here, and the message says so.
+fn unknown_font(dirs: &[PathBuf], name: &str) -> SketchError {
+    unknown_font_checked(dirs, name, check_font_file)
+}
+
+/// [`unknown_font`] looking only where `check` lets the search for fonts look.
+fn unknown_font_checked(dirs: &[PathBuf], name: &str, check: impl Fn(&Path) -> std::result::Result<(), String>) -> SketchError {
+    let wanted = normalize(name);
+    let mut folders: Vec<(PathBuf, u8)> = dirs.iter().map(|dir| (dir.clone(), 0)).collect();
+    while let Some((folder, depth)) = folders.pop() {
+        if check(&folder).is_err() {
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if check(&path).is_err() {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() && depth < 2 {
+                folders.push((path, depth + 1));
+            } else if kind.is_file()
+                && path.extension().is_none()
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| normalize(n) == wanted)
+                && entry.metadata().is_ok_and(|m| m.len() == 0)
+            {
+                return SketchError::Invalid(format!(
+                    "font `{name}` is installed as an old font suitcase ({}), which can't be read: choose a .ttf or .otf font",
+                    path.display()
+                ));
+            }
+        }
+    }
+    SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path"))
 }
 
 /// The file a font name means (`~` and `%VAR%` expanded), or `None` for a family name.
@@ -189,7 +226,7 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
         return Err(SketchError::Invalid("the font name is too long".into()));
     }
     let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), trimmed, bold, italic)? else {
-        return Err(SketchError::Invalid(format!("unknown font `{trimmed}`: not an installed font family, and not a .ttf/.otf file path")));
+        return Err(unknown_font(&dirs(), trimmed));
     };
     if bold && !face_bold {
         data.embolden();
@@ -1698,5 +1735,33 @@ mod tests {
         // A full name still finds its face, whatever style is asked (it is the only one by that name).
         assert!(face("Arial Bold", true, false).score("arialbold", false, false) > 0);
         assert_eq!(face("Arial", false, false).score("times", false, false), 0);
+    }
+
+    #[test]
+    fn a_suitcase_font_is_named_as_one_that_cant_be_read() {
+        let root = std::env::temp_dir().join(format!("solidcraft-suitcase-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Microsoft")).unwrap();
+        std::fs::write(root.join("Microsoft").join("Century Gothic"), b"").unwrap();
+        std::fs::write(root.join("Other"), b"not empty").unwrap();
+        let dirs = [root.clone()];
+        let said = unknown_font(&dirs, "century gothic").to_string();
+        assert!(said.contains("font suitcase") && said.contains("Century Gothic"), "{said}");
+        for name in ["Other", "Garamond"] {
+            let said = unknown_font(&dirs, name).to_string();
+            assert!(said.contains("not an installed font family"), "{said}");
+        }
+        // A folder or a file the search for fonts may not look at stays unread here too.
+        for refused in ["Microsoft", "Century Gothic"] {
+            let check = |p: &Path| if p.ends_with(refused) { Err("no".to_string()) } else { Ok(()) };
+            let said = unknown_font_checked(&dirs, "century gothic", check).to_string();
+            assert!(said.contains("not an installed font family"), "{said}");
+        }
+        // Neither a folder nor a file that the search may not look at is looked at.
+        for refused in [root.join("Microsoft"), root.join("Microsoft").join("Century Gothic")] {
+            let check = |p: &Path| if p == refused { Err("refused".to_string()) } else { Ok(()) };
+            let said = unknown_font_checked(&dirs, "century gothic", check).to_string();
+            assert!(said.contains("not an installed font family"), "{said}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
