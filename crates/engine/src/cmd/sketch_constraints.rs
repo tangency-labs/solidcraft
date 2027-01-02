@@ -547,6 +547,7 @@ fn run_auto(
 
 fn auto(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let live_driven = super::sketch::measured_now(s);
+    let paper = s.sheet_sketching();
     let (AutoConstrained { added, dof, stopped }, info) = edit(s, p, cmd, false, |sk, doc| {
         let datum = match str_(p, "datum") {
             Some(r) => sk.resolve_point(r).ok_or_else(|| bad(cmd, format!("unknown point `{r}`")))?,
@@ -555,7 +556,7 @@ fn auto(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         // Values of existing dimensions must be applied (and reached from the stored solved
         // state) before judging degrees of freedom; a sketch they would turn over keeps its
         // stored geometry, as the edit's own solve then refuses them.
-        let rep = super::sketch::solve_current(sk, doc, live_driven.as_ref())?;
+        let rep = super::sketch::solve_current(sk, doc, live_driven.as_ref(), paper)?;
         if !rep.keeps_orientation() {
             return Err(bad(cmd, rep.failure(|f| format!("the sketch constraints conflict ({f})"))));
         }
@@ -580,7 +581,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     // Closing the group it left open changes the freedom the reply reports.
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
-        let rep = super::sketch::solve_current(&mut sk, &s.doc, super::sketch::measured_now(s).as_ref())?;
+        let rep = super::sketch::solve_current(&mut sk, &s.doc, super::sketch::measured_now(s).as_ref(), false)?;
         r["dof"] = Value::from(rep.shown_dof());
         r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }

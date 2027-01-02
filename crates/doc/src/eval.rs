@@ -8364,6 +8364,25 @@ impl Document {
         evaluation_values(self).0
     }
 
+    /// The values a sketch is solved with, by the rebuild and by every edit, drag and preview, so
+    /// what an edit stores is what is shown (#39384): the parameters (`live_driven` as
+    /// [`Document::param_values_with`] takes it), and the design's length unit. A drawing sheet
+    /// (`paper`) reads its bare numbers in mm.
+    pub fn sketch_values(&self, live_driven: Option<&BTreeMap<String, Value>>, paper: bool) -> BTreeMap<String, Value> {
+        let mut vals = self.param_values_with(live_driven).0;
+        vals.extend(self.bare_values(paper));
+        vals
+    }
+
+    /// How a bare number in a length reads: the design's length unit, when that is not mm. None on
+    /// a drawing sheet (`paper`), which reads it in mm.
+    pub(crate) fn bare_values(&self, paper: bool) -> BTreeMap<String, Value> {
+        match expr::unit_info(self.units.trim()) {
+            Some((Kind::Length, scale)) if !paper && scale != 1.0 => BTreeMap::from([(DESIGN_LEN.to_string(), Value::num(scale))]),
+            _ => BTreeMap::new(),
+        }
+    }
+
     /// A placement point read as the features read it: the parameters, and a bare number
     /// beside them in the design's length unit (#9015).
     pub fn eval_point(&self, p: &crate::PointExpr) -> Result<Vec3> {
@@ -8434,11 +8453,7 @@ pub(crate) fn evaluation_values(doc: &Document) -> (BTreeMap<String, Value>, BTr
 
 /// Parameter values `vals` with the design's length unit beside them, as features read bare numbers.
 fn evaluation_values_from(doc: &Document, mut vals: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
-    if let Some((Kind::Length, scale)) = expr::unit_info(doc.units.trim())
-        && scale != 1.0
-    {
-        vals.insert(DESIGN_LEN.into(), Value::num(scale));
-    }
+    vals.extend(doc.bare_values(false));
     vals
 }
 

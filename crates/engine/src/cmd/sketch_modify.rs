@@ -1245,7 +1245,7 @@ fn release_trim_offsets(
         }
         // A parameter edit may have changed the evaluated source or offset distance without
         // rewriting stored points; materialize the current solved geometry before releasing.
-        let report = solve_current(sk, doc, live_driven)?;
+        let report = solve_current(sk, doc, live_driven, false)?;
         if !report.keeps_orientation() {
             return Err(bad(cmd, unsolved(&report, "cannot release an offset with conflicting dimensions")));
         }
@@ -1404,7 +1404,7 @@ fn release_offsets(
     if affected.is_empty() {
         return Ok(Vec::new());
     }
-    let report = solve_current(sk, doc, live_driven)?;
+    let report = solve_current(sk, doc, live_driven, false)?;
     if !report.keeps_orientation() {
         return Err(bad(cmd, unsolved(&report, "cannot release an offset with conflicting dimensions")));
     }
@@ -2768,7 +2768,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         // The sheet receiver has already solved the exact paper-owned sketch.
         // Model-only parameter evaluation would discard sheet expressions.
         if !on_sheet {
-            let rep = solve_current(sk, doc, live_driven.as_ref())?;
+            let rep = solve_current(sk, doc, live_driven.as_ref(), false)?;
             if !rep.keeps_orientation() {
                 return Err(bad(cmd, unsolved(&rep, "solve the existing sketch constraints before extending")));
             }
@@ -4618,7 +4618,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
             arcs.push(arc_id);
         }
-        release_holds_that_block(doc, live_driven.as_ref(), &stored, sk, &mut kept);
+        release_holds_that_block(doc, live_driven.as_ref(), on_sheet, &stored, sk, &mut kept);
         // A later corner that uses up a line takes the tangency an earlier one put on it.
         cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
         let used_up = UsedUp::of(&mut kept, &held);
@@ -4861,6 +4861,7 @@ fn retarget_line_hold(kind: &mut ConstraintKind, from: usize, to: usize) -> bool
 fn release_holds_that_block(
     doc: &solidcraft_doc::Document,
     live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    paper: bool,
     stored: &solidcraft_sketch::DrivingValues,
     sk: &mut Sketch,
     kept: &mut [CornerKept],
@@ -4872,7 +4873,7 @@ fn release_holds_that_block(
         return;
     }
     // A sheet's dimensions hold expressions of their own, already worked out in the sketch.
-    let (mut values, _) = doc.param_values_with(live_driven);
+    let mut values = doc.sketch_values(live_driven, paper);
     for c in &sk.constraints {
         if let (Some(name), Some(value)) = (&c.param, c.kind.value()) {
             values.entry(name.clone()).or_insert(if c.kind.is_angle() { Amount::angle(value) } else { Amount::length(value) });
@@ -7236,7 +7237,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(unknown_curve_error(doc, cmd, id));
             }
         }
-        let rep = solve_current(sk, doc, live_driven.as_ref())?;
+        let rep = solve_current(sk, doc, live_driven.as_ref(), false)?;
         if !rep.keeps_orientation() {
             return Err(bad(cmd, unsolved(&rep, "solve the existing sketch constraints before offsetting")));
         }
@@ -7381,7 +7382,7 @@ fn break_offset(s: &mut Session, p: &Value) -> Result<Value> {
         // A parameter edit may have changed the evaluated source without
         // rewriting the stored fit points. Break must freeze the displayed,
         // current dimensioned geometry, rather than its stale stored predecessor.
-        let rep = solve_current(sk, doc, live_driven.as_ref())?;
+        let rep = solve_current(sk, doc, live_driven.as_ref(), false)?;
         if !rep.keeps_orientation() {
             return Err(bad(cmd, unsolved(&rep, "cannot break an offset with conflicting dimensions")));
         }
