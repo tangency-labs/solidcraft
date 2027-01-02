@@ -19,15 +19,18 @@
 //!
 //! A closed curve traced round that line, and never so near it that more than three quarters of the
 //! overlap are left, goes past every part of the crossing. Any other trace of the two is then that
-//! crossing again. Every other pair of surfaces is left as it was, and so is a pair of cylinders
-//! with two crossings (`D < |r1 - r2|`) or parallel axes.
+//! crossing again. Both are proved over the whole of a curve, not at points of it: over a piece the
+//! curve stays within the hull of the piece's control points, and what is asked there holds for the
+//! hull ([`OneCrossing::turn_along`]). Every other pair of surfaces is left as it was, and so is a
+//! pair of cylinders with two crossings (`D < |r1 - r2|`) or parallel axes.
 //!
 //! A trace of such a pair is not closed across the loop either (`SurfaceIntersector::crosses_once`).
 
-use core::f64::consts::{FRAC_PI_2, TAU};
+use core::f64::consts::TAU;
 
 use crate::curve::curve::Curve;
 use crate::error::{ignored, Result};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{det, max2};
@@ -38,11 +41,24 @@ use crate::surface::surface::Surface;
 /// grows as one over it.
 const LEAST_SINE: f64 = 1e-6;
 
-/// The points of each of a curve's spans that are looked at.
-const SPAN_POINTS: u32 = 4;
-
 /// The part of the overlap that may be left at a point of a curve round the crossing.
 const MOST_LEFT: f64 = 0.75;
+
+/// How often a curve's knot span is halved until the hull of a piece tells how it turns. For a
+/// small overlap `o` and with the crossing's reach each way scaled to 1, a point `p` of
+/// `(y, v)` has `o (1 - |p|^2)` of the overlap left and the bound of [`OneCrossing::turn_along`]
+/// is `o |p - m|^2` above that, for `m` the piece's middle. The crossing itself, `|p| = 1`, passes
+/// in pieces of up to 90 degrees, and a trace that has two thirds of `o` left all along in pieces
+/// of up to 45: twice halved, a span of half the round passes in either.
+const MOST_HALVINGS: u32 = 8;
+
+/// The least a piece's control points lie towards its middle from the line of the shortest
+/// distance, as a dot product, the crossing's reach each way scaled to 1. By the rule of
+/// [`MOST_HALVINGS`] it is at least 1/8 where the piece's depth passes.
+const LEAST_TOWARDS: f64 = 0.0625;
+
+/// The part of the overlap that the rounding of a piece may come to.
+const MOST_ROUNDING: f64 = 1e-3;
 
 /// One of the two cylinders.
 struct Wall {
@@ -114,62 +130,152 @@ impl OneCrossing {
         })
     }
 
-    /// Where `point` lies round the line of the shortest distance, the crossing's reach each way
-    /// scaled to 1. `None` where the point is so near that line that over [`MOST_LEFT`] of the
-    /// overlap is left there (on the line itself, between the axes, all of it is), or as far
-    /// outside. A trace within 5e-6 of both walls stays inside that from an overlap of 1.34e-5 on.
-    fn place(&self, point: Point3) -> Option<[f64; 2]> {
-        let mut depth = 0.0;
-        let place = self.walls.each_ref().map(|wall| {
+    /// How far `point` lies from each wall's axis: across, and along the shortest distance.
+    fn offsets(&self, point: Point3) -> [[f64; 2]; 2] {
+        self.walls.each_ref().map(|wall| {
             let off = point - wall.origin;
-            let across = off.dot(wall.across);
-            depth += wall.radius - det::hypot(across, off.dot(self.normal));
-            across / wall.half_width
-        });
-        (depth.abs() <= MOST_LEFT * self.overlap).then_some(place)
+            [off.dot(wall.across), off.dot(self.normal)]
+        })
     }
 
-    /// Whether `curve`, traced on both cylinders, closes within `tolerance` and goes all the way
-    /// round their crossing. Not where it cannot be read.
+    /// Whether [`MOST_LEFT`] of the overlap, less `slack`, or less is left at `point`, and it is no
+    /// further outside than that. On the line of the shortest distance, between the axes, all of
+    /// the overlap is left. A trace within 5e-6 of both walls stays inside from an overlap of
+    /// 1.34e-5 on.
+    fn is_beside(&self, point: Point3, slack: f64) -> bool {
+        let left: f64 = self
+            .walls
+            .iter()
+            .zip(self.offsets(point))
+            .map(|(wall, [across, along])| wall.radius - det::hypot(across, along))
+            .sum();
+        left.abs() <= MOST_LEFT * self.overlap - slack
+    }
+
+    /// The angle by which a piece of a curve turns about the line of the shortest distance, the
+    /// crossing's reach each way scaled to 1, where the hull of `hull` holds the piece, `hull`'s
+    /// first and last are its ends, and each comes with the bound of its coordinates' error.
+    /// `None` where the hull does not tell it, or not that the whole piece is beside the crossing
+    /// ([`Self::is_beside`]).
+    ///
+    /// All that is asked holds for the hull once it holds for its points:
+    ///
+    /// - What is left of the overlap, the radii less the distances from the axes, is a concave
+    ///   function of the point. So it is least at one of `hull`.
+    /// - A distance from an axis is at least the offset's part along any unit direction square to
+    ///   the axis. With each wall's direction to the middle of `hull`, the radii less those parts
+    ///   are a bound from above, and an affine function of the point: greatest at one of `hull`.
+    /// - `(y, v)` is affine in the point too. Where every one of `hull` is on the middle's side of
+    ///   the origin, so is the piece, which then does not go round it: its turn is the angle
+    ///   between its ends, under half a round.
+    fn turn_along(&self, hull: &[(Point3, f64)]) -> Option<f64> {
+        let (&(first, _), &(last, _)) = (hull.first()?, hull.last()?);
+        let count = f64::from(u32::try_from(hull.len()).ok()?);
+        let (mut sum, mut error) = (Vec3::ZERO, 0.0);
+        for &(point, e) in hull {
+            sum += point;
+            error = max2(error, e);
+        }
+        // a point is off by sqrt(3) of its coordinates' error at most, and so is each of the two
+        // distances; the rest is for the rounding here. Under the next line's limit it moves
+        // `(y, v)`, scaled, by less than a thousandth: far less than `LEAST_TOWARDS`
+        let slack = 8.0 * error;
+        let precise = slack <= MOST_ROUNDING * self.overlap;
+        if !precise {
+            return None;
+        }
+        let middle = self.offsets(sum / count);
+        let far = middle.map(|[across, along]| det::hypot(across, along));
+        if !far.iter().all(|&far| far > 0.0) {
+            return None;
+        }
+        for &(point, _) in hull {
+            let (mut left, mut towards) = (0.0, 0.0);
+            let offsets = self.offsets(point);
+            for (((wall, [a, b]), [am, bm]), far) in
+                self.walls.iter().zip(offsets).zip(middle).zip(far)
+            {
+                left += wall.radius - (a * am + b * bm) / far;
+                towards += (a / wall.half_width) * (am / wall.half_width);
+            }
+            let passes = left <= MOST_LEFT * self.overlap - slack
+                && towards >= LEAST_TOWARDS
+                && self.is_beside(point, slack);
+            if !passes {
+                return None;
+            }
+        }
+        let place = |point| {
+            let [[y, _], [v, _]] = self.offsets(point);
+            let [first, second] = &self.walls;
+            [y / first.half_width, v / second.half_width]
+        };
+        let ([y0, v0], [y, v]) = (place(first), place(last));
+        Some(det::atan2(y0 * v - v0 * y, y0 * y + v0 * v))
+    }
+
+    /// The angle by which `curve`, traced on both cylinders, turns about the line of the shortest
+    /// distance from its start to its end, where it closes within `tolerance`. `None` where it does
+    /// not, or where that angle is not proved over every piece of it ([`Self::turn_along`]).
+    ///
+    /// A trace is a B-spline (`flush_crv`). A line, an ellipse, a hyperbola and a parabola are read
+    /// by the same exact control points. No other kind has any, and none is told.
     ///
     /// # Errors
     ///
     /// A cancellation or an unported step.
-    fn is_traced_by(&self, k: &Kernel, curve: &Curve, tolerance: f64) -> Result<bool> {
+    fn turn_of(&self, k: &Kernel, curve: &Curve, tolerance: f64) -> Result<Option<f64>> {
         let Some((knots, _)) = ignored(curve.knots(k, None))? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let mut params = Vec::new();
-        for (&from, &to) in knots.iter().zip(knots.iter().skip(1)) {
-            for i in 0..SPAN_POINTS {
-                params.push(from + (to - from) * (f64::from(i) / f64::from(SPAN_POINTS)));
-            }
-        }
-        params.extend(knots.last());
+        let Some(pieces) = curve.pieces() else {
+            return Ok(None);
+        };
+        // the pieces still to read and how often each was halved, the next one last
+        let mut ahead: Vec<(f64, f64, u32)> = knots
+            .iter()
+            .zip(knots.iter().skip(1))
+            .rev()
+            .map(|(&from, &to)| (from, to, 0))
+            .collect();
         let mut ends: Option<[Point3; 2]> = None;
-        let mut before: Option<[f64; 2]> = None;
         let mut turned = 0.0;
-        for t in params {
-            let Some(point) = ignored(curve.evaluate_point(k, t))? else {
-                return Ok(false);
+        while let Some((from, to, halved)) = ahead.pop() {
+            let Some(hull) = pieces.hull_points(&Extent1d::from_min_max(from, to)) else {
+                return Ok(None);
             };
-            let Some([y, v]) = self.place(point) else {
-                return Ok(false);
+            let (Some(&(first, _)), Some(&(last, _))) = (hull.first(), hull.last()) else {
+                return Ok(None);
             };
-            if let Some([y0, v0]) = before {
-                let turn = det::atan2(y0 * v - v0 * y, y0 * y + v0 * v);
-                // too far apart to tell which way round the curve went between them
-                if turn.abs() > FRAC_PI_2 {
-                    return Ok(false);
-                }
-                turned += turn;
+            // (points of the curve itself: no halving helps)
+            if !(self.is_beside(first, 0.0) && self.is_beside(last, 0.0)) {
+                return Ok(None);
             }
-            before = Some([y, v]);
-            ends = Some([ends.map_or(point, |[first, _]| first), point]);
+            if let Some(turn) = self.turn_along(&hull) {
+                turned += turn;
+                ends = Some([ends.map_or(first, |[start, _]| start), last]);
+            } else if halved < MOST_HALVINGS {
+                let mid = from + 0.5 * (to - from);
+                ahead.push((mid, to, halved + 1));
+                ahead.push((from, mid, halved + 1));
+            } else {
+                return Ok(None);
+            }
         }
-        let closed = ends.is_some_and(|[first, last]| first.distance(last) <= tolerance);
+        let closed = ends.is_some_and(|[start, end]| start.distance(end) <= tolerance);
+        Ok(closed.then_some(turned))
+    }
+
+    /// Whether `curve`, traced on both cylinders, closes within `tolerance` and goes all the way
+    /// round their crossing, once. Not where that is not proved.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::turn_of`].
+    fn is_traced_by(&self, k: &Kernel, curve: &Curve, tolerance: f64) -> Result<bool> {
+        let turned = self.turn_of(k, curve, tolerance)?;
         // (a closed curve's turns add up to a whole number of rounds)
-        Ok(closed && (turned.abs() - TAU).abs() < 1.0)
+        Ok(turned.is_some_and(|turned| (turned.abs() - TAU).abs() < 1.0))
     }
 
     /// Whether one of `curves`, traced on both cylinders, is the whole of their crossing: any other
@@ -197,6 +303,7 @@ mod tests {
     };
     use crate::intersect::surface_intersector::p2::TsectCurves;
     use crate::intersect::surface_intersector::p5::do_intersection;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
     use crate::surface::cone::Cone;
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
@@ -332,6 +439,81 @@ mod tests {
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
+    /// The curve along the chords between `points`, a cubic span for each, as a trace makes one.
+    fn through(points: &[Point3]) -> Vec<Curve> {
+        let mut controls = vec![points[0]];
+        for w in points.windows(2) {
+            let third = (w[1] - w[0]) / 3.0;
+            controls.extend([w[0] + third, w[1] - third, w[1]]);
+        }
+        let knots: Vec<f64> = (0..points.len()).map(|i| i as f64).collect();
+        let mut curves = Vec::new();
+        flush_crv(3, &controls, &knots, &mut curves).unwrap();
+        assert_eq!(curves.len(), 1);
+        curves
+    }
+
+    /// A rod along x and a hole along y that overlap by 1.5e-5, and the point `degrees` round their
+    /// crossing at `reach` of its reach each way.
+    fn square_pair(k: &Kernel) -> (OneCrossing, impl Fn(f64, f64) -> Point3) {
+        let (r, q, overlap) = (0.25, 0.5, 1.5e-5);
+        let a = rod(k, Vec3::ZERO, Vec3::X, -Vec3::Z, r);
+        let b = rod(k, (r + q - overlap) * Vec3::Z, Vec3::Y, Vec3::Z, q);
+        let one = OneCrossing::of([&a.0, &b.0]).unwrap();
+        let [across, along] = one.walls.each_ref().map(|wall| wall.half_width);
+        let at = move |degrees: f64, reach: f64| {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            Vec3::new(along * reach * cos, across * reach * sin, r)
+        };
+        (one, at)
+    }
+
+    /// What a piece's hull tells. A chord of 2 h degrees comes within cos h of the middle, and has
+    /// 1 - cos^2 h of the overlap left there: 0.59 for 100 degrees, 0.82 for 130, though both
+    /// chords' ends lie on the crossing.
+    #[test]
+    fn a_piece_is_told_only_where_its_whole_hull_is_beside_the_crossing() {
+        let k = &Kernel::default();
+        let (one, at) = square_pair(k);
+        let hull = |points: &[Point3], error: f64| {
+            let hull: Vec<(Point3, f64)> = points.iter().map(|&p| (p, error)).collect();
+            one.turn_along(&hull)
+        };
+        let chord = [at(-50.0, 1.0), at(50.0, 1.0)];
+        let turn = hull(&chord, 0.0).unwrap();
+        assert!((turn.abs() - 100.0_f64.to_radians()).abs() < 1e-3, "{turn}");
+        let back = hull(&[chord[1], chord[0]], 0.0).unwrap();
+        assert!((turn + back).abs() < 1e-12, "{turn}, {back}");
+
+        let deep = [at(-65.0, 1.0), at(65.0, 1.0)];
+        assert!(deep.iter().all(|&p| one.is_beside(p, 0.0)));
+        assert_eq!(hull(&deep, 0.0), None);
+        // a control point on the far side, though the ends are near each other
+        let past = [at(-20.0, 1.0), at(180.0, 1.0), at(20.0, 1.0)];
+        assert_eq!(hull(&past, 0.0), None);
+        // points known no better than a part of the overlap, and no points
+        assert_eq!(hull(&chord, 1e-8), None);
+        assert_eq!(hull(&[], 0.0), None);
+    }
+
+    /// A loop of long chords is told by halving them, whichever way it runs. One with a chord that
+    /// goes too near the middle is not, nor is one that goes round twice.
+    #[test]
+    fn a_loop_counts_only_once_round_and_never_near_the_middle() {
+        let k = &Kernel::default();
+        let (one, at) = square_pair(k);
+        let is_whole = |degrees: &[f64]| {
+            let points: Vec<Point3> = degrees.iter().map(|&d| at(d, 1.0)).collect();
+            one.is_among(k, &through(&points), TOLERANCE)
+        };
+        assert_eq!(is_whole(&[0.0, 100.0, 200.0, 300.0, 360.0]), Ok(true));
+        assert_eq!(is_whole(&[360.0, 300.0, 200.0, 100.0, 0.0]), Ok(true));
+        assert_eq!(is_whole(&[0.0, 130.0, 240.0, 360.0]), Ok(false));
+        let twice: Vec<f64> = (0..=72).map(|i| 10.0 * f64::from(i)).collect();
+        assert_eq!(is_whole(&twice[..37]), Ok(true));
+        assert_eq!(is_whole(&twice), Ok(false));
+    }
+
     /// Half of the loop closed across it is not the crossing traced whole, on either side of the
     /// line of the shortest distance, nor is the loop without its last piece.
     #[test]
@@ -350,19 +532,6 @@ mod tests {
             let v = sqrt(((q - under) * (q + under)).max(0.0)) * cos.signum();
             Vec3::new(-v, y, z)
         };
-        let through = |points: &[Point3]| {
-            // a cubic span along each chord
-            let mut controls = vec![points[0]];
-            for w in points.windows(2) {
-                let third = (w[1] - w[0]) / 3.0;
-                controls.extend([w[0] + third, w[1] - third, w[1]]);
-            }
-            let knots: Vec<f64> = (0..points.len()).map(|i| i as f64).collect();
-            let mut curves = Vec::new();
-            flush_crv(3, &controls, &knots, &mut curves).unwrap();
-            assert_eq!(curves.len(), 1);
-            curves
-        };
         let whole: Vec<Point3> = (0..=72).map(|i| at(i % 72)).collect();
         assert_eq!(one.is_among(k, &through(&whole), TOLERANCE), Ok(true));
         assert_eq!(
@@ -379,6 +548,85 @@ mod tests {
                 "{from}"
             );
         }
+    }
+
+    /// A curve whose points at each quarter of its knot spans go once round the crossing, but which
+    /// goes back round the other way between two of them, is not the crossing traced whole: over
+    /// all it goes round it not at all.
+    ///
+    /// With the crossing's reach scaled to 1 its first span is an arc of the unit circle, 328
+    /// degrees clockwise from (1, 0) to 32 degrees. It is `q^4 / |q|^4` for `q = (1 - t) + 16 t e^(-82 i)`,
+    /// whose control points are `e^(-82 i j)` over 1, c, (1 + 2 c^2) / 3, c and 1, c = cos 82, and
+    /// whose weights are those times `16^j` (and 0.0012, for a spline's weights are kept within 0.001
+    /// and 100). At the first quarter `q` has turned by
+    /// atan(16 sin 82 / (3 + 16 cos 82)) = 71.75 of its 82 degrees and the arc by 287, which reads
+    /// as 73 the other way. Then chords of 8 degrees go on from 32 to 360.
+    #[test]
+    fn a_turn_back_between_two_points_is_not_taken_for_the_whole() {
+        let k = &Kernel::default();
+        let (r, q, overlap) = (0.25, 0.5, 1.5e-5);
+        let a = rod(k, Vec3::ZERO, Vec3::X, -Vec3::Z, r);
+        let b = rod(k, (r + q - overlap) * Vec3::Z, Vec3::Y, Vec3::Z, q);
+        let one = OneCrossing::of([&a.0, &b.0]).unwrap();
+        let [along, across] = [one.walls[1].half_width, one.walls[0].half_width];
+        let at = |degrees: f64, reach: f64| {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            Vec3::new(along * reach * cos, across * reach * sin, r)
+        };
+        let step = 16.0_f64;
+        let c = det::cos(82.0_f64.to_radians());
+        let (mut controls, mut weights, mut weight) = (Vec::new(), Vec::new(), 0.0012);
+        for (j, part) in (0..5).zip([1.0, c, (1.0 + 2.0 * c * c) / 3.0, c, 1.0]) {
+            controls.push(at(-82.0 * f64::from(j), 1.0 / part));
+            weights.push(part * weight);
+            weight *= step;
+        }
+        let last = weights[4];
+        for i in 0..41 {
+            let (from, to) = (32.0 + 8.0 * f64::from(i), 40.0 + 8.0 * f64::from(i));
+            for j in 1..=4 {
+                let part = f64::from(j) / 4.0;
+                controls.push(at(from, 1.0) * (1.0 - part) + at(to, 1.0) * part);
+                weights.push(last);
+            }
+        }
+        let knots: Vec<f64> = (0..=42).map(f64::from).collect();
+        let mut multiplicities = [4_usize; 43];
+        multiplicities[0] = 5;
+        multiplicities[42] = 5;
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 4,
+                control_points: &controls,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                trim: None,
+            })
+            .unwrap(),
+        );
+
+        // the quarters, read as one point after another, go once round
+        let place = |i: u32| {
+            let p = curve.evaluate_point(k, f64::from(i) / 4.0).unwrap();
+            [p.x / along, p.y / across]
+        };
+        let read: f64 = (0..42 * 4)
+            .map(|i| {
+                let ([x0, y0], [x, y]) = (place(i), place(i + 1));
+                let turn = det::atan2(x0 * y - y0 * x, x0 * x + y0 * y);
+                assert!(turn.abs() < 80.0_f64.to_radians(), "{i}: {turn}");
+                turn
+            })
+            .sum();
+        assert!((read - TAU).abs() < 1e-6, "{read}");
+
+        let turned = one.turn_of(k, &curve, TOLERANCE).unwrap();
+        assert!(turned.is_some_and(|t| t.abs() < 1e-6), "{turned:?}");
+        assert_eq!(one.is_among(k, &[curve], TOLERANCE), Ok(false));
     }
 
     /// #38726: the same two walls met as a boolean meets them, their seams turned and the rod moved

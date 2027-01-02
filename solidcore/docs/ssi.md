@@ -413,13 +413,13 @@ trace from a boundary that runs on past such a tip keeps its end there, which le
 tolerance `t` of the two surfaces, not of their crossing: where they meet at the angle `a` it can run
 `t / a` beside it. A rod and a hole that overlap by 1.5e-5 cross in a loop 0.028 long and 0.004 wide.
 Its first trace passed a later start point 27 tolerances away, that start was traced too, and the loop
-was kept twice, the copies crossing each other (tangency-labs/solidcraft#38726). In the mirror image
-the later trace ran the other way round the loop, came within the tolerance of the first at its first
-step and was dropped. No distance tells such a copy from another crossing as near, but the number of
-crossings does: two cylinders with askew axes, their distance `D` between the larger radius and the
-sum of both, cross in exactly one closed curve. Once a curve found goes all the way round it, no other
-start point is traced, and such a curve replaces the parts of it traced before
-(`adv_surface_intersector/one_crossing.rs`, with the proof). Nor is a trace of such a pair closed across
+was kept twice, the copies crossing each other. In the mirror image the later trace ran the other way
+round the loop, came within the tolerance of the first at its first step and was dropped. No distance
+tells such a copy from another crossing as near, but the number of crossings does: two cylinders with
+askew axes, their distance `D` between the larger radius and the sum of both, cross in exactly one
+closed curve. Once a curve found is proved to go all the way round it, from the hulls of its pieces'
+control points and not from points along it, no other start point is traced, and such a curve replaces
+the parts of it traced before (`adv_surface_intersector/one_crossing.rs`, with the proof). Nor is a trace of such a pair closed across
 the loop: the tolerance a trace closes on its start with grows as the angle shrinks, there to 0.019, so
 from about one start in ten a span on the far side, running the other way, closed it and left a part of
 the loop out (`is_point_across_tsect_loop`). Every other pair is left to the distance.

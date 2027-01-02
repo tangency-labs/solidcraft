@@ -8,23 +8,26 @@ use super::*;
 /// lens pi ov^2 sqrt(r R) / sin 10.25 = 4.9e-09, for ov how deep the hole goes.
 #[test]
 fn a_hole_that_just_clips_a_rod_0_77_0_saved_loses_its_doubled_crossing() {
-    let measured = |s: &mut Session, want: f64, tolerance: f64, when: &str| {
+    let measured = |s: &mut Session, want: f64, edges: usize, when: &str| {
         let m = run(s, "inspect.measure", json!({}));
         let bodies = m["bodies"].as_array().unwrap();
         assert_eq!(bodies.len(), 1, "{when}: {m}");
         let found = bodies[0]["volume_mm3"].as_f64().unwrap();
-        assert!((found - want).abs() < tolerance, "{when}: {found}, {want}");
+        assert!((found - want).abs() < 1e-5, "{when}: {found}, {want}");
+        // the volume is the same either way: the edges tell which body is shown
+        let state = s.model.state();
+        assert_eq!(state.bodies.iter().map(|b| b.body.edge_count()).collect::<Vec<_>>(), [edges], "{when}");
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-hole-clips-rod-0.77.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let saved = 193.896983;
-    measured(&mut s, saved, 1e-5, "shown as saved");
+    let volume = 193.896983;
+    measured(&mut s, volume, 31, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!(said.contains("31 edges saved, 22 rebuilt"), "{said}");
-    measured(&mut s, saved, 1e-5, "kept as saved");
+    measured(&mut s, volume, 31, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    measured(&mut s, 193.896983, 1e-5, "rebuilt");
+    measured(&mut s, volume, 22, "rebuilt");
 }
