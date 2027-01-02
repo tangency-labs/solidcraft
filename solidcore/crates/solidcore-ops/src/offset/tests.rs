@@ -35057,6 +35057,417 @@ fn a_shell_with_thin_hollows_or_none_is_not_taken_for_one_that_lost_its_own() {
     shelled(&b, hollow - PI * 9.0 * 8.0, "a boss that stays solid");
 }
 
+/// A cone about z from the origin, less a hole along x through it.
+struct HoledCone {
+    /// The radius at the bottom, the radius at the top, and the height.
+    cone: [f64; 3],
+    /// The hole's axis, as its y and z, and its radius.
+    hole: [f64; 3],
+}
+
+impl HoledCone {
+    fn body(&self) -> Body {
+        let [low, high, h] = self.cone;
+        let [y, z, r] = self.hole;
+        let cone = crate::make_cone([0.0; 3], low, high, h).unwrap();
+        let drill = make_cylinder([0.0; 3], r, 4.0 * low).unwrap();
+        // the drill's axis turned from z to x
+        drill
+            .transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-2.0 * low, y, z, 1.0],
+            ])
+            .unwrap();
+        crate::boolean::boolean(cone, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The same part as near as the kernel's own calls come to SolidCraft's commands (`solid.cone`,
+    /// then `solid.cylinder` along x as a cut), which puts the seams elsewhere than [`Self::body`].
+    /// It is not the body SolidCraft hands over in every respect: that one shows a fault this one
+    /// does not (solidcraft#43193's stray point).
+    ///
+    ///
+    /// - the cone is its half section in the xz plane, the edge on the axis with it, turned once
+    ///   about -z (the side of the axis the section lies on turns the axis over), not
+    ///   [`make_cone`](crate::make_cone);
+    /// - the drill is a circle in the yz plane starting 0.6131 radians from +y toward +z (the
+    ///   app's `SEAM_ANGLE`), extruded along +x from x = -4 `low` over 8 `low`, not
+    ///   [`make_cylinder`] turned over, whose seam comes to lie under the hole;
+    /// - each body goes through its record between the steps, as the app keeps bodies.
+    fn app_body(&self) -> Body {
+        use crate::sweep::{extrude, revolve, Curve, DraftCorner};
+        let [low, high, h] = self.cone;
+        let [y, z, r] = self.hole;
+        let through_record = |b: Body| {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        };
+        let section = [[0.0; 3], [low, 0.0, 0.0], [high, 0.0, h], [0.0, 0.0, h]];
+        let section: Vec<Curve> = section
+            .iter()
+            .zip(section.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+        let circle = Curve::Arc {
+            center: [-4.0 * low, y, z],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        let along = [1.0, 0.0, 0.0];
+        let drill = extrude(
+            &[circle],
+            along,
+            8.0 * low,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let cut = crate::boolean::boolean(
+            through_record(cone),
+            through_record(drill),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        through_record(cut)
+    }
+
+    /// The volume between the heights `from` and `to` of what lies `t` or more inside the cone's
+    /// side and `t` or more outside the hole: at each height a disc less a strip across it. Every
+    /// stretch between two heights where a slice starts or ends is summed by midpoints over
+    /// `z = middle - half cos u`, which is smooth where a chord grows from nothing.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn inside(&self, t: f64, from: f64, to: f64) -> f64 {
+        let [low, high, h] = self.cone;
+        let [y, z, r] = self.hole;
+        let slope = (low - high) / h;
+        let in_from_side = t * (1.0 + slope * slope).sqrt();
+        let slice = |at: f64| {
+            let disc = low - slope * at - in_from_side;
+            if disc <= 0.0 {
+                return 0.0;
+            }
+            let half = ((r + t).powi(2) - (at - z).powi(2)).max(0.0).sqrt();
+            // the area of the disc between its middle and `x`
+            let below = |x: f64| {
+                let x = x.clamp(-disc, disc);
+                x * (disc * disc - x * x).max(0.0).sqrt() + disc * disc * det::asin(x / disc)
+            };
+            PI * disc * disc - (below(y + half) - below(y - half))
+        };
+        let mut ends = [from, to, z - r - t, z + r + t, (low - in_from_side) / slope]
+            .map(|e| e.clamp(from, to));
+        ends.sort_by(f64::total_cmp);
+        let steps = 4000_u32;
+        ends.windows(2)
+            .map(|e| {
+                let (middle, half) = (0.5 * (e[0] + e[1]), 0.5 * (e[1] - e[0]));
+                let sum: f64 = (0..steps)
+                    .map(|i| {
+                        let (sin, cos) = det::sin_cos((f64::from(i) + 0.5) * PI / f64::from(steps));
+                        slice(middle - half * cos) * sin
+                    })
+                    .sum();
+                sum * half * PI / f64::from(steps)
+            })
+            .sum()
+    }
+}
+
+/// The cone with a hole across it, and the wall, whose hole's inset ends 0.002 under the top:
+/// 141.68281731893487 + 16.458210406760475 + 49.17959033995042 = 207.32061806564577, under the
+/// top at 207.32262749821172. Open at the top, its hollow passes over the hole's inset in a
+/// sheet that thin.
+fn cone_with_the_hole_s_inset_just_under_the_top() -> (HoledCone, f64) {
+    let holed = HoledCone {
+        cone: [
+            198.249_583_122_757_49,
+            149.862_844_352_304_1,
+            207.322_627_498_211_72,
+        ],
+        hole: [0.0, 141.682_817_318_934_87, 16.458_210_406_760_475],
+    };
+    let t = 49.179_590_339_950_42;
+    let crest = holed.hole[1] + holed.hole[2] + t;
+    let under = holed.cone[2] - crest;
+    assert!(under > 0.002 && under < 0.0021, "{crest}");
+    (holed, t)
+}
+
+/// solidcraft#43193: the body SolidCraft hands the kernel for
+/// [`cone_with_the_hole_s_inset_just_under_the_top`]
+/// (`data/issue_43193_cone_with_a_hole_under_the_opening_from_the_app.smb`: `solid.cone`, then
+/// `solid.cylinder` along x from (-792.998, 0, 141.683) as a cut; the input of the shell call
+/// that failed, as the program dumped it), shelled as that call did: a copy in the body's own
+/// order, its top open, a wall of 49.17959033995042 inward, once by the usual rules under
+/// [`Contract::Closed`].
+///
+/// The hole's inset in the hollow is one face round the hole, ending on the cone's inset in a
+/// closed curve on either side, each farthest out under the hole, at (-+130.0003, 0, 76.0450).
+/// The kernel's point inside that face came out at (-130.0003, -50.0810, 184.1117): on the
+/// inset's surface, on the line round the hole through the tip at -x, but 37.48 from the face
+/// as it is trimmed, in the cone's wall 15.55 from its outside. The look for a hollow that runs
+/// into a wall measured the hollow there, took it to reach into the wall and refused a shell
+/// that is right ("the body built is not a manifold solid"). A point is now taken only where
+/// the trimmed face holds it, so the wall is measured from a point of the hollow.
+///
+/// The body is read, not built here: the same part built from the kernel's own calls is
+/// shelled right without that rule
+/// ([`a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed`]).
+///
+/// What is right is the sum over thin slices of the cones next to this: 15 596 920.58 left of
+/// 19 578 502.04. SolidCraft 0.76.0 and main build the part with 15 596 920.25, 2e-8 from it.
+#[test]
+fn the_apps_cone_whose_hole_s_inset_ends_just_under_the_opening_is_hollowed() {
+    all_fixes();
+    let (holed, t) = cone_with_the_hole_s_inset_just_under_the_top();
+    let h = holed.cone[2];
+    let solid = holed.inside(0.0, 0.0, h);
+    let hollow = holed.inside(t, t, h);
+    let body = Body::from_smb(
+        include_bytes!(
+            "../../tests/data/issue_43193_cone_with_a_hole_under_the_opening_from_the_app.smb"
+        )
+        .to_vec(),
+        false,
+    )
+    .unwrap();
+    // the bottom, the top, the cone and the hole
+    assert_eq!(body.counts().unwrap()[0], 4);
+    assert!(rel(volume(&body), solid) < 1e-6, "{solid}");
+    let (b, o) = body.copy_with_order(&body.own_order()).unwrap();
+    let top = face(&b, &o, |x| (x.min.z - h).abs() < 1e-6);
+    super::shell_noted(&b, &o, &[top], -t, Contract::Closed, ShellRules::Usual)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let got = volume(&b);
+    assert!(rel(got, solid - hollow) < 1e-6, "{got}, hollow {hollow}");
+}
+
+/// [`cone_with_the_hole_s_inset_just_under_the_top`] built here and shelled open at the top, in
+/// two layouts of its seams: as near as the kernel's calls come to SolidCraft's commands
+/// ([`HoledCone::app_body`], shelled as SolidCraft's call does it), and from
+/// [`make_cone`](crate::make_cone) and [`make_cylinder`] ([`HoledCone::body`]), the hole's seam
+/// under the hole. Both were shelled right before a hollow face's point had to lie on its
+/// trimmed face, and pass without that rule: they do not show solidcraft#43193's fault, which
+/// [`the_apps_cone_whose_hole_s_inset_ends_just_under_the_opening_is_hollowed`] does on the
+/// body SolidCraft hands over. They hold the result of this part where it is built from the
+/// kernel's own calls: the hollow that passes over the hole's inset in a sheet 0.002 thin, to
+/// the sum over thin slices of the cones next to this.
+#[test]
+fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
+    all_fixes();
+    let (holed, t) = cone_with_the_hole_s_inset_just_under_the_top();
+    let h = holed.cone[2];
+    let solid = holed.inside(0.0, 0.0, h);
+    let hollow = holed.inside(t, t, h);
+    let is_top = |x: &Extent3d| (x.min.z - h).abs() < 1e-6;
+
+    // as SolidCraft asks for the shell
+    let b = holed.app_body();
+    assert!(rel(volume(&b), solid) < 1e-6, "{solid}");
+    let (b, o) = b.copy_with_order(&b.own_order()).unwrap();
+    let top = face(&b, &o, is_top);
+    super::shell_noted(&b, &o, &[top], -t, Contract::Closed, ShellRules::Usual)
+        .unwrap_or_else(|e| panic!("as SolidCraft builds it: {e}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let got = volume(&b);
+    assert!(
+        rel(got, solid - hollow) < 1e-6,
+        "as SolidCraft builds it: {got}, hollow {hollow}"
+    );
+
+    // from the kernel's own cone and cylinder: the seam through the tips
+    let b = holed.body();
+    assert!(rel(volume(&b), solid) < 1e-6, "{solid}");
+    let o = order(&b);
+    let top = face(&b, &o, is_top);
+    shell(&b, &o, &[top], -t).unwrap_or_else(|e| panic!("{e}"));
+    let got = volume(&b);
+    assert!(rel(got, solid - hollow) < 1e-6, "{got}, hollow {hollow}");
+}
+
+/// solidcraft#43193: a cone with a hole across it, shelled inward. The wall round the hole parts the
+/// hollow, and where one of its pockets did not close, the shell came out wrong and sound:
+///
+/// - without that pocket, as the closed cone here with one of its two pockets of 8.888;
+/// - or, open at the top, with the part of the cone's own hollow that lies inside the hole's wall in
+///   its place. The cone of 14 and 6 with a wall of 7 lost 78.426 where 0.005 is right.
+///
+/// Such a shell is right or refused; the others of these cones are built. What is right is a sum
+/// over thin slices.
+#[test]
+fn a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused() {
+    all_fixes();
+    let small = HoledCone {
+        cone: [14.0, 6.0, 18.0],
+        hole: [-3.0, 7.0, 0.6],
+    };
+    let large = HoledCone {
+        cone: [20.0, 9.0, 26.0],
+        hole: [-4.5, 10.0, 1.0],
+    };
+    let part = |cone, hole| HoledCone { cone, hole };
+    let shells: [(&HoledCone, bool, &[f64], bool); 9] = [
+        (&small, true, &[1.0, 2.0], true),
+        (&small, true, &[7.0, 7.05], false),
+        (&large, true, &[10.4], false),
+        // the region inside the hole's wall in place of the hollow above it
+        (
+            &part([41.1, 23.4, 48.6], [0.0, 15.8, 3.1]),
+            true,
+            &[21.0],
+            false,
+        ),
+        (
+            &part([35.5, 17.2, 40.2], [-5.6, 15.7, 5.4]),
+            true,
+            &[15.6],
+            false,
+        ),
+        // one of two pockets beside the hole
+        (
+            &part([47.3, 34.1, 90.3], [0.0, 28.4, 3.1]),
+            false,
+            &[29.6],
+            false,
+        ),
+        (
+            &part([35.6, 16.9, 40.5], [-9.2, 19.5, 4.1]),
+            true,
+            &[15.5],
+            false,
+        ),
+        // a small pocket beside a large one
+        (
+            &part([178.5, 74.4, 265.8], [-11.6, 150.8, 22.0]),
+            true,
+            &[73.4],
+            false,
+        ),
+        (
+            &part([37.7, 13.4, 42.5], [-1.8, 25.0, 3.2]),
+            true,
+            &[11.7],
+            false,
+        ),
+    ];
+    for (holed, open, walls, built) in shells {
+        for &t in walls {
+            let what = format!("cone {:?}, hole {:?}, wall {t}", holed.cone, holed.hole);
+            let b = holed.body();
+            let h = holed.cone[2];
+            let solid = holed.inside(0.0, 0.0, h);
+            assert!(rel(volume(&b), solid) < 1e-6, "{what}: {solid}");
+            let o = order(&b);
+            let top = face(&b, &o, |x| (x.min.z - h).abs() < 1e-6);
+            let picked = if open { vec![top] } else { Vec::new() };
+            if let Err(e) = shell(&b, &o, &picked, -t) {
+                assert!(!built, "{what}: {e}");
+                continue;
+            }
+            let hollow = holed.inside(t, t, if open { h } else { h - t });
+            let got = volume(&b);
+            assert!(
+                rel(got, solid - hollow) < 1e-6,
+                "{what}: {got}, hollow {hollow}"
+            );
+        }
+    }
+}
+
+/// Two bars of radius 13 and length 80 from the origin, one along z and one leaning from it by
+/// `deg` towards x, each less `inset` at its side and its foot.
+#[allow(clippy::disallowed_methods)] // the test's own part, not ops geometry
+fn bars_through_each_other_s_ends(deg: f64, inset: f64) -> Body {
+    let (s, c) = det::sin_cos(deg.to_radians());
+    let bar = || make_cylinder([0.0, 0.0, inset], 13.0 - inset, 80.0 - inset).unwrap();
+    let leaning = bar();
+    leaning
+        .transform(&[
+            [c, 0.0, -s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    crate::boolean::boolean(bar(), leaning, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#43193: the look for a hollow that runs into a wall measures the insets of the walls
+/// only. Two bars that merge so narrowly that each passes through the other's far end, open at
+/// both ends: each bar's hollow ends on its end's plane, which crosses the other bar's side wall
+/// from the outside to its inset, so the faces that close the hollows there lie in a wall. What is
+/// right is the two bars less the two of the inner radius from the wall up.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_hollow_that_ends_on_an_opening_inside_another_wall_is_not_refused() {
+    all_fixes();
+    for (deg, wall) in [(12.7, 0.95), (12.7, 2.0), (15.0, 1.0)] {
+        let what = format!("bars at {deg} degrees, wall {wall}");
+        let b = bars_through_each_other_s_ends(deg, 0.0);
+        let whole = volume(&b);
+        let (s, c) = det::sin_cos(deg.to_radians());
+        let o = order(&b);
+        // the flat faces at the far ends: planes on z = 80, or on the leaning bar's end plane,
+        // where the box's two corners in x and z lie on it. There are four. The bars are mirror
+        // images in the plane that halves the angle between them, so the two end circles meet on
+        // it, at x = 80 tan(deg / 2), y = +-sqrt(169 - x^2), z = 80 (8.906 and 9.469 at 12.7
+        // degrees). The other bar's end plane cuts each end along the chord between those two
+        // points, and its side takes the lens before the chord, which reaches the rim at the same
+        // two points only: each end is left as a large piece and the segment past the chord. The
+        // piece of each bar's side that stands out past the other's end plane, between the chord
+        // and the rim, is no flat face, but its box has the same two corners on that plane (the
+        // chord's ends and the point of the rim at y = 0), so the boxes alone count it as well: two
+        // more where the side's seam at y = 0 parts it.
+        let ends: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            let flat = |i: usize| {
+                let surface = brep.face(o.faces[i]).unwrap().surface.as_ref().unwrap();
+                matches!(
+                    surface.kind(),
+                    solidcore::surface::surface::SurfaceKind::Plane(_)
+                )
+            };
+            let flat_end = |bx: &Extent3d| {
+                let (lo, hi) = (bx.min(), bx.max());
+                let level = (lo.z - 80.0).abs() < 1e-6 && (hi.z - 80.0).abs() < 1e-6;
+                let leaning = (s * lo.x + c * hi.z - 80.0).abs() < 1e-6
+                    && (s * hi.x + c * lo.z - 80.0).abs() < 1e-6;
+                level || leaning
+            };
+            (0..o.faces.len())
+                .filter(|&i| {
+                    flat(i) && flat_end(&face_bounding_box(&k, &brep, o.faces[i], true).unwrap())
+                })
+                .collect()
+        };
+        assert_eq!(ends.len(), 4, "{what}");
+        shell(&b, &o, &ends, -wall).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{what}"
+        );
+        let want = whole - volume(&bars_through_each_other_s_ends(deg, wall));
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-6, "{what}: {got} for {want}");
+    }
+}
+
 /// solidcraft#41765: the fillet at a boss's foot comes along whole where a slot from its side cuts
 /// it, whatever the slot's width. The boss's seam parts the fillet, and at a half width from 2.3 to
 /// 2.9 the slot cut one of the two pieces off the boss: a scrap beside the flat, which was read as

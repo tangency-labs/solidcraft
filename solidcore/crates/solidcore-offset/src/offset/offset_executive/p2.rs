@@ -3567,6 +3567,29 @@ impl OffsetExecutive {
                 let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                 return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
+            // (not upstream, solidcraft#43193) A pocket that did not close is also looked for behind
+            // the pieces it left, and the region kept in its place for a hole's wall it runs into.
+            if manifold_ok
+                && self.shell_cavity
+                && self.inset()
+                && self.operation() == OffsetOperation::SolidOffset
+                && brep_is_manifold_solid(original)?
+            {
+                let (open, wall) = (self.shell_faces(), self.offset_distance().abs());
+                let fit = self.approximation_tol_3d();
+                // (a cavity made for `lost_bores` to put its walls back runs into them, by its
+                // nature: that is judged there, once they are back)
+                if super::cavity::hollow_lost_behind_a_piece(
+                    kernel, original, open, wall, fit, &result, &left_out,
+                )? || !self.walls_put_back
+                    && super::cavity::reaches_into_a_wall(kernel, original, open, wall, &result)?
+                {
+                    let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                    return Err(
+                        Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error()
+                    );
+                }
+            }
             let _ = self.take_offset_brep();
             Ok(result)
         })?

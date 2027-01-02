@@ -268,6 +268,28 @@ fn a_domed_tank_shelled_with_its_floor_too_high_by_0_76_0_says_it_came_out_diffe
     assert!((got - 12_227.715).abs() < 1e-2, "rebuilt: {got}");
 }
 
+/// `shell-holed-cone-without-its-wall-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
+/// --save`): a cone of radius 14 at the bottom and 6 at the top, 18 high, with a hole of radius 0.6
+/// across it at y = -3 and z = 7, shelled 7 with its top open (#43193). With a wall round the hole
+/// 0.005 mm3 of hollow is left, by thin slices. 0.76.0 left that wall out and took 78.426 without a
+/// word: 5,854.368. This build refuses the shell. Opened, the cone is shown as saved, the shell is
+/// said not to build, and the cone is kept; Undo shows it without the shell, 5,932.794.
+#[test]
+fn a_cone_shelled_into_the_hole_across_it_by_0_76_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-holed-cone-without-its-wall-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 5_854.368).abs() < 1e-2, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 5_854.368).abs() < 1e-2, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 5_932.794).abs() < 1e-2, "without the shell: {got}");
+}
+
 /// `shell-widening-tank-floor-too-high-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
 /// --save`): a cone of radius 14 at the bottom and 19.83 at the top, 20 high, its top edge rounded
 /// 12.5, shelled 10 with its top open (#43457). By hand the hollow is 314.898, the opening's circle

@@ -926,6 +926,42 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
   run on holds every point in it
   (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
+  A hole across a part does both: its wall cuts the hollow into pockets, and where one of them does
+  not close, a pocket beside it or the region on the wrong side of the hole's inset is kept
+  (solidcraft#43193). So two more questions follow. The pieces the merge dropped are looked behind
+  (`cavity::hollow_lost_behind_a_piece`), a hundredth and three thousandths of the wall further in,
+  under the same rule as beside the walls. And the hollow of a shell with an open face may not run
+  into a wall (`cavity::reaches_into_a_wall`): a point inside each of its faces is a tenth of the
+  wall or less short of it. Only an open shell can keep such a region, as `remove_excess_faces`
+  passes it by. The rule holds for the faces that are the inset of a wall, and only they are
+  measured: each lies the wall from its own wall, and any other wall's inset would have cut it
+  off before it came nearer. A face is taken as an inset where a point inside it lies the wall
+  behind the whole surface of some wall (`cavity::on_an_inset`) and on no opening's surface
+  (`cavity::on_an_opening`): the face that closes the hollow at an opening can lie the wall behind
+  a wall too, as over a boss as high as the wall beside the open face, whose top's inset falls on
+  the open face's plane. Nor is a wall measured whose nearest point lies in front of an opening's
+  whole surface while the hollow's point lies behind it or on it (`cavity::past_an_opening`): the
+  hollow ends on the opening before it reaches that wall, as at the tip two leaning openings cut
+  an inset to. The other faces of a hollow can
+  rightly be nearer and are passed by: those that close it at an opening, on the open face's
+  surface also where it runs on into the part and crosses the whole thickness of a second wall
+  standing on the open face (a bar through the flat end of another); an end on a wall's own
+  surface run on, over a ledge narrower than the wall; the step at a round's tangent edge on the
+  open face. The point of a face is one its trimmed face holds (`cavity::point_on_face`): the
+  kernel's point inside a face is read from its loops along a line, and beside a place narrower
+  than the tolerance, as where a hole's inset ends 0.002 under the opening, it can lie on the
+  surface far past the face, in a wall. It is known by its distance from the trimmed face, and
+  the next of the line points that lies on the face is taken
+  (`the_apps_cone_whose_hole_s_inset_ends_just_under_the_opening_is_hollowed`, on the body
+  SolidCraft hands over: the part built from the kernel's own calls does not show it). So is a
+  point its own
+  face does not hold
+  (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
+  `solidcore-ops/src/offset/tests.rs`). One cavity is not asked at all: the one
+  `offset_executive/lost_bores.rs` makes first, for a hole across the rim whose wall reaches the
+  side's. It runs into the hole's wall by its nature, and that repair cuts the wall back out of
+  it and hands on only what has the wall everywhere (`wall_room::wall_kept`); refused here, the
+  repair never began and the shell was refused with the ordinary offset's answer.
 - **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
   Where an open face stands on a flat ledge and a side turns down from the
   ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
