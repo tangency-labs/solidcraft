@@ -1869,6 +1869,7 @@ solid.hole .far.cb_diameter LengthExpr
 solid.hole .far.cs_diameter LengthExpr
 solid.hole .head_clearance LengthExpr
 solid.hole .head_gap LengthExpr
+solid.hole .min_wall LengthExpr
 solid.hole .position<HolePosition>.point Point3
 solid.hole .position<HolePosition>[] LengthExpr
 solid.hole .thread_depth LengthExpr
@@ -2176,6 +2177,7 @@ surface.edit_face .moves<EditMoves>[].by<PointExpr3>.z LengthExpr
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>[] LengthExpr
 surface.extend .distance LengthExpr
 surface.extend .edges[] Point3
+surface.extend .face Point3
 surface.extend .up_to.point Point3
 surface.extend .up_to<Plane>.origin PointExpr3
 surface.extend .up_to<Plane>.origin<PointExpr3>.x LengthExpr
@@ -2268,6 +2270,8 @@ surface.sweep .orientation<SweepOrientation>.faces[] Point3
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profile_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
+surface.thicken .faces[] Point3
+surface.thicken .faces[].face Point3
 surface.thicken .thickness LengthExpr
 surface.thicken .thickness.sizes[].at Point3
 surface.thicken .thickness.sizes[].size LengthExpr
@@ -2306,6 +2310,7 @@ surface.tspline.weight_range .points[] Point3
 surface.unstitch .edges[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
+surface.untrim .faces[].point Point3
 surface.untrim .holes[] Point3
 weld.copy .mirror<WeldMirrorPlane>.point Point3
 weld.copy .offset Point3

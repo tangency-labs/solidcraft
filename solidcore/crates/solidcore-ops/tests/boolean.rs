@@ -2652,6 +2652,128 @@ fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcore#3745: a ring of radii 31.75 and 12.7, 12.7 long, and a rod of the
+/// bore's radius, 152.4 long, through it, its axis `d` from the bore's. The two walls cross in
+/// two lines, a quarter turn either way from the offset's direction, and stand up to `d` apart
+/// between them. Past the contact tolerance (1e-5) that is two walls, but some steps of the
+/// boolean still take what lies within the two bodies' tolerances together, 2e-5, for one:
+/// joined, 1.01e-5 to 1.4e-5 apart, they gave an open body, and at 1.5e-5 two faces too many.
+///
+/// On the side the offset points to, the rod reaches into the ring by a crescent of
+/// `2 r² asin(d / 2r) + d/2 sqrt(4r² - d²)`, about `2 r d`; on the other side the same crescent
+/// is a gap. The volumes are the two bodies' with that crescent, 12.7 long, taken off once.
+///
+/// The counts, with both seams in the rod's crescent (`turn` 0) or in the gap (`turn` π):
+/// - Union: the ring's outside and two ends, the rod's wall and two caps, and the bore's wall
+///   along the gap, 7 faces. Its 2 outer rims and their seam, the rod's 2 rims, the 2 lines the
+///   walls cross in, and an arc of the rod and one of the bore at each end of the ring, 11 edges.
+///   Seams in the crescent: the rod's is left on either side of the ring, and parts its arc at
+///   each end, 15. Seams in the gap: the rod's is whole, the bore's parts its wall into two faces
+///   (8) and its arc at each end, 15. Vertices: one on each of the 4 whole rims, the lines' 4
+///   ends, and the 2 where a seam parts an arc, 10.
+/// - Ring less rod: the outside, two ends, the bore's wall and the rod's, 5 faces, one of them
+///   parted by its seam, 6; the outside's 3 edges, the 2 lines, 4 arcs and 1 seam, which parts 2
+///   of them, 12; 8 vertices.
+/// - What they share: the crescent's two walls and two ends, 4 faces, 6 edges and 4 vertices.
+///   Seams in it part both walls and all 4 arcs: 6, 12 and 8.
+///
+/// Up to the contact tolerance the walls are one, and the union is the coaxial one.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis() {
+    all_fixes();
+    let (outer, r, thick, long) = (31.75, 12.7, 12.7, 152.4);
+    let ring = || {
+        let bore = rod([0.0, 0.0, -1.0], r, thick + 2.0);
+        boolean(rod([0.0; 3], outer, thick), bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let ring_volume = PI * (outer * outer - r * r) * thick;
+    let rod_volume = PI * r * r * long;
+    // every face is still a plane or a cylinder
+    let round_and_flat = |body: &Body| {
+        let (record, _) = body.to_record().unwrap();
+        record
+            .faces
+            .iter()
+            .all(|f| matches!(f.surface, Surface::Plane { .. } | Surface::Cylinder { .. }))
+    };
+    let mut wrong = Vec::new();
+    for d in [1e-5, 1.01e-5, 1.5e-5, 2e-5, 3.8e-5] {
+        let crescent =
+            2.0 * r * r * det::asin(d / (2.0 * r)) + 0.5 * d * (4.0 * r * r - d * d).sqrt();
+        let shared = crescent * thick;
+        let one_wall = d <= 1e-5;
+        for (turn, union, common) in [(0.0, [7, 15, 10], [6, 12, 8]), (PI, [8, 15, 10], [4, 6, 4])]
+        {
+            // (`rod` puts its seam at 0.6131)
+            let (s, c) = det::sin_cos(0.6131 + turn);
+            for (op, want, counts) in [
+                (BooleanOp::Union, ring_volume + rod_volume - shared, union),
+                (BooleanOp::Subtract, ring_volume - shared, [6, 12, 8]),
+                (BooleanOp::Intersect, shared, common),
+            ] {
+                let what = format!("{op:?}, {d} off, turned {turn}");
+                let got = match boolean(ring(), rod([d * c, d * s, -9.525], r, long), op) {
+                    Ok(Some(got)) => got,
+                    Ok(None) if one_wall && op == BooleanOp::Intersect => continue,
+                    other => {
+                        wrong.push(format!("{what}: {other:?}"));
+                        continue;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let v = got.volume(1e-12).unwrap();
+                let (solids, made) = (got.solid_count().unwrap(), got.counts().unwrap());
+                // One wall: the crescent is left out of the union and the cut, and nothing is shared.
+                let want = if one_wall { want + shared } else { want };
+                // Written to accept: a NaN volume fails.
+                let sized = v.is_finite() && (v - want).abs() <= 1e-7;
+                let one_place = one_wall && op != BooleanOp::Intersect;
+                let shaped = one_place || (!one_wall && made == counts && round_and_flat(&got));
+                if !report.is_valid() || solids != 1 || !shaped || !sized {
+                    wrong.push(format!(
+                        "{what}: {solids} solids of {v}, closed form {want}, {made:?} for {counts:?}: {}",
+                        report.text
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The ring and rod of [`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`], offset a
+/// quarter turn from the seams: each seam lies half the offset from a line the walls cross in. Read
+/// finely enough to tell the walls apart, the boolean also tells the seams from that line, and is
+/// refused; at the operands' own tolerance the three are one line, and it joins. The union's 11
+/// edges and 8 vertices without a seam, and the rod's seam on either side of the ring: 13 edges.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins() {
+    all_fixes();
+    let (outer, r, thick, long) = (31.75, 12.7, 12.7, 152.4);
+    let (s, c) = det::sin_cos(0.6131 + 0.5 * PI);
+    for d in [2.5e-5, 3.8e-5] {
+        let bore = rod([0.0, 0.0, -1.0], r, thick + 2.0);
+        let ring = boolean(rod([0.0; 3], outer, thick), bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let joined = boolean(ring, rod([d * c, d * s, -9.525], r, long), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "{d}");
+        assert_eq!(joined.counts().unwrap(), [7, 13, 8], "{d}");
+        // (the crescent to its first term: the next is under 1e-14 of it)
+        let want = PI * (outer * outer - r * r) * thick + PI * r * r * long - 2.0 * r * d * thick;
+        let v = joined.volume(1e-12).unwrap();
+        assert!((v - want).abs() <= 1e-6, "{d}: {v}, closed form {want}");
+    }
+}
+
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and
@@ -27969,6 +28091,198 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     }
 }
 
+/// #38726: a rod of radius r along x, joined to a block whose top is r/2 under the rod's axis, cut by
+/// a hole of radius q that crosses above it at an angle and dips a hair d into the rod's crown.
+///
+/// With k the larger of 1 and r the block spans [-2k, 2k] in x and y, z from -3k to -r/2, and the rod
+/// is as long. The hole's lowest line lies at z = r - d, well above the block, so it meets the rod's
+/// wall alone and takes a lens d deep at most.
+///
+/// The counts by hand. The rod's ends lie in the block's and make one face with them, and the rod
+/// parts the block's top in two: 7 flat faces, with the rod's wall 8. Its edges are the block's
+/// bottom 4, uprights 4 and outer top 2, the 4 pieces of the ends' tops beside the rod, 2 lines where
+/// rod and top meet and 2 arcs; its corners the block's 8 and 4 where rod and top meet. The wall
+/// still has the seam of the circle it was drawn from, at 0.6131 from y towards z: at
+/// z = 0.575 r, above the block's top at -r/2, so the seam runs along the wall that is left and
+/// parts it. That is a face, 3 edges and 2 corners more: 9, 21 and 14, and 14 - 21 + 9 = 2.
+/// The hole then adds one face, its own piece in the lens: 10. The crown at z = r is
+/// (pi/2 - 0.6131) r = 0.96 r round from the seam, the lens is under sqrt(2 r d) wide each way
+/// (0.04 r at most here), and the hole's own seam lies in its upper half: no seam parts the lens.
+///
+/// The volume: the block's 4k 4k (3k - r/2), and over the length 4k the part of the disc above
+/// z = -r/2, r^2 (acos(-1/2) + sin cos of it) = r^2 (2 pi/3 + sqrt(3)/4). The lens is within its box:
+/// d high, under 2 sqrt(2 r d) by 2 sqrt(2 q d) / sin(w) across for axes at the angle w. That is
+/// nothing beside the bound, so the crown's point over the crossing tells the cut from none: it is on
+/// the body before and exactly d off it after, the hole's lowest point there being the nearest.
+///
+/// Overlaps on both sides of the intersection tolerance (2e-5) and of twice it, one under the contact
+/// tolerance (1e-5), where the walls may be read as touching, and a hole that passes clear.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's bodies and answers, not ops computing geometry
+fn a_slanted_hole_clipping_a_small_rods_crown_keeps_the_lens() {
+    all_fixes();
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    // about z by a 3-4-5 triangle, then about x by a 5-12-13 one (rows are the axes' images)
+    let rot = [
+        [3.0 / 5.0, 4.0 / 13.0, 48.0 / 65.0],
+        [-4.0 / 5.0, 3.0 / 13.0, 36.0 / 65.0],
+        [0.0, -12.0 / 13.0, 5.0 / 13.0],
+    ];
+    let (slight, issue) = ((24.0 / 25.0, 7.0 / 25.0), (0.956_462_191, 0.291_856_261));
+    let (r0, q0) = (0.179_626_681_753_330_66, 0.391_487_322_444_693_5);
+    let rows = [
+        ("the issue's", r0, q0, 1.5e-5, issue, id),
+        (
+            "the issue's, mirrored",
+            r0,
+            q0,
+            1.5e-5,
+            (0.956_462_191, -0.291_856_261),
+            id,
+        ),
+        ("the issue's, turned", r0, q0, 1.5e-5, issue, rot),
+        // its neighbours, in sizes of their own
+        ("well under it", 0.18, 0.39, 1.35e-5, issue, id),
+        ("just under it", 0.18, 0.39, 1.49e-5, issue, id),
+        ("just over it", 0.18, 0.39, 1.51e-5, issue, id),
+        ("well over it", 0.18, 0.39, 1.65e-5, issue, id),
+        ("under the contact tolerance", 0.2, 0.45, 0.8e-5, slight, id),
+        ("over the contact tolerance", 0.2, 0.45, 1.2e-5, slight, id),
+        (
+            "under the intersection tolerance",
+            0.2,
+            0.45,
+            1.9e-5,
+            slight,
+            id,
+        ),
+        (
+            "over the intersection tolerance",
+            0.2,
+            0.45,
+            2.1e-5,
+            slight,
+            id,
+        ),
+        ("under twice it", 0.2, 0.45, 3.9e-5, slight, id),
+        ("over twice it", 0.2, 0.45, 4.1e-5, slight, id),
+        ("well over", 0.2, 0.45, 1e-4, slight, id),
+        ("passing clear", 0.2, 0.45, -1e-4, slight, id),
+        (
+            "a wider angle",
+            0.3,
+            0.2,
+            1.5e-5,
+            (4.0 / 5.0, 3.0 / 5.0),
+            id,
+        ),
+        ("square", 0.3, 0.2, 1.5e-5, (0.0, 1.0), rot),
+        (
+            "a narrower angle",
+            0.25,
+            0.25,
+            1.5e-5,
+            (40.0 / 41.0, 9.0 / 41.0),
+            id,
+        ),
+        ("larger", 3.0, 7.0, 1.5e-5, slight, rot),
+    ];
+    let mut failed = Vec::new();
+    for (name, r, q, d, (c, s), axes) in rows {
+        let (c, s) = {
+            let length = f64::sqrt(c * c + s * s);
+            (c / length, s / length)
+        };
+        let put = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| p[0] * axes[0][i] + p[1] * axes[1][i] + p[2] * axes[2][i])
+        };
+        let rod = |base: [f64; 3], along: [f64; 3], side: [f64; 3], radius: f64, length: f64| {
+            let circle = Curve::Arc {
+                center: put(base),
+                axis: put(along),
+                reference: put(side),
+                radius,
+                start: 0.6131,
+                end: 0.6131 + TAU,
+            };
+            extrude(
+                &[circle],
+                put(along),
+                length,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let k = f64::max(1.0, r);
+        let high = 3.0 * k - 0.5 * r;
+        let corners = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]
+            .map(|(x, y)| put([x * k, y * k, -3.0 * k]));
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let up = put([0.0, 0.0, 1.0]);
+        let block = extrude(&outline, up, high, 0.0, DraftCorner::default(), true).unwrap();
+        let bar = rod(
+            [-2.0 * k, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            4.0 * k,
+        );
+        let part = boolean(block, bar, BooleanOp::Union).unwrap().unwrap();
+        let want = 16.0 * k * k * high + 4.0 * k * r * r * (2.0 * PI / 3.0 + 3.0_f64.sqrt() / 4.0);
+        one_valid_solid(&part, [9, 21, 14], want);
+
+        // its seam is at 0.6131 from the level side towards z
+        let hole = rod(
+            [-6.0 * k * c, -6.0 * k * s, r + q - d],
+            [c, s, 0.0],
+            [-s, c, 0.0],
+            q,
+            12.0 * k,
+        );
+        let cut = match boolean(part, hole, BooleanOp::Subtract) {
+            Ok(Some(cut)) => cut,
+            Ok(None) => {
+                failed.push(format!("{name}: nothing left"));
+                continue;
+            }
+            Err(e) => {
+                failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let report = cut.check(CheckLevel::All).unwrap();
+        let (_, order) = cut.to_record().unwrap();
+        let faces = cut.counts().unwrap()[0];
+        let all: Vec<usize> = (0..faces).collect();
+        let crown = cut.closest_to_point(&order, &all, &[], put([0.0, 0.0, r]));
+        let off = crown.unwrap().unwrap().distance;
+        // rounding of a dozen operations on lengths up to 40
+        let is = |x: f64| (off - x).abs() <= 1e-10;
+        let whole = faces == 9 && is(0.0);
+        let lens = faces == 10 && is(d);
+        let right = if d < 0.0 {
+            whole
+        } else {
+            lens || d < 1e-5 && whole
+        };
+        let got = volume(&cut);
+        if !(right && near(got, want) && cut.solid_count().unwrap() == 1 && report.is_valid()) {
+            failed.push(format!(
+                "{name}: {faces} faces, the crown {off:e} off, volume {got} for {want}, {}",
+                report.text
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// tangency-labs/solidcraft#38927: two walls 4 thick, h high, that share one corner of their
 /// footprints, their end corners a few millionths off each other's outer sides (points rounded
 /// to four digits). Each end face stands within the tolerance of the other wall's side all over
@@ -29882,6 +30196,129 @@ fn a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins() {
     }
 }
 
+/// The closed polygon through `p`.
+fn polygon_curves(p: &[[f64; 3]]) -> Vec<Curve> {
+    (0..p.len())
+        .map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % p.len()],
+        })
+        .collect()
+}
+
+/// tangency-labs/solidcraft#20533: a groove 2.5 wide and 1.5 deep along a shaft of radius 10 that
+/// ends in a cone. The groove's end face lies on the cone's line at the shaft's seam, but for `h`
+/// at the cone's small end, as sketch points kept to nine decimals leave it. The groove's floor
+/// ends there on an edge across the seam that crosses the cone twice, a few 1e-5 apart.
+///
+/// The groove takes `√(100 - z²) - 8.5` over its 12.5 along the cylinder, and what the cone has
+/// above 8.5, its radius falling 2.4 for each 1 along it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_groove_ending_along_a_cones_seam_is_cut() {
+    all_fixes();
+    let half = 1.25;
+    let above = |z: f64| {
+        let upto = |r: f64| {
+            let y = (r * r - z * z).sqrt();
+            0.5 * (r * y - z * z * (r + y).ln()) - 8.5 * r
+        };
+        12.5 * ((100.0 - z * z).sqrt() - 8.5)
+            + (upto(10.0) - upto((8.5_f64 * 8.5 + z * z).sqrt())) / 2.4
+    };
+    let shaft = PI * (37.5 * 100.0 + 2.5 / 3.0 * (100.0 + 40.0 + 16.0));
+    let want = shaft - simpson(above, -half, half, 200);
+    for h in [0.0, 3e-10, 1e-9, -1e-9, 1e-8] {
+        let outline = [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [40.0, 4.0 + h, 0.0],
+            [37.5, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ];
+        let axis = [1.0, 0.0, 0.0];
+        let shaft = revolve(&polygon_curves(&outline), [0.0; 3], axis, TAU, true).unwrap();
+        let groove = [
+            [25.0, 8.5, -half],
+            [38.125, 8.5, -half],
+            [37.5, 10.0, -half],
+            [25.0, 10.0, -half],
+        ];
+        let groove = extrude(
+            &polygon_curves(&groove),
+            [0.0, 0.0, 1.0],
+            2.0 * half,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let cut = boolean(shaft, groove, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{h:e}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{h:e}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{h:e}");
+        let got = volume(&cut);
+        assert!(near(got, want), "{h:e}: {got} for {want}");
+    }
+}
+
+/// tangency-labs/solidcraft#20533: a ring round the line y = 1, from radius 2.5 to 4.5, one end of
+/// it turned from an arc of radius 7.5 about the origin. The round cutter has the same radius and
+/// stands on the same centre, so it touches that end along the arc, the end's seam, but for `h`.
+/// Where it leaves the ring's inside and outside it does so in one closed curve each, that starts
+/// and ends a few 1e-5 beside the seam's corner.
+///
+/// At radius `r` and angle `a` the ring is left from x = -10.5 to the cutter's wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_round_cutter_touching_a_rings_end_along_an_arc_cuts_it() {
+    all_fixes();
+    let radius = 7.5_f64;
+    let end = |y: f64| -(radius * radius - y * y).sqrt();
+    let arc = |z: f64, from: f64, to: f64| Curve::Arc {
+        center: [0.0, 0.0, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [-1.0, 0.0, 0.0],
+        radius,
+        start: (-from / radius).asin(),
+        end: (-to / radius).asin(),
+    };
+    let line = |start, end| Curve::Line { start, end };
+    let at = |a: f64| simpson(|r| (10.5 + end(1.0 + r * a.cos())) * r, 2.5, 4.5, 60);
+    let want = simpson(at, 0.0, TAU, 200);
+    for h in [0.0, 1e-10, 3e-10, 1e-9, -1e-9] {
+        let (outer, inner) = ([end(5.5), 5.5, 0.0], [end(3.5), 3.5, 0.0]);
+        let section = [
+            line([-10.5, 3.5, 0.0], [-10.5, 5.5, 0.0]),
+            line([-10.5, 5.5, 0.0], outer),
+            arc(0.0, 5.5, 3.5),
+            line(inner, [-10.5, 3.5, 0.0]),
+        ];
+        let ring = revolve(&section, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], TAU, true).unwrap();
+        let chord = line([end(5.5), -5.5, -5.5], [end(5.5), 5.5, -5.5]);
+        let cutter = extrude(
+            &[arc(-5.5, 5.5, -5.5), chord],
+            [0.0, 0.0, 1.0],
+            11.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        moved(&cutter, [h, 0.0, 0.0]);
+        let cut = boolean(ring, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{h:e}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{h:e}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{h:e}");
+        let got = volume(&cut);
+        assert!(near(got, want), "{h:e}: {got} for {want}");
+    }
+}
+
 /// A post with rounded corners and a chamfered rim, its front a few 1e-4 past a slab's rounded
 /// wall. Each blend widens the corners it touches, past the gap between the two fronts.
 #[test]
@@ -30982,6 +31419,81 @@ fn a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_its_circle() {
         assert!(expected.contains(&more), "{sides}, {d}: {more:?}");
         let got = part.volume(1e-10).unwrap();
         assert!((got - want).abs() <= 1e-6, "{sides}, {d}: {got} for {want}");
+    }
+}
+
+/// #43995: the cut of `a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_its_circle` with the
+/// moved corner where the cone's own seam ends on its circle, `d` out (or in, `d` negative).
+///
+/// Out by up to both tolerances, the circle crosses the two sides beside the corner, and from one
+/// crossing to the other it runs through the seam's end. No one arc closes the intersection loop
+/// there, and it was left open: "keeps faces that bound no material". The first five are those.
+/// In by exactly both tolerances, the corner was on the seam's end to the curves and a rounding
+/// apart from it as a point, and the cut was refused as well.
+///
+/// Volume and counts as in that test, with the seam's end and the corner one vertex up to both
+/// tolerances; each crossing that stays apart cuts its side and its arc (2 edges, 2 vertices).
+/// Farther out, the triangle of the floor between them stays (1 face, and the arc that closes
+/// it), and the corner and the seam's end are two vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam() {
+    all_fixes();
+    let (a, rim) = (3.0, 4.5);
+    for (sides, d) in [
+        (10_usize, 1e-5),
+        (12, 1e-5),
+        (12, 1.9e-5),
+        (24, 5.5e-6),
+        (48, 1.5e-5),
+        (12, 4e-6),
+        (24, 3e-5),
+        (4, -2e-5),
+    ] {
+        let step = TAU / sides as f64;
+        let corner = |i: usize| {
+            let r = if i.is_multiple_of(sides) {
+                rim + d
+            } else {
+                rim
+            };
+            let t = step * (i % sides) as f64;
+            [r * det::cos(t), r * det::sin(t), 2.0]
+        };
+        let outline: Vec<Curve> = (0..sides)
+            .map(|i| Curve::Line {
+                start: corner(i),
+                end: corner(i + 1),
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let pocket = extrude(&outline, up, 1.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let mut part = make_box([-6.0, -6.0, 0.0], [12.0, 12.0, 3.0]).unwrap();
+        for tool in [pocket, make_cone([0.0; 3], a, rim, 2.0).unwrap()] {
+            part = boolean(part, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{sides} sides, {d}: {e}"))
+                .unwrap();
+        }
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "{sides}, {d}"
+        );
+        assert_eq!(part.solid_count().unwrap(), 1, "{sides}, {d}");
+        let got = part.counts().unwrap();
+        let on_circle = [2 * sides + 7, 4 * sides + 14, 2 * sides + 9];
+        let expected = if d > 2e-5 {
+            vec![[on_circle[0] + 1, on_circle[1] + 4, on_circle[2] + 3]]
+        } else {
+            vec![
+                on_circle,
+                [on_circle[0], on_circle[1] + 2, on_circle[2] + 2],
+            ]
+        };
+        assert!(expected.contains(&got), "{sides}, {d}: {got:?}");
+        let pocket = (0.5 * sides as f64 * rim * rim + d * rim) * det::sin(step);
+        let want = 432.0 - pocket - TAU / 3.0 * (a * a + a * rim + rim * rim);
+        let got = part.volume(1e-10).unwrap();
+        assert!((got - want).abs() <= 1e-9, "{sides}, {d}: {got} for {want}");
     }
 }
 

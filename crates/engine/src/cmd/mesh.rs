@@ -9,6 +9,7 @@ use solidcraft_doc::{FeatureKind, MeshConvertMethod};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::mesh_fit::MeshRepairReport;
 
+use super::optional_flag;
 use super::{
     CommandSpec,
     features::{add_feature, check_expr},
@@ -630,11 +631,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => MeshConvertMethod::Standard,
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`method` must be standard or reconstruct"))?,
     };
+    let repair = bool_(p, "repair").unwrap_or(false);
+    let keep_mesh = !optional_flag(p, "replace_source", true, cmd)?;
     // Conversion edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let repair = bool_(p, "repair").unwrap_or(false);
-    let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
     let result = add_feature(
         s,
         p,

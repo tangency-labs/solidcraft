@@ -132,6 +132,7 @@ impl Model {
             assert_eq!(**known, afresh, "refingerprint_shared: the parameters changed since the evaluation");
         }
         self.refingerprint_with(doc, keep, known);
+        self.keep_tail_pinned(doc, keep);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
             self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
@@ -905,6 +906,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            min_wall: _,
             allowance: _,
         } => {
             no_edge_attachments(f)
@@ -1104,6 +1106,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             k_factor: _,
             bend_allowance: _,
             open_picks: _,
+            setback_from: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -1418,6 +1421,7 @@ pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
         beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -1643,6 +1647,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         pattern_names_in_order,
         pattern_names_by_place,
         names_by_pick,
+        pieces_by_face,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1652,6 +1657,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        material: _,         // No geometry reads it.
         scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
@@ -1698,6 +1704,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *names_by_pick == b.names_by_pick
+        && *pieces_by_face == b.pieces_by_face
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces

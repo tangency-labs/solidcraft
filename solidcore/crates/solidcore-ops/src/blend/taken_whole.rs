@@ -49,7 +49,7 @@ use solidcore::Vec3;
 
 use super::{
     blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, ChamferCorner, Contract,
-    Corners, EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
+    Corners, EdgeOverflow, Expect, InTurn, LeftWithout,
 };
 use crate::session::{read_body, with_body};
 use crate::{Body, BooleanOp, Error, Result};
@@ -319,7 +319,6 @@ fn apart(
                 Corners::Filled,
                 inner,
                 InTurn::Yes,
-                SplitEnds::No,
             )
         });
         let made = match alone_made {
@@ -398,7 +397,6 @@ pub(super) fn with_taken_edges(
                 Corners::Filled,
                 inner,
                 InTurn::Yes,
-                SplitEnds::No,
             )
         })?;
         Ok((alone, blended))

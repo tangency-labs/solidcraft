@@ -10,11 +10,12 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
-use super::easyprint::{Exported, export_bodies_as};
-use super::export_laid_to;
+use super::easyprint::{Exported, export_bodies_as, sent_bodies};
 use super::print_face::ForPrint;
+use super::{export_laid_to, threads};
 use crate::apps;
 use crate::params::bad;
+use crate::schema::file::ThreadsInFile;
 use crate::schema::save_mesh::SlicerDelivery;
 use crate::slicer_files;
 use crate::slicers::{self, Slicer, TargetKind};
@@ -84,6 +85,8 @@ pub(super) struct Send<'a> {
     pub wait: Wait,
     /// An app only: send a copy of the design file (`sc`) instead of a mesh; `format` is then not read.
     pub design: bool,
+    /// The cosmetic threads to model in the file only (#24613); `None` writes the design's own.
+    pub threads: Option<ThreadsInFile>,
     /// An app only: how long to wait, in milliseconds, for the program to end and report its exit code.
     pub wait_ms: u64,
 }
@@ -107,7 +110,16 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
     let mut out = match r.dest {
         Dest::Path(path) => {
             let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
-            export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, None)?
+            let write = |s: &Session| export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, None);
+            match &r.threads {
+                None => write(s)?,
+                Some(ask) => {
+                    let made = threads::modelled(s, r.cmd, ask)?;
+                    let mut out = write(&made.copy)?;
+                    made.report.add_to(&mut out);
+                    out
+                }
+            }
         }
         Dest::Folder => write_in_folder(s, &r)?,
     };
@@ -118,7 +130,7 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
 
 /// Write the bodies into the slicer folder.
 fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
-    let Exported { bytes, ext, fell_back, bodies, laid } = export_for(s, r)?;
+    let Exported { bytes, ext, fell_back, bodies, laid, threads } = export_for(s, r)?;
     if let Some(copy) = &r.copy {
         // The file the user keeps: named after the design (or the one body sent), in their folder,
         // and the slicer opens it.
@@ -142,6 +154,9 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
             out["version"] = json!(n);
         }
         laid.report(&mut out);
+        if let Some(threads) = threads {
+            threads.add_to(&mut out);
+        }
         return Ok(out);
     }
     let dir = slicer_files::dir().ok_or_else(|| bad(r.cmd, "no per-user folder on this system"))?;
@@ -159,6 +174,9 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     let (file, numbered) = slicer_files::write(&dir, &stem, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", dir.display())))?;
     let mut out = json!({"path": file.to_string_lossy(), "bytes": bytes.len(), "format": ext, "numbered": numbered, "stl_fallback": fell_back});
     laid.report(&mut out);
+    if let Some(threads) = threads {
+        threads.add_to(&mut out);
+    }
     Ok(out)
 }
 
@@ -182,9 +200,14 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         };
         let at = dir.join("design.sc");
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
-        return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
+        return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default(), threads: None });
     }
-    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
+    // The bodies picked in the design, before a copy of it models threads.
+    let bodies = sent_bodies(s, r.cmd, &r.bodies)?;
+    let made = r.threads.as_ref().map(|ask| threads::modelled(s, r.cmd, ask)).transpose()?;
+    let from = made.as_ref().map_or(s, |made| &made.copy);
+    let exported = export_bodies_as(from, r.cmd, &bodies, r.format, r.separate)?;
+    Ok(Exported { threads: made.map(|made| made.report), ..exported })
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the
@@ -436,6 +459,7 @@ mod tests {
             separate: false,
             wait: Wait::No,
             design: true,
+            threads: None,
             wait_ms: 0,
         }
     }

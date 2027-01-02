@@ -1930,6 +1930,7 @@ struct Compiled {
     tier: Tier,
 }
 
+const MAX_COMPILED_CACHE: usize = 8;
 const MAX_DESCRIBED_CACHE: usize = 32;
 
 struct Described {
@@ -1951,13 +1952,13 @@ fn description_digest(bytes: &[u8], manifest: &Manifest) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// The most recently compiled component, cached static `ui-provider.describe` declarations keyed
+/// A bounded LRU cache of compiled components, cached static `ui-provider.describe` declarations keyed
 /// by component binary and the capabilities the plugin asks for, whether a background thread is
 /// compiling the component with Cranelift, and Wasmtime's disk cache. Keeping the compiled code
 /// in memory lets the next call start at once, and the disk cache lets the next session skip the
 /// compile. Every call still gets a fresh instance and store.
 struct Cache {
-    compiled: Mutex<Option<Compiled>>,
+    compiled: Mutex<Vec<Compiled>>,
     described: Mutex<Vec<Described>>,
     optimizing: AtomicBool,
     /// Wasmtime's compilation cache in the folder the app set ([`crate::set_compile_cache_dir`]),
@@ -1973,7 +1974,7 @@ struct Cache {
 impl Cache {
     const fn new() -> Self {
         Self {
-            compiled: Mutex::new(None),
+            compiled: Mutex::new(Vec::new()),
             described: Mutex::new(Vec::new()),
             optimizing: AtomicBool::new(false),
             disk: OnceLock::new(),
@@ -2091,16 +2092,22 @@ fn compile_reporting(bytes: &[u8], stack_bytes: usize, preparing: impl FnOnce())
         return compile_with(bytes, stack_bytes, Tier::Optimized);
     }
     let cache = cache();
-    if let Ok(compiled) = cache.compiled.lock()
-        && let Some(cached) = compiled.as_ref()
-        && cached.stack_bytes == stack_bytes
-        && cached.bytes.as_ref() == bytes
+    if let Ok(mut compiled) = cache.compiled.lock()
+        && let Some(idx) = compiled.iter().position(|cached| cached.stack_bytes == stack_bytes && cached.bytes.as_ref() == bytes)
     {
-        return Ok((cached.engine.clone(), cached.component.clone()));
+        let entry = compiled.remove(idx);
+        let result = (entry.engine.clone(), entry.component.clone());
+        compiled.push(entry);
+        return Ok(result);
     }
     let (engine, component, tier) = compile_fresh_reporting(bytes, stack_bytes, cache.disk(), preparing)?;
     if let Ok(mut compiled) = cache.compiled.lock() {
-        *compiled = Some(Compiled { bytes: Arc::from(bytes), stack_bytes, engine: engine.clone(), component: component.clone(), tier });
+        compiled.retain(|cached| !(cached.stack_bytes == stack_bytes && cached.bytes.as_ref() == bytes));
+        if compiled.len() >= MAX_COMPILED_CACHE {
+            let excess = compiled.len() + 1 - MAX_COMPILED_CACHE;
+            compiled.drain(0..excess);
+        }
+        compiled.push(Compiled { bytes: Arc::from(bytes), stack_bytes, engine: engine.clone(), component: component.clone(), tier });
     }
     Ok((engine, component))
 }
@@ -2221,10 +2228,10 @@ fn optimized_marker(disk: &wasmtime::Cache, engine: &Engine, bytes: &[u8]) -> Op
 pub(super) fn optimize_in_background() -> Option<std::thread::JoinHandle<()>> {
     let cache = cache();
     let (bytes, stack_bytes) = match cache.compiled.lock() {
-        Ok(cached) => match cached.as_ref() {
-            Some(cached) if cached.tier == Tier::Baseline => (cached.bytes.clone(), cached.stack_bytes),
-            _ => return None,
-        },
+        Ok(cached) => {
+            let cached = cached.iter().rev().find(|entry| entry.tier == Tier::Baseline)?;
+            (cached.bytes.clone(), cached.stack_bytes)
+        }
         Err(_) => return None,
     };
     let busy = &cache.optimizing;
@@ -2249,11 +2256,9 @@ pub(super) fn optimize_in_background() -> Option<std::thread::JoinHandle<()>> {
         match optimize_and_cache(&bytes, stack_bytes, false, disk.as_ref()) {
             Ok((engine, component)) => {
                 if let Ok(mut cached) = cache.compiled.lock()
-                    && let Some(cached) = cached.as_mut()
-                    && Arc::ptr_eq(&cached.bytes, &bytes)
-                    && cached.stack_bytes == stack_bytes
+                    && let Some(entry) = cached.iter_mut().find(|entry| Arc::ptr_eq(&entry.bytes, &bytes) && entry.stack_bytes == stack_bytes)
                 {
-                    (cached.engine, cached.component, cached.tier) = (engine, component, Tier::Optimized);
+                    (entry.engine, entry.component, entry.tier) = (engine, component, Tier::Optimized);
                 }
             }
             Err(error) => ::log::debug!(target: "craft_plugin_wasm", "background Cranelift compile failed; keeping the baseline code: {error}"),

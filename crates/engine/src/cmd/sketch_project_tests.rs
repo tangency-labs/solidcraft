@@ -3242,6 +3242,348 @@ fn three_d_sketch_curves() {
     assert!((c["start_at"][0].as_f64().unwrap().abs() - 6.0).abs() < 1e-3, "{c}");
 }
 
+#[test]
+fn spun_profile_of_an_offset_sphere_is_its_outer_half_circle() {
+    use solidcraft_sketch::{LinkGeom, LinkKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [20, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Ball", "axis": "Z"}));
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    let profile = solidcraft_doc::project::resolve(&s.doc, &Default::default(), &st, &sketch.plane, LinkKind::Project, &link.source).unwrap();
+    let [LinkGeom::Arc { c, a, b }] = profile.geom.as_slice() else { panic!("one semicircle: {:?}", profile.geom) };
+
+    // At height z, the slice of the sphere is a circle of radius sqrt(100 - z^2),
+    // with its centre 20 mm from the axis. The farthest point has radius 20 + sqrt(100 - z^2).
+    let tol = 1e-6;
+    assert!((c.x.abs() - 20.).abs() < tol && c.y.abs() < tol, "centre: {c:?}");
+    assert!((a.dist(*c) - 10.).abs() < tol, "radius: {}", a.dist(*c));
+    assert!((a.x - c.x).abs() < tol && (b.x - c.x).abs() < tol, "poles: {a:?}, {b:?}");
+    assert!((a.y.min(b.y) + 10.).abs() < tol && (a.y.max(b.y) - 10.).abs() < tol, "heights: {a:?}, {b:?}");
+    // The arc is counter-clockwise. Its pole order selects the outer side in the sketch plane.
+    let mid_x = c.x - (a.y - c.y);
+    assert!((mid_x.abs() - 30.).abs() < tol, "outer equator: {mid_x}");
+}
+
+#[test]
+fn spun_profile_stops_without_adding_a_sketch_link() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [20, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let params = json!({"body": "Ball", "axis": "Z"});
+    let result = stop.within(|| s.execute("sketch.spun_profile", &params));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))), "{result:?}");
+    let st = s.model.state();
+    assert!(st.sketch(s.active_sketch.unwrap()).unwrap().sketch.links.is_empty());
+}
+
+#[test]
+fn spun_profile_of_a_perforated_plate_is_one_line() {
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-60, -40], "p1": [60, 40]}));
+    for i in 0..4 {
+        for j in 0..8 {
+            run(&mut s, "sketch.circle.center", json!({"center": [-45 + 30 * i, -33.25 + 9.5 * f64::from(j)], "radius": 2.5}));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Plate", "axis": "Z"}));
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    let curves = sketch.sketch.link_curves(&link.id);
+    let [curve] = curves.as_slice() else { panic!("one profile line, got {}", curves.len()) };
+    let Some(Shape::Line { a, b }) = sketch.sketch.shape(*curve) else { panic!("profile line") };
+    // At every height the same four corners attain the greatest radius.
+    let radius = det::hypot(60.0, 40.0);
+    assert!((a.x.abs() - radius).abs() < 1e-6 && (b.x.abs() - radius).abs() < 1e-6, "{a:?}, {b:?}");
+    let za = sketch.plane.to_world(a).z;
+    let zb = sketch.plane.to_world(b).z;
+    assert!(za.min(zb).abs() < 1e-6 && (za.max(zb) - 8.0).abs() < 1e-6, "{za}, {zb}");
+}
+
+#[test]
+fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
+    check_tilted_toothed_wheel_radius(200);
+}
+
+#[test]
+fn spun_profile_of_a_smaller_tilted_toothed_wheel_stays_inside_its_outer_radius() {
+    check_tilted_toothed_wheel_radius(60);
+}
+
+fn check_tilted_toothed_wheel_radius(teeth: u16) {
+    use cad_values::Vec2;
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let pitch = std::f64::consts::TAU / f64::from(teeth);
+    let points: Vec<_> = (0..teeth)
+        .flat_map(|i| {
+            [(-0.4, 20.0), (0.0, 23.0), (0.25, 23.0), (0.45, 20.0)].map(|(offset, r)| {
+                let angle = (f64::from(i) + offset) * pitch;
+                [r * det::cos(angle), r * det::sin(angle)]
+            })
+        })
+        .collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 15, "body_name": "Wheel"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let angle = 21_f64.to_radians();
+    let (sin, cos) = det::sin_cos(angle);
+    run(&mut s, "sketch.line", json!({"points": [[3.0, -2.0], [3.0 + sin, -2.0 - cos]], "ids": ["axis"]}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Wheel", "axis": "axis"}));
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    // For a fixed rim height z, the squared distance to the axis on the
+    // radius-23 disk is a concave quadratic in x with its maximum at x <= -23
+    // on the top disk. The extreme over the whole prism is on an end disk
+    // by convexity along z. The winning tooth is at (-23, 0, 15).
+    let radius = 26.0 * cos + 13.0 * sin;
+    let origin = Vec2::new(3.0, -2.0);
+    let across = Vec2::new(cos, sin);
+    let along = Vec2::new(sin, -cos);
+    let mut measured = 0.0_f64;
+    let mut circles = 0;
+    let mut heights = Vec::new();
+    for curve in sketch.sketch.link_curves(&link.id) {
+        let points = match sketch.sketch.shape(curve).unwrap() {
+            Shape::Line { a, b } => vec![a, b],
+            shape @ Shape::Round { c, r, start, sweep } => {
+                circles += usize::from(sweep >= std::f64::consts::TAU - 1e-12);
+                let mut points = vec![shape.point(0.0), shape.point(sweep)];
+                for dir in [across, -across, along, -along] {
+                    if (dir.angle() - start).rem_euclid(std::f64::consts::TAU) <= sweep {
+                        points.push(c + dir * r);
+                    }
+                }
+                points
+            }
+        };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in points {
+            let p = p - origin;
+            measured = measured.max(p.dot(across).abs());
+            let h = p.dot(along);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        heights.push([lo, hi]);
+    }
+    assert!(circles == 0 && (measured - radius).abs() < 0.15, "{circles} circles, radius {measured} vs {radius}");
+    // The X tips on the bottom and top rims also attain the minimum and maximum height.
+    let first = -26.0 * sin - 2.0 * cos;
+    let last = 20.0 * sin + 13.0 * cos;
+    heights.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert!((heights.first().unwrap()[0] - first).abs() < 0.15);
+    let mut covered = first;
+    for [lo, hi] in heights {
+        assert!(lo - covered < 0.15, "missing profile between {covered} and {lo}");
+        covered = covered.max(hi);
+    }
+    assert!((covered - last).abs() < 0.15, "last height {covered} vs {last}");
+}
+
+#[test]
+fn spun_profile_of_a_cross_axis_coil_reaches_its_last_turn() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    let (diameter, pitch, wire) = (49.9, 13.78, 8.67);
+    let turns = 12;
+    run(
+        &mut s,
+        "solid.coil",
+        json!({
+            "diameter": diameter, "revolutions": turns, "pitch": pitch,
+            "section_size": wire, "axis": "Z", "body_name": "Spring"
+        }),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Spring", "axis": "X"}));
+    let state = s.model.state();
+    let sketch = &state.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    let [link] = sketch.links.as_slice() else { panic!("one profile link") };
+
+    let center = diameter / 2.0;
+    let section = wire / 2.0;
+    let last = pitch * f64::from(turns);
+    // At x = 0 the final section is a circle in the YZ plane at 11 3/4 turns.
+    // For x >= center on the positive side, the last cap reaches the farthest
+    // point. Turning back by d lowers z by pitch*d/(2*pi). Over the feasible
+    // angles d <= acos(center/(center + section)), the gain in y^2 is at most
+    // (center + section)^2*d^2, less than the loss in z^2 at either test point.
+    let upper_on_cap = |x: f64| last + (section * section - (x - center) * (x - center)).sqrt();
+    let inner = 0.90 * (center + section);
+    let outer = 0.95 * (center + section);
+    let points = [(0.0, det::hypot(center, last - pitch / 4.0) + section), (inner, upper_on_cap(inner)), (outer, upper_on_cap(outer))];
+
+    for (x, expected) in points {
+        let mut radius = 0.0_f64;
+        for id in sketch.link_curves(&link.id) {
+            match sketch.shape(id).unwrap() {
+                Shape::Line { a, b } if a.x.min(b.x) <= x && x <= a.x.max(b.x) && a.x != b.x => {
+                    let t = (x - a.x) / (b.x - a.x);
+                    radius = radius.max((a.y + t * (b.y - a.y)).abs());
+                }
+                Shape::Round { c, r, start, sweep } if (x - c.x).abs() <= r => {
+                    let dx = x - c.x;
+                    let dy = (r * r - dx * dx).max(0.0).sqrt();
+                    for y in [-dy, dy] {
+                        if (Vec2::new(dx, y).angle() - start).rem_euclid(std::f64::consts::TAU) <= sweep {
+                            radius = radius.max((c.y + y).abs());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The sketch fits curves to the sections, with a tolerance scaled by the body size.
+        assert!((radius - expected).abs() < 0.15, "x = {x}: {radius} vs {expected}");
+    }
+}
+
+#[test]
+fn spun_profile_of_a_tilted_coil_reaches_its_upper_contact() {
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.coil", json!({"diameter": 30, "revolutions": 8, "pitch": 8, "section_size": 4, "body_name": "Spring"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Spring"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Spring", "axis": "Z"}));
+    let state = s.model.state();
+    let sketch = state.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    let upper = sketch
+        .sketch
+        .link_curves(&link.id)
+        .into_iter()
+        .flat_map(|id| match sketch.sketch.shape(id).unwrap() {
+            Shape::Line { a, b } => [a, b],
+            arc @ Shape::Round { sweep, .. } => [arc.point(0.0), arc.point(sweep)],
+        })
+        .map(|p| sketch.plane.to_world(p))
+        .max_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap();
+
+    // At turn angle t the tilted section's upper point is at height
+    // 8*t*cos(30°)/TAU - 15*sin(30°)*cos(t) + 2*hypot(cos(30°), sin(30°)*cos(t)).
+    // This is the centre height plus the support of the radius-2 disk. One full turn
+    // adds 8*cos(30°), so maximize on the last turn. The derivative vanishes at
+    // 7*TAU + 3.2799276351, just past half a turn. Projecting that same point onto
+    // the XY plane gives radius 17.378782 mm.
+    assert!((upper.z - 61.537653).abs() < 0.001, "upper contact: {upper:?}");
+    // The certified screw net can differ in lift by 0.001 mm. Near the upper
+    // contact, the height has curvature below -7 mm/rad² and the radial speed
+    // is below 6 mm/rad. A 0.002 mm change in relative height can move the
+    // maximum by sqrt(2 * 0.002 / 7) rad, or less than 0.15 mm radially.
+    assert!((upper.x.abs() - 17.378782).abs() < 0.15, "upper contact: {upper:?}");
+}
+
+#[test]
+fn spun_profile_keeps_a_collar_between_the_regular_stations() {
+    spun_collar(0.6);
+    spun_collar(0.0003);
+}
+
+fn spun_collar(width: f64) {
+    use cad_values::Vec2;
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 240, "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": width, "base": [0, 0, 101.2], "operation": "join", "targets": ["Shaft"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Shaft", "axis": "Z"}));
+
+    // Both collar sizes fit between the 1 mm stations on a 240 mm shaft.
+    // At each shoulder the radius changes between 5 mm and 12 mm at one height.
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let sk = &sketch.sketch;
+    let [link] = sk.links.as_slice() else { panic!("one profile link") };
+    let curves = sk.link_curves(&link.id);
+    assert_eq!(curves.len(), 5, "two shaft lengths, two shoulders and the collar");
+    let radial = |p: Vec2| Vec2::new(p.x.abs(), sketch.plane.to_world(p).z);
+    let end = 101.2 + width;
+    let ends = [Vec2::new(5., 0.), Vec2::new(5., 101.2), Vec2::new(12., 101.2), Vec2::new(12., end), Vec2::new(5., end), Vec2::new(5., 240.)];
+    for (curve, pair) in curves.into_iter().zip(ends.windows(2)) {
+        let Some(Shape::Line { a, b }) = sk.shape(curve) else { panic!("straight profile piece") };
+        assert!(radial(a).dist(pair[0]) < 1e-6 && radial(b).dist(pair[1]) < 1e-6, "{a:?}, {b:?}");
+    }
+}
+
+#[test]
+fn spun_profile_keeps_the_flat_flange_of_an_open_sheet() {
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Flange section"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, -10], [12, -10]], "ids": ["wall", "flange"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Flange section", "curves": ["wall", "flange"], "distance": 4, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Sheet", "axis": "Z"}));
+
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let sk = &sketch.sketch;
+    let [link] = sk.links.as_slice() else { panic!("one profile link") };
+    let curves = sk.link_curves(&link.id);
+    assert_eq!(curves.len(), 2, "one vertical run and one flange");
+    let Some(Shape::Line { a, b }) = sk.shape(curves[1]) else { panic!("flat flange") };
+    // At depth 4 the wall's corner is 5 from the axis and the flange reaches sqrt(160).
+    assert!((a.x.abs() - 5.).abs() < 1e-6 && (b.x.abs() - 160f64.sqrt()).abs() < 1e-6, "{a:?}, {b:?}");
+    assert!((sketch.plane.to_world(a).z - 10.).abs() < 1e-6 && (sketch.plane.to_world(b).z - 10.).abs() < 1e-6, "{a:?}, {b:?}");
+}
+
+#[test]
+fn spun_profile_saved_by_0_75_0_rebuilds_its_dependent_sketch() {
+    spun_profile_rebuilds_saved_dependent_sketch("spun-offset-sphere-0.75.0.sc");
+}
+
+#[test]
+fn spun_profile_saved_by_0_77_0_rebuilds_its_dependent_sketch() {
+    spun_profile_rebuilds_saved_dependent_sketch("spun-offset-sphere-0.77.0.sc");
+}
+
+fn spun_profile_rebuilds_saved_dependent_sketch(fixture: &str) {
+    use solidcraft_sketch::Shape;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let st = s.model.state();
+    for name in ["Ball profile", "Projected profile"] {
+        let id = s.doc.find_feature(name).unwrap().id;
+        let sk = &st.sketch(id).unwrap().sketch;
+        let [link] = sk.links.as_slice() else { panic!("one profile link in {name}") };
+        assert!(!link.lost, "the saved link in {name} resolves when it rebuilds");
+        let curves = sk.link_curves(&link.id);
+        let [curve] = curves.as_slice() else { panic!("one linked curve in {name}") };
+        let Some(arc @ Shape::Round { r, sweep, .. }) = sk.shape(*curve) else { panic!("an arc in {name}") };
+        assert!((r - 10.).abs() < 1e-6, "{name} radius: {r}");
+        assert!((sweep - std::f64::consts::PI).abs() < 1e-6, "{name} half circle: {sweep}");
+        let equator = arc.point(sweep / 2.);
+        assert!((equator.x.abs() - 30.).abs() < 1e-6 && equator.y.abs() < 1e-6, "{name} equator: {equator:?}");
+    }
+}
+
 /// #9009: picked faces intersect as the viewport picks them, the whole surface patch, not just the
 /// B-rep piece under the pick; a fit-point spline's wall is one face per span joined by hidden seams.
 #[test]
@@ -4013,7 +4355,7 @@ fn project_to_surface_along_the_curves_sketch() {
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
     assert!(error.contains("no curve on the face"), "{error}");
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
-    assert!(error.contains("`direction` must be sketch, curve or face_normal"), "{error}");
+    assert!(error.contains("`direction` must be sketch, curve, face_normal, x, y or z"), "{error}");
 
     let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
     let links = r["links"].as_array().unwrap();
@@ -4414,6 +4756,33 @@ fn project_to_surface_along_the_face_normal_and_from_a_3d_curve() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("no sketch plane to project along"), "{error}");
+}
+
+/// Project to Surface along an axis of the design moves each point parallel to it: a circle of
+/// radius 5 at z = 3 over a sphere of radius 10, along X, lands on the sphere with its z and its y
+/// kept (a point with y and z kept has x = ±sqrt(91 - y²) on the sphere).
+#[test]
+fn project_to_surface_along_an_axis_keeps_the_other_coordinates() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "body_name": "Sp"}));
+    let circle = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "C"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let tol = 4.0 * 35.0 * 1e-6;
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": circle, "curve": "c1"}], "face": [0, 0, 10], "body": "Sp", "direction": "x"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    let pts: Vec<cad_values::Vec3> = sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w)).flat_map(|w| w.pts.clone()).collect();
+    assert!(pts.len() > 8, "{r}");
+    for p in &pts {
+        assert!((p.len() - 10.0).abs() < tol && (p.z - 3.0).abs() < tol && p.y.abs() <= 5.0 + tol, "{p:?}");
+    }
 }
 
 /// Project to Surface along the face's normal keeps to the face itself, not its whole surface:
@@ -10866,4 +11235,172 @@ fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follo
     let fresh_sk = &fresh_st.sketch(fresh).unwrap().sketch;
     assert!(fresh_sk.links[0].closed_control_spline);
     assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
+}
+
+/// Where the points the sketch "Later" (on YZ) holds of its projection are in the model, as (y, z),
+/// sorted. YZ keeps the corners at a block's back apart from those at its front.
+fn projected_points(s: &Session) -> Vec<[f64; 2]> {
+    let id = s.doc.find_feature("Later").unwrap().id;
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+    let state = s.model.state();
+    let solved = state.sketch(id).unwrap();
+    let sk = &solved.sketch;
+    assert!(!sk.links[0].lost);
+    let world = |i: usize| solved.plane.origin + solved.plane.x * sk.points[i].pos.x + solved.plane.y * sk.points[i].pos.y;
+    let mut at: Vec<[i64; 2]> =
+        sk.link_points(&sk.links[0].id).into_iter().map(world).map(|p| [p.y, p.z].map(|v| (v * 1e6).round() as i64)).collect();
+    at.sort_unstable();
+    at.into_iter().map(|p| p.map(|v| v as f64 / 1e6)).collect::<Vec<_>>()
+}
+
+fn set_suppressed(s: &mut Session, feature: &str, off: bool) {
+    run(s, "timeline.suppress", json!({"feature": feature, "suppressed": off}));
+}
+
+/// The error of the sketch "Later", empty when it builds.
+fn later_error(s: &Session) -> String {
+    let id = s.doc.find_feature("Later").unwrap().id;
+    s.model.result(id).unwrap().error.clone().unwrap_or_default()
+}
+
+/// Whether the sketch "Later" says that its projection was found by geometry only.
+fn later_asks_to_check(s: &Session) -> bool {
+    let id = s.doc.find_feature("Later").unwrap().id;
+    s.model.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains("found by geometry, not exact history; check it"))
+}
+
+fn project_later(s: &mut Session, pick: &Value) {
+    run(s, "sketch.create", json!({"name": "Later", "plane": "YZ", "project_edges": false}));
+    run(s, "sketch.project", json!({"construction": true, "refs": [pick]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #44659: a slot across a block's back splits that face, so the corners and side edges picked there
+/// are named by the piece they are on. With the slot suppressed the face is whole again: the same
+/// corners are found, and the edge the piece's edge is part of, and all come back with the slot.
+#[test]
+fn a_projected_corner_and_edge_are_found_again_when_the_slot_that_split_their_face_goes() {
+    let slotted = |pick: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 30, "corner": [0, 15, 80], "operation": "cut", "name": "Slot"}));
+        project_later(&mut s, &pick);
+        s
+    };
+    // With the slot; and without it, on a block made 5 mm deeper meanwhile.
+    for (pick, with, deeper) in [
+        (json!({"vertex": [0, 20, 0]}), vec![[20.0, 0.0]], vec![[25.0, 0.0]]),
+        (json!({"vertex": [60, 20, 200]}), vec![[20.0, 200.0]], vec![[25.0, 200.0]]),
+        (json!({"edge": [0, 20, 40]}), vec![[20.0, 0.0], [20.0, 80.0]], vec![[25.0, 0.0], [25.0, 200.0]]),
+    ] {
+        let mut s = slotted(pick.clone());
+        assert_eq!(projected_points(&s), with, "{pick}");
+        set_suppressed(&mut s, "Slot", true);
+        // The same corner; the edge runs the whole height now.
+        let whole = if with.len() == 1 { with.clone() } else { vec![[20.0, 0.0], [20.0, 200.0]] };
+        assert_eq!(projected_points(&s), whole, "{pick} without the slot");
+        // The corner is where it was. The edge is longer than the piece projected.
+        assert_eq!(later_asks_to_check(&s), with.len() == 2, "{pick} without the slot");
+        // The corner and the edge go along, though the saved point stays where it was.
+        run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "25"}}));
+        assert_eq!(projected_points(&s), deeper, "{pick} on a deeper block");
+        run(&mut s, "edit.undo", json!({}));
+        set_suppressed(&mut s, "Slot", false);
+        assert_eq!(projected_points(&s), with, "{pick} with the slot again");
+    }
+    // The corner the slot itself made is gone with it: no other corner is taken for it.
+    let mut s = slotted(json!({"vertex": [0, 20, 80]}));
+    set_suppressed(&mut s, "Slot", true);
+    let error = later_error(&s);
+    assert!(error.contains("projected vertex"), "{error}");
+}
+
+/// #44659: with the slot gone, a cut made meanwhile can have taken the picked stretch of the edge
+/// away. The stretch left between the same faces is another one: the projection stays lost, and
+/// comes back with what it was picked on.
+#[test]
+fn a_projected_edge_does_not_jump_to_another_stretch_between_the_same_faces() {
+    // The notch takes the edge up to z 100; the slot left its stretches below 80 and above 110.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "corner": [0, 10, 0], "operation": "cut", "name": "Notch"}));
+    set_suppressed(&mut s, "Notch", true);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 30, "corner": [0, 15, 80], "operation": "cut", "name": "Slot"}));
+    project_later(&mut s, &json!({"edge": [0, 20, 40]}));
+    let picked = projected_points(&s);
+    set_suppressed(&mut s, "Slot", true);
+    set_suppressed(&mut s, "Notch", false);
+    let error = later_error(&s);
+    assert!(error.contains("projected edge"), "{error}");
+    set_suppressed(&mut s, "Notch", true);
+    set_suppressed(&mut s, "Slot", false);
+    assert_eq!(projected_points(&s), picked);
+}
+
+/// #44659: the notch leaves the edge at z 0 to 60 and 100 to 200, and the stretch below the slot is
+/// projected, with its saved point at z 10. With the slot gone and the model 100 mm lower, that
+/// stretch is at -100 to -40, and the other one, at 0 to 100, is over the saved point. It is not
+/// taken: the picked one ended on the block's bottom, as the lower one still does.
+#[test]
+fn a_projected_edge_does_not_jump_to_a_stretch_moved_over_its_saved_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "drop", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, "0 mm - drop"], "name": "Block"}));
+    let notch = json!({"length": 10, "width": 10, "height": 40, "corner": [0, 10, "60 mm - drop"], "operation": "cut", "name": "Notch"});
+    run(&mut s, "solid.box", notch);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 10, "corner": [0, 15, 20], "operation": "cut", "name": "Slot"}));
+    project_later(&mut s, &json!({"edge": [0, 20, 10]}));
+    assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 20.0]]);
+    set_suppressed(&mut s, "Slot", true);
+    assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 60.0]]);
+    assert!(later_asks_to_check(&s));
+    run(&mut s, "parameters.change", json!({"name": "drop", "expression": "100 mm"}));
+    let error = later_error(&s);
+    assert!(error.contains("projected edge"), "{error}");
+    run(&mut s, "parameters.change", json!({"name": "drop", "expression": "0 mm"}));
+    assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 60.0]]);
+}
+
+/// #44659: a piece between two slots ends on their walls alone. Its name still lists the block's top,
+/// which the piece above the lower slot reached before the second one cut it. With both gone nothing
+/// but the saved point says which stretch it was: the edge is found, and the sketch asks to check it.
+#[test]
+fn a_projected_edge_between_two_slots_is_found_again_with_a_note_to_check_it() {
+    for round in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
+        for (name, z) in [("Low", 20), ("High", 50)] {
+            if round {
+                let slot = json!({"base": [-5, 20, z + 5], "axis": [1, 0, 0], "radius": 5, "height": 70, "operation": "cut", "name": name});
+                run(&mut s, "solid.cylinder", slot);
+            } else {
+                run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 10, "corner": [0, 15, z], "operation": "cut", "name": name}));
+            }
+        }
+        project_later(&mut s, &json!({"edge": [0, 20, 40]}));
+        assert_eq!(projected_points(&s), [[20.0, 30.0], [20.0, 50.0]], "round: {round}");
+        assert!(!later_asks_to_check(&s), "round: {round}");
+        run(&mut s, "timeline.suppress", json!({"features": ["Low", "High"], "suppressed": true}));
+        assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 200.0]], "round: {round}");
+        assert!(later_asks_to_check(&s), "round: {round}");
+    }
+}
+
+/// #44659: the round wall of half a disc, its flat one and its top meet in two corners. With the
+/// picked one cut away, the other is not taken for it.
+#[test]
+fn a_projected_corner_does_not_jump_to_the_other_end_of_a_round_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 10, "name": "Disc"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 60, "height": 30, "corner": [0, -30, -10], "operation": "cut", "name": "Half"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [-5, 15, -10], "operation": "cut", "name": "Corner"}));
+    set_suppressed(&mut s, "Corner", true);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 30, "corner": [-25, -3, -10], "operation": "cut", "name": "Slot"}));
+    project_later(&mut s, &json!({"vertex": [0, 20, 10]}));
+    assert_eq!(projected_points(&s), [[20.0, 10.0]]);
+    set_suppressed(&mut s, "Slot", true);
+    assert_eq!(projected_points(&s), [[20.0, 10.0]], "the saved point tells the two corners apart");
+    set_suppressed(&mut s, "Corner", false);
+    let error = later_error(&s);
+    assert!(error.contains("projected vertex"), "{error}");
 }

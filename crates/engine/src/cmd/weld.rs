@@ -207,7 +207,7 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
         // a whole symbol: what it says other than the weld's own is set by hand, the rest follows
         settings.symbol_by_hand = Some(SymbolByHand::between(&own, given)).filter(|set| !set.is_empty());
     }
-    symbol = settings.symbol().ok().or(symbol);
+    symbol = built_again(&settings, symbol.as_ref()).ok().or(symbol);
     if let Some(why) = settings.by_hand_refused() {
         return Err(bad("weld.create", why));
     }
@@ -220,14 +220,15 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let bare = no_number(&settings);
-    let mut made = create_at_steps(s, settings, symbol, replace, &fuse)?;
+    let not_fillet = if settings.groove == "flare_v" { FLARE_NOT_FILLET } else { THROUGH_NOT_FILLET };
+    let mut made = create_at_steps(s, settings, symbol, whole, replace, &fuse)?;
     let told = made["id"].as_u64().and_then(|id| s.weld_symbol_told(id)).map(|what| symbol_only(&what));
     let unknown = made["id"].as_u64().and_then(|id| s.weld_standard_unknown(id)).map(|name| standard_unknown(&name));
     let told: Vec<String> = told.into_iter().chain(unknown).collect();
     let standard = made["id"].as_u64().map_or_else(Vec::new, |id| s.weld_standard_told(id));
     let told: Vec<String> = told.into_iter().chain(standard.iter().map(|what| of_standard(what))).collect();
     let told = told.into_iter().chain(bare.then(|| WIDTH_NOT_ON_SYMBOL.to_owned()));
-    for note in (flare && was_fillet).then(|| FLARE_NOT_FILLET.to_owned()).into_iter().chain(told) {
+    for note in (flare && was_fillet).then(|| not_fillet.to_owned()).into_iter().chain(told) {
         match made.get_mut("notes").and_then(Value::as_array_mut) {
             Some(notes) => notes.push(note.into()),
             None => made["notes"] = Value::Array(vec![note.into()]),
@@ -274,7 +275,11 @@ fn standard_unknown(name: &str) -> String {
 /// What the user is told of a fillet made as a flare weld ([`rods_as_flare`]).
 const FLARE_NOT_FILLET: &str = "two round bars side by side: made as a butt weld with a flare-V groove, not a fillet; the bars give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
 
-/// A weld picked on two round bars side by side as the flare-V it is made as
+/// What the user is told of a fillet picked on the rounded edges of two plates, made as the weld through the gap between them
+/// ([`rods_as_flare`]).
+const THROUGH_NOT_FILLET: &str = "two plates with rounded edges: made as a butt weld through the gap between them, not a fillet; the plates give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
+
+/// A weld picked on two round bars side by side as the flare-V it is made as, or on two plates' rounded edges as the butt weld between them
 /// ([`solidcraft_doc::weld_build::rods_as_flare`]); whether it was changed.
 fn rods_as_flare(s: &Session, settings: &mut WeldSettings) -> bool {
     let Ok(state) = s.world_state() else { return false };
@@ -293,6 +298,35 @@ fn groove_of_plates(s: &Session, settings: &mut WeldSettings) {
     {
         settings.groove = groove.into();
     }
+}
+
+/// The symbol `settings` make, with the groove depths given with `old`, which no setting holds.
+fn built_again(settings: &WeldSettings, old: Option<&Symbol>) -> solidcraft_feature_weld::symbol_drawing::Result<Symbol> {
+    let mut symbol = settings.symbol()?;
+    symbol.keep_groove_depths(old.map(Symbol::groove_depths).unwrap_or_default());
+    Ok(symbol)
+}
+
+/// The symbol a weld edited to `settings` by `cmd` takes where none is given: built again from
+/// them, `None` where they have none. Refused where a groove depth given with `old` has no place in
+/// it, whatever the reason: it is in no setting, so it would be gone without a word.
+fn built_with_depths(cmd: &str, settings: &WeldSettings, old: &Symbol) -> Result<Option<Symbol>> {
+    let symbol = built_again(settings, Some(old));
+    if old.groove_depths() != symbol.as_ref().map(Symbol::groove_depths).unwrap_or_default() {
+        let why = symbol.err().map_or_else(String::new, |why| format!(" ({why})"));
+        return Err(bad(
+            cmd,
+            format!(
+                "the groove depth given with this weld's symbol would be lost with these settings{why}: keep the groove, its sides and its partial depth as they were, or replace the weld with its `symbol` given too"
+            ),
+        ));
+    }
+    Ok(symbol.ok())
+}
+
+/// Whether `symbol` is the one `settings` make, a groove depth given with it aside: it follows them.
+pub(super) fn is_built(settings: &WeldSettings, symbol: Option<&Symbol>) -> bool {
+    symbol.is_some() && symbol == built_again(settings, symbol).ok().as_ref()
 }
 
 /// A weld whose picks run closed round their joint is all around, as the Weld panel ticks it by itself (W127), and so is
@@ -344,7 +378,7 @@ fn like_one(s: &mut Session, p: &Value) -> Result<Value> {
         closed_all_around(s, &mut settings);
     }
     let symbol = settings.symbol().ok();
-    create_at_steps(s, settings, symbol, None, &[])
+    create_at_steps(s, settings, symbol, false, None, &[])
 }
 
 /// The settings of the weld that weld.like's `p` names, on the joint `p` gives.
@@ -920,7 +954,14 @@ pub(super) fn place_taken<'a>(
 /// [`create_parsed`], where a plate steps back at an end of the joint a weld for each part of it
 /// ([`crate::weld_beads::weld_at_steps`]), the first in the place of `replace`: the first one's reply, with the ids of all and a
 /// note. A refusal ends the command, which leaves the design as it was.
-fn create_at_steps(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>, fuse: &[u64]) -> Result<Value> {
+fn create_at_steps(
+    s: &mut Session,
+    settings: WeldSettings,
+    symbol: Option<Symbol>,
+    given: bool,
+    replace: Option<u64>,
+    fuse: &[u64],
+) -> Result<Value> {
     let welds = match s.world_state() {
         // (not one whose look alone was changed, nor one that takes others in)
         Ok(world) if fuse.is_empty() && !replace.is_some_and(|old| s.weld_stands(old, &settings, &world)) => {
@@ -929,13 +970,13 @@ fn create_at_steps(s: &mut Session, settings: WeldSettings, symbol: Option<Symbo
         _ => Vec::new(),
     };
     if welds.is_empty() {
-        return create_parsed(s, settings, symbol, replace, fuse);
+        return create_parsed_with(s, settings, symbol, given, replace, fuse);
     }
     let mut notes = vec![s.weld_text(&solidcraft_doc::weld_build::steps_told(&welds))];
     let (mut first, mut all) = (None, Vec::new());
     for one in welds {
         let symbol = one.symbol().ok();
-        let made = create_parsed(s, one, symbol, replace.filter(|_| first.is_none()), &[])?;
+        let made = create_parsed_with(s, one, symbol, false, replace.filter(|_| first.is_none()), &[])?;
         let number = made["number"].as_str().unwrap_or_default();
         notes.extend(made["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|note| format!("{number}: {note}")));
         all.push(made["id"].clone());
@@ -946,15 +987,21 @@ fn create_at_steps(s: &mut Session, settings: WeldSettings, symbol: Option<Symbo
     Ok(first)
 }
 
-pub(super) fn create_parsed(
+pub(super) fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>, fuse: &[u64]) -> Result<Value> {
+    create_parsed_with(s, settings, symbol, false, replace, fuse)
+}
+
+/// `given`: a whole `symbol` was given with the weld, not built from its settings.
+pub(super) fn create_parsed_with(
     s: &mut Session,
     mut settings: WeldSettings,
     mut symbol: Option<Symbol>,
+    given: bool,
     replace: Option<u64>,
     fuse: &[u64],
 ) -> Result<Value> {
     const CMD: &str = "weld.create";
-    let own_symbol = settings.limits.is_some() && symbol == settings.symbol().ok();
+    let own_symbol = settings.limits.is_some() && is_built(&settings, symbol.as_ref());
     let saved: Vec<u64> = replace.into_iter().chain(fuse.iter().copied()).collect();
     let lost = lost_aside(s, &mut settings, &saved);
     // Validate saved references against exact topology, never the display mesh.
@@ -980,7 +1027,15 @@ pub(super) fn create_parsed(
     // what its limits measured is saved with it, and its own symbol says that length (W32)
     solidcraft_doc::weld_build::keep_laid(&mut settings, built.notices());
     if own_symbol {
-        symbol = settings.symbol().ok();
+        symbol = built_again(&settings, symbol.as_ref()).ok();
+    }
+    // with no symbol given (the panel has none for a size it cannot work out, as 7 mm + 7 mm) the
+    // groove depths given with the old one stay, on the weld as it is saved
+    if !given
+        && let Some(old) = s.doc.welds.iter().find(|w| Some(w.id) == replace).and_then(|w| w.symbol.as_ref())
+        && old.groove_depths().iter().any(Option::is_some)
+    {
+        symbol = built_with_depths(CMD, &settings, old)?;
     }
     // the joints set aside stay saved, and the weld tells of them, as when it is followed (WW1)
     if let Some((_, first)) = lost.first() {
@@ -1671,7 +1726,7 @@ pub(super) fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
 }
 
 /// `saved`: the settings of the weld an edit replaces, whose expressions sent back unchanged keep the unit they are read in.
-fn settings_from(
+pub(crate) fn settings_from(
     s: &Session,
     cmd: &str,
     p: &Value,
@@ -1844,9 +1899,9 @@ fn settings_from(
     // is saved as the leg that keeps it, and a symbol built from the settings follows (W42). One
     // that cannot be is refused as it is placed ([`create_parsed`]), with its picks complete.
     if s.doc.weld_standard.as_deref() == Some(AWS) {
-        let built = symbol.is_none() || symbol == settings.symbol().ok();
+        let built = symbol.is_none() || is_built(&settings, symbol.as_ref());
         if by_leg(s, &mut settings).is_ok() && built {
-            symbol = settings.symbol().ok();
+            symbol = built_again(&settings, symbol.as_ref()).ok();
         }
     }
     Ok((settings, symbol))
@@ -2481,12 +2536,13 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
                 if name == AWS {
                     // a symbol built from the settings follows them, as weld.edit's does; one the
                     // weld was given stays
-                    let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
+                    let built = is_built(&weld.settings, weld.symbol.as_ref());
                     by_leg(s, &mut weld.settings).map_err(|why| {
                         bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
                     })?;
                     if built {
-                        weld.symbol = weld.settings.symbol().ok();
+                        let symbol = built_again(&weld.settings, weld.symbol.as_ref());
+                        weld.symbol = Some(symbol.map_err(|why| bad(CMD, format!("{} has no symbol under {AWS}: {why}", weld.name())))?);
                     }
                 }
             }
@@ -2507,11 +2563,15 @@ fn by_leg(s: &Session, settings: &mut WeldSettings) -> std::result::Result<(), S
     let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let throat = settings.size.get("a").copied();
     let other_throat = settings.other_side.as_ref().and_then(|o| o.size.get("a").copied());
-    solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))?;
-    leg_expression([&mut settings.expressions, &mut settings.expression_units], &settings.size, "", throat);
-    if let Some(other) = &settings.other_side {
-        leg_expression([&mut settings.expressions, &mut settings.expression_units], &other.size, "other_side.", other_throat);
+    let mut sized = settings.clone();
+    solidcraft_doc::weld_build::size_by_leg(&mut sized, &parts).map_err(|why| s.weld_text(&why))?;
+    leg_expression([&mut sized.expressions, &mut sized.expression_units], &sized.size, "", throat);
+    if let Some(other) = &sized.other_side {
+        leg_expression([&mut sized.expressions, &mut sized.expression_units], &other.size, "other_side.", other_throat);
     }
+    // the leg can be past the largest size its throat was within, which no design file may hold
+    sized.validate()?;
+    *settings = sized;
     Ok(())
 }
 /// The expression of a throat that became a leg is the leg's now (#24180 W35 and W42): the throat's
@@ -2720,8 +2780,8 @@ fn followed_weld(
 ) -> std::result::Result<Option<(WeldSettings, Option<Symbol>)>, String> {
     let settings = record.settings.followed(|text, kind, unit| expressed(doc, text, kind, unit))?;
     let Some(settings) = settings else { return Ok(None) };
-    let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
-    let symbol = match settings.symbol() {
+    let built = is_built(&record.settings, record.symbol.as_ref());
+    let symbol = match built_again(&settings, record.symbol.as_ref()) {
         Ok(symbol) if built => Some(symbol),
         // Sizes no symbol can be made from are not taken either: the weld would lose its symbol
         // for good.
@@ -2792,7 +2852,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if record.settings.validate_new().is_ok() {
             settings.validate_new().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         }
-        let symbol = symbol_after(record, &settings);
+        let built = is_built(&record.settings.as_known(), record.symbol.as_ref());
+        let symbol = match &record.symbol {
+            Some(old) if built => built_with_depths(CMD, &settings.as_known(), old)?,
+            given => given.clone(),
+        };
         edited.push((index, settings, symbol));
     }
     let changed: Vec<_> = edited.into_iter().filter(|(i, settings, _)| s.doc.welds[*i].settings != *settings).collect();
@@ -2839,8 +2903,8 @@ fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
 /// again from the new ones, one the weld was given stays.
 pub(super) fn symbol_after(record: &WeldRecord, settings: &WeldSettings) -> Option<Symbol> {
     // (one in a symbol standard not known here has its symbol as ISO writes it)
-    let built = record.symbol.is_some() && record.symbol == record.settings.as_known().symbol().ok();
-    if built { settings.as_known().symbol().ok() } else { record.symbol.clone() }
+    let built = is_built(&record.settings.as_known(), record.symbol.as_ref());
+    if built { built_again(&settings.as_known(), record.symbol.as_ref()).ok() } else { record.symbol.clone() }
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
 /// it already has changes nothing (no undo step).

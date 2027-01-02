@@ -1398,12 +1398,19 @@ fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> s
             Some(i) => i,
             None => solidcraft_doc::appearance::face_index_at(b, point).ok_or_else(|| format!("no face of '{body}' at the picked point"))?,
         };
+        // A number the body has no face for would be measured as a face of no area. One of its
+        // faces the display mesh left out is still measured on its surface.
+        if index >= b.body.face_count() && face_tris(&m, index).is_empty() {
+            return Err(format!("'{body}' has no face {index}"));
+        }
         let index = m.surface_patch(index).first().copied().unwrap_or(index);
         return Ok(Sel::Face { body, index, point });
     }
+    // A number the body has no edge for names nothing: only the point can find the edge then.
+    let named = index.filter(|&i| i < m.edges.len());
     let resolved = edge_index(b, &m, index, point)
-        .filter(|&i| index.is_some() || m.edges.get(i).is_some_and(|e| polyline_dist(e, point) <= solidcraft_doc::appearance::pick_tolerance(b)))
-        .or(index)
+        .filter(|&i| named.is_some() || m.edges.get(i).is_some_and(|e| polyline_dist(e, point) <= solidcraft_doc::appearance::pick_tolerance(b)))
+        .or(named)
         .ok_or_else(|| format!("no edge of '{body}' at the picked point"))?;
     let index = m.circular_rim(resolved).first().copied().unwrap_or(resolved);
     Ok(Sel::Edge { body, index, point })

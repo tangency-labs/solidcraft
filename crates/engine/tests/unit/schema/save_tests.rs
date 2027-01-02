@@ -231,6 +231,7 @@ fn a_newer_files_reply_matches_the_output_schema() {
         name: "a".into(),
         kept_format: Some("solidcraft/99".into()),
         cache_not_saved: None,
+        preview_not_saved: None,
         warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
         link_warning: None,
         drawings_moved_in: Vec::new(),

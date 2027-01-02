@@ -744,18 +744,36 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
+    let cancel_triads = |ctx: &egui::Context| {
+        crate::gizmo::cancel(ctx, sketch_move_id);
+        for id in ["sc_move_triad", crate::dialogs_capture::TRIAD_ID] {
+            crate::gizmo::cancel(ctx, egui::Id::unique(id));
+        }
+    };
     if app.applying.is_some() {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
+        // The dialog comes back when OK fails: a drag that was under way must not go on then.
+        if let Some(d) = app.dialog.as_mut() {
+            if matches!(d.kind, Kind::Move { .. }) {
+                crate::dialogs_move::end_drag(d);
+            }
+            crate::dialogs_capture::end_drag(d);
+        }
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
         return;
     };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
+        app.dialog = Some(d);
+        return;
+    }
+    if let Kind::CheckBody(k) = &d.kind {
+        crate::dialogs_check_body::overlay(app, painter, proj, k);
         app.dialog = Some(d);
         return;
     }
@@ -814,17 +832,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // Capture Position: Move/Copy's triad on the part, where the feature puts it.
     if matches!(d.kind, Kind::CapturePosition(_)) {
-        if let Some(t) = crate::dialogs_capture::triad(app, &d)
-            && let Some(g) = crate::gizmo::show(
-                ui,
-                painter,
-                proj,
-                egui::Id::unique(crate::dialogs_capture::TRIAD_ID),
-                &t,
-                snap_step(app.cam.half_height(), grid_ctx),
-            )
-        {
-            crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+        let id = egui::Id::unique(crate::dialogs_capture::TRIAD_ID);
+        if let Some(t) = crate::dialogs_capture::triad(app, &d) {
+            if let Some(g) = crate::gizmo::show(ui, painter, proj, id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
+                crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+            }
+        } else {
+            crate::gizmo::cancel(ui.ctx(), id);
+            crate::dialogs_capture::end_drag(&mut d);
         }
         app.dialog = Some(d);
         return;
@@ -853,6 +868,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                 // A click on a handle, with no drag, still shows the value it drives.
                 released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
             }
+        } else {
+            crate::gizmo::cancel(ui.ctx(), triad_id);
+            crate::dialogs_move::end_drag(&mut d);
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
@@ -938,7 +956,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     let step = crate::sketch_move_ui::grid_step(app, grid_ctx);
                     crate::gizmo::show_with_snap(ui, painter, proj, sketch_move_id, &t, (step > 0.0).then_some(step))
                 } else {
-                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
+                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, crate::sketch_move_ui::arrow_step(app, grid_ctx))
                 };
                 if let Some(g) = drag {
                     dragged = !anchor_mode && crate::dialogs_move::show_handle_value(app, &mut d, g.handle);
@@ -1199,7 +1217,7 @@ pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bo
 }
 
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
-fn sketch_move_drag(
+pub(crate) fn sketch_move_drag(
     app: &SolveApp,
     d: &mut Dialog,
     t: &crate::gizmo::Triad,
@@ -1224,7 +1242,7 @@ fn sketch_move_drag(
         if crate::tool_modifiers::manipulator_free() {
             return format_len(&app.session.doc, mm);
         }
-        let step = snap_step(app.cam.half_height(), grid_ctx);
+        let step = crate::sketch_move_ui::arrow_step(app, grid_ctx);
         match arrow_from {
             Some(from) => format_len_arrow_drag(&app.session.doc, from, mm, step, app.preferences.length_decimals),
             None => format_len_triad_drag(&app.session.doc, mm, step, app.preferences.length_decimals),
@@ -2428,6 +2446,17 @@ fn value_box_noted(
     value_box_full(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), (select_all, false), (hint, note), place);
 }
 
+fn typed_box_id() -> egui::Id {
+    egui::Id::unique("sc_canvas_typed_box")
+}
+
+/// The label of the value box in the view that has the keyboard, untranslated. The form's row for the
+/// same value mostly has it too (`dialogs::row_of_box`).
+pub(crate) fn typed_box(ctx: &egui::Context) -> Option<String> {
+    let (id, label) = ctx.data(|d| d.get_temp::<(egui::Id, String)>(typed_box_id()))?;
+    ctx.memory(|m| m.has_focus(id)).then_some(label)
+}
+
 fn box_dropped_id() -> egui::Id {
     egui::Id::unique("sc_canvas_box_dropped")
 }
@@ -2734,6 +2763,9 @@ fn value_box_full(
                     let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
                     st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
                     st.store(ui.ctx(), id);
+                }
+                if ui.memory(|m| m.has_focus(id)) {
+                    ui.data_mut(|d| d.insert_temp(typed_box_id(), (id, label.to_owned())));
                 }
                 if let Some(note) = note {
                     ui.label(egui::RichText::new(note).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_caption));
@@ -4200,7 +4232,8 @@ fn radius_spline_handles(
     });
     if let Some((p, u)) = near {
         crate::scenario::publish_handle("fillet_curve", p);
-        if ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique("sc_fillet_curve"), egui::Sense::click()).double_clicked()
+        if crate::motion::over_views(ui, egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique("sc_fillet_curve"), egui::Sense::click())
+            .double_clicked()
         {
             edit = Some(Edit::Insert(u));
         }
@@ -4973,7 +5006,7 @@ fn draw_revolve(
     } else if let Kind::Revolve { angle, .. } = &mut d.kind {
         let dragging = *angle != angle_before;
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
-        value_box(ui, solidcraft_ui_text::tr_label("Angle"), angle, box_at, focus || dragging, place);
+        value_box(ui, "Angle", angle, box_at, focus || dragging, place);
     }
 }
 
@@ -5591,7 +5624,10 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     };
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
-    for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
+    // Thicken's surfaces, and the faces of solids beside them.
+    let faces =
+        d.inputs.iter().skip(1).filter(|i| matches!(d.kind, Kind::Surface(Surf::Thicken { .. })) && i.label == crate::dialogs_surface::THICKEN_FACES);
+    for item in d.inputs.first().into_iter().chain(faces).flat_map(|i| i.items.iter()) {
         let (name, picks) = match item {
             Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
             Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),

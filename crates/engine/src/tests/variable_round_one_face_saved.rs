@@ -1,6 +1,11 @@
 //! Designs with a variable round on a cylinder's closed top rim, 1.405 at its start and 1.605 half
 //! way round, that 0.70.0 and 0.73.0 made as one face. Split in two at its peak the face a later
 //! step was picked on is gone, so a round that builds as one face stays one.
+//!
+//! Their round began at the wall's seam, 35.1 degrees round, whatever its start point; it begins at
+//! the start point, (36.15, 0), now (#43216), built with its corner there inside the edge. So each
+//! design opens as saved and says that its part came out differently, and Undo takes the rebuild,
+//! which the tests below edit.
 
 use super::*;
 
@@ -17,7 +22,8 @@ fn opened(file: &str) -> Session {
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.is_empty(), "{file}: rebuilt as it was saved, so nothing is said: {said}");
+    assert!(said.contains("Part came out differently"), "{file}: the round begins at its start point now: {said}");
+    run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
     s
 }
@@ -54,20 +60,27 @@ fn copies_follow_the_height() {
     for file in ["variable-round-copied-0.70.0.sc", "variable-round-copied-0.73.0.sc"] {
         let mut s = opened(file);
         let (saved, faces) = part(&mut s, "Part");
-        assert!((saved - 62992.081923).abs() < 1e-5, "{file}: as saved, {saved}");
-        assert_eq!(faces, 4, "{file}");
+        // `tests::a_variable_fillet_turning_where_a_rim_closes_begins_at_its_start_point`'s round
+        assert!((saved - 62992.059873).abs() < 0.0016, "{file}: rebuilt, {saved}");
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "16"}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
-        let (higher, faces) = part(&mut s, "Part");
+        let (higher, faces_higher) = part(&mut s, "Part");
         let added = PI * RADIUS * RADIUS * HIGHER;
         assert!((higher - saved - added).abs() < MEASURED, "{file}: {higher} from {saved}, {added} more");
-        assert_eq!(faces, 4, "{file}");
-        // the copy is the whole round: its area is the face's
+        assert_eq!(faces, faces_higher, "{file}");
+        // the copy is a whole face of the round: its area is the face's
         let copy = s.world_state().unwrap().body("Copy").unwrap().body.clone();
         assert_eq!(copy.face_count(), 1, "{file}");
         let copied = copy.face_area(0).unwrap().unwrap();
-        let round = face_area(&mut s, "F2:blend(F1:side|F1:top)");
-        assert!((copied - round).abs() < 1e-5 * round, "{file}: {copied} of {round}");
+        let reply = run(&mut s, "model.faces", json!({"body": "Part"}));
+        let rounds: Vec<f64> = reply["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with("F2:blend(F1:side|F1:top)")))
+            .map(|f| f["area"].as_f64().unwrap())
+            .collect();
+        assert!(rounds.iter().any(|round| (copied - round).abs() < 1e-5 * round), "{file}: {copied} of {rounds:?}");
     }
 }
 
@@ -95,13 +108,20 @@ fn notch_follows_the_height() {
 /// the section loses the piece between the corner and the ball's arc, turned about the axis, summed
 /// over the angle. The cylinders are within 0.0001 mm3 of theirs and the cone within 0.003.
 /// Built as the app does: certified, the way before still makes the cylinders' rounds as one face.
+///
+/// The cylinders' rounds begin at their start point, (top, 0), now (#43216), where the Cylinder
+/// command's wall has no seam: the rim is turned for it and built with the law's corner there inside
+/// the edge, the rim's vertex a quarter round on. Their round is three faces, divided at the start,
+/// at that quarter and at the peak, with the ball's piece at the start, where the radius is least:
+/// seven faces with the wall, the top and the bottom. The Cone command's seam lies at the start
+/// point, and the cone's round is built as before, split at the peak.
 #[test]
 fn rims_only_the_wider_crossing_search_builds_are_rounded() {
     solidcraft_kernel::rigor::following_designs(|| {
-        for (bottom, top, height, ends, middle, exact, within) in [
-            (18.32, 18.32, 30.77, 3.178, 3.197765, 32202.262007, 1e-4),
-            (28.62, 28.62, 37.89, 2.524, 2.553727, 97258.224825, 1e-4),
-            (33.98, 31.66, 21.59, 1.067, 1.346961, 73042.306445, 3e-3),
+        for (bottom, top, height, ends, middle, exact, within, faces) in [
+            (18.32, 18.32, 30.77, 3.178, 3.197765, 32202.262007, 1e-4, 7),
+            (28.62, 28.62, 37.89, 2.524, 2.553727, 97258.224825, 1e-4, 7),
+            (33.98, 31.66, 21.59, 1.067, 1.346961, 73042.306445, 3e-3, 5),
         ] {
             let mut s = Session::default();
             if bottom == top {
@@ -115,9 +135,9 @@ fn rims_only_the_wider_crossing_search_builds_are_rounded() {
                 json!({"edges": [[0, top, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [top, 0, height], "mid": [[0.5, middle]]}),
             );
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{top}: {:?}", s.model.results);
-            let (volume, faces) = part(&mut s, "Part");
+            let (volume, made) = part(&mut s, "Part");
             assert!((volume - exact).abs() < within, "{top}: {volume}");
-            assert_eq!(faces, 5, "{top}: split at the peak");
+            assert_eq!(made, faces, "{top}");
         }
     });
 }

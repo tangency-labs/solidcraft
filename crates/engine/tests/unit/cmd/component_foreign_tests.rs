@@ -575,6 +575,52 @@ fn bodies_from_another_design_keep_their_material_and_look() {
     assert_eq!(alloy(&other, "Peg (2)"), Some(20.0));
 }
 
+/// A body and a component cut together in another design both arrive, in the places they had to each
+/// other, also where components go to the target's origin; one undo takes both away (#46195).
+#[test]
+fn a_body_and_a_component_from_another_design_arrive_together() {
+    let mut source = design("Bracket");
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    let (_, at) = created(&mut source, "Part");
+    run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Peg"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "occurrence.ground", json!({"occurrence": at, "grounded": false}));
+    run(&mut source, "occurrence.move", json!({"occurrence": at, "translate": [0, 30, 0]}));
+    let bounds = |s: &Session, body: &str| s.world_state().unwrap().body(body).unwrap().mesh().bounds();
+    let was = ["Cube", "Peg"].map(|body| bounds(&source, body));
+    let copy = ForeignCopy::of(&source, vec!["Cube".into()], vec![vec![at]]).ok().map(Arc::new);
+
+    for placement in ["world", "origin"] {
+        let mut s = design("Frame");
+        s.foreign_copy = copy.clone();
+        let (undo, before) = (s.undo.len(), s.doc.to_json());
+        let out = run(&mut s, "component.paste_from_design", json!({"placement": placement}));
+        assert_eq!(s.undo.len(), undo + 1, "one step");
+        assert_eq!(out["bodies"], json!(["Cube"]), "{out}");
+        let part = s.doc.components.iter().find(|c| c.name == "Part").expect("the component").id;
+        let path = vec![s.doc.occurrence_of(part).unwrap().id];
+        assert_eq!(out["paths"], json!([path]), "{out}");
+        assert_eq!(s.model.state().bodies.len(), 2);
+        for (body, was) in ["Cube", "Peg"].into_iter().zip(&was) {
+            let is = bounds(&s, body);
+            assert!(was.min.dist(is.min) < 1e-6 && was.max.dist(is.max) < 1e-6, "{placement} {body}: {was:?} vs {is:?}");
+        }
+        assert_eq!(s.selection, [crate::Sel::Body { name: "Cube".into() }, crate::Sel::Occurrence { path }]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "one undo takes both away");
+    }
+
+    // What can't come is refused and named, and the body doesn't come alone.
+    let mut s = design("Frame");
+    let (_, second) = created(&mut source, "Cap");
+    run(&mut source, "solid.move", json!({"bodies": ["Cube"], "copy": true, "translate": [0, 0, 20]}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    s.foreign_copy = ForeignCopy::of(&source, vec!["Cube".into()], vec![vec![second]]).ok().map(Arc::new);
+    let why = s.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(why.contains("Cube"), "{why}");
+    assert!(s.model.state().bodies.is_empty() && s.doc.components.is_empty());
+}
+
 /// A solid and a closed surface copied together from another design keep their own names: the
 /// pasted Block is the 20 mm box, Can the closed surface.
 #[test]

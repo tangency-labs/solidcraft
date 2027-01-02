@@ -47,8 +47,8 @@ use std::sync::OnceLock;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
-    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, reverse, spline_curve,
-    spline_surface, transposed, unsupported, v3,
+    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, is_circle_seams, reverse,
+    spline_curve, spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
@@ -2190,6 +2190,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             let s = self.reader.surface(rid(p.get(2), "face geometry")?).map_err(|m| format!("face #{id}: {m}"))?;
             (s, flag(p.get(3), "face same_sense")?)
         };
+        // A spline torus, with no bounds or bounded by its two circles alone, takes its own seams
+        // and their pcurves (#45099): circles have no closed form on a closed spline.
+        if let crate::geom::Surface::BSpline(b) = &*step_surface
+            && (loops.is_empty() || is_circle_seams(&loops, &self.asm))
+        {
+            let surface = map_bspline_surface(b)?;
+            if let Some((seams, pcurves)) = self.asm.ring_spline(&surface)? {
+                let i = self.asm.add_face_with_pcurves(id, surface, seams, None, same_sense, pcurves)?;
+                return Ok((i, same_sense));
+            }
+        }
         let has_edge_loop = loops.iter().any(|l| matches!(l, Bound::Edges(_)));
         let repaired = if has_edge_loop {
             None
@@ -3213,9 +3224,9 @@ pub(crate) fn unfolded_curve(c: &BCurve, tol: f64) -> Option<(BCurve, usize)> {
 /// A side is made a pole only where the surface narrows to it: some control line parallel to
 /// the side has a point more than `10 tol` from that line's centroid. A surface no wider than
 /// that anywhere (a sliver) is thin, not collapsed, and stays as it is. So does a side the
-/// kernel already takes as a pole (its points one to their rounding), and a surface with a
-/// weight that is not positive. `None` when
-/// no side is made a pole.
+/// kernel already takes as a pole when every one of its points lies within `EFF_ZERO` of its
+/// first point (the check's exact pole bound is at least `EFF_ZERO`), and a surface with a
+/// weight that is not positive. `None` when no side is made a pole.
 pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<(BSurface, usize)> {
     let (u_knots, v_knots, mut rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
@@ -3284,13 +3295,20 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
             if !ends.get(d).and_then(|e| e.get(end)).copied().unwrap_or(false) {
                 continue;
             }
-            if is_pole(d, end) {
+            let side = line(&rows, d, i);
+            let Some(first) = side.first() else { continue };
+            let first = point(first);
+            // A side the kernel already takes as a pole stays where every point is within rounding
+            // (`EFF_ZERO`) of the first point: the check's exact pole tolerance is at least this,
+            // either through its clamped boundary check or its boundary length. Any side collapsed
+            // further but not exactly is snapped below, which is the "tightened to exactly singular"
+            // the check asks of it.
+            if is_pole(d, end) && side.iter().all(|h| point(h).dist(first) <= EFF_ZERO) {
                 continue;
             }
-            let side = line(&rows, d, i);
+            let (centroid, _) = spread(&side);
             // The farthest of the side's control points from `p`.
             let farthest = |p: Vec3| side.iter().map(|h| point(h).dist(p)).fold(0.0, f64::max);
-            let (centroid, _) = spread(&side);
             let at_vertex = vertices.iter().map(|&v| (v, farthest(v))).min_by(|a, b| a.1.total_cmp(&b.1));
             let (c, far) = match at_vertex {
                 Some((v, far)) if far <= tol => (v, far),

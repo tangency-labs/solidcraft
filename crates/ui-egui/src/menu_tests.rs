@@ -5486,9 +5486,56 @@ fn a_locked_bodys_face_has_no_move_copy() {
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
-    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy").enabled, "an unlocked body's face");
+    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy Face").enabled, "an unlocked body's face");
     app.session.visibility.locked_bodies.push("Body1".into());
-    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy"), "a locked body's face");
+    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy Face"), "a locked body's face");
+}
+
+/// #45699: a face right-click menu on a placed component offers both `solid.move` (for the face)
+/// and `occurrence.move` (for the occurrence); they must have distinct labels saying what each
+/// moves, and a mixed face+body selection keeps `Move/Copy` because `solid.move` moves the body.
+#[test]
+fn face_menu_distinguishes_move_copy_rows() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    let body_name = app.session.world_state().unwrap().bodies[0].name.clone();
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: body_name.clone(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
+
+    let flat = context_menu::items(&app, &Target::Viewport);
+    assert_eq!(flat.iter().filter(|i| i.id == "solid.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy Face"]);
+    assert_eq!(flat.iter().filter(|i| i.id == "occurrence.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy Occurrence"]);
+    assert!(flat.iter().all(|i| i.label != "Move/Copy"), "no ambiguous Move/Copy row on a face menu: {flat:?}");
+
+    let shown = context_menu::shown(&app, &Target::Viewport);
+    let top_move = shown.iter().find(|i| i.id == "solid.move").expect("solid.move at top");
+    assert_eq!(top_move.label, "Move/Copy Face");
+    let modify = shown.iter().find(|i| i.id == "ui.menu.modify").expect("Modify submenu");
+    let occ_move = modify.children.iter().find(|i| i.id == "occurrence.move").expect("occurrence.move in Modify");
+    assert_eq!(occ_move.label, "Move/Copy Occurrence");
+
+    // With a body also selected, `solid.move` moves the body rather than the face.
+    app.session.selection.push(solidcraft_engine::Sel::Body { name: body_name.clone() });
+    let mixed = context_menu::items(&app, &Target::Viewport);
+    assert_eq!(mixed.iter().filter(|i| i.id == "solid.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy"]);
+
+    // With only the body selected (or in the Browser), `ui.moveBodies` stays `Move/Copy`.
+    app.session.selection = vec![solidcraft_engine::Sel::Body { name: body_name.clone() }];
+    for target in [Target::Viewport, Target::Body { name: body_name.clone() }] {
+        let rows = context_menu::items(&app, &target);
+        assert_eq!(rows.iter().filter(|i| i.id == "ui.moveBodies").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy"]);
+    }
+
+    // With faces from two different bodies selected, `start_on_face` falls back to moving bodies.
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0]})).unwrap();
+    let other_body = app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n != &body_name).expect("second body");
+    app.session.selection = vec![
+        solidcraft_engine::Sel::Face { body: body_name, index: 0, point: Vec3::new(3.0, 5.0, 20.0) },
+        solidcraft_engine::Sel::Face { body: other_body, index: 0, point: Vec3::new(53.0, 5.0, 20.0) },
+    ];
+    let two_bodies = context_menu::items(&app, &Target::Viewport);
+    assert_eq!(two_bodies.iter().filter(|i| i.id == "solid.move").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Move/Copy"]);
 }
 
 /// The menu row `label` of a component's Browser menu (in flyout `flyout`, if given): the key it
@@ -5556,4 +5603,22 @@ fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
     assert_eq!(command_for(&h.app, "E"), None);
     assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
     assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
+}
+
+/// Show/Hide (V) with a component and a body picked hides both in one undo step.
+#[test]
+fn show_hide_of_a_component_and_a_body_is_one_undo_step() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Loose"})).unwrap();
+    app.run("component.create", json!({"name": "Part"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = app.session.occurrence_children(&[]).unwrap().into_iter().next().expect("the component's placement").path;
+    app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: path.clone() }, solidcraft_engine::Sel::Body { name: "Loose".into() }];
+    let hidden = |app: &SolveApp| (app.session.occurrence_hidden(&path), app.session.visibility.hidden_bodies.contains(&"Loose".to_string()));
+    let before = app.session.undo.len();
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(hidden(&app), (true, true), "both are hidden");
+    assert_eq!(app.session.undo.len(), before + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&app), (false, false), "one Undo shows both again");
 }

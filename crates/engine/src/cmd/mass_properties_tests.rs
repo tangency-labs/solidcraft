@@ -311,6 +311,37 @@ fn a_rigid_group_is_one_body_and_other_joints_keep_bodies_apart() {
     diag(&tensor(&mass["inertia_world_kg_mm2"]), [own + shift, own + shift, own], 1e-9);
 }
 
+/// An exploded view is display only: with one shown that lifts the cap of a rigid group 100 mm, the
+/// masses, centres and inertias are the ones without it. A move not captured yet still counts.
+#[test]
+fn an_exploded_view_shown_moves_no_mass() {
+    let mut s = Session::default();
+    let (_, a, _) = part(&mut s, "Base", [10.0, 10.0, 10.0], "Steel");
+    let (_, b, _) = part(&mut s, "Cap", [10.0, 10.0, 10.0], "Steel");
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 40]}));
+    let (_, c, _) = part(&mut s, "Loose", [10.0, 10.0, 10.0], "Steel");
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.rigid_group", json!({"occurrences": [a, b]}));
+    let without = run(&mut s, "assembly.mass_properties", json!({}));
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": b, "translate": [0, 0, 100]}]}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": view}));
+    assert!(s.shown_apart(), "the view shows the cap apart");
+
+    let shown = run(&mut s, "assembly.mass_properties", json!({}));
+    assert_eq!(shown, without);
+    let group = occurrence(&shown, b)["group"].as_u64().unwrap_or(0) as usize;
+    // Centres at z = 5 and z = 45: the common one is halfway, not at 75 with the cap shown at 145.
+    near(num(&shown["groups"][group]["mass"]["center_of_mass_mm"][2]), 25.0, 1e-9);
+
+    // The loose part moved 5 mm, not captured: its centre goes from 105 to 110, the cap stays.
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [5, 0, 0], "capture": false}));
+    assert!(s.shown_apart(), "the view is still shown");
+    let moved = run(&mut s, "assembly.mass_properties", json!({}));
+    near(num(&occurrence(&moved, c)["mass"]["center_of_mass_mm"][0]), 110.0, 1e-9);
+    near(num(&moved["groups"][group]["mass"]["center_of_mass_mm"][2]), 25.0, 1e-9);
+}
+
 #[test]
 fn a_nested_occurrence_no_joint_places_moves_with_its_parent() {
     let mut s = Session::default();

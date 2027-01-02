@@ -1554,6 +1554,8 @@ pub(crate) struct Hit {
     /// The trailing actions clicked, by target.
     pub(crate) actions: Vec<String>,
     pub(crate) dropped: Option<Dropped>,
+    /// Where rows dragged over the row would land on it.
+    pub(crate) drop_zone: Option<Zone>,
 }
 
 /// Where a row's name is edited in place.
@@ -1585,6 +1587,10 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
     if row.tab_color.is_none() {
         row.tab_color = current_tab_color(rows.ui());
     }
+    #[cfg(test)]
+    if rows.next_visible() {
+        MARKS_DRAWN.with_borrow_mut(|marks| marks.push((key.to_owned(), row.mark)));
+    }
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
@@ -1610,6 +1616,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
         keyed: out.keyed,
+        drop_zone: out.drop_zone,
         ..Default::default()
     };
     for event in out.events {
@@ -2102,12 +2109,34 @@ struct Lit {
     /// The feature of what is under the pointer in the 3D view, and of the face or edge picked
     /// there ([`Lit::features_from_view`]), once worked out this frame.
     from_view: Option<[Option<u64>; 2]>,
+    /// Every lit feature, as the feature rows and their folders show it, once worked out this frame.
+    features: Option<std::rc::Rc<std::collections::BTreeSet<u64>>>,
 }
 
 #[cfg(test)]
 thread_local! {
     /// How often the features lit from the 3D view were worked out (the tests count them).
     static FROM_VIEW_WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Folder rows searched for something lit, and folder entries looked up in the whole selection
+    /// (the tests count them).
+    static FOLDERS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SELECTION_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often the lit features were collected (the tests count them).
+    static FEATURES_COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Search every folder, in view or not, entry by entry as the entries' own rows do.
+    static SEARCH_EVERY_FOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The marks of the rows in view, by key, as they are drawn.
+    static MARKS_DRAWN: std::cell::RefCell<Vec<(String, Mark)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the next row, a folder's, needs its mark: one scrolled out of view paints nothing, so
+/// what it holds is not searched for something lit.
+fn shows_mark(rows: &Rows<'_>) -> bool {
+    #[cfg(test)]
+    if SEARCH_EVERY_FOLDER.get() {
+        return true;
+    }
+    rows.next_visible()
 }
 
 impl Lit {
@@ -2258,7 +2287,7 @@ impl Lit {
         // A body both holding the selection and under the pointer leads to its placement once.
         paths.sort_unstable();
         paths.dedup();
-        Lit { selected, holding, hovered, paths, components, from_view: None }
+        Lit { selected, holding, hovered, paths, components, from_view: None, features: None }
     }
 
     fn any(&self) -> bool {
@@ -2274,7 +2303,7 @@ impl Lit {
     /// in the tree, or the sketch being edited) counts as selected.
     fn entry(&self, app: &SolveApp, e: &Entry) -> (bool, bool) {
         let (selected, hovered) = self.thing(&e.thing);
-        (e.is_selected(app) || selected, hovered)
+        (selected || e.is_selected(app), hovered)
     }
 
     /// A folder entry's row: its selection flag and mark. A body holding a selected face, edge or
@@ -2286,9 +2315,23 @@ impl Lit {
         }
     }
 
+    /// Whether an entry's row is lit or marked ([`Lit::row`]). What is selected, here or in an open
+    /// dialog, is in `selected` already, all but the sketch being edited.
+    fn marks(&self, app: &SolveApp, e: &Entry) -> bool {
+        #[cfg(test)]
+        if SEARCH_EVERY_FOLDER.get() {
+            return self.row(app, e) != (false, Mark::None);
+        }
+        self.thing(&e.thing) != (false, false)
+            || self.holding.contains(&e.thing)
+            || matches!(e.sel, Some(Sel::Feature { id }) if app.session.active_sketch == Some(id))
+    }
+
     /// The mark of a row holding these entries: a faint bar when any of them is lit.
     fn branch<'e>(&self, app: &SolveApp, entries: impl IntoIterator<Item = &'e Entry>) -> Mark {
-        if entries.into_iter().any(|e| self.row(app, e) != (false, Mark::None)) { Mark::Branch } else { Mark::None }
+        #[cfg(test)]
+        FOLDERS_SEARCHED.set(FOLDERS_SEARCHED.get() + 1);
+        if entries.into_iter().any(|e| self.marks(app, e)) { Mark::Branch } else { Mark::None }
     }
 
     /// The mark of a placement row: a faint bar when a lit body is placed in it or below it, or
@@ -2609,6 +2652,8 @@ pub(crate) fn render_content(app: &mut SolveApp, ui: &mut egui::Ui, request: cra
         prepare_body_paths_with(app, Some(ui.ctx()));
     }
     let mut acts = Actions { session: Some(app.session.uid), lit: Lit::of(app), ..Default::default() };
+    #[cfg(test)]
+    MARKS_DRAWN.take();
     match request {
         crate::semantic_content::ContentRequest::Browser { shrink_height } => rows_scrolling(app, ui, &mut acts, shrink_height),
         // History's rows are never filtered by the Browser's search.
@@ -2886,7 +2931,7 @@ fn component_rows_inner(
         key,
         item: true,
         class: class::COMPONENT,
-        drops: panel::Drops { before: false, into: true },
+        drops: panel::Drops { before: false, into: true, after: false },
         accept: Some(&accept),
         ..Default::default()
     };
@@ -3066,7 +3111,7 @@ impl PlacementList {
         } else {
             before
         };
-        if self.group.is_none() && before.is_some() {
+        if self.group.is_none() && !self.by_name {
             let dragged: Vec<_> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
             let order = order_before(top, &dragged, before.as_ref());
             Some(DropAction::Order { comp: self.comp, folder: "components", keys, groups: Vec::new(), order })
@@ -3099,10 +3144,24 @@ fn component_level(
     let holder = folder.map(|g| g.id);
     let list = PlacementList { comp: parent_comp, group: holder, by_name: node.view.by_name() };
     let manual = folder.map_or(&node.component_rows, |g| &g.rows);
-    for (row, slot) in node.display_rows(folder).zip(manual) {
+    // The last row but for the dragged ones, which take no drop: nothing else of the level comes after it, so
+    // it takes a drop after it as well (#44529). Not where the rows are listed by name: a part's name
+    // decides its place there.
+    let dragged = egui::DragAndDrop::payload::<Dragged>(rows.ui().ctx());
+    let stays = |row: &cache::ComponentRow| {
+        dragged.as_ref().is_none_or(|d| {
+            !d.ids.contains(&match row {
+                cache::ComponentRow::Placement(path) => node_id(&occurrence_key(path)),
+                cache::ComponentRow::Group(g) => node_id(&g.key),
+            })
+        })
+    };
+    let end = if list.by_name { None } else { node.display_rows(folder).enumerate().filter(|(_, row)| stays(row)).last().map(|(i, _)| i) };
+    for (i, (row, slot)) in node.display_rows(folder).zip(manual).enumerate() {
+        let last = end == Some(i);
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
-                occurrence_rows(app, rows, list, child_path, depth, top, slot, acts, cache);
+                occurrence_rows(app, rows, list, child_path, depth, last, top, slot, acts, cache);
                 continue;
             }
             cache::ComponentRow::Group(g) => g,
@@ -3129,18 +3188,19 @@ fn component_level(
         let accept = |d: &Dragged, zone: Zone| {
             same_document(app, d)
                 && (item_drag(d).is_some_and(|d| {
-                    d.comp == parent_comp && d.folder == "components" && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of })
+                    d.comp == parent_comp && d.folder == "components" && fits(d, if zone == Zone::Into { level_of } else { level_of - 1 })
                 }) || placement_drag(d).is_some_and(|d| placements_of_parent(app, d, parent_comp).is_some()))
                 && guard(&app.session.doc, d, zone)
         };
-        let branch_lit =
-            (acts.lit.any() || !acts.lit.paths.is_empty()) && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
+        let branch_lit = shows_mark(rows)
+            && (acts.lit.any() || !acts.lit.paths.is_empty())
+            && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
         let r = node_row(
             rows,
             Spec {
                 key: gkey,
                 drag: (!searching).then_some(DRAG_ITEMS),
-                drops: panel::Drops { before: true, into: true },
+                drops: panel::Drops { before: true, into: true, after: last },
                 accept: Some(&accept),
                 ..Default::default()
             },
@@ -3203,7 +3263,8 @@ fn component_level(
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::Group { id, scope: prefix.to_owned() }));
         }
-        let before = BrowserEntry::Group(id);
+        // After the last row: before nothing, so at the end.
+        let before = r.dropped.as_ref().filter(|d| d.zone != Zone::After).map(|_| BrowserEntry::Group(id));
         if let Some((d, zone, source)) = r.dropped_as::<ItemDrag>() {
             acts.drop_from(
                 source,
@@ -3216,18 +3277,18 @@ fn component_level(
                         group: Some(id),
                         before: None,
                     },
-                    (Zone::Before, Some(h)) => DropAction::Move {
+                    (Zone::Before | Zone::After, Some(h)) => DropAction::Move {
                         comp: parent_comp,
                         folder: "components",
                         keys: d.keys.clone(),
                         groups: d.groups.clone(),
                         group: Some(h),
-                        before: Some(before),
+                        before,
                     },
-                    (Zone::Before, None) => DropAction::Order {
+                    (Zone::Before | Zone::After, None) => DropAction::Order {
                         comp: parent_comp,
                         folder: "components",
-                        order: order_before(top, &d.entries(), Some(&before)),
+                        order: order_before(top, &d.entries(), before.as_ref()),
                         keys: d.keys.clone(),
                         groups: d.groups.clone(),
                     },
@@ -3238,7 +3299,7 @@ fn component_level(
         {
             let (destination, anchor) = match zone {
                 Zone::Into => (PlacementList { group: Some(id), ..list }, None),
-                Zone::Before => (list, Some(before)),
+                Zone::Before | Zone::After => (list, before),
             };
             if let Some(action) = destination.drop_parts(&app.session.doc, &ids, top, anchor) {
                 acts.drop_from(source, action);
@@ -3246,6 +3307,9 @@ fn component_level(
         }
         if gopen && (!searching || has_match_inside) {
             component_level(app, rows, parent_comp, parent_path, node, Some(group), depth + 1, group_faded, acts, cache);
+        }
+        if gopen && r.drop_zone == Some(Zone::After) {
+            rows.drop_line();
         }
     }
 }
@@ -3277,6 +3341,7 @@ fn occurrence_rows(
     list: PlacementList,
     path: &[u64],
     depth: usize,
+    last: bool,
     top: &[BrowserEntry],
     slot: &cache::ComponentRow,
     acts: &mut Actions,
@@ -3288,7 +3353,7 @@ fn occurrence_rows(
         && app.tree.search.hits().is_none_or(|h| h.lists(&path))
         && (rows.next_visible() || is_open(app, &placement.key, true)))
     .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
-    occurrence_rows_inner(app, rows, list, &path, depth, top, slot, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, list, &path, depth, last, top, slot, acts, cache, &mut placement);
     if let Some(prev) = prev {
         set_tab_color(rows, prev);
     }
@@ -3376,6 +3441,7 @@ fn occurrence_rows_inner(
     list: PlacementList,
     path: &[u64],
     depth: usize,
+    last: bool,
     top: &[BrowserEntry],
     slot: &cache::ComponentRow,
     acts: &mut Actions,
@@ -3455,7 +3521,8 @@ fn occurrence_rows_inner(
         status_tip: cache.defects.get(&placement.component),
         ..Default::default()
     };
-    // The top of a sibling's row puts the dragged placement before it; the rest of the row, and
+    // The top of a sibling's row puts the dragged placement before it, and the bottom of the last
+    // one's row puts it after that one and all it holds. The rest of the row, and
     // any other row, moves the placement into this row's component. Bodies and sketches dropped on
     // it move into its component.
     let (component, occurrence) = (placement.component, placement.occurrence);
@@ -3465,7 +3532,7 @@ fn occurrence_rows_inner(
     let accept = |d: &Dragged, zone: Zone| {
         same_document(app, d)
             && match zone {
-                Zone::Before => {
+                Zone::Before | Zone::After => {
                     placement_drag(d).is_some_and(|d| occurrence_sibling(app, d, occurrence).is_some())
                         || item_drag(d).is_some_and(|d| {
                             d.folder == "components"
@@ -3494,7 +3561,7 @@ fn occurrence_rows_inner(
             item: true,
             class: class::MODEL,
             drag: Some(DRAG_PLACEMENTS),
-            drops: panel::Drops { before: true, into: true },
+            drops: panel::Drops { before: true, into: true, after: last },
             accept: Some(&accept),
         },
         row,
@@ -3601,7 +3668,7 @@ fn occurrence_rows_inner(
         if d.folder == "components" {
             // A folder dropped above this row belongs before its visible slot.
             // Keep the underlying manual order for the other placements and copies.
-            let before = BrowserEntry::item(&placement_order::drop_target(slot, occurrence).to_string());
+            let before = (zone != Zone::After).then(|| BrowserEntry::item(&placement_order::drop_target(slot, occurrence).to_string()));
             acts.drop_from(
                 source,
                 match (zone, holder) {
@@ -3612,20 +3679,20 @@ fn occurrence_rows_inner(
                         groups: d.groups.clone(),
                         order: order_before(&placement.component_top_order, &d.entries(), None),
                     },
-                    (Zone::Before, Some(h)) => DropAction::Move {
+                    (Zone::Before | Zone::After, Some(h)) => DropAction::Move {
                         comp: parent_comp,
                         folder: "components",
                         keys: d.keys.clone(),
                         groups: d.groups.clone(),
                         group: Some(h),
-                        before: Some(before),
+                        before,
                     },
-                    (Zone::Before, None) => DropAction::Order {
+                    (Zone::Before | Zone::After, None) => DropAction::Order {
                         comp: parent_comp,
                         folder: "components",
                         keys: d.keys.clone(),
                         groups: d.groups.clone(),
-                        order: order_before(top, &d.entries(), Some(&before)),
+                        order: order_before(top, &d.entries(), before.as_ref()),
                     },
                 },
             );
@@ -3637,9 +3704,9 @@ fn occurrence_rows_inner(
         }
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
-            (Zone::Before, Some((_, dragged))) => {
-                let before = BrowserEntry::item(&placement.occurrence.to_string());
-                if let Some(action) = list.drop_parts(&app.session.doc, &dragged, top, Some(before)) {
+            (Zone::Before | Zone::After, Some((_, dragged))) => {
+                let before = (zone != Zone::After).then(|| BrowserEntry::item(&placement.occurrence.to_string()));
+                if let Some(action) = list.drop_parts(&app.session.doc, &dragged, top, before) {
                     acts.drop_from(source, action);
                 }
             }
@@ -3654,7 +3721,7 @@ fn occurrence_rows_inner(
                     acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: component, parent_path: path.to_vec() });
                 }
             }
-            (Zone::Before, None) => {}
+            (Zone::Before | Zone::After, None) => {}
         }
     }
     if !open || !folds {
@@ -3686,6 +3753,9 @@ fn occurrence_rows_inner(
         cache.prepare_order(app, path, placement);
         let child_faded = !visible;
         component_level(app, rows, placement.component, Some(path), placement, None, depth + 1, child_faded, acts, cache);
+    }
+    if r.drop_zone == Some(Zone::After) {
+        rows.drop_line();
     }
 }
 
@@ -4358,7 +4428,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     let accept = |d: &Dragged, zone: Zone| zone == Zone::Into && same_document(app, d) && item_drag(d).is_some_and(|d| d.folder == "welds");
     let r = node_row(
         rows,
-        Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() },
+        Spec { key, drops: panel::Drops { before: false, into: true, after: false }, accept: Some(&accept), ..Default::default() },
         Row { depth, fold: Some(open), eye: Some(!folder_hidden), icon: "folder", label: "Welds", dim, ..Default::default() },
     );
     if r.fold || r.clicked {
@@ -4706,7 +4776,7 @@ fn weld_level(
             Spec {
                 key: &gkey,
                 drag: Some(DRAG_ITEMS),
-                drops: panel::Drops { before: true, into: true },
+                drops: panel::Drops { before: true, into: true, after: false },
                 accept: Some(&accept),
                 ..Default::default()
             },
@@ -4746,8 +4816,10 @@ fn weld_level(
             let (keys, groups) = (d.keys.clone(), d.groups.clone());
             let action = match (zone, holder) {
                 (Zone::Into, _) => DropAction::Move { comp: 0, folder, keys, groups, group: Some(id), before: None },
-                (Zone::Before, Some(h)) => DropAction::Move { comp: 0, folder, keys, groups, group: Some(h), before: Some(BrowserEntry::Group(id)) },
-                (Zone::Before, None) => {
+                (Zone::Before | Zone::After, Some(h)) => {
+                    DropAction::Move { comp: 0, folder, keys, groups, group: Some(h), before: Some(BrowserEntry::Group(id)) }
+                }
+                (Zone::Before | Zone::After, None) => {
                     DropAction::Order { comp: 0, folder, order: order_before(top, &d.entries(), Some(&BrowserEntry::Group(id))), keys, groups }
                 }
             };
@@ -4882,7 +4954,7 @@ pub(crate) fn weld_item_row(
             item: true,
             class: class::WELD,
             drag: movable.then_some(DRAG_ITEMS),
-            drops: panel::Drops { before: movable, into: false },
+            drops: panel::Drops { before: movable, into: false, after: false },
             accept: Some(&accept),
         },
         row,
@@ -5576,7 +5648,7 @@ pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
 /// Keep one plane of the section as a saved section, named "Section N" (the first number free),
 /// and give back the name to rename it.
 pub fn save_section_plane(app: &mut SolveApp, plane: u64) -> Option<String> {
-    let name = crate::dialogs::next_section_name(&app.session);
+    let name = crate::dialogs::next_section_name(app, Some(plane));
     if let Err(why) = app.run("inspect.section.save", json!({ "name": name, "plane": plane })) {
         app.set_status(why, true);
         return None;
@@ -6178,6 +6250,8 @@ impl Entry {
     }
 
     fn is_selected(&self, app: &SolveApp) -> bool {
+        #[cfg(test)]
+        SELECTION_SEARCHED.set(SELECTION_SEARCHED.get() + 1);
         // What Move/Copy moves shows selected too: a click on it takes it out of the move.
         self.sel.as_ref().is_some_and(|s| {
             app.session.selection.contains(s)
@@ -6410,9 +6484,10 @@ fn folder_rows_at(
         let r = if folded {
             Hit::default()
         } else {
+            let mark = if shows_mark(rows) && acts.lit.any() { acts.lit.branch(app, data.entries()) } else { Mark::None };
             node_row(
                 rows,
-                Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() },
+                Spec { key, drops: panel::Drops { before: false, into: true, after: false }, accept: Some(&accept), ..Default::default() },
                 Row {
                     depth,
                     fold: Some(open),
@@ -6420,7 +6495,7 @@ fn folder_rows_at(
                     icon: "folder",
                     label: folder_label(folder),
                     dim: folder_faded || searching,
-                    mark: if acts.lit.any() { acts.lit.branch(app, data.entries()) } else { Mark::None },
+                    mark,
                     ..Default::default()
                 },
             )
@@ -6547,13 +6622,14 @@ fn folder_level(
                 && item_drag(d)
                     .is_some_and(|d| d.comp == comp && d.folder == fstatic && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of }))
         };
+        let mark = if shows_mark(rows) && acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None };
         let r = node_row(
             rows,
             // Groups don't drag during a search: it shows only part of a folder, and a new order needs every item.
             Spec {
                 key: gkey,
                 drag: (!searching).then_some(DRAG_ITEMS),
-                drops: panel::Drops { before: true, into: true },
+                drops: panel::Drops { before: true, into: true, after: false },
                 accept: Some(&accept),
                 ..Default::default()
             },
@@ -6568,7 +6644,7 @@ fn folder_level(
                 dim: group_faded || (render && !gopen) || (searching && !group_matches),
                 count: &count,
                 emphasis,
-                mark: if acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None },
+                mark,
                 ..Default::default()
             },
         );
@@ -6616,7 +6692,7 @@ fn folder_level(
                     (Zone::Into, _) => {
                         DropAction::Move { comp, folder: fstatic, keys: d.keys.clone(), groups: d.groups.clone(), group: Some(id), before: None }
                     }
-                    (Zone::Before, Some(h)) => DropAction::Move {
+                    (Zone::Before | Zone::After, Some(h)) => DropAction::Move {
                         comp,
                         folder: fstatic,
                         keys: d.keys.clone(),
@@ -6624,7 +6700,7 @@ fn folder_level(
                         group: Some(h),
                         before: Some(before),
                     },
-                    (Zone::Before, None) => DropAction::Order {
+                    (Zone::Before | Zone::After, None) => DropAction::Order {
                         comp,
                         folder: fstatic,
                         order: order_before(top, &d.entries(), Some(&before)),
@@ -6766,7 +6842,7 @@ fn entry_row(
             item: true,
             class: class::MODEL,
             drag: unsearched.then_some(DRAG_ITEMS),
-            drops: panel::Drops { before: true, into: false },
+            drops: panel::Drops { before: true, into: false, after: false },
             accept: Some(&accept),
         },
         Row {

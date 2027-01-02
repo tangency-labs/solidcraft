@@ -663,6 +663,56 @@ Every built-in profile is SolidCraft's own parametric definition, built in code
 published table; for other stock you give the dimensions of what you buy. Any other section, a
 vendor's aluminium extrusion for example, comes from a sketch: draw it or insert the vendor's DXF.
 
+## Material
+
+`frame.member` and `frame.end_plate` take a `material`, by the name `material.list` gives it, or an
+`entry`, a library material's id, which is copied into the design with a receipt in the same undo
+step. The feature keeps it, so a piece the frame gains later (a cut, a longer line, another end) has
+it too.
+
+```json
+{"command": "frame.member", "params": {"sketch": 1, "profile": {"size": "SHS 100x100x5"}, "material": "Steel"}}
+```
+
+A body's material is the first of these that is there:
+
+1. its own (`material.assign`), `Default` included on a body of a frame or a connector;
+2. for a copy, the material of the body it was copied from;
+3. the one its Frame Member or Endplate Connector gives. A connector's `"member"` gives each plate
+   its own member's material;
+4. the default.
+
+- Left out, a Frame Member's material is not set and its bodies weigh as the default. A new Endplate
+  Connector's is `"member"`.
+- `null` is not set. An edit (`timeline.redefine`) that leaves `material` and `entry` out keeps the
+  feature's; one that gives `null` clears it.
+- A material called `member` is given as `{"named": "member"}`, which works for any name.
+- `material.assign` with `follow: true` takes a body's own material away, so that it has its frame's,
+  connector's or source body's again. It is refused for a body that comes from none.
+- `material.delete` counts the features that use a material; with `replace` they get the new one.
+- A connector saved before this has no material and stays that way: its plates weigh what they did.
+  Give it `"material": "member"` to have them follow their members.
+
+### In the dialogs
+
+Frame Member has a **Material** row under the section, and Endplate Connector one under its placed
+ends. The list is searched by typing. It has *Same as member* (Endplate Connector only), *Not set*, the
+materials in this design, those starred or used lately, and the library's, each with its density and,
+where its card has one, its yield strength.
+
+- A first frame starts as *Not set*; the next one starts with the last frame's material.
+- A new connector starts as *Same as member*. The line below says what that comes to, such as
+  "S355J2 on 3, S275JR on 1" when its members differ.
+- Editing a frame says how many members have a material of their own. *Use the frame's material for all*
+  takes those off on OK.
+- The preview doesn't show the material: a library material is copied into the design by OK, and one
+  Undo takes back the edit and the copy.
+- A saved material that is no longer in the design is named as missing, and doesn't stop other edits.
+
+Physical Material on a frame's or connector's body, or on a copy, starts its list with *From the
+frame*, *From the connector* or *From the original* and the material that gives. Choosing it takes
+the body's own material off.
+
 ## End caps
 
 **End Cap** (WELDMENTS › CREATE, `frame.end_cap`) closes open ends of members with plates, one

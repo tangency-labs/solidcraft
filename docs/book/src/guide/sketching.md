@@ -315,6 +315,12 @@ you already have keeps its own choice. **Grid on Faces**, right below it, shows 
 grid on the face you sketch on, which hides it otherwise. Outside a sketch, **Grid** in the view bar's
 **Display** menu decides: with it off, selecting a plane shows no grid either.
 
+With **Snap** on, a point that lines up with nothing else lands on the grid, whose spacing follows
+the zoom. To keep one spacing at every zoom, switch on **Fixed snap step** under **More** and set
+the **Snap step**, say 0.5 mm: points then land on multiples of it, counted from the sketch's
+origin, and the arrows of the sketch's Move/Copy take the same step. The grid on screen stays as it
+is. The step is kept for your next sketches until you switch it off.
+
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
 is selectable. The option belongs to one sketch and is saved with the design. Centerlines are
@@ -786,6 +792,9 @@ turns into the next, and carry on. They are the active component's planes, so in
 turned they turn with it. The status bar and a label beside the cursor name the plane.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
+Near the X, Y or Z line through the last point the next point snaps onto that line, and the segment
+is held along the axis. Bring the pointer to where the line meets a face and the point lands on the
+face; move on past it and the line goes through.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in
@@ -918,6 +927,9 @@ You can still place the text first. Before you type, a click on empty sketch spa
 text there and keeps the value box focused; a click on another point or line makes the
 dimension a distance or angle instead; Tab leaves the picks waiting for a click to place the
 text.
+
+A single point has no size. If you click a line's end instead of the line and then empty space, the
+tool says so and lets go of the point, so you can click the line itself, away from its ends, next.
 
 To keep new values in the middle, turn on **Values in the middle** under **More** in the Sketch
 Palette. The value then goes halfway between the ends of its dimension line, or halfway round an

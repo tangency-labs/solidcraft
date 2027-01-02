@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/picked-edges-0.75.0.sc` | SolidCraft contributors | made for the test, not from anyone's model: an upright sheet with a boundary surface and an extension on its top edge, and a tube with a patch over it, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |

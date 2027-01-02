@@ -234,20 +234,45 @@ const NEEDS_ONE_OF_SEVERAL: &[&str] = &[
 /// command without a schema yet (`schema/unconverted.txt`) counts as running without, so search
 /// keeps listing it as before.
 fn needs_values(id: &str) -> bool {
-    static NEEDING: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
-    NEEDING
-        .get_or_init(|| {
-            command_specs()
-                .into_iter()
-                .filter(|c| {
-                    c.contract
-                        .and_then(|contract| serde_json::to_value(contract.input_schema()).ok())
-                        .is_some_and(|schema| requires(&schema, &schema, 0))
-                })
-                .map(|c| c.id)
-                .collect()
+    NEEDING.get_or_init(commands_needing_values).contains(id)
+}
+
+/// What [`needs_values`] answers from, worked out once in a run.
+static NEEDING: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+
+/// The commands whose input schema requires a key. This writes out the schema of every command:
+/// tens of milliseconds, and several times that when their code is first read from disk.
+fn commands_needing_values() -> BTreeSet<&'static str> {
+    #[cfg(test)]
+    SCHEMAS_READ.with(|n| n.set(n.get() + 1));
+    command_specs()
+        .into_iter()
+        .filter(|c| {
+            c.contract.and_then(|contract| serde_json::to_value(contract.input_schema()).ok()).is_some_and(|schema| requires(&schema, &schema, 0))
         })
-        .contains(id)
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Reads the commands' schemas on a thread of its own, so that search opens without a stop.
+/// Asked after every frame, it starts once. Where there is no thread to be had, and in the
+/// browser, search reads them when it first opens.
+pub(crate) fn read_schemas_ahead() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("search-schemas".into()).spawn(|| {
+                NEEDING.get_or_init(commands_needing_values);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read every command's schema.
+    static SCHEMAS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a JSON Schema requires a key: `required` names one, every `anyOf` or `oneOf` branch
@@ -869,6 +894,24 @@ mod tests {
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
     }
 
+    /// The window's first frame has the commands' schemas read beside it: opening search reads
+    /// none itself, and leaves out the same commands as when it does.
+    #[test]
+    fn opening_search_reads_no_schemas_on_the_window_thread() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        // The thread is done long before this; the limit only ends a run in which it never started.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while NEEDING.get().is_none() && std::time::Instant::now() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.call("ui.palette", json!({}));
+        h.frames(3);
+        assert!(h.app.sbox.hidden.is_some(), "search is open and knows what it leaves out");
+        assert_eq!(SCHEMAS_READ.with(std::cell::Cell::get), 0, "opening search read the schemas on the window thread");
+        assert_eq!(NEEDING.get(), Some(&commands_needing_values()));
+    }
+
     /// A command that wants one of several values, none of them required by its schema, fails
     /// when picked, whatever is selected: search leaves it out, and its exact id still finds it.
     #[test]
@@ -1208,9 +1251,16 @@ mod tests {
         assert_eq!(search(&app, "extr").first().map(|x| x.0), Some("solid.extrude"));
         assert_eq!(search(&app, "solid.fil").first().map(|x| x.0), Some("solid.fillet"));
         assert!(search(&app, "constrain").iter().any(|x| x.0 == "sketch.constraint.parallel"), "by panel");
-        for (query, id) in
-            [("g1", "sketch.constraint.tangent"), ("g2", "sketch.constraint.curvature"), ("g2", "sketch.blend_curve"), ("g2", "solid.fillet")]
-        {
+        for (query, id) in [
+            ("g1", "sketch.constraint.tangent"),
+            ("g2", "sketch.constraint.curvature"),
+            ("g2", "sketch.blend_curve"),
+            ("g2", "solid.fillet"),
+            ("boolean", "solid.combine"),
+            ("subtract", "solid.combine"),
+            ("union", "solid.combine"),
+            ("intersect", "solid.combine"),
+        ] {
             assert!(search(&app, query).iter().any(|x| x.0 == id), "{query:?} finds {id}");
         }
         app.sbox.used("solid.shell");

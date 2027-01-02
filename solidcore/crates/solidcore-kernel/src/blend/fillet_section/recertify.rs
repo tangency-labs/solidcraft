@@ -61,7 +61,7 @@ use crate::error::blend::{BlendFailure, SectionInput, SectionLimit, SectionProof
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certificates::{self, Proof, Rigor};
-use crate::geom::content::{Content, Digest};
+use crate::geom::content::{Content, ContentId, Digest};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -132,6 +132,20 @@ pub struct Certified {
 
 /// Where a proof puts what it was made of, when it is asked for.
 type Handed<'a> = Option<&'a RefCell<Option<Certified>>>;
+
+/// What the proof of a net in one frame goes by besides the net ([`recertify_in_frame`]).
+#[derive(Clone, Copy, Default)]
+struct Going<'a> {
+    /// Where this same blend in this same frame ran out of levels: it goes on from there, with
+    /// [`DEEPER_LEVELS`] more ([`SpanReuse::deeper`]).
+    from: Option<&'a Unproved>,
+    /// The span to prove first ([`in_turn`]), where `from` does not say.
+    doubt: Option<usize>,
+    /// By the definition's spans, the bounds proved before ([`known_spans`]; empty for none).
+    known: &'a [Option<f64>],
+    /// Where to put what proved the net, where asked for.
+    out: Handed<'a>,
+}
 
 /// The `count` spans of a net in the order they are proved: `first` before the others, which go
 /// as they lie. A net is proved where all of its spans are, each on its own, so the order changes
@@ -682,7 +696,11 @@ fn recertify_handing(k: &Kernel, pb: &ProceduralBlend, out: Handed<'_>) -> Resul
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
     // (an equal area section also proves its thumbweight's range, which no certificate keeps)
     if out.is_some() {
-        return recertify_in_frames(k, pb, out);
+        let go = Going {
+            out,
+            ..Going::default()
+        };
+        return recertify_in_frames(k, pb, go);
     }
     let key = definition_digest(k, pb, Proof::BlendNet).and_then(|mut d| {
         pb.eval_content_head(&mut d)?;
@@ -692,31 +710,112 @@ fn recertify_handing(k: &Kernel, pb: &ProceduralBlend, out: Handed<'_>) -> Resul
     if let Some(bound) = kept {
         return Ok((bound, None));
     }
-    let proved = recertify_in_frames(k, pb, None)?;
+    let proved = recertify_in_frames(k, pb, Going::default())?;
     if let (Some(key), (bound, None)) = (key, &proved) {
         certificates::keep_proved(k, key, *bound);
     }
     Ok(proved)
 }
 
-/// [`recertify_with_thumbweight`], proved now.
+/// [`recertify_with_thumbweight`], proved now, but for the spans whose bounds `go` knows
+/// ([`Going::known`]).
 ///
 /// # Errors
 ///
 /// Those of [`recertify`].
-fn recertify_in_frames(k: &Kernel, pb: &ProceduralBlend, out: Handed<'_>) -> Result<Proved> {
+fn recertify_in_frames(k: &Kernel, pb: &ProceduralBlend, mut go: Going<'_>) -> Result<Proved> {
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    let tried = recertify_in_frame(k, &local, pb.bound(), shift, reach, None, None, out)?;
-    let doubt = tried.doubt();
+    let tried = recertify_in_frame(k, &local, pb.bound(), shift, reach, go)?;
+    go.doubt = tried.doubt();
     let at = match tried {
         Tried::Proved(proved) => return Ok(proved),
         Tried::Unproved(at) => Some(at),
         Tried::Refused(_) => None,
     };
-    recertify_near_tangent(k, pb, (local, shift, at), doubt, reach, out)?.ok_or_else(|| {
+    recertify_near_tangent(k, pb, (local, shift, at), go, reach)?.ok_or_else(|| {
         SolidError::invalid_input(OP, "the net is not within its bound of its definition")
     })
+}
+
+/// The digest of what the certificates of a definition's spans are about: the definition and its
+/// seeds, which name its stations and which of the solutions each is solved from. `None` as
+/// [`definition_digest`].
+fn spans_digest(k: &Kernel, pb: &ProceduralBlend) -> Option<Digest> {
+    let mut d = definition_digest(k, pb, Proof::BlendSpanWithRoom)?;
+    for seed in &pb.definition().seeds {
+        seed.content(&mut d)?;
+    }
+    Some(d)
+}
+
+/// Keeps the bounds `with_room` of the spans between the stations `ss` of a round just built
+/// ([`super::section::GnSectionFsg`]), where a span was proved with room, for a reader of its
+/// record ([`recertify_on_known_spans`]). A definition with no digest keeps nothing.
+pub(crate) fn remember_spans(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+    ss: &[f64],
+    with_room: &[Option<f64>],
+) {
+    let Some(base) = spans_digest(k, pb) else {
+        return;
+    };
+    for (span, bound) in ss.windows(2).zip(with_room) {
+        if let Some(bound) = *bound {
+            certificates::keep_proved(k, span_key(base, span), bound);
+        }
+    }
+}
+
+/// The key of the span between the stations `span` of the definition `base` digests.
+fn span_key(mut base: Digest, span: &[f64]) -> ContentId {
+    base.f64s(span);
+    base.finish()
+}
+
+/// By the spans of the definition of `pb`, the bounds the round's build proved with room and
+/// kept ([`remember_spans`]).
+fn known_spans(k: &Kernel, pb: &ProceduralBlend) -> Result<Vec<Option<f64>>> {
+    let Some(base) = spans_digest(k, pb) else {
+        return Ok(Vec::new());
+    };
+    let [seed, _] = &pb.definition().seeds;
+    let sigma = seed.knots(None)?.0;
+    let mut store = certificates::lock(k);
+    Ok(sigma
+        .windows(2)
+        .map(|span| store.get(span_key(base, span), Rigor::Proved))
+        .collect())
+}
+
+/// [`recertify`] for the net of a record of a round this kernel, or one sharing its certificates,
+/// built and proved: a net a rounding off the one proved then (a body's arrays divide its points
+/// by their weights) has no proof of its own, but the certificates of its definition's spans are
+/// about the definition alone. Those proved with room, which a reader that proves them again
+/// always proves ([`super::section::with_room`]), are taken; the net's distance from the
+/// definition's rows is taken now, on every span, and the other spans are proved now
+/// (tangency-labs/solidcraft#11848).
+///
+/// With "Certify geometry" off, and for a net built so, the bound is taken as it is stated, as
+/// [`ProceduralBlend::recertify`] takes it.
+///
+/// # Errors
+///
+/// Those of [`recertify`].
+pub(crate) fn recertify_on_known_spans(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
+    if k.uncertified() || pb.is_uncertified() {
+        return Ok(pb.bound());
+    }
+    let known = known_spans(k, pb)?;
+    if known.iter().all(Option::is_none) {
+        return recertify(k, pb);
+    }
+    let go = Going {
+        known: &known,
+        ..Going::default()
+    };
+    Ok(recertify_in_frames(k, pb, go)?.0)
 }
 
 /// How many levels past [`super::certificate::SPAN_MAX_LEVEL`] a net not proved with those is
@@ -731,7 +830,7 @@ const DEEPER_LEVELS: u32 = 4;
 /// is a proof. The further levels go on from where the frame ran out ([`Unproved`]), and a frame
 /// that ended for any other reason is not tried with them (#38239).
 ///
-/// Each frame starts at the span the one before it failed on (`doubt`: the own frame's): a net
+/// Each frame starts at the span the one before it failed on (`go.doubt`: the own frame's): a net
 /// too close to its bound there in one frame mostly is in the next, whose other spans are then
 /// not proved for nothing (#38239).
 ///
@@ -750,15 +849,15 @@ fn recertify_near_tangent(
     k: &Kernel,
     pb: &ProceduralBlend,
     own: (ProceduralBlend, f64, Option<Box<Unproved>>),
-    doubt: Option<usize>,
+    go: Going<'_>,
     reach: f64,
-    out: Handed<'_>,
 ) -> Result<Option<Proved>> {
     let passes = |e: &SolidError| e.is_cancelled() || e.is_out_of_fuel();
-    let doubted = Cell::new(doubt);
+    let doubted = Cell::new(go.doubt);
     let tried_in = |frame: &ProceduralBlend, shift: f64, from: Option<&Unproved>| {
         let doubt = doubted.get();
-        let made = recertify_in_frame(k, frame, pb.bound(), shift, reach, from, doubt, out);
+        let go = Going { from, doubt, ..go };
+        let made = recertify_in_frame(k, frame, pb.bound(), shift, reach, go);
         let tried = match made {
             Err(e) if passes(&e) => return Err(e),
             made => made.unwrap_or(Tried::Refused(None)),
@@ -866,7 +965,7 @@ pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
     let Tried::Proved((achieved, _)) =
-        recertify_in_frame(k, &local, ceiling, shift, reach, None, None, None)?
+        recertify_in_frame(k, &local, ceiling, shift, reach, Going::default())?
     else {
         return Ok(None);
     };
@@ -885,20 +984,22 @@ pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<
 /// [`recertify_with_thumbweight`] of a blend already in its own frame, against `bound`,
 /// its net's distance from its rows taken as at least `shift` more; `reach` is the blend's
 /// farthest control point from the origin before moving to its own frame.
-/// `from` is where this same blend in this same frame ran out of levels: it goes on from there,
-/// with [`DEEPER_LEVELS`] more ([`SpanReuse::deeper`]). `doubt` is the span to prove first
-/// ([`in_turn`]), where `from` does not say. `out` takes what proved it, where asked for.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// `go` is what earlier proofs leave it ([`Going`]).
+#[allow(clippy::too_many_lines)]
 fn recertify_in_frame(
     k: &Kernel,
     pb: &ProceduralBlend,
     bound: f64,
     shift: f64,
     reach: f64,
-    from: Option<&Unproved>,
-    doubt: Option<usize>,
-    out: Handed<'_>,
+    go: Going<'_>,
 ) -> Result<Tried> {
+    let Going {
+        from,
+        doubt,
+        known,
+        out,
+    } = go;
     // a round between a plane and a wall pushed out of it, built in closed form on the
     // profile: its own certificate, the build's (`wall_plane`); any other net, or one it
     // does not prove, as below
@@ -1160,6 +1261,29 @@ fn recertify_in_frame(
         if target.partial_cmp(&0.0) != Some(Ordering::Greater) {
             return Ok(Tried::Refused(Some(place)));
         }
+        // the whole distance from a certificate and the growth past the section's range
+        let total_of = |certified: f64, late: Option<f64>| {
+            let mut total = 0.0_f64;
+            if let Some(x) = delta_in {
+                total = total.max(certified + x + floor);
+            }
+            if let (Some(x), Some(g)) = (delta_out, late) {
+                total = total.max(certified * g + x + floor);
+            }
+            total
+        };
+        // the span's certificate is of its definition, not of the net, whose distance is taken
+        // above: one proved before serves this net too, where the two stay within the bound (the
+        // certificate's enclosures are the same distance in every frame; #11848)
+        if let Some(total) = (known.get(span).copied().flatten())
+            .filter(|_| delta_out.is_none() || early.is_some())
+            .map(|c| total_of(c, early))
+            .filter(|&total| total <= bound)
+        {
+            achieved = achieved.max(total);
+            continue;
+        }
+        k.work_counters.add_blend_span_recertified();
         // to the target: the bound was proved before, and the levels' halving guess must
         // not stop this run a level short of it where its rounding differs from that run's
         let mut reuse = SpanReuse {
@@ -1196,13 +1320,7 @@ fn recertify_in_frame(
             )?),
             _ => early,
         };
-        let mut total = 0.0_f64;
-        if let Some(x) = delta_in {
-            total = total.max(certified + x + floor);
-        }
-        if let (Some(x), Some(g)) = (delta_out, late) {
-            total = total.max(certified * g + x + floor);
-        }
+        let total = total_of(certified, late);
         if !matches!(
             total.partial_cmp(&bound),
             Some(Ordering::Less | Ordering::Equal)
