@@ -1,0 +1,1 @@
+offset: Transform Face turning a flat face takes its inside-corner fillets along instead of leaving a crease (#42585)

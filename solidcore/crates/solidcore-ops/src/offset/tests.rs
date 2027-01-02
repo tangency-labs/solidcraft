@@ -36683,3 +36683,618 @@ fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_
         0.004,
     );
 }
+
+/// solidcraft#42585: turning a flat face takes the fillet in its inside corner along instead of
+/// leaving the fillet behind at a crease. Covers turning a wall about its foot (`-10°..+15°`),
+/// turning about a mid-height pivot (`z = 20`), turning and translating together, turning the
+/// floor instead of the wall, and refusing a turn when a slot has cut a piece of the fillet free.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test oracle, not ops geometry
+fn a_flat_face_turned_takes_the_fillet_in_its_corner_along() {
+    all_fixes();
+    let make_wall = || {
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let b = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let e = edge_at(&b, [0.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        b
+    };
+
+    // Exact closed-form volume of plate 80x20x10 + wall x in [-10, x_foot + (z - 10)*tan(rad)]
+    // for z in [10, 30], plus fillet r = 2 in the inside corner of angle alpha = pi/2 - rad.
+    let exact_volume = |rad: f64, x_foot: f64| {
+        let alpha = std::f64::consts::FRAC_PI_2 - rad;
+        let fillet_area = 4.0 * (1.0 / det::tan(alpha / 2.0) - (PI - alpha) / 2.0);
+        let wall_area = (10.0 + x_foot) * 20.0 + 0.5 * 20.0 * 20.0 * det::tan(rad);
+        (80.0 * 10.0 + wall_area + fillet_area) * 20.0
+    };
+
+    // 1. Turning the wall about its foot (0, 0, 10), including the report's 2° and 5° cases.
+    for deg in [-10.0_f64, -5.0, -2.0, 2.0, 5.0, 10.0, 15.0] {
+        let b = make_wall();
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 26.0]);
+        let rad = deg.to_radians();
+        assert!(
+            transform_face(&b, &o, f, [0.0; 3], [0.0, 0.0, 10.0], [0.0, 1.0, 0.0], rad)
+                .unwrap_or_else(|e| panic!("foot turn {deg}°: {e:?}")),
+            "foot turn {deg}°"
+        );
+        b.check_solid().unwrap();
+        let (got, want) = (volume(&b), exact_volume(rad, 0.0));
+        assert!(
+            rel(got, want) < 1e-9,
+            "foot turn {deg}°: {got:.6} != {want:.6}"
+        );
+        assert_eq!(b.counts().unwrap()[0], 11, "foot turn {deg}°");
+    }
+
+    // 2. Turning about a mid-height pivot z = 20 (foot shifts by -10*tan(rad)) and turning + translating.
+    for (deg, pivot_z, dx) in [
+        (5.0_f64, 20.0_f64, 0.0_f64),
+        (-5.0, 20.0, 0.0),
+        (5.0, 10.0, 1.0),
+        (-5.0, 10.0, -1.0),
+    ] {
+        let b = make_wall();
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 26.0]);
+        let rad = deg.to_radians();
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                f,
+                [dx, 0.0, 0.0],
+                [0.0, 0.0, pivot_z],
+                [0.0, 1.0, 0.0],
+                rad,
+            )
+            .unwrap_or_else(|e| panic!("pivot {pivot_z} dx {dx} turn {deg}°: {e:?}")),
+            "pivot {pivot_z} dx {dx} turn {deg}°"
+        );
+        b.check_solid().unwrap();
+        let x_foot = dx - (pivot_z - 10.0) * det::tan(rad);
+        let (got, want) = (volume(&b), exact_volume(rad, x_foot));
+        assert!(
+            rel(got, want) < 1e-9,
+            "pivot {pivot_z} dx {dx} turn {deg}°: {got:.6} != {want:.6}"
+        );
+    }
+
+    // 3. Turning the floor instead of the wall: matches turning the floor first, then filleting.
+    for deg in [-3.0_f64, 3.0] {
+        let rad = deg.to_radians();
+        let b = make_wall();
+        let o = order(&b);
+        let floor = through(&b, &o, [20.0, 10.0, 10.0]);
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                floor,
+                [0.0; 3],
+                [0.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0],
+                rad,
+            )
+            .unwrap_or_else(|e| panic!("floor turn {deg}°: {e:?}")),
+            "floor turn {deg}°"
+        );
+        b.check_solid().unwrap();
+
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let ref_body = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let ro = order(&ref_body);
+        let rfloor = through(&ref_body, &ro, [20.0, 10.0, 10.0]);
+        assert!(transform_face(
+            &ref_body,
+            &ro,
+            rfloor,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            rad,
+        )
+        .unwrap());
+        let re = edge_at(&ref_body, [0.0, 10.0, 10.0]);
+        blend(&ref_body, Blend::Round, &[re], &[2.0], &[], Corners::Filled).unwrap();
+        let (got, want) = (volume(&b), volume(&ref_body));
+        assert!(
+            rel(got, want) < 1e-9,
+            "floor turn {deg}°: {got:.6} != {want:.6}"
+        );
+    }
+
+    // 4. An impossible turn (wall crossing its own back face at x = -10) is refused cleanly,
+    // leaving the body unchanged rather than leaving a stationary fillet behind at a crease.
+    {
+        let b = make_wall();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 26.0]);
+        let res = transform_face(
+            &b,
+            &o,
+            f,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            (-40.0_f64).to_radians(),
+        );
+        assert!(
+            res.is_err(),
+            "wall turning past its own back face must be refused: {res:?}"
+        );
+        assert!(rel(volume(&b), before) < 1e-12, "body changed on refusal");
+    }
+
+    // 5. Wall with a top round too (#45345 review): all 5 rows of the review table (including
+    // rows 1, 2, and 5) must be refused cleanly rather than dropping or stranding the top round.
+    for (deg, pivot_z) in [
+        (-10.0_f64, 10.0_f64),
+        (-5.0, 10.0),
+        (2.0, 30.0),
+        (5.0, 30.0),
+        (-5.0, 20.0),
+    ] {
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let b = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let e_foot = edge_at(&b, [0.0, 10.0, 10.0]);
+        let e_top = edge_at(&b, [0.0, 10.0, 30.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[e_foot, e_top],
+            &[2.0, 2.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 20.0]);
+        let res = transform_face(
+            &b,
+            &o,
+            f,
+            [0.0; 3],
+            [0.0, 0.0, pivot_z],
+            [0.0, 1.0, 0.0],
+            deg.to_radians(),
+        );
+        assert!(
+            res.is_err(),
+            "wall with top round turned {deg}° about z={pivot_z} must be refused: {res:?}"
+        );
+        assert!(
+            rel(volume(&b), before) < 1e-12,
+            "body changed on top-round refusal ({deg}°, z={pivot_z})"
+        );
+    }
+
+    // 6. Hole going through the fillet (#45345 review): turning the wall 10° about z through
+    // (0, 10, 0) must be refused cleanly rather than filling the hole.
+    {
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let b = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let e1 = edge_at(&b, [0.0, 10.0, 10.0]);
+        let e2 = edge_at(&b, [-10.0, 10.0, 10.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[e1, e2],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let hole = make_cylinder([1.1, 10.0, -1.0], 2.0, 40.0).unwrap();
+        let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 4.0, 20.0]);
+        let res = transform_face(
+            &b,
+            &o,
+            f,
+            [0.0; 3],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0_f64.to_radians(),
+        );
+        assert!(
+            res.is_err(),
+            "wall with hole through fillet must be refused: {res:?}"
+        );
+        assert!(
+            rel(volume(&b), before) < 1e-12,
+            "body changed on hole-through-fillet refusal"
+        );
+    }
+
+    // 7. Holes beside or grazing the fillet: either match turning-first-then-drilling exactly,
+    // or refuse cleanly without modifying the body (never fill or distort the hole).
+    for (label, hx, hy, hr, hole_h, origin, axis, deg) in [
+        (
+            "hole at (2.5,10) r=1 y-turn +10 (plate only)",
+            2.5_f64,
+            10.0_f64,
+            1.0_f64,
+            11.0_f64,
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            10.0_f64,
+        ),
+        (
+            "hole at (2.5,10) r=1 y-turn -10",
+            2.5,
+            10.0,
+            1.0,
+            40.0,
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            -10.0,
+        ),
+        (
+            "hole at (2.5,10) r=1 z-turn +10",
+            2.5,
+            10.0,
+            1.0,
+            40.0,
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+        ),
+        (
+            "hole at (2.2,4) r=1 z-turn +10",
+            2.2,
+            4.0,
+            1.0,
+            40.0,
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+        ),
+        (
+            "hole at (2.2,16) r=1 z-turn +10",
+            2.2,
+            16.0,
+            1.0,
+            40.0,
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+        ),
+        (
+            "hole at (1.5,10) r=1 z-turn +10",
+            1.5,
+            10.0,
+            1.0,
+            40.0,
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+        ),
+        (
+            "hole at (3.2,10) r=2 z-turn +10",
+            3.2,
+            10.0,
+            2.0,
+            40.0,
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+        ),
+        (
+            "hole at (2.5,10) r=2 y-turn +10 z=20",
+            2.5,
+            10.0,
+            2.0,
+            40.0,
+            [0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0],
+            10.0,
+        ),
+        (
+            "hole at (2.5,10) r=2 y-turn -10 z=20",
+            2.5,
+            10.0,
+            2.0,
+            40.0,
+            [0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0],
+            -10.0,
+        ),
+        (
+            "hole at (1.8,4) r=1 y-turn -10 z=20",
+            1.8,
+            4.0,
+            1.0,
+            40.0,
+            [0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0],
+            -10.0,
+        ),
+        (
+            "hole at (2.0,10) r=1 y-turn -10 z=20",
+            2.0,
+            10.0,
+            1.0,
+            40.0,
+            [0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0],
+            -10.0,
+        ),
+        (
+            "hole at (1.5,10) r=1 y-turn -10 z=20",
+            1.5,
+            10.0,
+            1.0,
+            40.0,
+            [0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0],
+            -10.0,
+        ),
+    ] {
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let base = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let e1 = edge_at(&base, [0.0, 10.0, 10.0]);
+        let e2 = edge_at(&base, [-10.0, 10.0, 10.0]);
+        let b = base.copy().unwrap();
+        blend(
+            &b,
+            Blend::Round,
+            &[e1, e2],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let hole = make_cylinder([hx, hy, -1.0], hr, hole_h).unwrap();
+        let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let pick_y = if (hy - 10.0).abs() < 3.0 { 4.0 } else { 10.0 };
+        let f = through(&b, &o, [0.0, pick_y, 20.0]);
+        match transform_face(&b, &o, f, [0.0; 3], origin, axis, deg.to_radians()) {
+            Ok(true) => {
+                b.check_solid().unwrap();
+                let ref_b = base.copy().unwrap();
+                let ro = order(&ref_b);
+                let rf = through(&ref_b, &ro, [0.0, pick_y, 20.0]);
+                assert!(
+                    transform_face(&ref_b, &ro, rf, [0.0; 3], origin, axis, deg.to_radians())
+                        .unwrap()
+                );
+                let re1 = edge_at(&ref_b, [0.0, 10.0, 10.0]);
+                let re2 = edge_at(&ref_b, [-10.0, 10.0, 10.0]);
+                blend(
+                    &ref_b,
+                    Blend::Round,
+                    &[re1, re2],
+                    &[1.0, 1.0],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+                let rhole = make_cylinder([hx, hy, -1.0], hr, hole_h).unwrap();
+                let ref_b = crate::boolean::boolean(ref_b, rhole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let (got, want) = (volume(&b), volume(&ref_b));
+                assert!(
+                    (got - want).abs() < 1e-2,
+                    "{label}: built wrong shape got={got:.4} vs oracle={want:.4} (diff={:.4})",
+                    got - want
+                );
+            }
+            Ok(false) | Err(_) => {
+                assert!(
+                    rel(volume(&b), before) < 1e-12,
+                    "{label}: body changed on refusal"
+                );
+            }
+        }
+    }
+
+    // 8. A slot that cuts a piece of the foot fillet free of the wall stops the turn cleanly
+    // with `BlendsNotFollowed` instead of leaving the disconnected fillet piece behind.
+    {
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let b = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let e = edge_at(&b, [0.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        let slot = make_box([-12.0, 8.0, 10.5], [13.0, 4.0, 25.0]).unwrap();
+        let b = crate::boolean::boolean(b, slot, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 4.0, 20.0]);
+        let res = transform_face(
+            &b,
+            &o,
+            f,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            5.0_f64.to_radians(),
+        );
+        assert!(
+            matches!(res, Err(Error::BlendsNotFollowed { .. })),
+            "slot-cut-free fillet must refuse with BlendsNotFollowed: {res:?}"
+        );
+        assert!(
+            rel(volume(&b), before) < 1e-12,
+            "body changed on slot-cut-free refusal"
+        );
+    }
+
+    // 9. Holes in the turned face away from its followed fillets (#45345 review):
+    // Part 1: wall x -10..0, y 0..20, z 10..30 on plate x -40..40, y 0..20, z 0..10 with R2 foot
+    // fillet at (0, 10, 10) and r=3 through-hole along x at y=10, z=22. Turning the wall at x=0
+    // about Y matches turning-first-then-filleting-and-drilling for all 3 table rows.
+    for (deg, pivot, want_delta) in [
+        (1.0_f64, [2.0, 0.0, 12.0], 51.518_f64),
+        (5.0, [0.0, 0.0, 10.0], 324.084),
+        (-5.0, [0.0, 0.0, 10.0], -323.473),
+    ] {
+        let make_part1 = || {
+            let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+            let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+            crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let make_hole = || {
+            let cyl = make_cylinder([0.0, 10.0, 2.0], 3.0, 40.0).unwrap();
+            cyl.transform(
+                &crate::affine::rotation(
+                    [0.0, 10.0, 22.0],
+                    [0.0, 1.0, 0.0],
+                    std::f64::consts::FRAC_PI_2,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            cyl
+        };
+        let b = make_part1();
+        let e = edge_at(&b, [0.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        let b = crate::boolean::boolean(b, make_hole(), crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 4.0, 20.0]);
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                f,
+                [0.0; 3],
+                pivot,
+                [0.0, 1.0, 0.0],
+                deg.to_radians()
+            )
+            .unwrap(),
+            "part 1 ({deg}° about {pivot:?}) must build"
+        );
+        let ref_b = make_part1();
+        let ro = order(&ref_b);
+        let rf = through(&ref_b, &ro, [0.0, 4.0, 20.0]);
+        assert!(transform_face(
+            &ref_b,
+            &ro,
+            rf,
+            [0.0; 3],
+            pivot,
+            [0.0, 1.0, 0.0],
+            deg.to_radians()
+        )
+        .unwrap());
+        let theta = deg.to_radians();
+        let re_x = pivot[0] + (-pivot[0] + (10.0 - pivot[2]) * theta.sin()) / theta.cos();
+        let re = edge_at(&ref_b, [re_x, 10.0, 10.0]);
+        blend(&ref_b, Blend::Round, &[re], &[2.0], &[], Corners::Filled).unwrap();
+        let ref_b = crate::boolean::boolean(ref_b, make_hole(), crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let delta = volume(&b) - before;
+        let oracle_delta = volume(&ref_b) - before;
+        assert!(
+            (delta - oracle_delta).abs() < 1e-3 && (delta - want_delta).abs() < 1e-2,
+            "part 1 ({deg}° about {pivot:?}): delta={delta:.4}, oracle={oracle_delta:.4}, table={want_delta:.3}"
+        );
+    }
+
+    // Part 2: plate x -40..40, y -20..20, z 0..10, block x -40..-20, y -5..5, z 10..25 with R2
+    // foot fillet at (-20, 0, 10) and four r=3 through-holes along z at (-10, ±12) and (25, ±12).
+    // Turning the plate's top about Y through (5, 0, 10) matches both table rows.
+    for (deg, want_delta) in [(1.0_f64, 161.688_f64), (-1.0, -161.676)] {
+        let make_part2 = || {
+            let plate = make_box([-40.0, -20.0, 0.0], [80.0, 40.0, 10.0]).unwrap();
+            let block = make_box([-40.0, -5.0, 10.0], [20.0, 10.0, 15.0]).unwrap();
+            crate::boolean::boolean(plate, block, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let cut_holes = |mut body: Body| {
+            for (hx, hy) in [(-10.0, -12.0), (-10.0, 12.0), (25.0, -12.0), (25.0, 12.0)] {
+                let hole = make_cylinder([hx, hy, -5.0], 3.0, 30.0).unwrap();
+                body = crate::boolean::boolean(body, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            body
+        };
+        let b = make_part2();
+        let e = edge_at(&b, [-20.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        let b = cut_holes(b);
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [10.0, 0.0, 10.0]);
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                f,
+                [0.0; 3],
+                [5.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0],
+                deg.to_radians()
+            )
+            .unwrap(),
+            "part 2 ({deg}°) must build"
+        );
+        let ref_b = make_part2();
+        let ro = order(&ref_b);
+        let rf = through(&ref_b, &ro, [10.0, 0.0, 10.0]);
+        assert!(transform_face(
+            &ref_b,
+            &ro,
+            rf,
+            [0.0; 3],
+            [5.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            deg.to_radians()
+        )
+        .unwrap());
+        let theta = deg.to_radians();
+        let re_z = 10.0 + 25.0 * theta.tan();
+        let re = edge_at(&ref_b, [-20.0, 0.0, re_z]);
+        blend(&ref_b, Blend::Round, &[re], &[2.0], &[], Corners::Filled).unwrap();
+        let ref_b = cut_holes(ref_b);
+        let delta = volume(&b) - before;
+        let oracle_delta = volume(&ref_b) - before;
+        assert!(
+            (delta - oracle_delta).abs() < 1e-3 && (delta - want_delta).abs() < 1e-2,
+            "part 2 ({deg}°): delta={delta:.4}, oracle={oracle_delta:.4}, table={want_delta:.3}"
+        );
+    }
+}

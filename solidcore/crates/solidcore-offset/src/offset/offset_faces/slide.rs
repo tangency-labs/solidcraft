@@ -40,8 +40,8 @@
 //! unresolved cell is a refusal of this construction, never an assumed clearance.
 
 use super::{
-    face_across, face_edges, holes, identify_along, rises_from, IdentifyFilletOptions, OP,
-    TANGENCY_TOL_DEG,
+    face_across, face_edges, holes, identify_along, identify_fillet, outward_normal, rises_from,
+    IdentifyFilletOptions, OP, TANGENCY_TOL_DEG,
 };
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
@@ -287,6 +287,114 @@ pub fn fillet_cut_free(k: &Kernel, b: &mut Brep, picked: FaceId, taken: &[FaceId
         }
     }
     Ok(false)
+}
+
+/// Whether `f` is an inward-facing (concave) cylindrical or conical bore face rather than a
+/// convex boss or a tangent fillet face.
+fn is_inward_hole_face(k: &Kernel, b: &mut Brep, f: FaceId, tol: f64) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let Some(found) = analytic_of(k, surface, tol)? else {
+        return Ok(false);
+    };
+    if !found.exact {
+        return Ok(false);
+    }
+    let Implicit::Cone { origin, axis, .. } = found.implicit else {
+        return Ok(false);
+    };
+    let Some((at, normal)) = outward_normal(k, b, f)? else {
+        return Ok(false);
+    };
+    let off = at - origin;
+    let radial = off - axis * off.dot(axis);
+    if !radial.length_squared().is_finite() || radial.dot(normal) >= 0.0 {
+        return Ok(false);
+    }
+    let options = IdentifyFilletOptions {
+        tol_3d: tol,
+        tangency_tol_deg: TANGENCY_TOL_DEG,
+        require_tangent: true,
+        require_manifold: true,
+        want_min_max_radii: false,
+    };
+    match identify_fillet(k, b, f, &options) {
+        Ok(id) => Ok(!id.is_fillet),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
+/// Whether a hole touches any of the followed fillet faces `taken`: either an inner loop pierces
+/// one of those faces, or an inward-facing cylindrical or conical bore face meets one of them
+/// across a non-tangent edge. Holes solely in the turned face itself (away from the fillets) are
+/// allowed; the post-move topology check still refuses any move that fills or closes a hole
+/// (tangency-labs/solidcraft#45345 review).
+///
+/// # Errors
+///
+/// A cancellation; those of the topology and surface queries.
+pub fn hole_touches_faces(k: &Kernel, b: &mut Brep, taken: &[FaceId]) -> Result<bool> {
+    let tol = b.tolerance();
+    for &f in taken {
+        k.check_cancelled(OP)?;
+        if let Some(fu) = outer_faceuse(b, f)? {
+            if b.faceuse(fu)?.loopuses.len() > 1 {
+                return Ok(true);
+            }
+        }
+        for e in face_edges(b, f)? {
+            let Some(g) = face_across(b, e, f)? else {
+                continue;
+            };
+            if taken.contains(&g) {
+                continue;
+            }
+            if edge::is_manifold(b, e)? && edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?
+            {
+                continue;
+            }
+            if is_inward_hole_face(k, b, g, tol)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Twice the solid's Euler genus (`2 * S - (V - E + F - inner_loops)`) and its count of
+/// inward-facing cylindrical or conical bore faces, used to ensure turning a flat face with its
+/// fillets never fills or closes an existing hole (tangency-labs/solidcraft#45345 review).
+///
+/// # Errors
+///
+/// A cancellation; those of the topology and surface queries.
+pub fn hole_topology_counts(k: &mut Kernel, b: &mut Brep) -> Result<(i64, usize)> {
+    let tol = b.tolerance();
+    let faces = crate::topology::brep::p1::faces(b, None)?;
+    let shells = i64::try_from(crate::topology::brep::p1::shells(k, b, None)?.len()).unwrap_or(0);
+    let n_faces = i64::try_from(faces.len()).unwrap_or(0);
+    let n_edges = i64::try_from(crate::topology::brep::p1::edges(b, None)?.len()).unwrap_or(0);
+    let n_verts = i64::try_from(crate::topology::brep::p1::vertices(b, None)?.len()).unwrap_or(0);
+    let mut inner_loops: i64 = 0;
+    let mut inward_holes: usize = 0;
+    for &f in &faces {
+        k.check_cancelled(OP)?;
+        if let Some(fu) = outer_faceuse(b, f)? {
+            let extra = b.faceuse(fu)?.loopuses.len().saturating_sub(1);
+            inner_loops = inner_loops.saturating_add(i64::try_from(extra).unwrap_or(0));
+        }
+        if is_inward_hole_face(k, b, f, tol)? {
+            inward_holes = inward_holes.saturating_add(1);
+        }
+    }
+    let chi = n_verts
+        .saturating_sub(n_edges)
+        .saturating_add(n_faces)
+        .saturating_sub(inner_loops);
+    let genus_2x = shells.saturating_mul(2).saturating_sub(chi);
+    Ok((genus_2x, inward_holes))
 }
 
 /// Whether the cylinder or torus `round` touches `plane` from its outer side, within `tol` over
