@@ -23,7 +23,7 @@ use crate::body::Body;
 use crate::face_surface::{Exact, FaceSurface};
 use crate::label::edge_curve_interval;
 use crate::order::{self, Order};
-use crate::session::{Answer, read_body, run};
+use crate::session::{read_body, run, Answer};
 use crate::{Error, Result};
 
 /// A point: its three coordinates.

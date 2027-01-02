@@ -756,7 +756,7 @@ fn an_edge_runs_beside_a_point_past_its_end() {
 /// length gives no direction.
 #[test]
 fn an_edge_with_no_derivative_at_its_end_runs_the_way_it_leaves_it() {
-    use crate::sweep::{Curve as Section, DraftCorner, extrude};
+    use crate::sweep::{extrude, Curve as Section, DraftCorner};
     let points = [[0.0, 0.0], [0.0, 0.0], [6.0, 4.0], [10.0, 0.0]];
     let profile = [
         Section::Nurbs {
