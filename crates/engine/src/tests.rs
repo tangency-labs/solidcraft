@@ -5961,6 +5961,32 @@ fn a_construction_plane_on_the_cut_face_of_a_split_body_finds_its_half() {
     }
 }
 
+/// Two boxes that touch share the corners of the face between them. A corner picked on either box,
+/// named with `body`, stays that box's corner when the boxes come apart. It was always the corner of
+/// the first box in the design.
+#[test]
+fn a_corner_picked_on_a_named_body_stays_on_that_body() {
+    for (owner, other) in [("A", "B"), ("B", "A")] {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 10)] {
+            let size = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name});
+            run(&mut s, "solid.box", size);
+        }
+        let corner = |y: i32| json!({"vertex": [10, y, 10], "body": owner});
+        run(&mut s, "construct.axis.two_points", json!({"a": corner(0), "b": corner(10), "name": "Hinge"}));
+        let z = |s: &Session| {
+            let state = s.model.state();
+            let solidcraft_doc::construct::ConstructGeom::Axis { origin, .. } = &state.construct[0].geom else { panic!("construction axis") };
+            origin.z
+        };
+        assert!((z(&s) - 10.0).abs() < 1e-9, "{owner}: {}", z(&s));
+        run(&mut s, "solid.move", json!({"bodies": [other], "translate": [0, 0, 7]}));
+        assert!((z(&s) - 10.0).abs() < 1e-9, "made on {owner}, it went with {other}: {}", z(&s));
+        run(&mut s, "solid.move", json!({"bodies": [owner], "translate": [0, 0, 3]}));
+        assert!((z(&s) - 13.0).abs() < 1e-9, "made on {owner}, it stayed behind: {}", z(&s));
+    }
+}
+
 mod setback_corner_saved;
 
 /// A box touching a cylinder along the cylinder's seam: the seam is not an edge to blend, so the
