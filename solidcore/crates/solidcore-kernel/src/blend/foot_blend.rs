@@ -9214,6 +9214,12 @@ mod tests {
         use crate::{Kernel, KernelOptions};
         let k = Kernel::new(&KernelOptions::default());
         let (tol, legs) = (WELD_FIT_TOLERANCE, [3.0; 2]);
+        // (on a pool's own thread the proofs go to threads started for them, whoever holds the kept
+        // workers: `beside::work_beside`)
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         let joints = [
             (
                 "even bend",
@@ -9249,6 +9255,26 @@ mod tests {
                         && net.u_knots == same.u_knots,
                     "{what} {face:?}: the net depends on the threads"
                 );
+                if solidcore_par::threads() > 1 {
+                    let threaded = pool.install(|| {
+                        let k = Kernel::new(&KernelOptions::default());
+                        assert!(!crate::beside::declines(&k), "no thread to share with");
+                        let (blend, _, [a, b]) = wall_along(&k, path);
+                        let made = blend.segment(&k, legs, face, tol, a, b, None).unwrap();
+                        let net = made.face.canonical().unwrap();
+                        (
+                            net.control_points.clone(),
+                            net.weights.clone(),
+                            net.u_knots.clone(),
+                        )
+                    });
+                    assert!(
+                        threaded.0 == net.control_points
+                            && threaded.1 == net.weights
+                            && threaded.2 == net.u_knots,
+                        "{what} {face:?}: the net made on worker threads is another"
+                    );
+                }
                 let bound = segment.bound.unwrap();
                 println!(
                     "W29 {what}, {face:?}: {} stations, {:.1} ms on one thread, {:.1} ms on all, within {bound:.1e}",
