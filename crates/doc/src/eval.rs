@@ -16107,6 +16107,16 @@ impl Model {
                 // Opening was cancelled: the rest is skipped and the result discarded.
                 let cancelled = watched.step(i);
                 opening_cancelled |= cancelled;
+                // A parameter with an error fails the features using it, with that error. The
+                // fingerprint and the cache key say only that it has no value, so an earlier result
+                // that failed for a parameter stands only while it is this reason (#45284). A result
+                // failed by something else that comes first (its sketch, its frame) stays.
+                let bad_param = (!perr.is_empty())
+                    .then(|| param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}"))))
+                    .flatten();
+                let same_reason = |error: &Option<String>| {
+                    bad_param.is_none() || !error.as_deref().is_some_and(|e| e.starts_with("parameter `")) || *error == bad_param
+                };
                 let mut fp =
                     chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
                 prev_fp = fp;
@@ -16125,6 +16135,7 @@ impl Model {
                         && (!self.cut_short || !old.skipped || f.suppressed || rolled_back)
                         && posed
                         && !((old.unretried || old.size_unsearched) && self.preview != PreviewRigor::FastOnly)
+                        && (old.skipped || same_reason(&old.error))
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -16391,6 +16402,7 @@ impl Model {
                             m.state(key.whole).map(|c| (c, true)).or_else(|| checked_build(&mut m, &key, f, ctx, validation).map(|c| (c, false)))
                         })
                         .or_else(|| kept.and_then(|k| k.get(key.whole)).map(|c| (c, false)))
+                        .filter(|(c, _)| same_reason(&c.error))
                         .filter(|(c, _)| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {
                     if let Some(k) = kept {
@@ -16758,8 +16770,6 @@ impl Model {
                         f
                     }
                 };
-                // A parameter with an error fails the features using it, with that error.
-                let bad_param = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}")));
                 // The bodies whose check runs beside the features after this one.
                 let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>)> = None;
                 let refused = checks.refused(i);

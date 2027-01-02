@@ -13048,3 +13048,82 @@ fn parameters_import_from_a_csv_saved_on_a_mac() {
     let names = doc.import_params("name,unit,expression,comment\rwidth,mm,12 mm,\rheight,mm,width * 2,\r").unwrap();
     assert_eq!(names, ["width", "height"]);
 }
+
+/// A feature failed by its sketch, whose dimension uses the same valueless parameter, is not
+/// computed again at every refresh (#45284).
+#[test]
+fn a_sketch_failed_by_a_parameter_is_not_computed_again_each_time() {
+    let mut doc = Document::default();
+    doc.add_user_param("n", "2", Some(""), None).unwrap();
+    doc.add_user_param("k", "10 mm / n", None, None).unwrap();
+    let mut sk = Sketch::new();
+    let p = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)];
+    let ids: Vec<usize> = p.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let l: Vec<usize> = (0..4).map(|i| sk.add_line_pts(ids[i], ids[(i + 1) % 4], None).unwrap()).collect();
+    let width = doc.new_model_param("k", "mm").unwrap();
+    sk.add_constraint(ConstraintKind::Length { l: l[0], value: 20.0 }, Some(width)).unwrap();
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    let extrude = FeatureKind::Extrude {
+        thin: None,
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: serde_json::from_value(serde_json::json!({"distance": "k"})).unwrap(),
+        operation: Operation::NewBody,
+        targets: vec![],
+        target_features: vec![],
+    };
+    let id = doc.add_feature(extrude, None).unwrap();
+    // The parameter loses its value only now: a dimension can't be made from one that has none.
+    doc.change_param("n", "0", None, None).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.result(id).unwrap().error.is_some());
+    m.evaluate(&doc);
+    assert_eq!(m.last_recomputed, 0);
+}
+
+/// A feature failed by its parameter says why the parameter has no value now, not why it had none
+/// the last time, and is not computed again while the reason stays (#45284).
+#[test]
+fn a_parameter_failing_again_shows_its_current_reason() {
+    let mut doc = Document::default();
+    doc.add_user_param("n", "2", Some(""), None).unwrap();
+    doc.add_user_param("q", "4", Some(""), None).unwrap();
+    doc.add_user_param("k", "10 mm / n + sqrt(q) * 1 mm", None, None).unwrap();
+    let id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "k".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Box"),
+        )
+        .unwrap();
+    let mut m = Model::new();
+    let error = |m: &Model| m.result(id).unwrap().error.clone().unwrap_or_default();
+    let mut set = |m: &mut Model, name: &str, expression: &str| {
+        doc.change_param(name, expression, None, None).unwrap();
+        m.evaluate(&doc);
+    };
+
+    set(&mut m, "n", "0");
+    assert!(error(&m).contains("division by zero"), "{}", error(&m));
+    set(&mut m, "n", "2");
+    assert_eq!(error(&m), "");
+    set(&mut m, "q", "-1");
+    assert!(error(&m).contains("sqrt of a negative"), "{}", error(&m));
+    // From one reason straight to another, without a value in between.
+    set(&mut m, "n", "0");
+    assert!(error(&m).contains("division by zero"), "{}", error(&m));
+    set(&mut m, "n", "2");
+    assert!(error(&m).contains("sqrt of a negative"), "{}", error(&m));
+    // The same reason as before: the result stands.
+    set(&mut m, "q", "-4");
+    assert!(error(&m).contains("sqrt of a negative"), "{}", error(&m));
+    assert_eq!(m.last_recomputed, 0);
+}
