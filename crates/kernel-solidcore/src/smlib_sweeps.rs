@@ -1617,8 +1617,15 @@ mod imp {
             mm(bend.at.z),
             mm(bend.radius)
         );
-        // Square to the path, what may be reached is the radius; tilted, it is less.
-        Some(if (bend.allowed - bend.radius).abs() <= 1e-6 * bend.radius {
+        // Square to the path, what may be reached is the radius; tilted, it is less. Along a path
+        // that leaves every plane, the inside of the bend is not known: the profile reaches at
+        // least this far in every direction.
+        Some(if bend.all_round {
+            format!(
+                "{here} and the profile reaches at least {} mm from the path in every direction, the inside of the bend included: keep it within the radius there, or widen the bend",
+                mm(bend.reach)
+            )
+        } else if (bend.allowed - bend.radius).abs() <= 1e-6 * bend.radius {
             format!(
                 "{here} and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
                 mm(bend.reach)

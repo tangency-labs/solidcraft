@@ -1456,15 +1456,36 @@ pub struct FoldingBend {
     /// The path's radius of curvature there.
     pub radius: f64,
     /// How far the section reaches from the path there towards the inside of the bend, square to
-    /// the path.
+    /// the path; where `all_round`, the least it reaches from the path in any direction across it,
+    /// which is as far as it reaches towards the inside of the bend at least.
     pub reach: f64,
     /// The most it may reach there, square to the path, tilted to the path as it is: `radius`
     /// for a section square to the path, less for a tilted one, which folds sooner.
     pub allowed: f64,
+    /// Whether the path leaves every plane, so that which way across the section the inside of
+    /// the bend lies is not known, and `reach` is the least the section reaches all round.
+    pub all_round: bool,
 }
 
-/// Stations a free-form span's curvature is read at by [`folding_bend`].
+/// Stations a free-form span's curvature is read at by [`folding_bend`], besides its end:
+/// [`STRETCHES`] of [`STATIONS_A_STRETCH`].
 const BEND_STATIONS: u32 = 256;
+
+/// Stretches of a free-form span the curvature is bounded over before their stations are read, along
+/// a path that leaves every plane ([`folding_bend`]).
+const STRETCHES: usize = 16;
+
+/// Stations in each of the [`STRETCHES`].
+const STATIONS_A_STRETCH: u32 = 16;
+
+/// The most stretches of free-form spans [`folding_bend`] bounds the curvature over, looking
+/// between its stations for a fold none of them shows. It bounds the work a path of many spans, or
+/// a bend as tight as the section's reach all along, can ask for.
+const BEND_STRETCHES: usize = 4096;
+
+/// Directions across the path [`least_reach_all_round`] reads a section's reach in, evenly round,
+/// besides the ends of each arc's normals.
+const ROUND_DIRECTIONS: u32 = 256;
 
 /// The free-form bend of `path` at which a section swept along it, turning with it, folds back
 /// through itself, the worst of them. The section is the outlines `segs` drawn on `plane`, where
@@ -1481,68 +1502,356 @@ const BEND_STATIONS: u32 = 256;
 /// that reach shrunk in the ratio of the radius to the offset along `d`: the section scaled
 /// about the start to that size folds no longer.
 ///
-/// Curvature is read at 257 stations of each free-form span lying in a plane; lines
-/// and arcs are not looked at (the sweep turns a section about an arc's own axis). `None` when no
-/// station folds, when the path leaves a plane, or when the section lies along the path.
+/// Along a path that leaves every plane the same holds with `N` the path's principal normal, but
+/// the sweep's frame turns the section about the path as it goes (a rotation-minimising frame,
+/// sampled), so which way across the section `N` lies is not known. A section square to the path
+/// folds where `κ` times the least it reaches from the path in any direction across it
+/// (`least_reach_all_round`) exceeds one, whichever way `N` lies, and the point on the path,
+/// which that least reach shows is inside the section's hull, does not. The answer gives that
+/// least reach, and the radius as the most allowed (`all_round`). Its curvature is the span's
+/// in space ([`SpaceBezier::curvature_between`]), the least of its enclosure at the station. A
+/// section tilted to such a path is not looked at.
+///
+/// Curvature is read at 257 stations of each free-form span, and where no station folds the
+/// section, between them too: over a stretch of a span the curvature's enclosure
+/// ([`SpaceBezier::curvature_between`]) rules out a fold, or the stretch is halved, its middle
+/// read as another station, until every stretch is ruled out or `BEND_STRETCHES` have been
+/// looked at. Along a path that leaves every plane, the stations of a sixteenth of a span whose
+/// enclosure rules out a fold there are not read. Lines and arcs are not looked at (the sweep
+/// turns a section about an arc's own axis). `None` when no station folds, or when the section
+/// lies along the path.
 #[must_use]
 pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<FoldingBend> {
-    let curve = |s: &PathSpan| match s.flat().unwrap_or(*s) {
-        PathSpan::Curve {
-            plane,
-            seg: seg @ (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }),
-        } => Some((plane, seg)),
-        PathSpan::Curve { .. }
-        | PathSpan::Line { .. }
-        | PathSpan::Arc { .. }
-        | PathSpan::Bezier(_) => None,
+    let free = |s: &PathSpan| match s.flat().unwrap_or(*s) {
+        s @ PathSpan::Curve {
+            seg: Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. },
+            ..
+        } => Some((s, s.space_bezier())),
+        s @ PathSpan::Bezier(b) => Some((s, Some(b))),
+        PathSpan::Curve { .. } | PathSpan::Line { .. } | PathSpan::Arc { .. } => None,
     };
-    let up = plane_normal(&path.iter().find_map(curve)?.0);
-    if !runs_square_to(path, up, 64, 1e-6) {
-        return None;
-    }
+    let curve = |s: &PathSpan| match free(s)? {
+        (PathSpan::Curve { plane, seg }, b) => Some((plane, seg, b)),
+        _ => None,
+    };
+    let up = path
+        .iter()
+        .find_map(curve)
+        .map(|(plane, _, _)| plane_normal(&plane))
+        .filter(|up| runs_square_to(path, *up, 64, 1e-6));
     let dot = |a: Vec3, b: Vec3| crate::vector::dot(a.into(), b.into());
     let t = path.first()?.tangents()?.0;
-    let across = cross3(up, t);
     let n = unit3(plane_normal(plane))?;
     let through = dot(n, t);
     if through.abs() < 1e-6 {
         return None;
     }
-    let d = across - t * (dot(n, across) / through);
     let start = path.first()?.start();
     let extent = |d: Vec3| section_reach(plane, segs, start, d);
+    let Some(up) = up else {
+        return folding_bend_in_space(path, plane, segs, t, free);
+    };
+    let across = cross3(up, t);
+    let d = across - t * (dot(n, across) / through);
     let (most, least) = (extent(d), -extent(d * -1.0));
+    let spans: Vec<FreeSpan> = path
+        .iter()
+        .filter_map(curve)
+        .map(|(plane, seg, bezier)| FreeSpan {
+            span: PathSpan::Curve { plane, seg },
+            bezier,
+            clear: [false; STRETCHES],
+        })
+        .collect();
+    let read = |span: &FreeSpan, u: f64| {
+        let PathSpan::Curve { plane, seg } = span.span else {
+            return Some(None);
+        };
+        let ds = seg.derivatives(u, 2)?;
+        let first = plane_dir_to_world(&plane, *ds.first()?);
+        let second = plane_dir_to_world(&plane, *ds.get(1)?);
+        let speed = len3(first);
+        if speed <= 1e-9 {
+            return Some(None);
+        }
+        let k = dot(cross3(first, second), up) / (speed * speed * speed);
+        let (far, near, offset, inward) = if k > 0.0 {
+            (k * most, k * least, most, across)
+        } else {
+            (k * least, k * most, -least, across * -1.0)
+        };
+        if !(far > 1.0 + 1e-6 && near < 1.0) {
+            return Some(None);
+        }
+        let radius = 1.0 / k.abs();
+        let reach = extent(inward);
+        Some(Some((
+            far,
+            FoldingBend {
+                at: plane_to_world(&plane, seg.point_at(u)),
+                radius,
+                reach,
+                allowed: radius * reach / offset,
+                all_round: false,
+            },
+        )))
+    };
+    worst_fold(&spans, read, |k| k * most.max(-least))
+}
+
+/// [`folding_bend`] along a path that leaves every plane (its free-form spans `free` picks out, and
+/// `t` its direction at the start), for a section square to it there.
+fn folding_bend_in_space(
+    path: &[PathSpan],
+    plane: &Plane,
+    segs: &[Seg2],
+    t: Vec3,
+    free: impl Fn(&PathSpan) -> Option<(PathSpan, Option<SpaceBezier>)>,
+) -> Option<FoldingBend> {
+    if len3(cross3(unit3(plane_normal(plane))?, t)) > 1e-6 {
+        return None;
+    }
+    let start = path.first()?.start();
+    // No farther than the farthest corner of a box round each piece: more than it reaches anywhere.
+    let farthest = segs.iter().try_fold(0.0_f64, |most, seg| {
+        let (low, high) = crate::sketch::seg_hull(seg)?;
+        Some(
+            [
+                low,
+                Vec2::new(low.x, high.y),
+                high,
+                Vec2::new(high.x, low.y),
+            ]
+            .iter()
+            .map(|q| len3(plane_to_world(plane, *q) - start))
+            .fold(most, f64::max),
+        )
+    });
+    let least = std::cell::OnceCell::new();
+    let all_round = || *least.get_or_init(|| least_reach_all_round(plane, segs, start));
+    let read = |span: &FreeSpan, u: f64| {
+        let Some(b) = span.bezier else {
+            return Some(None);
+        };
+        let Some(k) = b.curvature_between(u, u) else {
+            return Some(None);
+        };
+        if farthest.is_some_and(|far| k.lo * far <= 1.0 + 1e-6) {
+            return Some(None);
+        }
+        let Some(reach) = all_round().filter(|reach| k.lo * *reach > 1.0 + 1e-6) else {
+            return Some(None);
+        };
+        let radius = 1.0 / k.mid();
+        Some(Some((
+            k.lo * reach,
+            FoldingBend {
+                at: b.point(u)?,
+                radius,
+                reach,
+                allowed: radius,
+                all_round: true,
+            },
+        )))
+    };
+    // The bound is on κ times the least reach all round, which no more than the farthest reach is.
+    let most = |k: f64| match farthest {
+        Some(far) if k * far <= 1.0 + 1e-6 => k * far,
+        _ => all_round().map_or(0.0, |reach| k * reach),
+    };
+    // The stretches of each span where the curvature's bound rules out a fold.
+    let clear = |bezier: Option<SpaceBezier>| {
+        let mut clear = [false; STRETCHES];
+        for (j, c) in (0u32..).zip(clear.iter_mut()) {
+            let at = |j: u32| f64::from(j * STATIONS_A_STRETCH) / f64::from(BEND_STATIONS);
+            let bound = bezier.and_then(|b| b.curvature_between(at(j), at(j + 1)));
+            *c = bound.is_some_and(|k| most(k.hi) <= 1.0 + 1e-6);
+        }
+        clear
+    };
+    let spans: Vec<FreeSpan> = path
+        .iter()
+        .filter_map(free)
+        .map(|(span, bezier)| FreeSpan {
+            span,
+            bezier,
+            clear: clear(bezier),
+        })
+        .collect();
+    worst_fold(&spans, read, most)
+}
+
+/// A free-form span of a path as [`worst_fold`] reads it.
+struct FreeSpan {
+    /// The span: a sketch curve on its plane, or a span in space.
+    span: PathSpan,
+    /// The same curve on the same parameter in space, where it has one, whose curvature is bounded.
+    bezier: Option<SpaceBezier>,
+    /// Which of its [`STRETCHES`] a bound on the curvature shows no station of can fold the section.
+    clear: [bool; STRETCHES],
+}
+
+/// The worst fold along the free-form `spans`, where `read` says whether a section folds at a
+/// parameter of a span and how far (the measure the worst is chosen by, past one), `Some(None)`
+/// where it does not and `None` where the span does not evaluate; `most` bounds that measure above
+/// over a stretch from the most curvature there. Read at the [`BEND_STATIONS`] + 1 stations of each
+/// span but those of its clear stretches, and between them as [`folding_bend`] tells.
+fn worst_fold(
+    spans: &[FreeSpan],
+    read: impl Fn(&FreeSpan, f64) -> Option<Option<(f64, FoldingBend)>>,
+    most: impl Fn(f64) -> f64,
+) -> Option<FoldingBend> {
     let mut worst: Option<(f64, FoldingBend)> = None;
-    for (plane, seg) in path.iter().filter_map(curve) {
-        for i in 0..=BEND_STATIONS {
-            let u = f64::from(i) / f64::from(BEND_STATIONS);
-            let ds = seg.derivatives(u, 2)?;
-            let first = plane_dir_to_world(&plane, *ds.first()?);
-            let second = plane_dir_to_world(&plane, *ds.get(1)?);
-            let speed = len3(first);
-            if speed <= 1e-9 {
-                continue;
+    let keep = |worst: &mut Option<(f64, FoldingBend)>, found: Option<(f64, FoldingBend)>| {
+        if let Some((far, bend)) = found
+            && worst.is_none_or(|(w, _)| far > w)
+        {
+            *worst = Some((far, bend));
+        }
+    };
+    let station = |i: u32| f64::from(i) / f64::from(BEND_STATIONS);
+    for span in spans {
+        for (j, clear) in (0u32..).zip(span.clear) {
+            if !clear {
+                for i in 0..STATIONS_A_STRETCH {
+                    keep(&mut worst, read(span, station(j * STATIONS_A_STRETCH + i))?);
+                }
             }
-            let k = dot(cross3(first, second), up) / (speed * speed * speed);
-            let (far, near, offset, inward) = if k > 0.0 {
-                (k * most, k * least, most, across)
-            } else {
-                (k * least, k * most, -least, across * -1.0)
-            };
-            if far > 1.0 + 1e-6 && near < 1.0 && worst.is_none_or(|(w, _)| far > w) {
-                let radius = 1.0 / k.abs();
-                let reach = extent(inward);
-                let bend = FoldingBend {
-                    at: plane_to_world(&plane, seg.point_at(u)),
-                    radius,
-                    reach,
-                    allowed: radius * reach / offset,
-                };
-                worst = Some((far, bend));
+        }
+        if span.clear.last() != Some(&true) {
+            keep(&mut worst, read(span, 1.0)?);
+        }
+    }
+    if worst.is_some() {
+        return worst.map(|(_, b)| b);
+    }
+    // The stretches still open, the last to look at first.
+    let mut open: Vec<(&FreeSpan, &SpaceBezier, f64, f64)> = Vec::new();
+    for span in spans {
+        if let Some(b) = &span.bezier {
+            for (j, clear) in (0u32..).zip(span.clear) {
+                if !clear {
+                    let from = j * STATIONS_A_STRETCH;
+                    open.push((span, b, station(from), station(from + STATIONS_A_STRETCH)));
+                }
             }
         }
     }
+    open.reverse();
+    for _ in 0..BEND_STRETCHES {
+        let Some((span, b, from, to)) = open.pop() else {
+            break;
+        };
+        let bound = b.curvature_between(from, to).map(|k| most(k.hi));
+        let beaten = |m: f64| m <= 1.0 + 1e-6 || worst.is_some_and(|(w, _)| m <= w);
+        if bound.is_some_and(beaten) {
+            continue;
+        }
+        let middle = 0.5 * (from + to);
+        keep(&mut worst, read(span, middle)?);
+        open.push((span, b, middle, to));
+        open.push((span, b, from, middle));
+    }
     worst.map(|(_, b)| b)
+}
+
+/// How far the outlines `segs` on `plane` reach from `start` at least, whichever way across the
+/// plane: for every unit direction `d` of the plane, some part of them reaches that far along `d`
+/// (as [`section_reach`] measures it: exactly for lines and arcs, by 65 points on a free-form
+/// piece). `None` where some direction they do not reach along at all (`start` is outside the
+/// hull of what they surround), or the plane has no directions.
+///
+/// The reach is read in [`ROUND_DIRECTIONS`] directions evenly round and at the ends of each arc's
+/// normals, each with a part of the outlines that reaches that far: a point, or an arc that reaches
+/// that far within its ends. Between two neighbouring directions the outlines reach along `w` at
+/// least as far as the further of those two parts does, `c · w + r` (`c` the point or the arc's
+/// centre from `start`, `r` the arc's radius or 0; an arc's only where `w` is within its normals,
+/// as no end of them falls between the two). The further of the two is least at one of the two
+/// directions, where they reach equally far, or where one of them reaches least, which gives the
+/// least in between. It is exact for a circle, and for lines where the directions find every
+/// corner of their hull.
+fn least_reach_all_round(plane: &Plane, segs: &[Seg2], start: Vec3) -> Option<f64> {
+    use std::f64::consts::TAU;
+    let n = unit3(plane_normal(plane))?;
+    let e1 = unit3(plane.x)?;
+    let e2 = cross3(n, e1);
+    let dot = |a: Vec3, b: Vec3| crate::vector::dot(a.into(), b.into());
+    let toward = |angle: f64| {
+        let (s, c) = crate::det::sin_cos(angle);
+        e1 * c + e2 * s
+    };
+    // Whether the normal at `angle` is one of the arc's, between its ends.
+    let within = |seg: &Seg2, angle: f64| match *seg {
+        Seg2::Arc {
+            start: from, sweep, ..
+        } => {
+            let turned = if sweep >= 0.0 {
+                angle - from
+            } else {
+                from - angle
+            };
+            sweep.abs() >= TAU || turned.rem_euclid(TAU) <= sweep.abs()
+        }
+        Seg2::Line { .. } | Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => false,
+    };
+    let mut angles: Vec<f64> = (0..ROUND_DIRECTIONS)
+        .map(|k| TAU * f64::from(k) / f64::from(ROUND_DIRECTIONS))
+        .collect();
+    for seg in segs {
+        if let Seg2::Arc {
+            start: from, sweep, ..
+        } = *seg
+            && sweep.abs() < TAU
+        {
+            angles.extend([from.rem_euclid(TAU), (from + sweep).rem_euclid(TAU)]);
+        }
+    }
+    angles.retain(|a| a.is_finite());
+    angles.sort_by(f64::total_cmp);
+    let reached: Vec<(f64, Farthest)> = angles
+        .iter()
+        .map(|a| Some((*a, section_farthest(plane, segs, start, toward(*a))?)))
+        .collect::<Option<_>>()?;
+    let first = reached.first().map(|(a, f)| (a + TAU, *f));
+    let mut least = f64::INFINITY;
+    for ((a, fa), (b, fb)) in reached
+        .iter()
+        .copied()
+        .zip(reached.iter().skip(1).copied().chain(first))
+    {
+        // each of the two parts as `(c, r)`: it reaches `c · w + r` along `w` between them
+        let middle = 0.5 * (a + b);
+        let part = |f: Farthest| match f.arc.and_then(|i| segs.get(i)) {
+            Some(seg @ Seg2::Arc { center, radius, .. }) if within(seg, middle) => {
+                (plane_to_world(plane, *center) - start, *radius)
+            }
+            _ => (f.point - start, 0.0),
+        };
+        let (pa, pb) = (part(fa), part(fb));
+        let reach = |angle: f64| {
+            let w = toward(angle);
+            (dot(pa.0, w) + pa.1).max(dot(pb.0, w) + pb.1)
+        };
+        let between = |angle: f64| (angle - a).rem_euclid(TAU) <= b - a;
+        // where each reaches least, and where the two reach equally far
+        let mut at = vec![a, b];
+        for (c, _) in [pa, pb] {
+            at.push(crate::det::atan2(-dot(c, e2), -dot(c, e1)));
+        }
+        let (gap, past) = (pa.0 - pb.0, pb.1 - pa.1);
+        let (g1, g2) = (dot(gap, e1), dot(gap, e2));
+        let size = (g1 * g1 + g2 * g2).sqrt();
+        if size > 0.0 && past.abs() <= size {
+            let (towards, off) = (crate::det::atan2(g2, g1), crate::det::acos(past / size));
+            at.extend([towards + off, towards - off]);
+        }
+        least = at
+            .into_iter()
+            .filter(|angle| between(*angle))
+            .map(reach)
+            .fold(least, f64::min);
+    }
+    (least > 0.0 && least.is_finite()).then_some(least)
 }
 
 /// Whether a section swept along `path`, turning with it, reaches past the axis of an arc of the
@@ -1603,35 +1912,72 @@ pub fn reaches_past_an_arc(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> b
 /// The farthest the outlines `segs` on `plane` reach from `start` along `d`, never more than
 /// they really do: exactly for lines and arcs, by 65 points on a free-form piece.
 fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
+    section_farthest(plane, segs, start, d).map_or(f64::MIN, |f| f.far)
+}
+
+/// How far a section's outlines reach along a direction, and what reaches it
+/// ([`section_farthest`]).
+#[derive(Clone, Copy, Debug)]
+struct Farthest {
+    /// How far.
+    far: f64,
+    /// A point of the outlines that reaches it.
+    point: Vec3,
+    /// The outline, an arc, that reaches it within its ends, where one does: its index.
+    arc: Option<usize>,
+}
+
+/// [`section_reach`] with a point of the outlines that reaches that far (the first to), and the arc
+/// whose normal there `d` is, where that point is within an arc's ends. `None` for no outlines.
+fn section_farthest(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> Option<Farthest> {
     let along = |q: Vec2| crate::vector::dot((plane_to_world(plane, q) - start).into(), d.into());
     let toward = Vec2::new(
         crate::vector::dot(plane.x.into(), d.into()),
         crate::vector::dot(plane.y.into(), d.into()),
     );
-    segs.iter().fold(f64::MIN, |most, seg| match *seg {
-        Seg2::Line { a, b } => most.max(along(a)).max(along(b)),
-        Seg2::Arc {
-            center,
-            radius,
-            start: from,
-            sweep,
-        } => {
-            let ends = most
-                .max(along(seg.point_at(0.0)))
-                .max(along(seg.point_at(1.0)));
-            let at = crate::det::atan2(toward.y, toward.x);
-            let turned = if sweep >= 0.0 { at - from } else { from - at };
-            match toward.normalized() {
-                Some(u) if turned.rem_euclid(std::f64::consts::TAU) <= sweep.abs() => {
-                    ends.max(along(center + u * radius))
+    let mut best: Option<Farthest> = None;
+    // (what f64::max keeps from f64::MIN on: no NaN, and the first of equal reaches)
+    let mut reach = |q: Vec2, arc: Option<usize>| {
+        let far = along(q);
+        if far > best.map_or(f64::MIN, |b| b.far) {
+            best = Some(Farthest {
+                far,
+                point: plane_to_world(plane, q),
+                arc,
+            });
+        }
+    };
+    for (i, seg) in segs.iter().enumerate() {
+        match *seg {
+            Seg2::Line { a, b } => {
+                reach(a, None);
+                reach(b, None);
+            }
+            Seg2::Arc {
+                center,
+                radius,
+                start: from,
+                sweep,
+            } => {
+                reach(seg.point_at(0.0), None);
+                reach(seg.point_at(1.0), None);
+                let at = crate::det::atan2(toward.y, toward.x);
+                let turned = if sweep >= 0.0 { at - from } else { from - at };
+                match toward.normalized() {
+                    Some(u) if turned.rem_euclid(std::f64::consts::TAU) <= sweep.abs() => {
+                        reach(center + u * radius, Some(i));
+                    }
+                    Some(_) | None => {}
                 }
-                Some(_) | None => ends,
+            }
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+                for k in 0..=64 {
+                    reach(seg.point_at(f64::from(k) / 64.0), None);
+                }
             }
         }
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => (0..=64)
-            .map(|i| along(seg.point_at(f64::from(i) / 64.0)))
-            .fold(most, f64::max),
-    })
+    }
+    best
 }
 
 /// Whether `path` sets off square to `normal`, within `tol` (the sine of the angle): along a
@@ -2232,6 +2578,136 @@ mod tests {
         let square = rect(Vec3::new(0.0, 1.0, 0.0));
         assert!((square.reach - 4.0).abs() < 1e-9, "{square:?}");
         assert!((square.allowed - radius).abs() < 1e-9, "{square:?}");
+    }
+
+    /// #46722. The twisted cubic 10 (t, t², t³), t from 0 to 1, over (0, 0, 0), (10/3, 0, 0),
+    /// (20/3, 10/3, 0), (10, 10, 10), leaves every plane. Its curvature |r′ × r″| / |r′|³ =
+    /// 2 √(9t⁴ + 9t² + 1) / (10 (1 + 4t² + 9t⁴)^1.5) falls from 2/10 at its start (r′ = (10, 0, 0),
+    /// r″ = (0, 20, 0)): radius 5 at the origin, where the path runs along x. A section on the
+    /// plane x = 0 reaches least all round: a circle centred on the path, its radius (drawn as one
+    /// arc or two); one centred 0.5 off it, its radius less 0.5; a rectangle centred on it, half its
+    /// shorter side. Past 5 it folds at the origin; within 5 no fold is known, though a rectangle
+    /// of half-sides 10 and 4 reaches 10 one way. Tilted to the path, no section is looked at.
+    #[test]
+    fn a_section_past_a_bend_of_a_path_leaving_its_plane_is_told_its_least_reach_all_round() {
+        use std::f64::consts::{PI, TAU};
+        let b = SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0 / 3.0, 0.0, 0.0),
+            Vec3::new(20.0 / 3.0, 10.0 / 3.0, 0.0),
+            Vec3::new(10.0, 10.0, 10.0),
+        ])
+        .unwrap();
+        let path = [PathSpan::Bezier(b)];
+        let square = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let arc = |x: f64, r: f64, start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::new(x, 0.0),
+            radius: r,
+            start,
+            sweep,
+        };
+        let circle = |x: f64, r: f64| vec![arc(x, r, 0.0, TAU)];
+        let rect = |hx: f64, hy: f64| {
+            let c = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)].map(|(x, y)| Vec2::new(x, y));
+            (0..4)
+                .map(|i| Seg2::Line {
+                    a: c[i],
+                    b: c[(i + 1) % 4],
+                })
+                .collect::<Vec<_>>()
+        };
+        let halves = vec![arc(0.0, 6.0, 0.3, PI), arc(0.0, 6.0, 0.3 + PI, PI)];
+        for (segs, reach) in [
+            (circle(0.0, 6.0), 6.0),
+            (halves, 6.0),
+            (circle(0.5, 6.0), 5.5),
+            (rect(7.0, 6.0), 6.0),
+            (rect(6.0, 7.0), 6.0),
+        ] {
+            let bend = folding_bend(&path, &square, &segs).unwrap();
+            assert!(bend.all_round, "{bend:?}");
+            assert!(len3(bend.at) < 1e-12, "{bend:?}");
+            assert!((bend.radius - 5.0).abs() < 1e-12, "{bend:?}");
+            assert!((bend.reach - reach).abs() < 1e-12, "{bend:?}");
+            assert_eq!(bend.allowed, bend.radius);
+        }
+        for segs in [circle(0.0, 4.9), rect(10.0, 4.0)] {
+            assert_eq!(folding_bend(&path, &square, &segs), None);
+        }
+        let (s, c) = (0.5, 0.75f64.sqrt());
+        let tilted = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 0.0, 1.0),
+            y: Vec3::new(-s, c, 0.0),
+        };
+        assert_eq!(folding_bend(&path, &tilted, &circle(0.0, 6.0)), None);
+    }
+
+    /// #46722. A cubic whose hodograph h0 (1, 1, 0), h1, h2 (1, −1, 0), times 30, all but vanishes
+    /// at t0 = 257/512, between stations 128 and 129 of 256: h1 is −((1 − t0)² h0 + t0² h2) /
+    /// (2 t0 (1 − t0)) and 0.004 more across, out of the plane or in it. Its curvature, worked
+    /// here from the polynomial, peaks there far above its most at any station, so a circle
+    /// centred on the path, square to it, half the least radius the stations show, folds only
+    /// near t0. Out of the plane it is found all round; in it, the path lies in one plane and the
+    /// circle reaches its radius towards the inside of the bend.
+    #[test]
+    fn a_fold_between_stations_is_found_by_the_curvature_bound() {
+        let t0 = 257.0 / 512.0;
+        let (h0, h2) = (Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, -1.0, 0.0));
+        let h1 =
+            (h0 * ((1.0 - t0) * (1.0 - t0)) + h2 * (t0 * t0)) * (-1.0 / (2.0 * t0 * (1.0 - t0)));
+        for off in [Vec3::new(0.0, 0.0, 0.004), Vec3::new(0.0, 0.004, 0.0)] {
+            let h = [h0, h1 + off, h2].map(|v| v * 30.0);
+            let p0 = Vec3::new(0.0, 0.0, 0.0);
+            let (p1, p2, p3) = (
+                p0 + h[0] * (1.0 / 3.0),
+                p0 + (h[0] + h[1]) * (1.0 / 3.0),
+                p0 + (h[0] + h[1] + h[2]) * (1.0 / 3.0),
+            );
+            let path = [PathSpan::Bezier(
+                SpaceBezier::cubic([p0, p1, p2, p3]).unwrap(),
+            )];
+            // r′ = h0 (1 − t)² + 2 h1 t (1 − t) + h2 t², r″ = 2 ((h1 − h0)(1 − t) + (h2 − h1) t)
+            let bends = |t: f64| {
+                let d1 =
+                    h[0] * ((1.0 - t) * (1.0 - t)) + h[1] * (2.0 * t * (1.0 - t)) + h[2] * (t * t);
+                let d2 = ((h[1] - h[0]) * (1.0 - t) + (h[2] - h[1]) * t) * 2.0;
+                len3(cross3(d1, d2)) / (len3(d1) * len3(d1) * len3(d1))
+            };
+            let stations = (0..=256)
+                .map(|i| bends(f64::from(i) / 256.0))
+                .fold(0.0, f64::max);
+            let peak = (0..=20000)
+                .map(|i| bends(t0 - 0.004 + 0.008 * f64::from(i) / 20000.0))
+                .fold(0.0, f64::max);
+            let r = 0.5 / stations;
+            assert!(peak * r > 2.0, "{peak} {stations}");
+            let segs = vec![Seg2::Arc {
+                center: Vec2::new(0.0, 0.0),
+                radius: r,
+                start: 0.0,
+                sweep: std::f64::consts::TAU,
+            }];
+            let t = unit3(h0).unwrap();
+            let across = unit3(cross3(Vec3::new(0.0, 0.0, 1.0), t)).unwrap();
+            let plane = Plane {
+                origin: p0,
+                x: across,
+                y: cross3(t, across),
+            };
+            let bend = folding_bend(&path, &plane, &segs).unwrap();
+            assert_eq!(bend.all_round, off.z != 0.0, "{bend:?}");
+            assert!(
+                bend.radius < r && (bend.reach - r).abs() <= 1e-12 * r,
+                "{bend:?} {r}"
+            );
+            let near = path[0].space_bezier().unwrap().point(t0).unwrap();
+            assert!(len3(bend.at - near) < 0.01, "{bend:?} {near:?}");
+        }
     }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
