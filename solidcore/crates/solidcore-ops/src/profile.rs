@@ -55,18 +55,8 @@ pub fn clip_line_family(families: &[LineFamily], region: &Region2) -> Result<Vec
 // controls and Bezier's control array have fixed sizes; there is no nested spline
 // allocation. The kernel retains its geometry checks and their error ordering.
 fn admit_region(region: &Region2) -> Result<(), Invalid> {
-    let circular = matches!(region.outer.segs.first(), Some(Seg2::Arc { .. }));
-    let holes = if circular {
-        1
-    } else {
-        kernel::MAX_INPUT_PIECES / 3
-    };
-    if region.holes.len() > holes {
-        return Err(Invalid(if circular {
-            "not supported yet: multiple circular hatch holes"
-        } else {
-            "too many region holes"
-        }));
+    if region.holes.len() > kernel::MAX_INPUT_PIECES {
+        return Err(Invalid("too many region holes"));
     }
     let mut pieces = 0usize;
     for boundary in region.loops() {

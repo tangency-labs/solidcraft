@@ -1040,6 +1040,12 @@ impl ToolSide {
         ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: None })
     }
 
+    /// [`ToolSide::of`] with a face tool as it cuts `near` where it has to part `apart`
+    /// ([`split_apart_if_crossed`]).
+    pub(crate) fn of_apart(tool: &SplitTool, near: &Body, apart: &FarPoints) -> Result<ToolSide> {
+        ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: Some(apart) })
+    }
+
     /// [`ToolSide::of`] with a face tool as it stands, never continued: for Mutual Trim's
     /// probes of a sheet of several surfaces, which asks of the face as it is.
     pub(crate) fn of_as_it_is(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
@@ -1087,7 +1093,7 @@ impl ToolSide {
     }
 
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
-    fn holds(&self, p: Vec3, tol: f64) -> bool {
+    pub(crate) fn holds(&self, p: Vec3, tol: f64) -> bool {
         self.patches.iter().filter_map(|m| m.near(p, None, true)).any(|(d, _)| d <= tol)
     }
 }
@@ -2017,12 +2023,15 @@ const SPLIT_BODY: &str = "split body";
 /// is its surface's back), each solid of a part its own body. The body whole where the tool
 /// cuts nothing.
 fn sliced(
-    body: &Body,
+    given: &Body,
     flip: bool,
     cut: impl FnOnce(&solidcraft_smlib::Brep) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
 ) -> Result<Vec<Body>> {
-    let counts = record::counts(&[body]);
-    let whole = || crate::boolean_record::operand(body, 0, &counts);
+    let counts = record::counts(&[given]);
+    let whole = || crate::boolean_record::operand(given, 0, &counts);
+    // A closed free-form face that lost its seam is given one first.
+    let seamed = crate::tolerance_heal::with_missing_seams(given)?;
+    let body = seamed.as_ref().unwrap_or(given);
     guard(SPLIT_BODY, || {
         let (sb, ob) = tagged(SPLIT_BODY, body)?;
         let Some((back, front)) = cut(&sb).map_err(|e| failed(SPLIT_BODY, e))? else { return Ok(vec![whole()]) };
@@ -2033,7 +2042,14 @@ fn sliced(
             let (part, h) = brought_back(SPLIT_BODY, body, &ob, side)?;
             // The section comes from no face of the body.
             cut |= h.faces.iter().any(|f| f.origins.is_empty());
-            let part = part.with_checked_history(Some(h), &counts);
+            let part = part.with_checked_history(Some(h), &record::counts(&[body]));
+            let part = match &seamed {
+                Some(s) => {
+                    let h = crate::boolean_record::through(&part, 0, s.history());
+                    part.with_checked_history(h, &counts)
+                }
+                None => part,
+            };
             let lumps = part.lumps()?;
             if lumps.len() < 2 {
                 parts.push(part);

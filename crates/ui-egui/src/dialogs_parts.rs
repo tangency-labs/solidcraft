@@ -540,7 +540,10 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         .map(|(key, value)| {
             let value = &fine_pitch.filter(|_| key == "pitch").map_or_else(|| value.clone(), |p| json!(p));
             let label = dimension_label(key).map_or_else(|| key.replace('_', " "), str::to_string);
-            let value = value.as_f64().map(|mm| crate::prefs::show_mm(app, mm, 1)).unwrap_or_else(|| value.to_string());
+            let value = value
+                .as_f64()
+                .map(|mm| crate::prefs::show_mm(app, mm, 1))
+                .unwrap_or_else(|| value.as_str().map_or_else(|| value.to_string(), str::to_string));
             (key, label, value)
         })
         .collect();
@@ -614,6 +617,7 @@ fn dimension_label(key: &str) -> Option<&'static str> {
         "d" => "parts.dimension.d",
         "dog_diameter" => "parts.dimension.dog_diameter",
         "dog_length" => "parts.dimension.dog_length",
+        "drive" => "parts.dimension.drive",
         "fine_pitches" => "parts.dimension.fine_pitches",
         "flange_diameter" => "parts.dimension.flange_diameter",
         "flange_thickness" => "parts.dimension.flange_thickness",

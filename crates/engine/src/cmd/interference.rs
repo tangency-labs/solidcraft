@@ -134,6 +134,10 @@ impl NearFaces {
         if !a.is_surface()
             && !b.is_surface()
             && let (Some(fa), Some(fb)) = (self.boxes(bodies, i), self.boxes(bodies, j))
+            && let reach = near_reach(&a.body, &b.body)
+            // #43183: where the faces are further apart than that and neither body holds the
+            // other, this says so in a fraction of what their exact closest faces cost.
+            && !a.body.apart_by(&b.body, reach).is_ok_and(|apart| apart)
             && near_faces((&a.body, fa), (&b.body, fb))
         {
             return Contact::Near;
@@ -146,15 +150,21 @@ impl NearFaces {
     }
 }
 
+/// [`NEAR_FRACTION`] of the smaller body's size plus both tolerances.
+fn near_reach(a: &Body, b: &Body) -> f64 {
+    NEAR_FRACTION * a.size().min(b.size()) + a.tolerance() + b.tolerance()
+}
+
 /// Whether two solids' exact faces come within their reach: [`NEAR_FRACTION`] of the smaller
 /// one's size plus both tolerances. Only the faces whose boxes come within the reach of a face
 /// box of the other body can (a face further than that from a box holding the other face is
-/// further from that face), and those are measured on their trimmed faces in one
-/// [`solidcraft_kernel::faces_closest`]. Only routes the pair: near, it is intersected without
-/// the exact contact test; otherwise, or when the faces cannot be measured, that test decides.
-/// Neither way clears a pair.
+/// further from that face), and those are asked on their trimmed faces in one
+/// [`solidcraft_kernel::faces_within`]. It asks only whether they come that near, never how
+/// near: the nearest distance of two long faces a thin even gap apart took over 25 minutes on a
+/// real assembly. Only routes the pair: near, it is intersected without the exact contact test;
+/// otherwise, or when the faces cannot be measured, that test decides. Neither way clears a pair.
 fn near_faces((a, boxes_a): (&Body, &[Aabb3]), (b, boxes_b): (&Body, &[Aabb3])) -> bool {
-    let reach = NEAR_FRACTION * a.size().min(b.size()) + a.tolerance() + b.tolerance();
+    let reach = near_reach(a, b);
     if !reach.is_finite() {
         return false;
     }
@@ -185,7 +195,7 @@ fn near_faces((a, boxes_a): (&Body, &[Aabb3]), (b, boxes_b): (&Body, &[Aabb3])) 
     if faces_a.is_empty() || faces_b.is_empty() {
         return false;
     }
-    matches!(solidcraft_kernel::faces_closest(a, &faces_a, b, &faces_b), Ok(Some(d)) if d.distance <= reach)
+    matches!(solidcraft_kernel::faces_within(a, &faces_a, b, &faces_b, reach), Ok(Some(true)))
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -636,7 +646,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     {
         let intents = Intents::new(s, &st);
         for h in &mut hits {
-            h.intent = intent_text(intents.why(&h.overlap.a, &h.overlap.b).as_deref());
+            h.intent = intent_text(intents.why_overlap(&h.overlap.a, &h.overlap.b, h.overlap.bbox.min, h.overlap.bbox.max).as_deref());
         }
     }
     s.declare_overlaps(declared);
@@ -1318,7 +1328,8 @@ impl Session {
 /// - it was declared intended with a reason (`exclude_pairs: [[a, b, reason]]`);
 /// - a Combine feature takes both bodies (as its target and a tool, or two tools), wherever it
 ///   stands in the timeline, so the overlap is the one it joins, cuts or keeps;
-/// - it is a threaded part in a tapped hole of its own thread (`thread_engagement`).
+/// - it is a threaded part in a tapped hole of its own thread (`thread_engagement`);
+/// - two `CableBody` solids meet right at their shared branch split anchor (`CableJunctions`).
 ///
 /// The design has no other press fit to read: a joint holds no fit or interference allowance.
 struct Intents<'a> {
@@ -1326,6 +1337,7 @@ struct Intents<'a> {
     threads: super::thread_engagement::ThreadIndex<'a>,
     combines: Vec<(&'a str, Vec<&'a str>)>,
     declared: Declared<'a>,
+    cable_junctions: super::motion::CableJunctions<'a>,
 }
 
 /// The pairs declared intended: for this session (`exclude_pairs` with a reason), and saved in
@@ -1425,6 +1437,16 @@ impl<'a> Declared<'a> {
         Some(Declaration { reason, saved, session: session.is_some() })
     }
 
+    /// Whether the pair has an explicit non-accepted clash-review decision (`to_fix` or `open`),
+    /// which takes precedence over automatic intended-contact recognition.
+    pub(super) fn has_undone_decision(&self, a: &str, b: &str) -> bool {
+        if self.undone.is_empty() {
+            return false;
+        }
+        let (sa, sb) = (self.sides_of(a), self.sides_of(b));
+        sa.iter().any(|x| sb.iter().any(|y| self.undone.contains_key(&(x.clone(), y.clone()))))
+    }
+
     /// What was decided about the pair of bodies that `sa` and `sb` mean (as [`Self::sides_of`]).
     /// The one for the bodies themselves counts over the one for an occurrence of them; of a contact
     /// and a pair to deal with that are as narrow, the one to deal with, and of two contacts the
@@ -1458,10 +1480,25 @@ impl<'a> Intents<'a> {
                 _ => None,
             })
             .collect();
-        Intents { st, threads: super::thread_engagement::ThreadIndex::new(st), combines, declared: Declared::new(s) }
+        Intents {
+            st,
+            threads: super::thread_engagement::ThreadIndex::new(st),
+            combines,
+            declared: Declared::new(s),
+            cable_junctions: super::motion::CableJunctions::new(s, st),
+        }
     }
 
-    /// Why the overlap of `a` and `b` is meant to be there; `None`: it is not.
+    /// Why the overlap of `a` and `b` (bounded by `[min, max]`) is meant to be there; `None`: it
+    /// is not. A pair the user decided is still to be dealt with is no cable junction.
+    fn why_overlap(&self, a: &str, b: &str, min: [f64; 3], max: [f64; 3]) -> Option<String> {
+        self.why(a, b).or_else(|| {
+            let undone = self.declared.has_undone_decision(a, b);
+            (!undone).then(|| self.cable_junctions.why_overlap(a, b, min, max)).flatten()
+        })
+    }
+
+    /// Why the overlap of `a` and `b` is meant to be there wherever it is; `None`: it is not.
     fn why(&self, a: &str, b: &str) -> Option<String> {
         if let Some(reason) = self.declared.reason(a, b) {
             return Some(format!("declared ({reason})"));

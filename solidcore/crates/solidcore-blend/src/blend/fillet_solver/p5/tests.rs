@@ -7,6 +7,7 @@ use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::curve::curve::p2::OwnerChange;
 use crate::curve::line::Line;
 use crate::geom::attribute::ObjectKey;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::object::ObjectRef;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::plane::Plane;

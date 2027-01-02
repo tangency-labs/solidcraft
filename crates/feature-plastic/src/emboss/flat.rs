@@ -3,6 +3,8 @@
 //! wall coordinates (arc length round the wall from the sketch's radial, height along the axis)
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
+//! A second outside round tangent to the wall there carries a raised wrap on the same way: past the
+//! seam the strip is rolled round that round's own axis ([`Flat::round`]).
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::Body;
@@ -32,10 +34,10 @@ impl Axes {
     }
 }
 
-/// A plane face tangent to the wall along one of the wall's lines.
+/// A plane face, or a second round, tangent to the wall along one of the wall's lines.
 #[derive(Clone, Debug)]
 pub(super) struct Flat {
-    /// The plane face, and the record's edge it shares with the wall (the seam).
+    /// The face, and the record's edge it shares with the wall (the seam).
     pub face: usize,
     pub seam: usize,
     /// The seam's wall coordinate; `side` is +1 when the plane carries on past the wall's last
@@ -49,6 +51,9 @@ pub(super) struct Flat {
     pub foot: Vec3,
     pub dir: Vec3,
     pub normal: Vec3,
+    /// A second round's axes, its angles from the seam (`radial` is `normal`) and increasing with
+    /// the wall coordinate: the point at `s` is at its angle `(s - x) / r`. `None` for a plane.
+    pub round: Option<Axes>,
     /// The face's loop in wall coordinates with its seam replaced by a detour back across the
     /// wall and the other plane, and the face's edges other than the seam: a cut can notch the
     /// plane, so a profile is checked against these, not only its width.
@@ -57,7 +62,7 @@ pub(super) struct Flat {
 }
 
 impl Flat {
-    /// Whether wall-coordinate segment `s` keeps clear of the plane's own edges (its seam aside)
+    /// Whether wall-coordinate segment `s` keeps clear of the face's own edges (its seam aside)
     /// by more than `tol` and lies on the plane or before its seam. Clear of those edges and
     /// between the wall's heights, the segment is wholly inside [`Flat::outline`] or wholly
     /// outside it, so its middle decides.
@@ -102,7 +107,9 @@ fn line_ends(body: &Body, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
 /// `span` from `wall.radial`, heights `heights` along the axis from `wall.o`) across its two lines
 /// along the axis, each one loop of straight edges (a rectangle, or one a cut has notched) between
 /// the same heights, wholly past the seam, with its material on the wall's side. Any other
-/// neighbour is left out: the wrap stops at its seam.
+/// neighbour is left out: the wrap stops at its seam. With `rounds`, a second outside round tangent
+/// to the wall there, a rectangle in angle and height between the same heights, is one too.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tangent_flats(
     body: &Body,
     surfaces: &[Option<Surf>],
@@ -110,6 +117,7 @@ pub(super) fn tangent_flats(
     wall: &Axes,
     span: (f64, f64),
     heights: (f64, f64),
+    rounds: bool,
     tol: f64,
 ) -> Vec<Flat> {
     let mut out = Vec::new();
@@ -143,6 +151,26 @@ pub(super) fn tangent_flats(
         let dir = round * side;
         let others: Vec<usize> = faces_of_edge(body, seam).into_iter().filter(|g| *g != face).collect();
         let [g] = others.as_slice() else { continue };
+        let foot = wall.o + normal * wall.r;
+        if rounds && let Some(Some(Surf::Cylinder { o, a, r, convex: true })) = surfaces.get(*g) {
+            if let Some((axes, width)) = tangent_round(body, *g, (*o, *a, *r), (foot, normal, round), side, wall.axis, heights, tol) {
+                let flat = Flat {
+                    face: *g,
+                    seam,
+                    x: end * wall.r,
+                    side,
+                    width,
+                    foot,
+                    dir,
+                    normal,
+                    round: Some(axes),
+                    outline: Loop2 { segs: Vec::new() },
+                    edges: Vec::new(),
+                };
+                found.push((flat, Vec::new(), Vec::new()));
+            }
+            continue;
+        }
         // Tangent, its material on the wall's side.
         let Some(Some(Surf::Plane { n, .. })) = surfaces.get(*g) else { continue };
         if n.dot(normal) < 1.0 - 1e-9 {
@@ -156,7 +184,6 @@ pub(super) fn tangent_flats(
         }
         let ends: Option<Vec<(Vec3, Vec3)>> = sides.iter().map(|(s, _)| line_ends(body, *s as usize, tol)).collect();
         let Some(ends) = ends else { continue };
-        let foot = wall.o + normal * wall.r;
         let reach: Vec<f64> = ends.iter().flat_map(|(a, b)| [*a, *b]).map(|v| (v - foot).dot(dir)).collect();
         let width = reach.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         if reach.iter().any(|d| *d < -tol * 10.0) || !width.is_finite() || width <= tol * 10.0 {
@@ -174,7 +201,19 @@ pub(super) fn tangent_flats(
         if !same(lo, heights.0) || !same(hi, heights.1) {
             continue;
         }
-        let flat = Flat { face: *g, seam, x: end * wall.r, side, width, foot, dir, normal, outline: Loop2 { segs: Vec::new() }, edges: Vec::new() };
+        let flat = Flat {
+            face: *g,
+            seam,
+            x: end * wall.r,
+            side,
+            width,
+            foot,
+            dir,
+            normal,
+            round: None,
+            outline: Loop2 { segs: Vec::new() },
+            edges: Vec::new(),
+        };
         found.push((flat, sides.to_vec(), ends));
     }
     // Each plane's loop in wall coordinates, each edge run the way the loop uses it, and its seam
@@ -184,6 +223,16 @@ pub(super) fn tangent_flats(
     let back = std::f64::consts::TAU * wall.r + found.iter().map(|(f, _, _)| f.width).sum::<f64>() + 1.0;
     let to_wall = |(x, side, foot, dir): (f64, f64, Vec3, Vec3), v: Vec3| Vec2::new(x + side * (v - foot).dot(dir), height(v));
     for (mut f, sides, ends) in found {
+        if f.round.is_some() {
+            // A rectangle in wall coordinates, from its far edge back past the seam.
+            let (far, before) = (f.x + f.side * f.width, f.x - f.side * back);
+            let [near_lo, far_lo, far_hi, near_hi] =
+                [(f.x, heights.0), (far, heights.0), (far, heights.1), (f.x, heights.1)].map(|(x, z)| Vec2::new(x, z));
+            f.edges = [(near_lo, far_lo), (far_lo, far_hi), (far_hi, near_hi)].map(|(a, b)| Seg2::Line { a, b }).to_vec();
+            f.outline = Loop2::polygon(&[Vec2::new(before, heights.0), far_lo, far_hi, Vec2::new(before, heights.1)]);
+            out.push(f);
+            continue;
+        }
         let frame = (f.x, f.side, f.foot, f.dir);
         let mut segs = Vec::with_capacity(sides.len() + 2);
         for ((s, forward), (a, b)) in sides.iter().zip(&ends) {
@@ -203,6 +252,39 @@ pub(super) fn tangent_flats(
     out
 }
 
+/// The round `face` (its axis through `o` along `a`, its radius `r`) carrying a wall on past its line
+/// through `foot`, where the wall's normal is `normal` and `round` runs round it: the round's axes, its
+/// angles from that line, and how far it runs on round itself. `None` where it is not tangent to the
+/// wall there, not a rectangle in angle and height between `heights`, or not wholly on side `side`.
+#[allow(clippy::too_many_arguments)]
+fn tangent_round(
+    body: &Body,
+    face: usize,
+    (o, a, r): (Vec3, Vec3, f64),
+    (foot, normal, round): (Vec3, Vec3, Vec3),
+    side: f64,
+    axis: Vec3,
+    heights: (f64, f64),
+    tol: f64,
+) -> Option<(Axes, f64)> {
+    // The wall's tangent plane at the line touches the round too: along the same line, the one the
+    // two faces share.
+    super::wall_frame(normal, foot - o, a, r, true, tol)?;
+    if !super::rectangular_wall(body, face, axis) {
+        return None;
+    }
+    let axes = Axes { o: foot - normal * r, axis, radial: normal, tangent: round, r };
+    let (lo, hi) = super::wall_angles(body, face, axes.o, axis, normal, round)?;
+    let (at_seam, far) = if side > 0.0 { (lo, hi) } else { (-hi, -lo) };
+    let width = far * r;
+    if at_seam.abs() * r > tol * 10.0 || width <= tol * 10.0 {
+        return None;
+    }
+    let (bottom, top) = super::face_axial_bounds(body, face, axes.o, axis).ok()??;
+    let same = |a: f64, b: f64| (a - b).abs() <= tol * 10.0;
+    (same(bottom, heights.0) && same(top, heights.1)).then_some((axes, width))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,7 +299,7 @@ mod tests {
         // Seen from a sketch tangent at x = -10, its x running towards -y.
         let axes = Axes { o: Vec3::ZERO, axis: Vec3::Z, radial: -Vec3::X, tangent: -Vec3::Y, r: 10. };
         let h = std::f64::consts::FRAC_PI_2;
-        let flats = tangent_flats(&body, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7);
+        let flats = tangent_flats(&body, &surfaces, wall, &axes, (-h, h), (0., 20.), true, 1e-7);
         assert_eq!(flats.len(), 2, "{flats:?}");
         for f in &flats {
             assert!((f.x.abs() - 10. * h).abs() < 1e-9 && (f.x.signum() - f.side).abs() < 1e-12, "{f:?}");
@@ -238,6 +320,6 @@ mod tests {
         let rec = tube.record();
         let surfaces: Vec<Option<Surf>> = (0..rec.faces.len()).map(|f| surf_of(rec, f)).collect();
         let wall = surfaces.iter().position(|s| matches!(s, Some(Surf::Cylinder { .. }))).unwrap();
-        assert!(tangent_flats(&tube, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7).is_empty());
+        assert!(tangent_flats(&tube, &surfaces, wall, &axes, (-h, h), (0., 20.), true, 1e-7).is_empty());
     }
 }
