@@ -728,6 +728,19 @@ impl Document {
                 if self.face_maker_out_of_effect(n) {
                     continue;
                 }
+                // No name finds the face: it may only be renamed or redrawn, or it is gone, as
+                // a round whose edge was taken out of its fillet, the wall of a removed sketch
+                // loop or a copy that is no longer made. Its look takes a face that holds its
+                // point, or a nearby one made the same way, never another face beside it.
+                if let Some(made) = made_as(n) {
+                    let same = |i: usize| names_cell.get().and_then(|names| names.faces.get(i)).and_then(|m| made_as(m)) == Some(made);
+                    if let Some((d, i)) = nearest_face(b, p).filter(|&(d, _)| d <= pick_tolerance(b))
+                        && (d <= b.body.tolerance() || same(i))
+                    {
+                        slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out))).set(i, look);
+                    }
+                    continue;
+                }
             }
             if !f.strict_name
                 && let Some(i) = face_index_at(b, p)
@@ -751,6 +764,15 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// How a face was made, by its name: the feature, its role there (`side`, `top`, `blend`) and
+/// which copy it is on. `None` for a name that no feature gave, such as an imported face's.
+fn made_as(face_name: &str) -> Option<(u64, &str, &str)> {
+    let feature = crate::persistent_name::made_by(face_name)?;
+    let (core, copy) = crate::history_names::instance_suffix(face_name);
+    let role = core.split_once(':')?.1.split([':', '(', '#', '~', '[']).next()?;
+    Some((feature, role, copy))
 }
 
 /// Many disjoint caps of one extrude share a stem. If the single face named by the paint
