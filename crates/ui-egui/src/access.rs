@@ -9,15 +9,16 @@ use crate::SolveApp;
 use crate::gpu::AccessMap;
 
 thread_local! {
-    /// The last map, by (model revision, direction).
-    static CACHE: RefCell<Option<((u64, [u64; 3]), AccessMap)>> = const { RefCell::new(None) };
+    /// The last map, by (design, its revision, direction). The design counts: two tabs are often at
+    /// the same revision.
+    static CACHE: RefCell<Option<((u64, u64, [u64; 3]), AccessMap)>> = const { RefCell::new(None) };
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The depth map for the active Accessibility Analysis, if any.
 pub fn map(app: &SolveApp) -> Option<AccessMap> {
     let Some(SurfaceAnalysis::Access { dir }) = app.session.analysis else { return None };
-    let key = (app.session.revision, [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()]);
+    let key = (app.session.uid, app.session.revision, [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()]);
     if let Some(m) = CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, m)| m.clone())) {
         return Some(m);
     }
@@ -31,4 +32,37 @@ pub fn map(app: &SolveApp) -> Option<AccessMap> {
     let m = AccessMap::build(&meshes.iter().map(|m| m.as_ref()).collect::<Vec<_>>(), dir, version)?;
     CACHE.with(|c| *c.borrow_mut() = Some((key, m.clone())));
     Some(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::scenario::Harness;
+    use serde_json::json;
+
+    /// Two designs opened from files are at the same revision; each is coloured by its own height map.
+    #[test]
+    fn accessibility_in_another_tab_is_measured_on_that_design() {
+        let mut h = Harness::new();
+        let paths = [("slab", json!({"length": 40, "width": 5, "height": 2})), ("cube", json!({"length": 10, "width": 10, "height": 10}))].map(
+            |(name, size)| {
+                let path = h.dir.join(format!("{name}.{}", solidcraft_engine::io::DESIGN_EXT)).to_string_lossy().into_owned();
+                let mut s = solidcraft_engine::Session::default();
+                s.execute("solid.box", &size).unwrap();
+                s.execute("file.save_as", &json!({"path": path})).unwrap();
+                path
+            },
+        );
+        let mut seen = Vec::new();
+        for path in &paths {
+            h.app.open_path(path);
+            h.settle();
+            h.app.run("inspect.accessibility", json!({})).unwrap();
+            let map = super::map(&h.app).expect("the design's map");
+            seen.push((h.app.session.revision, map));
+        }
+        let [(first_revision, first), (second_revision, second)] = &seen[..] else { panic!("two designs") };
+        assert_eq!(first_revision, second_revision, "both designs are at the same revision");
+        assert_ne!((second.version, second.scale), (first.version, first.scale), "the second design has a map of its own");
+        assert_ne!(second.depth, first.depth);
+    }
 }
