@@ -5276,13 +5276,14 @@ fn sheet_eval_ending(
                     twice.get_or_insert_with(|| picked_twice(["on its two faces", "hem", ""], (*j, first.0), (k, p.0)));
                 }
                 // A saved hem that runs into a flange stays as it was built. One that a cut keeps
-                // clear of the flange lies within the free part and runs into nothing.
+                // clear of the flange lies within the free part and runs into nothing. At a point
+                // under the flange no free part is found, and a hem without its edge's name runs in.
                 let free = || hem_edge_pick(st, before, f.edge_names.get(k), p.0, true).ok();
-                if !beside && !parted && free().is_some_and(|free| free.parted && !edge.lies_within(&free.edge)) {
+                if !beside && !parted && free().is_none_or(|free| free.parted && !edge.lies_within(&free.edge)) {
                     append_warning(
                         warning,
                         format!(
-                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs into an edge flange on the same edge: pick that edge again, and the hem takes the part of it that is free",
+                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs into an edge flange on the same edge: delete the hem and add it again, and it takes the part of the edge that is free",
                             p.0.x, p.0.y, p.0.z
                         ),
                     );

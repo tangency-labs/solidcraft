@@ -22896,6 +22896,56 @@ fn a_saved_hem_a_cut_keeps_clear_of_an_edge_flange_does_not_say_it_runs_into_it(
     }
 }
 
+/// #46670: a saved hem that runs into an edge flange says what puts it right, and that does: deleted
+/// and added again at the same point, the middle of the edge the window picks, it takes the part that
+/// is free. The same point sent again is the same pick, and leaves the hem as it is.
+#[test]
+fn a_saved_hem_that_runs_into_an_edge_flange_takes_the_free_part_when_it_is_added_again() {
+    for position in ["inside", "tangent"] {
+        let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, (0.0, 40.0));
+        hem_on(&mut s, json!([[120, 0, 2]]));
+        let mut old = without_beside_flanges(&s);
+        run(&mut old, "timeline.edit", json!({"feature": "Hem", "set": {"edges": [[120, 0, 2]]}}));
+        assert!(beside_flanges(&old).is_empty(), "{position}");
+        let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warned.contains("delete the hem and add it again"), "{position}: {warned}");
+        run(&mut old, "timeline.delete", json!({"feature": "Hem"}));
+        hem_on(&mut old, json!([[120, 0, 2]]));
+        assert_hems_by_hand(&mut old, &[(40.0, 5.0)], 160.0, &[5.0], position);
+        let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(!warned.contains("runs into an edge flange"), "{position}: {warned}");
+    }
+}
+
+/// #46670: a saved hem without its edge's name whose point is on the flange's stretch never runs into
+/// the flange unsaid. Under the flange (x = 40) no free part is found, and it ran in without a word;
+/// where the middle of the edge is under it (x = 100) the hem finds no edge, as before.
+#[test]
+fn a_saved_hem_picked_on_an_edge_flanges_stretch_says_it_runs_into_it() {
+    for position in ["inside", "tangent"] {
+        for (flange, x, z) in [
+            ((20.0, 60.0), 40.0, 2.0),
+            ((20.0, 60.0), 40.0, 0.0),
+            ((20.0, 60.0), 59.9999, 0.0),
+            ((20.0, 60.0), 20.01, 0.0),
+            ((80.0, 120.0), 100.0, 2.0),
+        ] {
+            let what = format!("{position}, flange {flange:?}, picked at x {x}, z {z}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, flange);
+            hem_on(&mut s, json!([[170, 0, 2]]));
+            let mut saved: Value = serde_json::from_str(&without_beside_flanges(&s).doc.to_json()).unwrap();
+            let hem = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+            hem.as_object_mut().unwrap().remove("edge_names");
+            hem["edges"] = json!([[x, 0, z]]);
+            let old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+            let result = old.model.results.last().unwrap();
+            let warned = result.warning.clone().unwrap_or_default();
+            assert!(result.error.is_some() || warned.contains("runs into an edge flange on the same edge"), "{what}: built with {warned:?}");
+            assert!(x != 40.0 || result.error.is_none(), "{what}: {:?}", result.error);
+        }
+    }
+}
+
 /// #46670: an edge flange put in before a hem on the same edge leaves the hem the rest of the edge.
 #[test]
 fn an_edge_flange_put_in_before_a_hem_leaves_it_the_rest_of_the_edge() {
