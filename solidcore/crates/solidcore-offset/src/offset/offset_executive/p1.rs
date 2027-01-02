@@ -1645,6 +1645,9 @@ impl OffsetExecutive {
                 }
             }
         }
+        if !unheld.is_empty() {
+            kernel.flat_rims.note();
+        }
         found.extend(
             cut_off
                 .into_iter()

@@ -81,6 +81,10 @@ pub struct PartsInsertParams {
     /// The component's name (default: the part's, such as `Socket Head Cap Screw M6x20`).
     #[serde(default)]
     pub name: Option<String>,
+    /// The new body's name (default: the next free `Body1`, `Body2`…), as `solid.box` takes it: a
+    /// name another body has isn't given twice. `created_bodies` replies with the name it got.
+    #[serde(default)]
+    pub body_name: Option<String>,
     /// Turn the part over from the way it is placed: with `at`, head into the material and shank
     /// out of the face; with `point`, its +Z against `direction`; with `placements`, each turned
     /// over about its own X axis, its +X kept (default false).
@@ -485,6 +489,9 @@ pub struct InsertedPart {
     pub size: String,
     /// The component's name.
     pub name: String,
+    /// The bodies made, by name, as solid features list them: the part's one body, which its
+    /// further occurrences show again.
+    pub created_bodies: Vec<String>,
     /// How its thread was made (`cosmetic` or `modeled`), for a part with a metric thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
