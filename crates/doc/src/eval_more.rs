@@ -6021,7 +6021,8 @@ fn stops_inside(sk: &crate::SurfaceSheet, reach: &[Option<Aabb3>], plane: &Plane
 /// panel, inside its thickness, a bore of it (see [`crate::sheet::SheetBore`]), which takes of the
 /// panel all that the drill's whole width does, at a slanted rim too (#41520). Each drill must
 /// meet one panel so and nothing else of the sheet. The sheets' bodies drilled; none, and nothing
-/// changed, for any other hole, which the generic path takes.
+/// changed, for any other hole, which the generic path takes, nor for one whose drills along the
+/// panels all lie in the air of a cut, which the generic path says takes nothing (#46329).
 pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super::HoleTool]) -> Result<Vec<String>> {
     if tools.is_empty() || tools.len() > 10_000 {
         return Ok(Vec::new());
@@ -6053,8 +6054,14 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
         let t = sk.thickness;
         let tol = 1e-7;
         let mut out = sk.clone();
+        let mut drilled = false;
         for &(base, axis, radius, height, reach, ref role, left_out) in reaching {
             let mut found: Option<(usize, bool, Vec3, Vec3, (f64, f64), (f64, f64))> = None;
+            // Whether a bore along a panel takes material, by more than the generic path reads as
+            // none, and the outlines within its width of each part of a panel it is read in.
+            let least = 2e-5;
+            let mut takes = false;
+            let mut rims: Vec<(usize, Vec<panel_drill::BandStretch>)> = Vec::new();
             for (p, frame, own) in &panels {
                 let inv = frame.inverse();
                 let (b, a) = (inv.point(base), inv.vector(axis));
@@ -6105,26 +6112,56 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                     }
                     if let Some(bore) = &bore {
                         (span, past) = (bore.at, bore.past);
+                        // Where no outline passes inside its width, it is all in the material or
+                        // all in the air of what the panel leaves open.
+                        takes = takes
+                            || band.iter().any(|s| s.from < span.1 - least && s.to > span.0 + least)
+                            || own.contains(b2 + a2 * ((span.0 + span.1) * 0.5));
                     }
+                    rims.push((*p, band));
                     bore.is_some()
                 } else {
                     false
                 };
                 if meets {
-                    if found.is_some() {
-                        return Ok(Vec::new());
+                    match &mut found {
+                        None => found = Some((*p, across, b, a, span, past)),
+                        // Another part of the same panel, which a cut divides (#46329): the bore
+                        // goes on from the one into the other, as it crosses a notch.
+                        Some((q, false, _, _, at, on)) if *q == *p && !across => {
+                            if span.0 < at.0 {
+                                (at.0, on.0) = (span.0, past.0);
+                            }
+                            if span.1 > at.1 {
+                                (at.1, on.1) = (span.1, past.1);
+                            }
+                        }
+                        Some(_) => return Ok(Vec::new()),
                     }
-                    found = Some((*p, across, b, a, span, past));
                 }
             }
-            let Some((p, across, b, a, (u0, u1), (p0, p1))) = found else { return Ok(Vec::new()) };
+            let Some((p, across, b, a, (u0, u1), (mut p0, mut p1))) = found else { return Ok(Vec::new()) };
             if boxes.iter().any(|(k, bx)| *k != Some(p) && !boxes_apart(&reach, &Some(*bx))) {
                 return Ok(Vec::new());
+            }
+            // The hair past an end at a cut narrower than that stops short of the part across it.
+            if rims.iter().filter(|(q, _)| *q == p).count() > 1 {
+                for s in rims.iter().filter(|(q, _)| *q == p).flat_map(|(_, band)| band) {
+                    if s.from > u1 + tol {
+                        p1 = p1.min((s.from - u1) * 0.5);
+                    }
+                    if s.to < u0 - tol {
+                        p0 = p0.min((u0 - s.to) * 0.5);
+                    }
+                }
             }
             // What the hole takes from its panel, in the panel's chart: its circle across it, or
             // the band its bore runs along inside it (as far as the bore runs, a hair past an end
             // where the material ends). It goes the general way where that meets a pocket on the
-            // panel or a cut through the sheet, read exactly; clear of them, it is cut here.
+            // panel or, across the panel, a cut through the sheet, read exactly; clear of them, it
+            // is cut here. A bore may meet a cut: the panel's material it was read in is less the
+            // cuts, so it ends at a cut's wall, a hair past it, or crosses the cut, as at a rim or
+            // a notch of the panel's outline (#46329).
             let footprint = if across {
                 Loop2::circle(Vec2::new(b.x, b.y), radius)
             } else {
@@ -6142,7 +6179,14 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
             {
                 return Ok(Vec::new());
             }
-            if !out.sheet.cuts.is_empty() {
+            // All in the air of a cut it takes nothing. In the air of the panel's own outline, a
+            // window or a notch of it, it is kept as a bore, as it always was.
+            let mid = b + a * ((u0 + u1) * 0.5);
+            if !across && !takes && out.sheet.panels.get(p).is_some_and(|panel| panel.region.contains(Vec2::new(mid.x, mid.y))) {
+                continue;
+            }
+            drilled = true;
+            if across && !out.sheet.cuts.is_empty() {
                 // The cuts are drawn in the chart of a panel each reaches, and may reach this one
                 // across a joint: both are read in the flat, where the development places them.
                 let Ok(dev) = sk.develop() else { return Ok(Vec::new()) };
@@ -6191,7 +6235,9 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                 out.bores.push(crate::sheet::SheetBore { panel: p, base: b + a * (u0 - p0), axis: a, radius, height: u1 - u0 + p0 + p1, source });
             }
         }
-        plans.push((i, out));
+        if drilled {
+            plans.push((i, out));
+        }
     }
     let mut handled = Vec::with_capacity(plans.len());
     for (i, sk) in plans {

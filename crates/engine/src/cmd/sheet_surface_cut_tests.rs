@@ -3671,6 +3671,227 @@ fn a_hole_whose_axis_runs_beside_the_rim_cuts_a_groove() {
     lost(&s, 28000.0, (4.0 * PI / 3.0 - 3f64.sqrt()) * 70.0, "the groove");
 }
 
+/// The part of #46329: a base 80 x 50 x 2.5 with a flange 20 high up its edge y = 0, bent at 2.5 with
+/// K = 0.44, and for each `(x0, x1, y0)` of `slots` a slot cut across the bend in the flat, from x0
+/// to x1 and from y = 10 in the base to `y0`; folded again.
+fn flanged_with_slots(slots: &[(f64, f64, f64)]) -> Session {
+    let mut s = session();
+    rule(&mut s, "R", 2.5, 0.44, 2.5, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[40, 0, 2.5]], "height": 20, "angle": "90 deg"}));
+    run(&mut s, "sheet.unfold", json!({}));
+    for (k, (x0, x1, y0)) in slots.iter().enumerate() {
+        let name = format!("Slot {k}");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, y0], "p1": [x1, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "direction": "positive", "through_all": true, "operation": "cut"}));
+    }
+    run(&mut s, "sheet.refold", json!({}));
+    s
+}
+
+/// The slot of #46329: 10 wide, to y = -12 in the flat.
+const SLOT: [(f64, f64, f64); 1] = [(35.0, 45.0, -12.0)];
+
+/// How much of the 20 high flange is left over the end of [`SLOT`]. The bend takes the first 5 of
+/// the base and of the flange, and 3.6 π / 2 of the flat: the flange lies there from
+/// y = 5 - 3.6 π / 2 to 15 below that.
+fn over_the_slot() -> f64 {
+    15.0 - (5.0 - 3.6 * PI / 2.0 + 12.0)
+}
+
+/// A hole 1 wide along the sheet, from `at` toward `way`, through all with no `depth`.
+fn hole_from(at: [f64; 3], way: [i32; 3], depth: Option<f64>) -> Value {
+    let mut hole = json!({"position": at, "direction": way, "diameter": 1});
+    if let Some(depth) = depth {
+        hole["depth"] = json!(depth);
+    }
+    hole
+}
+
+/// Each hole `(at, way, depth, length)`, drilled alone into the folded sheet with `slots`, takes its
+/// disc times `length` from it, folded, unfolded and refolded, as one bore, and leaves the flat
+/// pattern's outline, cut-outs and bends as they were.
+fn bored_beside_slots(slots: &[(f64, f64, f64)], holes: &[([f64; 3], [i32; 3], Option<f64>, f64)]) {
+    let mut whole = flanged_with_slots(slots);
+    let (folded, pattern) = (exact_volume(&whole), flat(&mut whole));
+    run(&mut whole, "sheet.unfold", json!({}));
+    let unfolded = exact_volume(&whole);
+    for &(at, way, depth, length) in holes {
+        let what = format!("from {at:?} toward {way:?}, {depth:?} deep");
+        let mut s = flanged_with_slots(slots);
+        run(&mut s, "solid.hole", hole_from(at, way, depth));
+        let want = PI / 4.0 * length;
+        lost(&s, folded, want, &what);
+        assert_eq!(s.model.state().surface_sheets[0].bores.len(), 1, "{what}");
+        let drilled = flat(&mut s);
+        for key in ["outline", "cutouts", "bends", "bend_zones"] {
+            assert_eq!(drilled[key], pattern[key], "{what}: {key}");
+        }
+        run(&mut s, "sheet.unfold", json!({}));
+        lost(&s, unfolded, want, &format!("{what}, unfolded"));
+        run(&mut s, "sheet.refold", json!({}));
+        lost(&s, folded, want, &format!("{what}, refolded"));
+    }
+}
+
+/// #46329: a hole along the sheet starts at, ends in and crosses a slot cut across a bend, as it does
+/// a notch of the panel's outline: it takes its disc times its length in the metal.
+#[test]
+fn a_hole_along_the_sheet_starts_at_ends_in_and_crosses_a_slot_across_a_bend() {
+    let top = over_the_slot();
+    bored_beside_slots(
+        &SLOT,
+        &[
+            // From the slot's end in the base, and from the far rim into the slot: to a floor in it,
+            // and through all, out between the bend's two stretches.
+            ([40.0, 10.0, 1.25], [0, 1, 0], Some(5.0), 5.0),
+            ([40.0, 50.0, 1.25], [0, -1, 0], Some(43.0), 40.0),
+            ([40.0, 50.0, 1.25], [0, -1, 0], None, 40.0),
+            // From its end in the flange up through the top, and from the top down into it.
+            ([40.0, 1.25, 20.0 - top], [0, 0, 1], None, top),
+            ([40.0, 1.25, 20.0], [0, 0, -1], Some(10.0), top),
+            ([40.0, 1.25, 20.0], [0, 0, -1], None, top),
+            // From its sides, in the flange and in the base.
+            ([35.0, 1.25, 10.0], [-1, 0, 0], Some(5.0), 5.0),
+            ([45.0, 7.5, 1.25], [1, 0, 0], Some(5.0), 5.0),
+            // Along the flange: to a floor in the slot, to one past it, and through all.
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(40.0), 35.0),
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(50.0), 40.0),
+            ([80.0, 1.25, 10.0], [-1, 0, 0], None, 70.0),
+        ],
+    );
+    // Across two slots.
+    bored_beside_slots(&[(15.0, 25.0, -12.0), SLOT[0]], &[([80.0, 1.25, 10.0], [-1, 0, 0], None, 60.0)]);
+}
+
+/// A slot out through the flange's top leaves the flange in two parts: a hole along it goes from the
+/// one into the other, as the bore of a hinge's pin does, and ends in the slot or in either part.
+#[test]
+fn a_hole_along_a_flange_goes_through_both_parts_a_slot_leaves_of_it() {
+    bored_beside_slots(
+        &[(35.0, 45.0, -40.0)],
+        &[
+            ([80.0, 1.25, 10.0], [-1, 0, 0], None, 70.0),
+            ([0.0, 1.25, 18.0], [1, 0, 0], None, 70.0),
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(50.0), 40.0),
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(40.0), 35.0),
+            ([35.0, 1.25, 10.0], [-1, 0, 0], Some(5.0), 5.0),
+        ],
+    );
+}
+
+/// A hole whose axis runs along the slot's side is open to the slot beside it: it takes half its
+/// disc there.
+#[test]
+fn a_hole_along_the_side_of_a_slot_across_a_bend_is_half_a_hole_there() {
+    let top = over_the_slot();
+    bored_beside_slots(
+        &SLOT,
+        &[([45.0, 50.0, 1.25], [0, -1, 0], Some(43.0), 40.0 + 3.0 / 2.0), ([45.0, 1.25, 20.0], [0, 0, -1], Some(10.0), top + (10.0 - top) / 2.0)],
+    );
+}
+
+/// Drilled in the flat, from the flange's rim into the slot, the hole is the one drilled folded from
+/// the flange's top, and a saved design opens with it.
+#[test]
+fn a_hole_into_a_slot_across_a_bend_drilled_in_the_flat_folds_and_reopens() {
+    let mut s = flanged_with_slots(&SLOT);
+    let folded = exact_volume(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    let (unfolded, want) = (exact_volume(&s), PI / 4.0 * over_the_slot());
+    run(&mut s, "solid.hole", hole_from([40.0, -12.0 - over_the_slot(), 1.25], [0, 1, 0], Some(10.0)));
+    lost(&s, unfolded, want, "in the flat");
+    run(&mut s, "sheet.refold", json!({}));
+    lost(&s, folded, want, "refolded");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("the saved design opens"));
+    lost(&reopened, folded, want, "reopened");
+}
+
+/// What is more than a bore of one panel stays refused beside a slot across a bend, and changes
+/// nothing: a hole that runs on into a stretch of the bend, all in the metal or half open to the
+/// slot, folded or flat, and one into a pocket.
+#[test]
+fn a_hole_along_the_sheet_into_a_bend_or_a_pocket_beside_a_slot_is_refused() {
+    let mut s = flanged_with_slots(&SLOT);
+    engrave(&mut s, "Pocket", 2.5, [60.0, 20.0], [70.0, 30.0], 1.0, true);
+    for state in ["folded", "flat"] {
+        if state == "flat" {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let before = exact_volume(&s);
+        for (x, depth) in [(20.0, 48.0), (45.0, 48.0), (65.0, 25.0)] {
+            let e = s.execute("solid.hole", &hole_from([x, 50.0, 1.25], [0, -1, 0], Some(depth))).expect_err("no bore of one panel").to_string();
+            assert!(e.contains("not square to the sheet"), "{state}, x = {x}: {e}");
+            assert!((exact_volume(&s) - before).abs() < 1e-9 * before, "{state}, x = {x}: the sheet changed");
+            assert!(s.model.state().surface_sheets[0].bores.is_empty(), "{state}, x = {x}: a bore was left");
+        }
+    }
+}
+
+/// A hole along the sheet all in the air of a slot across a bend takes nothing and says so, folded
+/// and flat; one that runs on into the metal is drilled there, its counterbore in the air or not.
+#[test]
+fn a_hole_along_the_sheet_all_in_the_air_of_a_slot_removes_no_material() {
+    let mut s = flanged_with_slots(&SLOT);
+    // From the middle of the slot, whose wall is 5 away.
+    let in_air = |depth: f64| {
+        let mut hole = hole_from([40.0, 7.5, 1.25], [1, 0, 0], Some(depth));
+        hole["from_position"] = json!(true);
+        hole
+    };
+    for state in ["folded", "flat"] {
+        if state == "flat" {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let before = exact_volume(&s);
+        for depth in [1.0, 5.0] {
+            let reply = run(&mut s, "solid.hole", in_air(depth));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert!(said.contains("the hole removes no material"), "{state}, {depth} deep: {reply}");
+            assert!((exact_volume(&s) - before).abs() < 1e-9 * before, "{state}, {depth} deep: the sheet changed");
+            assert!(s.model.state().surface_sheets[0].bores.is_empty(), "{state}, {depth} deep: a bore was left");
+        }
+    }
+    // On through the slot's wall, 3 into the metal: with a counterbore 1 deep it is two drills, the
+    // counterbore's in the air, and with one 6 deep that takes 1 of the metal.
+    let (plain, ring) = (PI / 4.0 * 3.0, PI / 4.0 * (2.0 * 2.0 - 1.0));
+    for (counterbore, want, bores) in [(None, plain, 1), (Some(1.0), plain, 1), (Some(6.0), plain + ring, 2)] {
+        let mut s = flanged_with_slots(&SLOT);
+        let before = exact_volume(&s);
+        let mut hole = in_air(8.0);
+        if let Some(depth) = counterbore {
+            hole["type"] = json!("counterbore");
+            hole["cb_diameter"] = json!(2);
+            hole["cb_depth"] = json!(depth);
+        }
+        run(&mut s, "solid.hole", hole);
+        let what = format!("from the air into the metal, counterbore {counterbore:?}");
+        lost(&s, before, want, &what);
+        assert_eq!(s.model.state().surface_sheets[0].bores.len(), bores, "{what}");
+    }
+}
+
+/// A bore runs a hundredth of the sheet's thickness past a wall it ends at. Across a slot narrower
+/// than that, which leaves the flange in two parts, it stops short of the other part.
+#[test]
+fn a_hole_ending_at_a_very_narrow_slot_leaves_the_part_across_it_whole() {
+    // 0.01 wide, and the hair is 0.025.
+    let slots = [(40.0, 40.01, -40.0)];
+    bored_beside_slots(
+        &slots,
+        &[
+            ([80.0, 1.25, 10.0], [-1, 0, 0], Some(39.99), 39.99),
+            ([0.0, 1.25, 10.0], [1, 0, 0], Some(40.0), 40.0),
+            ([0.0, 1.25, 10.0], [1, 0, 0], Some(50.0), 49.99),
+        ],
+    );
+}
+
 /// The hole stays as it was drilled when the sheet is bent, unfolded and folded again: a flange on
 /// the rim across the plate, and one put on the very rim the hole slants out of, its bend outside
 /// it, which keeps all its metal. π 4 · 18 less than the same sheet with no hole.
