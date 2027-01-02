@@ -157,6 +157,7 @@ mod tests {
             carry: vec![],
             leave: vec![],
             follows_bodies: None,
+            between: None,
         }
     }
 

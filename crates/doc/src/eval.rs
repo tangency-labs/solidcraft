@@ -8785,7 +8785,7 @@ fn appended_alone(doc: &Document, n: usize) -> bool {
                     *operation == crate::Operation::NewBody
                 }
                 FeatureKind::Cylinder { operation, references, .. } => *operation == crate::Operation::NewBody && references.is_empty(),
-                FeatureKind::Move { copy: false, rotate_about: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
+                FeatureKind::Move { copy: false, rotate_about: None, between: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
                     moves = true;
                     true
                 }
@@ -11144,7 +11144,8 @@ impl Feature {
                 bodies(named(&crate::plain::<String, _>(mirrored))?)
             }
             // A turn about an edge or round face of the model reads that geometry too (#17974).
-            FeatureKind::Move { rotate_about: Some(_), .. } => None,
+            // So do the points a Point to Point move goes between (#45135).
+            FeatureKind::Move { rotate_about: Some(_), .. } | FeatureKind::Move { between: Some(_), .. } => None,
             FeatureKind::Move { bodies: moved, .. } => bodies(named(&crate::plain::<String, _>(moved))?),
             // A body transfer reads the bodies it moves, found by name as
             // [`crate::body_transfer::evaluate`] finds them (the first of that name: a name held
@@ -14218,6 +14219,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         FeatureKind::Move { rotate_about: Some(about), .. } => {
             reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
+        }
+        FeatureKind::Move { between: Some(points), .. } => {
+            for point in [&points.from, &points.to] {
+                reads.geo_with_anchor(doc, f.component, st, point, &mut h, &mut has_captured_anchor);
+            }
         }
         FeatureKind::CapturePosition { moves, joints } => {
             "capture_position".hash(&mut h);
@@ -18763,10 +18769,11 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, between, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
-    let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
+    let saved = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
+    let t = if between.is_some() { move_between(doc, vals, st, f, saved, warning) } else { saved };
     let angle = match angle {
         Some(a) => val(vals, a, Kind::Angle)?,
         None => 0.0,
@@ -18780,6 +18787,49 @@ pub(crate) fn move_motion(
         None => (origin, axis),
     };
     Ok((t, origin, axis, angle))
+}
+
+/// The points a Point to Point move (#45135) goes between as `st`, the model before it, has them,
+/// in the world or, for a move in a component, that component's frame (as [`construction_state`]
+/// gives the model). None for any other feature.
+pub fn move_points(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<[Vec3; 2]>> {
+    move_points_with(doc, &doc.evaluation_values(), st, f)
+}
+
+fn move_points_with(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<[Vec3; 2]>> {
+    let FeatureKind::Move { between: Some(points), .. } = &f.kind else { return Ok(None) };
+    let st = construction_state(doc, st, f.component)?;
+    let ctx = crate::construct::Ctx { doc, vals, st: &st, depth: 0, component: f.component };
+    let found = [crate::construct::point_as_picked(&ctx, &points.from)?, crate::construct::point_as_picked(&ctx, &points.to)?];
+    if found.iter().all(|p| p.is_finite()) { Ok(Some(found)) } else { Err(DocError::Invalid("a point is not finite".into())) }
+}
+
+/// How far a Point to Point move takes its bodies, in their own frame: from one point to the other
+/// as the model before it has them (#45135), or `saved`, with a warning, when one is not found.
+fn move_between(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, saved: Vec3, warning: &mut Option<String>) -> Vec3 {
+    let FeatureKind::Move { bodies, body_features, copy_frames, .. } = &f.kind else { return saved };
+    let way = match move_points_with(doc, vals, st, f) {
+        Ok(Some([from, to])) => to - from,
+        Ok(None) => return saved,
+        Err(e) => {
+            append_warning(warning, format!("a point this move was picked on was not found ({e}): it goes as far as when it was picked"));
+            return saved;
+        }
+    };
+    // The points are found in the move's own component, and the bodies move in theirs. A copy
+    // says where its source stood, so a second placement of a part is not read as its first.
+    let found = if f.component == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(f.component) };
+    let placed = match copy_frames.first() {
+        Some(source) => Some(crate::mat_mul(&doc.component_transform(f.component), source)),
+        None => {
+            let moved = move_turn_bodies(doc, st, bodies, body_features);
+            moved.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b))
+        }
+    };
+    match placed.and_then(|p| crate::mat_inverse(&p)).map(|inverse| crate::mat_mul(&inverse, &found)).filter(|m| !crate::is_identity(m)) {
+        Some(m) => crate::apply_vector(&m, way),
+        None => way,
+    }
 }
 
 /// A point given as length expressions.
@@ -52058,6 +52108,7 @@ mod world_placement_cache_tests {
                             carry: vec![],
                             leave: vec![],
                             follows_bodies: None,
+                            between: None,
                         },
                         None,
                     )

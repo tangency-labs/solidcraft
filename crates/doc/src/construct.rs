@@ -118,6 +118,13 @@ pub enum SnapAt {
     FaceCentre,
 }
 
+/// Two points of the model, one to go from and one to go to (a Point to Point move's, #45135).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PointPair {
+    pub from: GeoRef,
+    pub to: GeoRef,
+}
+
 /// A direction projected into the support plane. A target point follows the chosen origin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1074,6 +1081,26 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             _ => Err(bad("the datum is not a point (pick the O of a component)")),
         },
         _ => Err(bad("pick a point, vertex or sketch point")),
+    }
+}
+
+/// Where a point picked on the placed model `world` is (a Point to Point move's, #45135).
+pub fn picked_point(doc: &Document, world: &ModelState, g: &GeoRef) -> Result<Vec3> {
+    let vals = doc.evaluation_values();
+    point_as_picked(&Ctx { doc, vals: &vals, st: world, depth: 0, component: 0 }, g)
+}
+
+/// [`point`] for a reference that must not turn into another one: a vertex or an edge kept by name
+/// that is gone is an error, where [`point`] takes the nearest one instead.
+pub(crate) fn point_as_picked(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
+    let of = match g {
+        GeoRef::Snap { of, .. } => &**of,
+        other => other,
+    };
+    match of {
+        GeoRef::Vertex { at, edges: Some(names) } => named_vertex(ctx.st, *at, names).ok_or_else(|| bad("the vertex is gone")),
+        GeoRef::Edge { at, name: Some(name) } if named_edge(ctx.st, *at, name).is_none() => Err(bad("the edge is gone")),
+        _ => point(ctx, g),
     }
 }
 

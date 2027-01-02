@@ -287,9 +287,10 @@ fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_
     Ok(crate::lineage::numbered_tool(body))
 }
 
-/// A Move's rigid transform, `None` when its values don't evaluate.
+/// A Move's rigid transform, `None` when its values don't evaluate or it goes between two points of
+/// the model, which its values don't say.
 fn move_matrix(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Option<Mat> {
-    let FeatureKind::Move { translate: [x, y, z], rotate_axis, origin, angle, .. } = kind else { return None };
+    let FeatureKind::Move { translate: [x, y, z], rotate_axis, origin, angle, between: None, .. } = kind else { return None };
     let len = |e: &str| val(vals, e, Kind::Length).ok();
     let t = Vec3::new(len(x)?, len(y)?, len(z)?);
     let angle = match angle {

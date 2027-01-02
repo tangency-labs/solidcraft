@@ -20380,7 +20380,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .unwrap_or_else(|| feature_frame(s, f.component));
             // Where a turn that follows its bodies goes now, as the step itself finds it.
             let followed = solidcraft_engine::doc::followed_turn_point(&s.doc, &s.model.state_before(f.id), kind).ok().flatten();
-            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed);
+            // Where the points of a Point to Point move are now, in the world.
+            let to_world = if f.component == 0 { solidcraft_engine::doc::IDENTITY } else { feature_frame(s, f.component) };
+            let points = solidcraft_engine::doc::move_points(&s.doc, &s.model.state_before(f.id), &f).ok().flatten();
+            let points = points.map(|found| found.map(|p| solidcraft_engine::doc::apply_point(&to_world, p)));
+            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed, points);
             d
         }
         FeatureKind::CapturePosition { moves, joints } => {

@@ -1010,10 +1010,12 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             leave,
             // A turn about the bodies' centre is found from their own geometry.
             follows_bodies: _,
+            between,
         } => {
             no_attachments(f)
                 && body_features.is_empty()
                 && rotate_about.is_none()
+                && between.is_none()
                 && carry.is_empty()
                 && leave.is_empty()
                 && !bodies.is_empty()

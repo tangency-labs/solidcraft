@@ -2499,6 +2499,7 @@ mod tests {
                 carry: vec![],
                 leave: vec![],
                 follows_bodies: None,
+                between: None,
             },
             None,
         )
@@ -2696,6 +2697,7 @@ mod tests {
                 carry: vec![],
                 leave: vec![],
                 follows_bodies: None,
+                between: None,
             },
             None,
         )

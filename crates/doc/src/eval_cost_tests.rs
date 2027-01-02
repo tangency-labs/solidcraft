@@ -1349,6 +1349,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
             carry: Vec::new(),
             leave: Vec::new(),
             follows_bodies: None,
+            between: None,
             body_features: Vec::new(),
         };
         doc.add_feature(move_copy, None).unwrap();
@@ -12184,6 +12185,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             carry: Vec::new(),
             leave: Vec::new(),
             follows_bodies: None,
+            between: None,
         },
         None,
     )
@@ -14393,6 +14395,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 carry: Vec::new(),
                 leave: Vec::new(),
                 follows_bodies: None,
+                between: None,
             },
             Some("ArmCopy"),
         )
@@ -20977,6 +20980,7 @@ fn moving_one_body_does_not_read_every_earlier_state() {
                     carry: Vec::new(),
                     leave: Vec::new(),
                     follows_bodies: None,
+                    between: None,
                 },
                 None,
             )
@@ -21019,6 +21023,7 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
         carry: Vec::new(),
         leave: Vec::new(),
         follows_bodies: None,
+        between: None,
     };
     let all_noted = |model: &Model, when: &str| {
         let (live, missing) = model.held_states_not_noted();
