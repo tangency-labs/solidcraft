@@ -28,6 +28,7 @@ use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
+use super::optional_flag;
 use super::{export_curves, print_face};
 use crate::params::{bad, bool_, num, str_, string_list};
 use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, SendToAppResult};
@@ -3658,6 +3659,8 @@ fn opened_design(
     } else {
         Vec::new()
     };
+    // The bodies the design was saved with kept as saved, before the open keeps any of its own.
+    let saved_with: Vec<u64> = super::kept_body::kept_as_saved(&s.doc).iter().map(|k| k.base).collect();
     // Both on the kernel of the design just opened: the command runs on that of the design it
     // replaced.
     let runs_on = s.doc.runs_on.clone();
@@ -3669,6 +3672,8 @@ fn opened_design(
         (kept, solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model))
     });
     let as_saved = kept.is_empty();
+    // A body the design was saved with kept as saved is still kept: said as well, as when it was kept.
+    let still_kept = super::kept_body::said_on_open(s, &saved_with);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -3706,6 +3711,7 @@ fn opened_design(
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
                 .chain(kept)
+                .chain(still_kept)
                 .chain(kernel)
                 .collect(),
             stale_lock,
@@ -5732,7 +5738,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        optional_flag(p, "cache", true, "file.save")?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "create_folders").unwrap_or(false),
@@ -5786,7 +5792,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        optional_flag(p, "cache", true, "file.save")?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "create_folders").unwrap_or(false),
@@ -5804,7 +5810,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?.to_string();
     let format = str_(p, "format").unwrap_or(default_design_format(&path));
     let compression = str_(p, "compression").unwrap_or("compact");
-    let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let keep_history = optional_flag(p, "keep_history", true, cmd)?;
     let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
     if keep_history && !as_mesh.is_empty() {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
@@ -8568,7 +8574,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 side_by_side: how.side_by_side,
                 name: None,
                 copy: None,
-                single_instance: bool_(p, "single_instance").unwrap_or(true),
+                single_instance: optional_flag(p, "single_instance", true, cmd)?,
                 wait: send::Wait::Block,
                 design: false,
                 wait_ms: 0,
@@ -8645,7 +8651,7 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
                 side_by_side: false,
                 name,
                 copy,
-                single_instance: bool_(p, "single_instance").unwrap_or(true),
+                single_instance: optional_flag(p, "single_instance", true, cmd)?,
                 wait,
                 design: false,
                 wait_ms: 0,
@@ -14368,6 +14374,58 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = saving.settle_recheck(true);
         assert!(!saving.rechecking());
         assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
+
+        // Or it takes the rebuilds the copy took (#45861), as a save run here would have: also
+        // when the design was edited after it opened, which takes two. An edit made while the
+        // save ran has the design rebuilt as it is now.
+        for edits in [0, 1] {
+            let opened = || {
+                let mut s = windowed();
+                s.execute("doc.open", &json!({"path": path})).unwrap();
+                for _ in 0..edits {
+                    s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0]})).unwrap();
+                }
+                assert!(s.rechecking());
+                s
+            };
+            let here = {
+                let mut s = opened();
+                s.execute("file.save_as", &json!({"path": again})).unwrap();
+                s
+            };
+            let saved_beside = |meanwhile: bool| {
+                let mut s = opened();
+                let mut copy = s.scratch();
+                copy.execute("file.save_as", &json!({"path": again})).unwrap();
+                if meanwhile {
+                    s.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
+                }
+                s.adopt_save(&copy);
+                s.take_rebuilds_of(&copy);
+                s
+            };
+            let taken = saved_beside(false);
+            assert!(!taken.rechecking() && !taken.is_dirty(), "{edits}");
+            assert_eq!(taken.doc.to_json(), here.doc.to_json(), "{edits}");
+            assert_eq!((volumes(&taken), taken.undo.len()), (volumes(&here), here.undo.len()), "{edits}");
+            let mut edited = saved_beside(true);
+            assert!(edited.rechecking() && edited.is_dirty(), "{edits}");
+            let _ = edited.settle_recheck(true);
+            assert!(!edited.rechecking() && edited.is_dirty(), "{edits}");
+            assert_eq!(volumes(&edited).len(), volumes(&here).len() + 1, "{edits}");
+        }
+        // Where no rebuild was pending, the design stays as the save's end left it.
+        let mut plain = Session::default();
+        plain.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let mut copy = plain.scratch();
+        copy.execute("file.save_as", &json!({"path": dir.path().join("plain.sc")})).unwrap();
+        plain.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
+        plain.adopt_save(&copy);
+        let (doc, steps) = (plain.doc.clone(), plain.undo.len());
+        plain.take_rebuilds_of(&copy);
+        assert!(std::sync::Arc::ptr_eq(&plain.doc, &doc) && plain.undo.len() == steps);
+        assert_eq!(plain.doc.features.len(), 2, "the edit is in the design");
+        assert!(plain.is_dirty() && !plain.rechecking(), "and not in the file");
 
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();

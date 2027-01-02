@@ -3033,6 +3033,45 @@ fn rib_along_the_sketch_normal_reaches_the_body() {
     assert!(e.is_err_and(|e| e.to_string().contains("unknown direction")));
 }
 
+/// `extend` is for a wall in the sketch plane. One along the normal is built without it, and the reply
+/// says so (#30938). In an open box, 13,632 mm³ with walls and floor of 2, a 1.5 mm rib from z = 20
+/// down to the floor over a 20 mm line adds 20 x 18 x 1.5; one that runs on from wall to wall, 56.
+#[test]
+fn a_rib_along_the_normal_says_extend_is_not_used() {
+    for command in ["solid.rib", "solid.web"] {
+        for (direction, extend, long) in [
+            (Some("normal"), Some(true), 20.0),
+            (Some("normal"), Some(false), 20.0),
+            (Some("normal"), None, 20.0),
+            (Some("in_plane"), Some(true), 56.0),
+            (None, Some(true), 56.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "center": [0, 0, 12.5], "body_name": "Box"}));
+            run(&mut s, "solid.shell", json!({"faces": [[0, 0, 25]], "thickness": 2, "body": "Box"}));
+            let normal = direction == Some("normal");
+            let (origin, up, line) = if normal { ([0, 0, 20], [0, 1, 0], 8) } else { ([0, 8, 0], [0, 0, 1], 20) };
+            run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[-10, line], [10, line]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut rib = json!({"sketch": "R", "curves": ["l1"], "thickness": 1.5});
+            if let Some(direction) = direction {
+                rib["direction"] = json!(direction);
+            }
+            if let Some(extend) = extend {
+                rib["extend"] = json!(extend);
+            }
+            let reply = run(&mut s, command, rib);
+            let case = format!("{command}, {direction:?}, extend {extend:?}: {reply}");
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.contains("`extend` not used"), normal && extend == Some(true), "{case}");
+            assert!(rel(volume(&mut s), 13_632.0 + long * 18.0 * 1.5) < 1e-6, "{} for {case}", volume(&mut s));
+            // The feature itself has no warning: a design saved with it says nothing when it opens.
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{case}");
+        }
+    }
+}
+
 #[test]
 fn rib_along_the_sketch_normal_stops_at_a_thin_plate() {
     // A 0.5 thick plate 3.8 behind the sketch (y = -6.2..-5.7) and a 300 long block far
@@ -18255,4 +18294,108 @@ fn a_scales_size_that_gives_none_is_refused() {
     run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Flat"}));
     let e = s.execute("solid.scale", &json!({"bodies": ["Flat"], "size": [null, null, 5]})).unwrap_err().to_string();
     assert!(e.contains("flat along Z"), "{e}");
+}
+
+/// Two boxes built at one place, each in its own component, and `B` placed 100 mm along X: a pick on
+/// each top is one point in the two components' frames.
+fn two_boxes_placed_apart(size_b: f64) -> Session {
+    boxes_placed_apart(&[("A", 10.0, 0), ("B", size_b, 100)])
+}
+
+/// Boxes built at one place, each in its own component, and placed along X.
+fn boxes_placed_apart(boxes: &[(&str, f64, i32)]) -> Session {
+    let mut s = Session::default();
+    for &(name, size, x) in boxes {
+        let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": 10, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        if x != 0 {
+            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [x, 0, 0], "space": "world"}));
+        }
+    }
+    s
+}
+
+/// Faces picked on two parts that have a face at the same place in their own components: each pick
+/// is on its own part. Both went to the first part, and the second stayed as it was without a word.
+#[test]
+fn faces_picked_on_two_parts_built_at_one_place_stay_on_their_own_part() {
+    // A box less its four top edges rounded at r, by the slices across the height: at `h` below the
+    // top the square is `size - 2 (r - sqrt(r^2 - (r - h)^2))` wide.
+    let rounded = |size: f64, r: f64| {
+        let gone = r * r * (1.0 - std::f64::consts::PI / 4.0);
+        // (the second moment of the corner's square, for the four mitres)
+        let twice = r * r * r * (5.0 / 3.0 - std::f64::consts::PI / 2.0);
+        size * size * 10.0 - 4.0 * size * gone + 4.0 * twice
+    };
+    for size_b in [10.0, 14.0] {
+        let (a, b) = (json!([5, 5, 10]), json!([100.0 + size_b / 2.0, size_b / 2.0, 10]));
+        for faces in [json!([a, b]), json!([b, a])] {
+            let mut s = two_boxes_placed_apart(size_b);
+            let made = run(&mut s, "solid.fillet", json!({"faces": faces, "radius": 1}));
+            let volume = |s: &Session, name: &str| s.model.state().body(name).unwrap().body.volume_at(1e-10).unwrap();
+            let check = |s: &Session, r: f64| {
+                for (name, size) in [("A", 10.0), ("B", size_b)] {
+                    let (got, want) = (volume(s, name), rounded(size, r));
+                    assert!((got - want).abs() < 1e-6 * want, "{name}, {size_b}, {faces}: {got} against {want}");
+                }
+            };
+            check(&s, 1.0);
+            // They stay there in an edit of the radius, in one that sends the saved points again
+            // (in the parts' own frames), and in one from the window, which sends the picks.
+            run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"radius": 1.5}}));
+            check(&s, 1.5);
+            let half = |p: &Value| if p == &a { json!([5, 5, 10]) } else { json!([size_b / 2.0, size_b / 2.0, 10]) };
+            let saved: Vec<Value> = faces.as_array().unwrap().iter().map(half).collect();
+            run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"faces": saved, "radius": 1.8}}));
+            check(&s, 1.8);
+            run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.fillet", "params": {"faces": faces, "radius": 2}}));
+            check(&s, 2.0);
+            // One body at a time: refused, and it names both.
+            let mut s = two_boxes_placed_apart(size_b);
+            let e = s.execute("solid.shell", &json!({"faces": faces, "thickness": 1})).unwrap_err().to_string();
+            let names_both = |e: &str| e.contains("more than one body (A and B)") || e.contains("more than one body (B and A)");
+            assert!(names_both(&e), "{e}");
+            for (id, p) in [
+                ("solid.offset_face", json!({"faces": faces, "distance": 1})),
+                ("solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY"})),
+                ("face.delete", json!({"faces": faces})),
+            ] {
+                let e = s.execute(id, &p).unwrap_err().to_string();
+                assert!(names_both(&e), "{id}: {e}");
+            }
+        }
+    }
+}
+
+/// The same where the larger box is made first and picked second, outside the smaller one's top:
+/// the larger one has a face at both picks, so neither order of the parts may let it through.
+#[test]
+fn faces_picked_on_two_parts_are_refused_for_one_body_whichever_part_was_made_first() {
+    for boxes in [[("B", 14.0, 100), ("A", 10.0, 0)], [("A", 10.0, 0), ("B", 14.0, 100)]] {
+        for faces in [json!([[5, 5, 10], [112, 12, 10]]), json!([[112, 12, 10], [5, 5, 10]])] {
+            let mut s = boxes_placed_apart(&boxes);
+            for (id, p) in [("solid.shell", json!({"faces": faces, "thickness": 1})), ("solid.offset_face", json!({"faces": faces, "distance": 1}))] {
+                let e = s.execute(id, &p).unwrap_err().to_string();
+                assert!(e.contains("more than one body (A and B)") || e.contains("more than one body (B and A)"), "{id}, {boxes:?}, {faces}: {e}");
+            }
+        }
+    }
+}
+
+/// A face given by name among picked ones is no pick: each saved name is its own part's, in the
+/// order they were given.
+#[test]
+fn a_face_given_by_name_among_picks_on_other_parts_keeps_its_place() {
+    let mut s = boxes_placed_apart(&[("A", 10.0, 0), ("B", 10.0, 100), ("C", 10.0, 200)]);
+    let top = |s: &Session, body: &str| {
+        let st = s.model.state();
+        let b = st.body(body).unwrap();
+        let at = Vec3::new(5.0, 5.0, 10.0);
+        b.picked_face_name(b.body.face_at_point(at).unwrap().unwrap(), at).unwrap()
+    };
+    let want = ["A", "B", "C"].map(|b| top(&s, b));
+    let made = run(&mut s, "solid.fillet", json!({"faces": [want[0], [105, 5, 10], [205, 5, 10]], "radius": 1}));
+    let id = made["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(id).unwrap().face_names, want);
 }

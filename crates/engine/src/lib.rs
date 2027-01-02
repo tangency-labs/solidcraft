@@ -2187,6 +2187,9 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// The rebuilds a copy took, in order, for the session it is a copy of to take as well
+    /// ([`Session::take_rebuilds_of`]).
+    pub(crate) rebuilds_taken: Vec<Arc<cmd::open_saved_model::Recheck>>,
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
@@ -3804,6 +3807,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            rebuilds_taken: Vec::new(),
             kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
@@ -9151,6 +9155,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            rebuilds_taken: Vec::new(),
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
@@ -9480,6 +9485,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            rebuilds_taken: Vec::new(),
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
@@ -11052,6 +11058,21 @@ impl Session {
     /// the steps before it, the timings of those and of the failing one, and the failure. Only a
     /// script that is not a list of steps is an error.
     pub fn run_script_kept(&mut self, script: &Value, profile: Option<bool>, each: &mut dyn FnMut(usize, &Value)) -> Result<ScriptRun> {
+        self.run_script_checked(script, profile, &mut |_, i, r| {
+            each(i, r);
+            Ok(())
+        })
+    }
+
+    /// [`Session::run_script_kept`], where `each` also gets the session and can refuse a step that
+    /// worked: its error is the step's failure, which ends the run as a failing command does. The
+    /// command line stops on a warning of a file a script imports with it (#45012).
+    pub fn run_script_checked(
+        &mut self,
+        script: &Value,
+        profile: Option<bool>,
+        each: &mut dyn FnMut(&mut Session, usize, &Value) -> Result<()>,
+    ) -> Result<ScriptRun> {
         let list = script_steps(script)?;
         let mut results = Vec::new();
         let mut steps = Vec::new();
@@ -11071,11 +11092,8 @@ impl Session {
                 }
                 None => run(),
             };
-            match r {
-                Ok(r) => {
-                    each(i, &r);
-                    results.push(r);
-                }
+            match r.and_then(|r| each(self, i, &r).map(|()| r)) {
+                Ok(r) => results.push(r),
                 Err(error) => {
                     failure = Some(StepFailure { index: i, command: Some(id.to_string()), error });
                     break;

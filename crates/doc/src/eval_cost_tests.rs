@@ -5633,6 +5633,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        min_wall: None,
         allowance: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
@@ -6275,6 +6276,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        min_wall: None,
         allowance: None,
         hardware: None,
         from_position: false,
@@ -6433,6 +6435,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         clearance: None,
+        min_wall: None,
         allowance: None,
         hardware: None,
         from_position: false,
@@ -6532,6 +6535,7 @@ fn a_flange_lays_its_sheet_out_once() {
         k_factor: None,
         bend_allowance: None,
         open_picks: vec![true],
+        setback_from: Vec::new(),
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -6580,6 +6584,7 @@ fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
             k_factor: None,
             bend_allowance: None,
             open_picks: Vec::new(),
+            setback_from: Vec::new(),
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;
@@ -14306,6 +14311,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 auto_thread_diameter: false,
                 saved_drill_for: None,
                 clearance: None,
+                min_wall: None,
                 allowance: None,
                 thread_depth: None,
                 hand: Default::default(),
@@ -17095,6 +17101,43 @@ fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
     }
 }
 
+/// A short version of SELENE's single-body transfers, deliberately out of body order.
+#[test]
+fn identity_transfers_preserve_body_order_and_the_names_of_every_previous_step() {
+    let mut doc = boxes("Identity transfers", 8, 10.0);
+    let to = doc.add_component(Some("Destination"), 0).unwrap();
+    let order = [6usize, 0, 7, 3, 5, 1, 4, 2];
+    let mut expected = Vec::new();
+    for (i, f) in doc.features.iter_mut().enumerate() {
+        let name = format!("Block {i}");
+        f.body_names = vec![name.clone()];
+        expected.push((name, f.id));
+    }
+    for i in order {
+        let bodies = vec![crate::BodyName(expected[i].0.clone())];
+        doc.add_feature_in(FeatureKind::BodyTransfer { bodies, from: 0, to, transform: crate::IDENTITY }, None, to).unwrap();
+    }
+    let mut model = Model::new();
+    let searches = &crate::body_transfer::TRANSFER_SEARCHES;
+    searches.set(0);
+    model.evaluate(&doc);
+    assert_eq!(searches.get(), 0, "a resolved transfer should never scan the bodies again");
+    assert_eq!(model.results.len(), doc.features.len());
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    for (step, result) in model.results.iter().skip(order.len()).enumerate() {
+        assert_eq!(result.state.bodies.len(), expected.len());
+        for (i, b) in result.state.bodies.iter().enumerate() {
+            let moved = order[..=step].contains(&i);
+            assert_eq!((&b.name, b.feature), (&expected[i].0, expected[i].1));
+            assert_eq!((b.transferred, b.component), (moved, if moved { to } else { 0 }));
+        }
+    }
+    searches.set(0);
+    let cold = eval_fresh_no_cache(&doc);
+    assert_eq!(searches.get(), order.len(), "without read slots, each transfer needs one search");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold));
+}
+
 /// #33250: a Body Transfer reads only the bodies it moves and the two components it moves them
 /// between. After an edit of another body before it, it is taken from the cache, not built again
 /// (on a design of 743 transfers, Remove History built every one of them three times); after an
@@ -17552,6 +17595,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     auto_thread_diameter: false,
                     saved_drill_for: None,
                     clearance: None,
+                    min_wall: None,
                     allowance: None,
                     thread_depth: None,
                     hand: Default::default(),
@@ -23759,6 +23803,7 @@ fn sheet_flange(p: Vec3) -> FeatureKind {
         k_factor: None,
         bend_allowance: None,
         open_picks: Vec::new(),
+        setback_from: Vec::new(),
     }
 }
 

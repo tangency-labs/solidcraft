@@ -6330,6 +6330,7 @@
   "prefs.plugin_slot_ribbon": "Dải băng: {name} (thẻ không được nhận diện xuất hiện trong Plugin)",
   "prefs.plugin_theme_unavailable": "Chủ đề {name} không khả dụng (plugin của nó đã tắt hoặc bị gỡ, hoặc không đọc được tệp); chủ đề mặc định đang bật.",
   "prefs.plugin_themes": "Chủ đề: {names}",
+  "prefs.plugin_view_listener": "Làm mới khi khung nhìn dừng lại ({entry}); không thể chỉnh sửa, ghi tệp hoặc bắt đầu tác vụ",
   "prefs.plugins_advanced_limits": "Hiện giới hạn nhiên liệu và bộ nhớ nâng cao",
   "prefs.plugins_advanced_limits_tip": "Hiển thị giới hạn nhiên liệu và bộ nhớ áp dụng cho mọi trình bổ trợ. Tắt: chúng vẫn được thu gọn.",
   "prefs.plugins_enabled": "Đã bật",

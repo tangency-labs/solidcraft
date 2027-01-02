@@ -62,9 +62,10 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends,
-    seam_turns_off_contacts, seam_turns_off_rolled_joins, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
+    seam_ends_at_a_corner, seam_turns_for_open_round, seam_turns_off_chain,
+    seam_turns_off_chain_ends, seam_turns_off_contacts, seam_turns_off_rolled_joins, seams_back,
+    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
+    turn_seams, turn_seams_for_good, TurnedSeam,
 };
 use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
@@ -3767,7 +3768,71 @@ fn chained_to_one_of(
         .any(|&o| chain_of(o).is_some_and(|(_, chain)| chain == own)))
 }
 
-/// The original overflow split first, then, only if refused, the same construction
+/// The pairs of `edges` that must be built in one pass for the ball at a corner of `b`. A ball closes
+/// a corner where three or more edges meet, every one of them is in `edges` with one radius (`sizes`,
+/// one per edge), and all are convex or all concave. The pairs are each two edges at that corner. An
+/// asked edge that ends at one of these edges belongs to them too, and so on along the chain: built
+/// later, it would not meet the first rounds at an inside corner.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn ball_pairs(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Vec<[EdgeId; 2]>> {
+    let size = |e: EdgeId| {
+        edges
+            .iter()
+            .position(|&x| x == e)
+            .and_then(|i| sizes.get(i))
+    };
+    let mut corners: Vec<(Vec<EdgeId>, bool)> = Vec::new();
+    let mut seen = Vec::new();
+    for &e in edges {
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            let at = vertex::edges(b, v, None)?;
+            let picked: Vec<EdgeId> = at.iter().copied().filter(|x| edges.contains(x)).collect();
+            let mut ball = at.len() > 2
+                && picked.len() == at.len()
+                && picked
+                    .iter()
+                    .all(|&x| size(x).is_some() && size(x) == size(e));
+            if ball {
+                // an edge whose side cannot be told makes no ball here, and refuses nothing
+                let side = is_concave_edge(k, b, e).ok();
+                for &x in &picked {
+                    ball = ball && side.is_some() && is_concave_edge(k, b, x).ok() == side;
+                }
+            }
+            corners.push((picked, ball));
+        }
+    }
+    let mut kept: Vec<EdgeId> = Vec::new();
+    let mut pairs = Vec::new();
+    while let Some(i) = corners
+        .iter()
+        .position(|(picked, ball)| *ball || picked.iter().any(|e| kept.contains(e)))
+    {
+        let (picked, _) = corners.swap_remove(i);
+        pairs.extend(
+            picked
+                .windows(2)
+                .filter_map(|w| <[EdgeId; 2]>::try_from(w).ok()),
+        );
+        kept.extend(picked);
+    }
+    Ok(pairs)
+}
+
+/// The split of [`overflow_first_split`], tried in this order. First the rounds that share a
+/// corner's ball are kept together ([`ball_pairs`]), where there is such a corner. Then
+/// the original overflow split, then, only if refused, the same construction
 /// with fitting tangent joins coupled too. Both attempts keep mandatory pairs.
 /// A saved untouched input supplies the retry; a successful first result is returned
 /// immediately, and two refusals keep the first one's message and session notes.
@@ -3841,6 +3906,43 @@ fn overflow_first(
             Ok(made) => Ok(finish_under(k, made, expect, contract)?.map(|(made, _)| made)),
             Err(e) => Ok(Err(e)),
         }
+    };
+    // A round that goes first alone leaves the others no corner to close with a ball
+    // (tangency-labs/solidcraft#44355), so the rounds of a ball first go together. Where that does
+    // not build, everything below runs as it does without a ball.
+    let balls = if matches!(section(sizes), Section::Round(_)) {
+        ball_pairs(k, b, edges, sizes)?
+    } else {
+        Vec::new()
+    };
+    let before = if balls.is_empty() {
+        None
+    } else {
+        fresh.snapshot().ok().zip(b.snapshot().ok())
+    };
+    let fresh = if let Some((untouched, classified)) = before {
+        let mut joined = coupled.to_vec();
+        joined.extend(balls);
+        let kept = crate::attempts::run_nested("ops.session.overflow_with_balls", || {
+            run(k, b, fresh, &joined, dropped)
+        });
+        match kept {
+            Ok(Ok(made)) => return Ok(Ok(made)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        k.blend_face_log.clone_from(&log);
+        crate::session::note_back(note);
+        crate::session::failure_back(failure.clone());
+        restore_notes(noted);
+        dropped.copy_from_slice(&dropped_before);
+        let mut again = Brep::default();
+        again.restore(untouched);
+        b.restore(classified);
+        again
+    } else {
+        fresh
     };
     let first = run(k, b, fresh, coupled, dropped);
     match &first {
@@ -5312,7 +5414,8 @@ impl NamedEdge {
 
 /// Whether a seam in the way of a blend can be behind its refusal `refused`
 /// ([`with_end_seams_turned`]): a size said not to fit where a contact line or a corner was not
-/// found, a step that failed, or a result that is no solid. A refusal that names what is wrong
+/// found, a step that failed, or a result that is no solid. A corner refused without a reason is
+/// one too, where a seam ends at a corner ([`turn_end_seams`]). A refusal that names what is wrong
 /// with the shape itself is not one: a hole or boss in the band, bands that overlap, a round that
 /// fades to nothing or anything else the kernel says it does not build.
 fn a_seam_can_refuse(refused: &Error) -> bool {
@@ -5322,6 +5425,7 @@ fn a_seam_can_refuse(refused: &Error) -> bool {
             ..
         } => false,
         Error::NotSolid | Error::NotSolidBecause(..) => true,
+        Error::CornerUnsupported { why, .. } => why.is_none(),
         Error::TooLarge { why, .. } => matches!(
             why,
             None | Some(
@@ -5375,7 +5479,8 @@ fn with_end_seams_turned(
             return Err(Error::ChangedMeanwhile);
         }
         let places: Vec<usize> = named.iter().map(|edge| edge.place).collect();
-        let Some(pieces) = turn_end_seams(&copy, &places, asked)? else {
+        let at_a_corner = matches!(refused, Error::CornerUnsupported { .. });
+        let Some(pieces) = turn_end_seams(&copy, &places, asked, at_a_corner)? else {
             return Ok(None);
         };
         let made = build(
@@ -5444,7 +5549,8 @@ struct TurnedPieces {
 /// Turns the seams of `copy` near the ends of its edges at `places`, the edges of `asked`, out of
 /// their way ([`seam_turns_off_chain_ends`]). `None` where there are none, or where two edges asked
 /// for between the same two faces ask for different blends: after the turn their pieces are told by
-/// their faces.
+/// their faces. `None` too where the blend was refused for a corner (`at_a_corner`) and no seam
+/// ends at one ([`seam_ends_at_a_corner`]): a seam elsewhere is not what a corner is refused for.
 ///
 /// # Errors
 /// Those of the turns.
@@ -5452,6 +5558,7 @@ fn turn_end_seams(
     copy: &Body,
     places: &[usize],
     asked: AskedPieces<'_>,
+    at_a_corner: bool,
 ) -> Result<Option<TurnedPieces>> {
     let faces_of = |b: &Brep, e: EdgeId| {
         let mut faces = edge::faces(b, e, None)?;
@@ -5471,11 +5578,14 @@ fn turn_end_seams(
             chain.push(e);
             between.push(faces_of(b, e)?);
         }
+        if at_a_corner && !seam_ends_at_a_corner(k, b, &chain)? {
+            return Ok(Ok(None));
+        }
         let turns = seam_turns_off_chain_ends(k, b, &chain)?;
         if turns.is_empty() {
             return Ok(Ok(None));
         }
-        turn_seams(k, b, turns)?;
+        turn_seams_for_good(k, b, turns)?;
         // a turn that joins two pieces may keep either one's edge for both
         let gone: Vec<usize> = (0..chain.len())
             .filter(|&i| chain.get(i).is_some_and(|e| !b.edge_list().contains(e)))
