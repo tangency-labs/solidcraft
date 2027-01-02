@@ -1347,6 +1347,14 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                             return;
                         }
                     }
+                    // One point (often a line's end, clicked instead of the line) has no size. Let
+                    // go of it, so that the next click on the line measures the line.
+                    Err(_) if lone_point(app, &tool.picks) => {
+                        tool.picks.clear();
+                        tool.point_picks.clear();
+                        tool.preselected = false;
+                        app.set_status(tr!("sketch.dimension_one_point"), true);
+                    }
                     Err(error) => app.set_status(error, true),
                 }
             }
@@ -1356,6 +1364,15 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     if !tool.finished && !text_placed && !crate::sketch_tools::image_placement_finished(&tool) {
         app.tool = Some(tool);
     }
+}
+
+/// Whether a dimension's `picks` are one point and nothing else: a point of the sketch being edited,
+/// or a body's vertex. An axis or a plane waiting for its second pick is not one.
+fn lone_point(app: &SolveApp, picks: &[String]) -> bool {
+    let [id] = picks else { return false };
+    let sketch = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok());
+    sketch.is_some_and(|sk| sk.curve_index(id).is_none() && sk.resolve_point(id).is_some())
+        || serde_json::from_str::<Value>(id).is_ok_and(|pick| pick.get("vertex").is_some())
 }
 
 /// A single edge still measures its length; a second pick uses the snapped midpoints.

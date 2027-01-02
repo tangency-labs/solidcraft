@@ -25,7 +25,7 @@ use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
-use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
+use solidcraft_ui_intent::form::{ResultGroup, ResultList, ResultRow, ResultSeverity};
 use solidcraft_ui_text::format;
 
 use crate::SolveApp;
@@ -599,14 +599,21 @@ fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
     }
     let several = report.names.len() > 1;
     let mut left = MAX_ROWS;
-    // The groups shown, by their place in `Group::ALL`.
+    // The rows shown, by their group's place in `Group::ALL` and their own in it.
     let mut places = Vec::new();
     let mut groups = Vec::new();
     for (place, group) in Group::ALL.into_iter().enumerate() {
         let Some(rows) = report.groups.get(place).filter(|rows| !rows.is_empty() && left > 0) else { continue };
-        let rows: Vec<ResultRow> = rows.iter().take(left).map(|row| shown_row(app, row, several)).collect();
+        let rows: Vec<ResultRow> = rows
+            .iter()
+            .take(left)
+            .enumerate()
+            .map(|(i, row)| {
+                places.push((place, i));
+                ResultRow { pick: Some(places.len() - 1), ..shown_row(app, row, several) }
+            })
+            .collect();
         left -= rows.len();
-        places.push(place);
         groups.push(ResultGroup { key: group.key().into(), label: group.label().into(), severity: group.severity(), rows, ..Default::default() });
     }
     let shown = MAX_ROWS - left;
@@ -614,16 +621,25 @@ fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
         let text = tr!("check_body.first_of", shown = &shown.to_string(), total = &total.to_string());
         host.show([Field::hint("check_body_first_of", &text)]);
     }
-    let selected = report.row.and_then(|(group, row)| Some((places.iter().position(|p| *p == group)?, row)));
-    let mut clicked = None;
+    let mut picked = report.row.and_then(|row| places.iter().position(|p| *p == row));
+    let mut clicked = false;
     let columns = [tr!("check_body.place"), tr!("check_body.found")];
     let answer = report.started.to_bits();
-    let control = Control::PickedResults { id: "check_body", answer, columns, groups, selected, clicked: &mut clicked };
-    host.show([Field::control("check_body_list", control)]);
-    if let Some((group, row)) = clicked
-        && let Some(place) = places.get(group)
-    {
-        report.row = Some((*place, row));
+    // A picked row's name is a place on a body; what was found there is the longer text.
+    let list = ResultList {
+        id: "check_body",
+        answer,
+        columns,
+        widths: [1.0, 1.7],
+        groups,
+        picked: Some(&mut picked),
+        clicked: Some(&mut clicked),
+        reveal: None,
+    };
+    host.show([Field::control("check_body_list", Control::Results(list))]);
+    // Also the row picked already: the view may have moved on from it.
+    if clicked && let Some(place) = picked.and_then(|at| places.get(at)) {
+        report.row = Some(*place);
         if let Some(row) = report.row() {
             frame(app, row);
         }

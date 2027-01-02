@@ -2104,6 +2104,31 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
     }
+    /// W237: a fillet asked on the rounded top edges (r 4) of two plates 100 x 300 x 8, 2 mm apart, is saved as the butt weld through the gap
+    /// between them, and the reply says so. With a flat face 300 (8 x 2 + 2 x 4² (1 - π/4)) = 6860.18 mm³.
+    #[test]
+    fn a_fillet_on_two_rounded_edges_is_saved_as_the_weld_through_their_gap_w237() {
+        let mut s = Session::default();
+        for (name, from, edge) in [("A", -101.0, -1.0), ("B", 1.0, 1.0)] {
+            s.execute("solid.box", &json!({"corner":[from,-150,0],"length":100,"width":300,"height":8,"operation":"new","body_name":name})).unwrap();
+            s.execute("solid.fillet", &json!({"edges":[[edge,0,8]],"radius":4,"body":name})).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let half = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let pick = |name: &str, side: f64| {
+            let at = [side * (5.0 - half), 0.0, 4.0 + half];
+            let (_, index) = world.body(name).unwrap().body.nearest_face(at.into()).unwrap();
+            json!({"body":name,"index":index,"face":at})
+        };
+        let p = json!({"weld_type":"fillet","face":"flat","size":{"a":3},"picks":{"line":[pick("A", -1.0), pick("B", 1.0)]}});
+        let r = s.execute("weld.create", &p).unwrap();
+        let told = |words: &str| r["notes"].as_array().is_some_and(|n| n.iter().any(|n| n.as_str().is_some_and(|n| n.contains(words))));
+        assert!(told("through the gap between them, not a fillet") && !told("two round bars"), "{r}");
+        let saved = &s.doc.welds[0];
+        assert_eq!((saved.settings.weld_type.as_str(), saved.settings.groove.as_str()), ("butt", "u"));
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+    }
     /// W646 (his ruling, 19 Dec: one weld and symbol per connected run): two stems 40 long on a plate, both feet
     /// in one weld.create: a weld each, a4 flat = 16 mm² by 40 = 640 mm³, in one undo step. Two feet that meet at a
     /// stem's corner are one weld. With one of the two welded already nothing is made. weld.like does the same.
@@ -2145,6 +2170,49 @@ mod weld_tests {
         let made = s.execute("weld.like", &behind).unwrap();
         assert_eq!((ids(&s).len(), &made["all"]), (3, &json!(ids(&s)[1..])), "{made}");
         assert!(s.doc.welds.iter().all(|w| w.settings.size["a"] == 4.0 && w.settings.face == "flat"));
+    }
+    /// W219: a fillet on a torn corner of a folded tray and on the seam up from it is one weld, as an edge weld on the same picks is, whichever
+    /// is picked first. There a bend's end meets its own wall's end in an edge, which was read as a corner of its own: two welds were made, the
+    /// corner in both. Sheet 4, bends 5 inside, 0.2 apart: the walls end 4 + 0.1 √2 off the sharp corner, so up the seam 31 long the flat
+    /// section is (4.1414² - 0.1414²) / 2 = 8.566 mm², 265.54 mm³, and the corner under it comes on top.
+    #[test]
+    fn a_fillet_on_a_torn_corner_and_its_seam_is_one_weld_w219() {
+        let mut s = Session::default();
+        let rule =
+            json!({"name":"S4","thickness":"4 mm","k_factor":0.5,"bend_radius":"5 mm","corner_relief_shape":"tear","gap":"0.2 mm","active":true});
+        for (cmd, p) in [
+            ("sheet.manage_rules", rule),
+            ("sketch.create", json!({"plane":"XY","name":"Base"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[60, 60]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch":"Base","body_name":"Tray"})),
+            ("sheet.flange", json!({"type":"edge","edges":[[30, 0, 4], [0, 30, 4]],"height":"40 mm","angle":"90 deg"})),
+        ] {
+            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let wall = 4.0 + 0.1 * std::f64::consts::SQRT_2;
+        let world = s.world_state().unwrap();
+        let pick = |p: [f64; 3]| json!({"body":"Tray","index":world.body("Tray").unwrap().body.nearest_face(p.into()).unwrap().1,"face":p});
+        // halfway through the sheet: on each bend's end, halfway round it, and on each wall's end
+        let [corner, seam] =
+            [[[5.535_176_772, 4.050_252_532, 4.050_252_532], [4.050_252_532, 5.535_176_772, 4.050_252_532]], [[wall, 2.0, 24.5], [2.0, wall, 24.5]]]
+                .map(|on| on.map(pick));
+        let mut laid = |kind: &str, line: &[Value]| {
+            let p = json!({"weld_type":kind,"face":"flat","size":if kind == "fillet" { json!({"a":3}) } else { json!({}) },"picks":{"line":line}});
+            let made = s.execute("weld.create", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert!(s.doc.welds.len() == 1 && made.get("all").is_none(), "{kind}: {made}");
+            let beads: Vec<f64> = s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).collect();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(beads.len(), 1, "{kind}: {beads:?}");
+            beads[0]
+        };
+        let edge = laid("edge", &[corner.as_slice(), seam.as_slice()].concat());
+        for line in [[corner.as_slice(), seam.as_slice()].concat(), [seam.as_slice(), corner.as_slice()].concat()] {
+            let fillet = laid("fillet", &line);
+            assert!((fillet - edge).abs() < 1e-6 * edge, "{fillet} as a fillet, {edge} as an edge weld");
+        }
+        let up = laid("fillet", &seam);
+        assert!((up - 265.54).abs() < 0.1 && edge > up + 1.0, "{up} up the seam, {edge} with the corner");
     }
     /// SY26: one weld.create for fillets with four clicks: a web's foot, the end of a plate in a 2 mm gap, a stud's foot and the wall of a
     /// hole. What takes a fillet has one, and each click that takes none is told with the weld that goes there (#24180 W7); all of it was
@@ -22700,6 +22768,44 @@ fn combine_cut_offset_leaves_a_clearance() {
     // Shrunk 1 mm, for a press fit: the cube 8³.
     run(&mut s, "parameters.change", json!({"name": "gap", "expression": "-1 mm"}));
     assert!(rel(vol(&s, "Block"), 32000.0 - 8.0f64.det_powi(3)) < 1e-9, "{}", vol(&s, "Block"));
+}
+
+/// #42250: a sharp Combine clearance consumes the r3 inside round of an L-shaped tool.
+/// The 60 x 60 x 30 tool has a 35 x 35 corner notch. Grown by d, its sharp volume is
+/// ((60 + 2d)^2 - 35^2)(30 + 2d); until d = 3 the round adds
+/// (1 - pi/4)(3 - d)^2(30 + 2d). Subtract from the enclosing block's 700000 mm^3:
+/// 602378.7035 at d = 2, 587284 at d = 3, and 570838 at d = 4.
+#[cfg(feature = "solidcore")]
+#[test]
+fn combine_cut_sharp_offset_consumes_inside_round() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 70, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [15, 15, 20], "length": 60, "width": 60, "height": 30, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.box", json!({"corner": [40, 40, 19], "length": 40, "width": 40, "height": 32, "operation": "cut", "targets": ["Tool"]}));
+    run(&mut s, "solid.fillet", json!({"body": "Tool", "edges": [[40, 40, 35]], "radius": 3}));
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": "gap", "offset_edges": "sharp", "keep_tools": true}),
+    );
+    for d in [2.0_f64, 2.99, 3.0, 3.0001, 4.0] {
+        if d != 2.0 {
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": format!("{d} mm")}));
+        }
+        let side = 60.0 + 2.0 * d;
+        let radius = (3.0 - d).max(0.0);
+        let grown = (side * side - 35.0 * 35.0 + (1.0 - PI / 4.0) * radius * radius) * (30.0 + 2.0 * d);
+        let expected = 700_000.0 - grown;
+        let state = s.model.state();
+        let block = &state.body("Block").unwrap().body;
+        let volume = solidcraft_kernel::measure(block).unwrap().volume;
+        assert!((volume - expected).abs() <= 1e-9 * expected, "d {d}: {volume} vs {expected}");
+        assert!(block.is_manifold_solid().unwrap(), "d {d}");
+        let tool = solidcraft_kernel::measure(&state.body("Tool").unwrap().body).unwrap().volume;
+        let original = (60.0 * 60.0 - 35.0 * 35.0 + (1.0 - PI / 4.0) * 9.0) * 30.0;
+        assert!((tool - original).abs() <= 1e-9 * original, "d {d}: the tool stays as made: {tool}");
+    }
 }
 
 /// solidcore#3690: a tool with a side extruded from a control-point spline cuts with its clearance.

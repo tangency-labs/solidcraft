@@ -1835,6 +1835,7 @@ pub fn install_checks() {
     #[cfg(target_arch = "wasm32")]
     solidcraft_doc::sketch::set_font_file_reader(read_font_file);
     solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
+    solidcraft_doc::worker_scope::set_later_carrier(carry_on);
 }
 
 /// A font file kept here, at most `max` bytes (#35442). Only the browser reads fonts this way:
@@ -1852,6 +1853,14 @@ fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
     let hosts = current_allowed_hosts();
     let refusals = refusal_count();
     Arc::new(move |f: &mut dyn FnMut()| counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
+}
+
+/// This thread's scope alone, for work that goes on beside it and may outlast the action that
+/// started it: the servers allowed for that action are not allowed there, and a path refused there
+/// is not counted here, where another plugin may run by then ([`refused_paths`]).
+fn carry_on() -> solidcraft_doc::worker_scope::Carried {
+    let scope = current_scope();
+    Arc::new(move |f: &mut dyn FnMut()| counting_into(&Arc::default(), || scoped(scope.clone(), &mut *f)))
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -2399,6 +2408,30 @@ mod tests {
             });
             assert_eq!(super::refused_paths(), before + 2);
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Work that goes on beside the action that started it keeps its folders, not the servers
+    /// allowed for it, and what is refused there does not count for the thread that started it.
+    #[test]
+    fn work_that_goes_on_keeps_the_folders_alone() {
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-goes-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = super::temp_dir().join("solidcraft-vfs-goes-on-outside.txt").to_string_lossy().into_owned();
+        let before = super::refused_paths();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hosts = ["server".to_string()];
+        let work = super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            super::allowing_hosts(&hosts, || {
+                solidcraft_doc::worker_scope::carrying(move || {
+                    let _ = tx.send((super::check(&outside).is_err(), super::current_allowed_hosts()));
+                })
+            })
+        });
+        assert!(super::current_scope().is_none(), "started after the action ended");
+        std::thread::spawn(work).join().unwrap();
+        assert_eq!(rx.recv().unwrap(), (true, Vec::new()));
+        assert_eq!(super::refused_paths(), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
