@@ -1,0 +1,1 @@
+boolean: an intersection with a vertex clear of a solid operand is refused, not returned with material that operand does not hold (#38144)

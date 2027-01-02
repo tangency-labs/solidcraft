@@ -783,6 +783,12 @@ pub fn projection_weld_as_found(
     Ok(ProjectionFound { pieces, notices })
 }
 
+/// How many zone tolerances wide an edge zone on curved sheets has to be to be drawn. It is cut by
+/// its outline's inner and outer wall, and where those are only a few tolerances apart the kernel
+/// can take them for one: at two (2e-5 mm) the cut kept the whole slab, over 5 mm across, for a mark
+/// of 3e-6 mm³ (#38192). At ten the zone is a ten-thousandth of a millimetre wide.
+const THIN_EDGE: f64 = 10.0;
+
 /// A projection's overall size across: a round's or a ring's outer diameter, an oval's length.
 fn overall(shape: ProjectionShape) -> f64 {
     match shape {
@@ -794,7 +800,8 @@ fn overall(shape: ProjectionShape) -> f64 {
 /// The look A marks of oval or ring projection `p` of overall size `size` at `site` on curved
 /// sheets ([`projection_weld_on`]): on each outer face, each zone is the flat zone's profile run
 /// along the line through the stack, cut from the face's footprint thickened by the marks'
-/// thickness ([`mark_slab`]); an edge zone held to the band by the room is not drawn. The face of
+/// thickness ([`mark_slab`]); an edge zone held to the band by the room, or no more than
+/// [`THIN_EDGE`] wider, is not drawn. The face of
 /// `dimple` has the flat weld's dished marks where it is the picked face and flat, so square to the line, else the
 /// zones cut from the dish on the face ([`Laid::dished`]). The refusals of one projection come as those of projection 0.
 fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, dimple: Option<SpotSide>, tol: f64) -> Result<Vec<SpotPiece>> {
@@ -840,6 +847,11 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, dimple: O
             Top::Dish { rim, middle } => laid.dished((p.shape, extent), [rim, middle], (on, out), &frame, (&face_sheet, reach))?,
         };
         for (k, zone) in laid.zones() {
+            // nor is an edge zone too thin to cut: one held to the band's width (no room past it, or a
+            // hair more)
+            if zone == SpotZone::Edge && r[k + 1] - r[k] <= THIN_EDGE * tol {
+                continue;
+            }
             let columns = match p.shape {
                 ProjectionShape::Elongated { .. } => laid.oval_zone(extent, k, [-reach, reach], &prism)?,
                 _ => vec![solidcraft_kernel::union_all(&laid.ring_zone(extent, k, &prism)?.iter().collect::<Vec<_>>())?],
