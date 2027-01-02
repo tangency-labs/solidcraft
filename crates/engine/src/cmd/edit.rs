@@ -2888,7 +2888,10 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
-        note: r.and_then(|r| r.info_note(&s.doc)),
+        note: r.and_then(|r| r.info_note(&s.doc)).or_else(|| {
+            let moved = matches!(f.kind, FeatureKind::BodyTransfer { .. });
+            moved.then(|| solidcraft_doc::pieces_left_notes(&s.doc, &s.model.state()).remove(&f.id)).flatten()
+        }),
         notice: super::features::kept_separate_notice(s, f.id),
         report: feature_report(s, &f.kind, f.id),
         created_bodies,
@@ -3516,8 +3519,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         false,
         s.doc.feature_index(id),
     )?;
-    if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &nf.kind {
+    if let FeatureKind::BodyTransfer { bodies, from, to, transform, pieces_left } = &nf.kind {
         solidcraft_doc::validate_body_transfer(&s.doc, &solidcraft_doc::plain(bodies), *from, *to, transform)?;
+        solidcraft_doc::validate_pieces_left(pieces_left.as_deref())?;
         nf.component = *to;
     }
     // Cell Grid refuses what its command refuses: a voronoi field on another shape would be stored

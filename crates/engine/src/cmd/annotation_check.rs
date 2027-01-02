@@ -344,7 +344,7 @@ pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls
         ModelControls::Edge { edge, .. } if edge.path.is_empty() => (&edge.body, edge.origin_feature),
         _ => return None,
     };
-    let owner = s.doc.body_component(body, feature);
+    let owner = s.doc.body_component_in(&s.model.state(), body, feature);
     (owner != plane.component).then_some((body.as_str(), owner))
 }
 

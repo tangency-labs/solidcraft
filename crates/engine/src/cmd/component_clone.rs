@@ -877,14 +877,64 @@ fn copied_piece<'a>(
     bases.iter().filter_map(on_base).collect()
 }
 
-fn is_external_entry(f: &Feature, selected: &BTreeSet<u64>, body_name: &str, origin: &Source<'_>, source: &Document) -> bool {
+/// The pieces that each transfer of `feats` took along with the bodies it names (`pieces_left`), by
+/// the transfer's id.
+fn pieces_taken<'a>(
+    feats: impl IntoIterator<Item = &'a Feature>,
+    origin: &Source<'_>,
+    body_comp: &dyn Fn(&solidcraft_doc::ModelBody) -> u64,
+) -> BTreeMap<u64, Vec<String>> {
+    let mut taken = BTreeMap::new();
+    for f in feats {
+        if f.suppressed || !matches!(f.kind, FeatureKind::BodyTransfer { pieces_left: Some(_), .. }) || !origin.model.result_is_active(f.id) {
+            continue;
+        }
+        let Some(after) = origin.model.result_state(f.id) else { continue };
+        let pieces = pieces_moved(&f.kind, &origin.model.state_before(f.id), &after, body_comp);
+        if !pieces.is_empty() {
+            taken.insert(f.id, pieces);
+        }
+    }
+    taken
+}
+
+/// The bodies that transfer `kind` moved without naming them, from the states `before` and `after` it.
+pub(crate) fn pieces_moved(
+    kind: &FeatureKind,
+    before: &solidcraft_doc::ModelState,
+    after: &solidcraft_doc::ModelState,
+    body_comp: &dyn Fn(&solidcraft_doc::ModelBody) -> u64,
+) -> Vec<String> {
+    let FeatureKind::BodyTransfer { bodies, from, to, pieces_left: Some(_), .. } = kind else { return Vec::new() };
+    if from == to {
+        return Vec::new();
+    }
+    let was = before.bodies_by_name();
+    let named: BTreeSet<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    let came = |b: &&solidcraft_doc::ModelBody| {
+        b.transferred
+            && b.component == *to
+            && !named.contains(b.name.as_str())
+            && was.get(b.name.as_str()).copied().is_some_and(|was| body_comp(was) == *from)
+    };
+    after.bodies.iter().filter(came).map(|b| b.name.clone()).collect()
+}
+
+fn is_external_entry(
+    f: &Feature,
+    selected: &BTreeSet<u64>,
+    body_name: &str,
+    taken: &BTreeMap<u64, Vec<String>>,
+    origin: &Source<'_>,
+    source: &Document,
+) -> bool {
     !f.suppressed
         && matches!(
             &f.kind,
             FeatureKind::BodyTransfer { bodies, from, to, .. }
                 if !selected.contains(from)
                     && selected.contains(to)
-                    && bodies.iter().any(|b| *b == body_name)
+                    && (bodies.iter().any(|b| *b == body_name) || taken.get(&f.id).is_some_and(|names| names.iter().any(|n| n == body_name)))
                     && origin.model.result_is_active(f.id)
                     && origin
                         .model
@@ -1287,10 +1337,11 @@ fn build_to(
     // A piece a copied join splits off a body from outside is made again by the join's copy.
     let split_here: BTreeSet<&str> = split.values().flatten().map(|(name, _)| name.as_str()).collect();
     let from_outside = |b: &solidcraft_doc::ModelBody| !owned_features.contains(&b.feature) && !split_here.contains(b.name.as_str());
+    let taken = pieces_taken(&feats, origin, &source_body_comp);
     for body in state.bodies.iter().filter(|b| selected.contains(&source_body_comp(b)) && from_outside(b)) {
         // An external transfer establishes the local baseline in this graph.
         // Freeze AFTER that boundary, then replay it as an identity ownership event.
-        let entry = feats.iter().find(|f| is_external_entry(f, &selected, &body.name, origin, source));
+        let entry = feats.iter().find(|f| is_external_entry(f, &selected, &body.name, &taken, origin, source));
         if entry.is_none() && first_external_creation_slot.get(&body.name).is_some_and(|&slot| slot > 0) {
             continue;
         }
@@ -1421,8 +1472,7 @@ fn build_to(
             && origin.model.result_is_active(f.id)
         {
             let cut_idx = source.feature_index(f.id).unwrap_or(source.features.len());
-            for b_name in moved {
-                let b_key = b_name.as_ref();
+            for b_key in moved.iter().map(|b| b.0.as_str()).chain(taken.get(&f.id).into_iter().flatten().map(String::as_str)) {
                 if initial_entry_feature.get(b_key) == Some(&f.id) {
                     continue;
                 }

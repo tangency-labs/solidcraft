@@ -99,7 +99,7 @@ impl CopyMaps<'_> {
     /// The copy of `face`, and how far its copy is from it.
     fn face(&self, doc: &Document, places: &[(u64, Vec<u64>, Mat)], face: &ModelFace) -> Option<(ModelFace, Mat)> {
         let (body, origin_feature, name, path) = self.topology(&face.body, face.origin_feature, &face.name, &face.path)?;
-        let motion = self.motion(doc, places, self.source.body_component(&face.body, face.origin_feature), &face.path)?;
+        let motion = self.motion(doc, places, self.source.body_component_in(self.state, &face.body, face.origin_feature), &face.path)?;
         Some((ModelFace { body, origin_feature, name, path }, motion))
     }
 

@@ -610,7 +610,7 @@ fn local_replayed_features(
     for src in &sources {
         if src.component != f.component
             || super::kept_in(doc, before, f.component, src).is_some()
-            || crate::body_transfer::carried_between(doc, src.id, f.id, &[]).1.is_some_and(|c| c != f.component)
+            || crate::body_transfer::carried_between(doc, before, src.id, f.id, &[]).1.is_some_and(|c| c != f.component)
         {
             return false;
         }
@@ -1250,7 +1250,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     crate::frame::TrimTarget::Body { body } => body_owned_by(doc, components, before, &body.0, f.component),
                 })
         }
-        FeatureKind::BodyTransfer { bodies, from, to, transform } => {
+        // The pieces it takes along are of `from` too ([`crate::body_transfer::later_pieces`]).
+        FeatureKind::BodyTransfer { bodies, from, to, transform, pieces_left: _ } => {
             no_attachments(f)
                 && !bodies.is_empty()
                 && crate::body_transfer::valid_transfer_matrix(transform)

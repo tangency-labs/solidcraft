@@ -1058,6 +1058,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let (timeline, timeline_total, timeline_truncated) = if timeline_detail == TimelineDetail::Left {
         (None, None, None)
     } else {
+        let pieces_left = solidcraft_doc::pieces_left_notes(&s.doc, &s.model.state());
         let total = s.doc.features.len();
         let start = req_offset.min(total);
         let end = match limit {
@@ -1075,7 +1076,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let r = s.model.result(f.id);
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
-                let note = r.and_then(|r| r.info_note(&s.doc));
+                let note = r.and_then(|r| r.info_note(&s.doc)).or_else(|| pieces_left.get(&f.id).cloned());
                 let notice = super::features::kept_separate_notice(s, f.id);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {

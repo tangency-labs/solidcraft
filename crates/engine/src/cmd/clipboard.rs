@@ -356,7 +356,7 @@ fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<MadeIn> {
 /// gone or rolled back when it is pasted, and a transfer that took the body out of the frame it was
 /// made in is not pasted.
 fn made_in(s: &Session, f: &solidcraft_doc::Feature, body: &solidcraft_doc::ModelBody) -> Option<MadeIn> {
-    let (carried, _) = solidcraft_doc::carried_between(&s.doc, body.feature, f.id, std::slice::from_ref(&body.name));
+    let (carried, _) = solidcraft_doc::carried_between(&s.doc, &s.model.state_before(f.id), body.feature, f.id, std::slice::from_ref(&body.name));
     Some((body.feature, solidcraft_doc::mat_inverse(&carried)?))
 }
 

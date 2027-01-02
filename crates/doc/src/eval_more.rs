@@ -266,7 +266,7 @@ pub(super) fn emboss_seed(
                 Err(_) => None,
             };
             let at = on_wall.map_or_else(|| under_profiles(&was.body, &hit, &plane, &profiles.regions), |(_, at)| at);
-            let (carry, _) = crate::body_transfer::carried_between(doc, src.id, copier.id, std::slice::from_ref(&face.body.0));
+            let (carry, _) = crate::body_transfer::carried_between(doc, st, src.id, copier.id, std::slice::from_ref(&face.body.0));
             if crate::is_identity(&carry) {
                 (plane, at, on_wall.is_some())
             } else {

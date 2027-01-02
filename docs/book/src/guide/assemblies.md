@@ -38,6 +38,11 @@ take them along, start **Create Components from Bodies** from the **ASSEMBLE** t
 history along** (`history`). A sketch or a feature that something else still uses stays, and a
 message says why.
 
+When a later change cuts such a body in two, as a slot made deeper does, both pieces are in the
+component. A piece that was already there when the component was made, and that you didn't pick,
+stays where it was. So does any piece that a later change adds then, as it can be a part of that
+one: **Move Bodies to Component** puts it with the others.
+
 <video src="../media/assemblies/components.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Right-clicking the Bodies folder and choosing Create Components from Bodies: Leaf A and Leaf B become components, Leaf A grounded"></video>
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then

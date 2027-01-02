@@ -57,7 +57,13 @@ fn generated_assembly(parts: usize) -> Document {
     for (part, feature) in made {
         let (to, m) = comps[part / 4 % groups];
         for b in state.bodies.iter().filter(|b| b.feature == feature) {
-            let kind = FeatureKind::BodyTransfer { bodies: vec![BodyName::from(&b.name)], from: 0, to, transform: mat_inverse(&m).unwrap() };
+            let kind = FeatureKind::BodyTransfer {
+                bodies: vec![BodyName::from(&b.name)],
+                from: 0,
+                to,
+                transform: mat_inverse(&m).unwrap(),
+                pieces_left: None,
+            };
             doc.add_feature(kind, None).unwrap();
         }
     }

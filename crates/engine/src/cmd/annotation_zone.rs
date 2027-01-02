@@ -163,7 +163,9 @@ impl<'a> Place<'a> {
             }
         }
         let picked = match &frame.controls {
-            ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(face.path.as_slice()),
+            ModelControls::Face { face, .. } if doc.body_component_in(&model.state(), &face.body, face.origin_feature) == plane.component => {
+                Some(face.path.as_slice())
+            }
             _ => None,
         };
         Ok((frame, Place { doc, model, component: plane.component, path: asked.or(picked), asked: asked.is_some() }))
@@ -228,7 +230,7 @@ impl<'a> Place<'a> {
     /// A face of another component's body, saved without a placement of it, gives no zone:
     /// `annotation.check` lists it as `other_component`.
     fn flat(&self, face: &ModelFace, what: &str) -> std::result::Result<Option<FlatFace>, NoZone> {
-        let owner = self.doc.body_component(&face.body, face.origin_feature);
+        let owner = self.doc.body_component_in(&self.model.state(), &face.body, face.origin_feature);
         let path = match self.path {
             Some(path) if owner == self.component => path,
             _ if self.asked && !face.path.is_empty() => {

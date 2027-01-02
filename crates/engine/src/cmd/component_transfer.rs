@@ -120,6 +120,7 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
         return Err(bad(cmd, "pending transfer position is not a supported rigid transform"));
     }
     drop(doc);
+    let pieces_left = Some(solidcraft_doc::pieces_split_off(&s.doc, &state, name));
     for (id, transform) in captures {
         if let Some(occurrence) = s.doc_mut().occurrences.iter_mut().find(|occurrence| occurrence.id == id) {
             let prev = occurrence.transform;
@@ -131,7 +132,7 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
     if let Some(look) = inherited {
         s.doc_mut().appearances.bodies.insert(name.to_string(), look);
     }
-    let id = s.doc_mut().add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName::from(name)], from, to, transform }, None)?;
+    let id = s.doc_mut().add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName::from(name)], from, to, transform, pieces_left }, None)?;
     if let Some(feature) = s.doc_mut().feature_mut(id) {
         feature.component = to;
     }

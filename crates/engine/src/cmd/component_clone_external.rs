@@ -434,6 +434,7 @@ fn feature_touched_bodies(
     origin: &Source<'_>,
     selected: &BTreeSet<u64>,
     brought: &BTreeMap<u64, BroughtExternal>,
+    taken: &BTreeMap<u64, Vec<String>>,
     source_body_comp: &dyn Fn(&ModelBody) -> u64,
 ) -> BTreeSet<String> {
     let mut touched = BTreeSet::new();
@@ -469,6 +470,7 @@ fn feature_touched_bodies(
         for b in bodies {
             touched.insert(b.as_ref().to_string());
         }
+        touched.extend(taken.get(&f.id).into_iter().flatten().cloned());
     }
     touched.extend(f.kind.input_bodies());
     touched.extend(f.participants.iter().cloned());
@@ -620,8 +622,9 @@ pub(super) fn plan_external_features(
     }
 
     let src_idx_of: HashMap<u64, usize> = source.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    let taken = super::pieces_taken(&candidate_feats, origin, &source_body_comp);
     let touched_of: HashMap<u64, BTreeSet<String>> =
-        candidate_feats.iter().map(|f| (f.id, feature_touched_bodies(f, origin, selected, &brought, &source_body_comp))).collect();
+        candidate_feats.iter().map(|f| (f.id, feature_touched_bodies(f, origin, selected, &brought, &taken, &source_body_comp))).collect();
     let final_state = origin.model.state();
 
     let mut needed: BTreeSet<u64> = BTreeSet::new();
@@ -638,7 +641,8 @@ pub(super) fn plan_external_features(
             continue;
         }
         if let FeatureKind::BodyTransfer { bodies, .. } = &f.kind {
-            let live_reassigned = bodies.iter().any(|b| final_state.body(b.as_ref()).is_some_and(|mb| selected.contains(&source_body_comp(mb))));
+            let here = |b: &str| final_state.body(b).is_some_and(|mb| selected.contains(&source_body_comp(mb)));
+            let live_reassigned = bodies.iter().any(|b| here(&b.0)) || taken.get(&f.id).is_some_and(|pieces| pieces.iter().any(|b| here(b)));
             if live_reassigned {
                 needed.insert(f.id);
             }

@@ -1385,16 +1385,21 @@ pub(crate) fn face_feature_named(app: &SolveApp, body: &ModelBody, index: usize,
         return None;
     }
     let doc = &app.session.doc;
-    doc.feature(id).filter(|f| f.component == doc.model_body_component(body) || moved_from(doc, body.definition_name(), f.component)).map(|f| f.id)
+    doc.feature(id).filter(|f| f.component == doc.model_body_component(body) || moved_from(app, body.definition_name(), f.component)).map(|f| f.id)
 }
 
-/// Whether a transfer moves `body` out of `component`: its faces keep the names the features
-/// there gave them (Create Components from Bodies moves a body, not its features). A transfer
-/// that did not run leaves the body in `component`, which the caller accepts anyway.
-fn moved_from(doc: &solidcraft_engine::doc::Document, body: &str, component: u64) -> bool {
-    doc.features
-        .iter()
-        .any(|f| matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, .. } if *from == component && bodies.iter().any(|b| b == body)))
+/// Whether a transfer moves `body` out of `component`, named by it or as a piece it takes along:
+/// its faces keep the names the features there gave them (Create Components from Bodies moves a
+/// body, not its features). A transfer that did not run leaves the body in `component`, which the
+/// caller accepts anyway.
+fn moved_from(app: &SolveApp, body: &str, component: u64) -> bool {
+    let doc = &app.session.doc;
+    let state = app.session.model.state();
+    let along = state.body(body).map(|piece| solidcraft_engine::doc::took_along(doc, &state, piece)).unwrap_or_default();
+    doc.features.iter().any(|f| {
+        matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, .. }
+            if *from == component && (bodies.iter().any(|b| b == body) || along.contains(&f.id)))
+    })
 }
 
 /// A feature and its profile sketch, if it has one.
