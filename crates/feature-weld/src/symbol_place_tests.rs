@@ -13,6 +13,9 @@ fn the_frame_runs_along_the_joint_toward_the_side_and_across() {
     assert!(near(u, [1.0, 0.0, 0.0]) && near(s, side) && near(w, [0.0, -0.8, 0.6]), "{u:?} {s:?} {w:?}");
     assert!(near(at(run, 0.25), [10.0, 0.0, 0.0]));
     assert!(near(elbow(run, side, [10.0, 0.0, 0.0], [1.0, 10.0, 0.0]), [11.0, 6.0, 8.0]));
+    assert!(near(offset(run, side, [10.0, 0.0, 0.0], [11.0, 6.0, 8.0]).unwrap(), [1.0, 10.0, 0.0]));
+    let (arrow, by) = ([10.0, -2.0, 5.0], [-3.0, 7.5, 12.0]);
+    assert!(near(offset(run, side, arrow, elbow(run, side, arrow, by)).unwrap(), by));
     // A point takes a design axis square to its side.
     let [u, _, _] = frame([[1.0, 2.0, 3.0]; 2], [0.0, 0.0, 1.0]);
     assert!(u[2].abs() < 1e-12 && (length(u) - 1.0).abs() < 1e-12);

@@ -3394,10 +3394,9 @@ fn a_section_that_cuts_a_weld_away_hides_its_symbol() {
     assert_ne!(drawn(-10), drawn(-30));
 }
 
-/// W17 (#28067): dragging a weld's symbol moves its elbow with the shared drag, on the plane of
-/// the joint's frame that faces the screen, and saves the place in that frame
-/// (`weld.symbol.place {offset}`): one undo step for the whole drag, and the symbol is drawn where
-/// it was dropped.
+/// W17 (#28067): dragging a weld's symbol moves its elbow with the shared drag, on the plane
+/// parallel to the screen, and saves the place in the joint's frame (`weld.symbol.place {offset}`):
+/// one undo step for the whole drag, and the symbol is drawn where it was dropped.
 #[test]
 fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
     let (mut h, id) = front_spot_weld();
@@ -3408,13 +3407,61 @@ fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
     h.frames(2);
     // The point's frame: along x, toward the side (up, z), across both (-y, toward the viewer).
     let offset = h.app.session.doc.welds[0].symbol_place.and_then(|p| p.offset).expect("the drag saved a place");
-    assert!(offset[0] > 1.0 && offset[1] > 0.0 && offset[2] == 0.0, "moved on the face-on plane, right and still above: {offset:?}");
+    assert!(offset[0] > 1.0 && offset[1] > 0.0 && offset[2].abs() < 1e-9, "moved on the face-on plane, right and still above: {offset:?}");
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
     assert!(crate::dim_view::dragged().is_none(), "the drag ended");
     let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn");
     assert!((after.center().x - to.x).abs() < 4.0 && (after.center().y - to.y).abs() < 4.0, "drawn where it was dropped: {after:?} vs {to:?}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.welds[0].symbol_place, None);
+}
+
+/// A dragged weld symbol stays under the pointer, and at the depth it had in the view, from the
+/// front, from above and in tilted views, in perspective too, and from its default place or a saved
+/// one: each drag starts where the one before it, in another view, ended. Each is one undo step.
+#[test]
+fn a_dragged_weld_symbol_stays_under_the_pointer_in_every_view() {
+    use solidcraft_engine::geom::prelude::*;
+    for perspective in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.perspective = perspective;
+        h.app.preferences.perspective_fov = 45_f64.to_radians();
+        // Far enough that every drag below stays in the view, off the ribbon above it.
+        h.app.cam.distance = 300.0;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let spot = json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [40, 20, 30]}]}});
+        let id = h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap();
+        let elbow = |h: &Harness| crate::model_weld_symbols::worked(&h.app)[0].place().unwrap().elbow.map(cad_values::Vec3::from);
+        let views = [(0.0, 0.0), (0.5, 0.4), (-0.9, 1.1), (0.0, std::f64::consts::FRAC_PI_2), (2.2, 0.2), (0.7, -0.6)];
+        for (k, (yaw, pitch)) in views.into_iter().enumerate() {
+            let what = format!("perspective {perspective}, view {k}");
+            h.step(&json!({"camera": {"yaw": yaw, "pitch": pitch}})).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.view_fov() > 0.0, perspective, "{what}");
+            let side = if k % 2 == 0 { 70.0 } else { -70.0 };
+            for by in [egui::vec2(side, 0.0), egui::vec2(0.0, -side / 2.0)] {
+                let from = crate::model_weld_symbols::drawn_rect(id).unwrap_or_else(|| panic!("{what}: not drawn")).center();
+                let (to, was, steps) = (from + by, elbow(&h), h.app.session.undo.len());
+                let view = h.app.viewport.rect.expect("the view is drawn").shrink(20.0);
+                assert!(view.contains(from) && view.contains(to), "{what}: the drag {from:?} to {to:?} leaves the view {view:?}");
+                h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+                h.frames(2);
+                let after = crate::model_weld_symbols::drawn_rect(id).unwrap_or_else(|| panic!("{what}: not drawn after")).center();
+                assert!((after - to).length() < 2.0, "{what}: pulled by {by:?} it went by {:?}", after - from);
+                assert_eq!(h.app.session.undo.len(), steps + 1, "{what}: one undo step");
+                let now = elbow(&h).expect("the drag saved a place");
+                let was = was.unwrap_or(cad_values::Vec3::new(40.0, 20.0, 30.0));
+                let deeper = (now - was).dot(h.app.cam.back());
+                assert!(deeper.abs() < 1e-6, "{what}: {deeper} mm nearer the eye");
+            }
+        }
+        // Undone, the symbol is where it was before the last drag, and with the first at its default.
+        for _ in 0..2 * views.len() {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(h.app.session.doc.welds[0].symbol_place, None);
+    }
 }
 
 /// W17: the arrowhead of a weld at a point has nowhere to slide; dragging it moves the symbol and

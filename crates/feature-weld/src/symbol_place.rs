@@ -5,8 +5,8 @@
 //! the side the leader comes from. The elbow's offset is in the joint's own frame
 //! ([`frame`]): along the run, toward that side, across both, so it turns with the parts.
 
-use solidcraft_math::Vec3;
 use solidcraft_math::prelude::*;
+use solidcraft_math::{Rigid3, Vec3};
 
 /// `side` scaled to length one, when it is finite and has a length.
 pub fn unit_side(side: [f64; 3]) -> Option<[f64; 3]> {
@@ -46,6 +46,14 @@ pub fn at(run: [[f64; 3]; 2], t: f64) -> [f64; 3] {
 pub fn elbow(run: [[f64; 3]; 2], side: [f64; 3], arrow: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
     let [u, s, w] = frame(run, side).map(Vec3::from);
     (Vec3::from(arrow) + u * offset[0] + s * offset[1] + w * offset[2]).into()
+}
+
+/// The offset that puts the elbow at `to`: [`elbow`] the other way round. `None` for a `side` that
+/// is not a unit direction.
+pub fn offset(run: [[f64; 3]; 2], side: [f64; 3], arrow: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+    let [along, toward, _] = frame(run, side).map(Vec3::from);
+    let joint = Rigid3::frame(Vec3::ZERO, along, toward)?;
+    Some(joint.inverse().vector(Vec3::from(to) - Vec3::from(arrow)).into())
 }
 
 #[cfg(test)]
