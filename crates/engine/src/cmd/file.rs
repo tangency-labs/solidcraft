@@ -3053,6 +3053,8 @@ struct ReadDesign {
     stale: Option<solidcraft_doc::SavedModel>,
     unread: Option<solidcraft_io::UnreadStale>,
     checked: OpenChecks,
+    /// Which linked designs this open reads.
+    which: super::component_link::LinkedRead,
     /// What reading the bodies of linked designs said.
     linked: Vec<String>,
     kept: Option<OpenedEvaluation>,
@@ -3136,13 +3138,13 @@ impl ReadDesign {
             }
             (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
         };
-        Ok((opened, ReadDesign { disk, stale: file.stale, unread, checked, linked, kept, kept_current, rebuild, from_file }))
+        Ok((opened, ReadDesign { disk, stale: file.stale, unread, checked, which, linked, kept, kept_current, rebuild, from_file }))
     }
 }
 
 /// [`open`]'s design, read and built, put in `s`'s place.
 fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &str, read_only: bool) -> Result<Value> {
-    let ReadDesign { disk, mut stale, mut unread, checked, mut linked, kept, kept_current, rebuild, from_file } = file;
+    let ReadDesign { disk, mut stale, mut unread, checked, which, mut linked, kept, kept_current, rebuild, from_file } = file;
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
@@ -3154,6 +3156,12 @@ fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &s
     // the features whose state a thinned file left out: its rebuild beside the window decides.
     let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, kept) };
     let mut opened = opened.located_with(Some(path), checked.chain.clone());
+    let read_again = bodies_read_again(&mut opened, which, &mut linked);
+    if read_again && s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
+        linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
+    }
+    // A model of bodies the file does not hold is not kept for it.
+    let (keep, kept_taken) = (keep.filter(|_| !read_again), kept_taken && !read_again);
     if !kept_taken {
         read_stale(&mut stale, &mut unread);
     }
@@ -3206,6 +3214,16 @@ fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &s
         };
     }
     Ok(reply)
+}
+
+/// Read the bodies of links whose saved record is refused from the linked designs instead, and add to
+/// `said` what that says. Whether `opened`, which is [`Session::located_with`] its file, now holds bodies
+/// the file does not: the model kept for the file is taken before ([`OpenedEvaluation::settle`]), and is
+/// none of this design then.
+fn bodies_read_again(opened: &mut Session, which: super::component_link::LinkedRead, said: &mut Vec<String>) -> bool {
+    let as_saved = opened.doc.clone();
+    said.extend(super::component_link::read_refused_bodies_again(opened, which));
+    !std::sync::Arc::ptr_eq(&as_saved, &opened.doc)
 }
 
 /// A design whose left-out features took this long to evaluate is shown while they are evaluated again.
@@ -3654,9 +3672,12 @@ fn opened_design(
     // them when they are not kept (#11512). The rest of it opens as saved, and dropping them is
     // neither an unsaved change nor a step to undo.
     let print_faces_left_out: Vec<String> = if !s.keep_print_faces && !s.doc.print_faces.is_empty() {
+        let was_dirty = s.is_dirty();
         let left_out = super::print_face::bodies_with_print_faces(s);
         s.doc_mut().print_faces.clear();
-        s.mark_saved();
+        if !was_dirty {
+            s.mark_saved();
+        }
         left_out
     } else {
         Vec::new()
@@ -4820,7 +4841,8 @@ impl Session {
         let mut opened = Self::opened_validating(doc, model, validation);
         let keep = OpenedEvaluation::settle(&mut opened, kept);
         let mut opened = opened.located(Some(path));
-        if let Some(keep) = keep {
+        let read_again = bodies_read_again(&mut opened, super::component_link::LinkedRead::All, &mut warnings);
+        if let Some(keep) = keep.filter(|_| !read_again) {
             keep.write(&opened);
         }
         if opened.doc.pieces_named_before || opened.doc.rounds_named_before || opened.doc.has_active_unsettled_unstitch() {

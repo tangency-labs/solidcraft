@@ -4017,6 +4017,210 @@ fn unchanged_link_reports_a_host_record_refused_on_reopen() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A design in `dir` that links `source` and has a body of its own, saved with the linked bodies
+/// as its file, the linked body's record then broken in the file: the session it was saved from,
+/// the file and the link's feature.
+fn saved_with_a_refused_linked_record(dir: &Path, source: &Path) -> (Session, PathBuf, u64) {
+    let mut host = Session::default();
+    run(&mut host, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100,0,0]}));
+    let feature = run(&mut host, "component.insert_design", json!({"path": source}))["feature"].as_u64().unwrap();
+    let file = dir.join("assembly.sc");
+    run(&mut host, "file.save", json!({"path": file}));
+    assert_eq!(linked_payloads(&file), [true]);
+    let mut doc = (*host.doc).clone();
+    corrupt_first_link_record(&mut doc.feature_mut(feature).unwrap().kind);
+    std::fs::write(&file, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+    (host, file, feature)
+}
+
+fn said(reply: &Value, words: &str) -> bool {
+    reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(words))))
+}
+
+/// #32312: a design whose file holds a linked body's record that is refused on reading takes the
+/// body from the linked design beside it, which has not changed, and says so. The next save mends
+/// the file.
+#[test]
+fn a_refused_linked_record_is_replaced_by_the_unchanged_linked_design() {
+    let dir = folder("refused-record-unchanged");
+    let source = dir.join("part.sc");
+    part(&source, 30);
+    let (mut host, file, feature) = saved_with_a_refused_linked_record(&dir, &source);
+    let (broken, boxes) = (std::fs::read(&file).unwrap(), named_boxes(&mut host));
+    assert_eq!(boxes.len(), 2);
+    for in_steps in [false, true] {
+        std::fs::write(&file, &broken).unwrap();
+        let mut opened = Session::default();
+        let reply = if in_steps {
+            let mut steps = crate::OpenSteps::start(&json!({"path": file}), opened.validation()).unwrap().unwrap();
+            while steps.step() {}
+            steps.finish(&mut opened).unwrap()
+        } else {
+            run(&mut opened, "doc.open", json!({"path": file}))
+        };
+        assert_eq!(named_boxes(&mut opened), boxes, "steps {in_steps}: {reply}");
+        assert!(said(&reply, "geometry disagrees") && said(&reply, "save this design to keep them"), "steps {in_steps}: {reply}");
+        assert!(opened.model.result(feature).unwrap().import_report.as_ref().is_none_or(|r| r.issues.is_empty()));
+        assert_eq!(opened.doc.feature(feature).unwrap().link_faces, host.doc.feature(feature).unwrap().link_faces);
+        assert!(opened.is_dirty(), "the file does not hold these bodies yet");
+        run(&mut opened, "file.save", json!({}));
+        let mut again = Session::default();
+        let reply = run(&mut again, "doc.open", json!({"path": file}));
+        assert!(reply.get("warnings").is_none(), "steps {in_steps}: the save mends the file: {reply}");
+        assert_eq!(named_boxes(&mut again), boxes);
+        assert!(!again.is_dirty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked design that changed is not taken unasked, and one that is gone cannot be: the design
+/// opens as before, says which, and keeps the record it has. Update Links takes the changed one.
+#[test]
+fn a_refused_linked_record_is_not_replaced_by_a_changed_or_missing_linked_design() {
+    let dir = folder("refused-record-changed");
+    let source = dir.join("part.sc");
+    part(&source, 30);
+    let (host, file, feature) = saved_with_a_refused_linked_record(&dir, &source);
+    let stored = |s: &Session| match &s.doc.feature(feature).unwrap().kind {
+        solidcraft_doc::FeatureKind::Import { records, .. } => records.is_some(),
+        _ => false,
+    };
+    std::fs::remove_file(&source).unwrap();
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.model.state().bodies.len(), 1, "{reply}");
+    assert!(said(&reply, "geometry disagrees") && said(&reply, "nor its linked design"), "{reply}");
+    assert!(stored(&opened) && !opened.is_dirty());
+
+    part(&source, 40);
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.model.state().bodies.len(), 1, "{reply}");
+    assert!(said(&reply, "geometry disagrees") && said(&reply, "run Update Links"), "{reply}");
+    assert!(stored(&opened) && !opened.is_dirty());
+    run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(opened.model.state().bodies.len(), 2);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening a design whose linked records are good reads no linked design.
+#[test]
+fn a_design_with_good_linked_records_opens_without_reading_its_linked_designs() {
+    let dir = folder("good-records-not-read");
+    let source = dir.join("part.sc");
+    part(&source, 30);
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": source}));
+    let file = dir.join("assembly.sc");
+    // Without a saved model, so the records are read and checked.
+    std::fs::write(&file, solidcraft_io::write_design_container(&host.doc).unwrap()).unwrap();
+    let before = super::EVALUATED.with(std::cell::Cell::get);
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.model.state().bodies.len(), 1);
+    assert_eq!(super::EVALUATED.with(std::cell::Cell::get), before);
+    assert!(!opened.is_dirty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A links B, B is saved without linked bodies and links C, and C changes on disk: recovering B's
+/// refused record must not silently pull the changed C into A. A keeps B's stored record, stays
+/// without unsaved changes, and names Update Links. A second unchanged refused link in A still
+/// recovers independently.
+#[test]
+fn a_refused_linked_record_is_not_replaced_when_a_nested_linked_design_changed() {
+    let dir = folder("refused-record-nested-changed");
+    let leaf = dir.join("leaf.sc");
+    let mid = dir.join("mid.sc");
+    let other = dir.join("other.sc");
+    let top = dir.join("top.sc");
+    part(&leaf, 30);
+    part(&other, 25);
+
+    let mut b = Session { linked_bodies: false, ..Default::default() };
+    run(&mut b, "component.insert_design", json!({"path": leaf}));
+    run(&mut b, "file.save", json!({"path": mid}));
+    assert_eq!(linked_payloads(&mid), [false]);
+
+    let mut a = Session::default();
+    run(&mut a, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    let feat_b = run(&mut a, "component.insert_design", json!({"path": mid}))["feature"].as_u64().unwrap();
+    run(&mut a, "file.save", json!({"path": top}));
+    let mut doc = (*a.doc).clone();
+    corrupt_first_link_record(&mut doc.feature_mut(feat_b).unwrap().kind);
+    std::fs::write(&top, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+
+    // C changes while B's own file stays identical.
+    part(&leaf, 50);
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": top}));
+    assert_eq!(opened.model.state().bodies.len(), 1, "changed nested C must not be taken silently: {reply}");
+    assert!(said(&reply, "run Update Links"), "{reply}");
+    assert!(matches!(&opened.doc.feature(feat_b).unwrap().kind, solidcraft_doc::FeatureKind::Import { records: Some(_), .. }));
+    assert!(!opened.is_dirty(), "A must stay without unsaved changes when nothing was recovered");
+
+    // With a second unchanged refused link beside B, B stays refused while the unchanged link still recovers.
+    let top_two = dir.join("top_two.sc");
+    part(&leaf, 30);
+    let mut a2 = Session::default();
+    run(&mut a2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    let feat_b2 = run(&mut a2, "component.insert_design", json!({"path": mid}))["feature"].as_u64().unwrap();
+    let feat_other = run(&mut a2, "component.insert_design", json!({"path": other}))["feature"].as_u64().unwrap();
+    run(&mut a2, "file.save", json!({"path": top_two}));
+    let mut doc2 = (*a2.doc).clone();
+    corrupt_first_link_record(&mut doc2.feature_mut(feat_b2).unwrap().kind);
+    corrupt_first_link_record(&mut doc2.feature_mut(feat_other).unwrap().kind);
+    std::fs::write(&top_two, solidcraft_io::write_design_container(&doc2).unwrap()).unwrap();
+
+    part(&leaf, 50);
+    let mut opened2 = Session::default();
+    let reply2 = run(&mut opened2, "doc.open", json!({"path": top_two}));
+    assert_eq!(opened2.model.state().bodies.len(), 2, "unchanged sibling link must still recover: {reply2}");
+    assert!(said(&reply2, "run Update Links") && said(&reply2, "save this design to keep them"), "{reply2}");
+    assert!(opened2.is_dirty(), "recovered sibling link marks the design dirty");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Dropping saved print faces on open must not clear the dirty state set by refused-record
+/// recovery, and `Session::opened_container_at` (used by `solidcraft-cli --in`) recovers refused
+/// linked records too.
+#[test]
+fn refused_record_recovery_preserves_dirty_with_print_faces_and_works_in_opened_container_at() {
+    let dir = folder("refused-record-print-faces-and-cli");
+    let source = dir.join("part.sc");
+    part(&source, 30);
+
+    let mut host = Session { keep_print_faces: true, ..Default::default() };
+    run(&mut host, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    let feature = run(&mut host, "component.insert_design", json!({"path": source}))["feature"].as_u64().unwrap();
+    run(&mut host, "body.print_face", json!({"body": "Body1", "point": [105, 5, 10]}));
+    assert!(!host.doc.print_faces.is_empty());
+    let file = dir.join("assembly.sc");
+    run(&mut host, "file.save", json!({"path": file}));
+    let boxes = named_boxes(&mut host);
+
+    let mut doc = (*host.doc).clone();
+    corrupt_first_link_record(&mut doc.feature_mut(feature).unwrap().kind);
+    let broken_with_pf = solidcraft_io::write_design_container(&doc).unwrap();
+    std::fs::write(&file, &broken_with_pf).unwrap();
+
+    let mut opened = Session { keep_print_faces: false, ..Default::default() };
+    let reply = run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(named_boxes(&mut opened), boxes, "{reply}");
+    assert!(said(&reply, "save this design to keep them"), "{reply}");
+    assert!(opened.is_dirty(), "dropping print faces must not clear dirty after linked-body recovery");
+
+    // Native-container CLI opening (`Session::opened_container_at`) also recovers the refused body.
+    let (mut cli_opened, warnings) = Session::opened_container_at(&broken_with_pf, &file.to_string_lossy(), opened.validation(), true).unwrap();
+    assert_eq!(named_boxes(&mut cli_opened), boxes, "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("save this design to keep them")), "{warnings:?}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn unchanged_link_reports_a_source_record_refused_during_evaluation() {
     let dir = folder("left-out-source-refusal");

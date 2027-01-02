@@ -37,6 +37,8 @@ pub struct OpenSteps {
     checked: OpenChecks,
     /// What reading the bodies of linked designs said, of a design saved without them.
     linked: Vec<String>,
+    /// Which linked design files the open may read.
+    which: super::super::component_link::LinkedRead,
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
     linked_bodies: bool,
     /// The design as a model cache another build computed has it, to show while it is
@@ -211,6 +213,7 @@ impl OpenSteps {
             model: adopted.unwrap_or_else(|| under(validation)),
             checked,
             linked,
+            which,
             linked_bodies,
             provisional,
             stale,
@@ -320,6 +323,9 @@ impl OpenSteps {
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
         let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, self.kept) };
         let mut opened = opened.located_with(Some(&self.path), self.checked.chain.clone());
+        // A model of bodies the file does not hold is not kept for it.
+        let read_again = super::bodies_read_again(&mut opened, self.which, &mut self.linked);
+        let keep = keep.filter(|_| !read_again);
         // The pieces a join of an older design split a body into, named as that design has them, as
         // `doc.open` does it.
         if !rebuild {
