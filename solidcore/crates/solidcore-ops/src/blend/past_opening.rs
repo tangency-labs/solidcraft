@@ -31,7 +31,7 @@ use crate::{Body, BooleanOp, Error, Result};
 
 /// The attribute id of the faces the round on the filled part made, carried through the cut
 /// that takes the fill away again; below [`super::FIRST_PASS_FACE_ID`].
-const PAST_MADE_ID: u64 = ids::USER_1 - 8;
+pub(super) const PAST_MADE_ID: u64 = ids::USER_1 - 16;
 
 /// The mark of [`PAST_MADE_ID`].
 #[derive(Debug, Clone, PartialEq)]

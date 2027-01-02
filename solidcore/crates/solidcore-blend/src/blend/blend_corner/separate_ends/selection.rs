@@ -144,7 +144,7 @@ pub struct SeparateEndGroups {
 }
 
 // A temporary kernel attribute below the applications' range and the ops overflow mark.
-const TRAILING_ID: u64 = ids::USER_1 - 2;
+pub(crate) const TRAILING_ID: u64 = ids::USER_1 - 2;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Trailing(usize);

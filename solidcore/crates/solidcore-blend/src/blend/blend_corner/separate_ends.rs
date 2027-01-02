@@ -29,6 +29,7 @@ mod selection;
 use corridor::{
     check_corridor, placed_rail_limit, rail_reach, resolved_vertex, Clearance, Corridor,
 };
+pub(super) use selection::TRAILING_ID;
 pub use selection::{plan, SeparateEndPlan};
 
 /// The equal-distance chamfer or constant circular round of a separate End.

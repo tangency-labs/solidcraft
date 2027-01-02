@@ -84,7 +84,7 @@ pub struct CrossingEndPasses {
 
 // A temporary kernel attribute below the applications' range, the ops overflow mark and
 // the separate Ends' trailing mark.
-const LATER_ID: u64 = ids::USER_1 - 3;
+pub(super) const LATER_ID: u64 = ids::USER_1 - 3;
 
 /// A pick of a later pass (`pass`, its index `pick` there), carried through the passes before
 /// it.
