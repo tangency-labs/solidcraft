@@ -1266,6 +1266,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
   `solidcore-ops/tests/blend.rs`).
 
+- **Convex blends of two edges in one line with a slot between them.** Each blend ends on the
+  slot's wall carried on, so a blend higher than the slot left the part's old corner standing
+  above it, a fin between the two. Where the two edges carry one prism (one line, the same two
+  planes, one size), the blends' section is cut once more across the slot after the blends: only
+  the fin is left of the part there (`blend/cut_across_slot.rs`). The cut starts and ends midway
+  along what each blend keeps, measured from where the slot's walls lie at the blend's full depth,
+  since a wall may lean over the edge beside it. A ceiling that hangs down in the front's own plane
+  is blended with the rest of the front. An edge nobody picked on the line between them keeps the
+  blends apart, and so do something that stands in the slot (an outside edge in there that bounds
+  neither edge's faces: a rib, a pin), a face of the part the line runs on over (the wall between
+  two windows), a slot that is open past both contacts midway and a wall that leans over all of
+  the edge beside it.
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
   or a pillar's foot); the odd edge is chamfered with one of the pair. The two chamfers meet in
