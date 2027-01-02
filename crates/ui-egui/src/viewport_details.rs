@@ -79,7 +79,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
-        StatusSetting::Environment | StatusSetting::ControlNet { .. } => "",
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } | StatusSetting::WeldCheck { .. } => "",
     }
 }
 
@@ -223,6 +223,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 details.settings.push(DetailSetting { stacked: true, ..field("pick", "ui.isolate_pick", DetailValue::Choice { selected, options }) });
             }
         }
+        StatusSetting::WeldCheck { .. } => details = crate::weld_check_view::legend(app).unwrap_or_default(),
         StatusSetting::Environment | StatusSetting::ControlNet { .. } => {}
     }
     // The direction taken from the model, or turned round (#38920).
@@ -232,6 +233,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
     }
     if effect.command != "inspect.continuity"
         && effect.command != "inspect.thickness"
+        && effect.command != "inspect.weld_check"
         && effect.has_key
         && let Some((_, _, rows)) = crate::viewport::analysis_legend_data(app)
     {
@@ -507,7 +509,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "angle_tolerance_deg":if id=="angle"{scalar(value)?}else{row.angle_tolerance_deg},
                 "curvature_tolerance_per_mm":if id=="curvature"{scalar(value)?*scale}else{row.curvature_tolerance_per_mm}}))
         }
-        StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
+        StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } | StatusSetting::WeldCheck { .. } => None,
     }
 }
 /// A saved section's plane that follows a face or a construction plane goes on following it:
@@ -577,6 +579,9 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
             {
                 app.set_status(error, true);
             }
+        }
+        DetailEvent::Target(row) | DetailEvent::Action(row) if effect.id == solidcraft_engine::status_items::StatusId::WeldCheck => {
+            crate::weld_check_view::act(app, &row);
         }
         DetailEvent::Target(id) if effect.command == "inspect.continuity" => {
             let Some((body, edge)) = serde_json::from_str::<(String, usize)>(&id).ok() else { return };
@@ -691,7 +696,11 @@ pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::
     if let Some(legend) = crate::surface_types_view::legend(app) {
         descriptions.push(("surface_types:legend", legend));
     }
-    if let Some(legend) = crate::weld_check_view::legend(app) {
+    // (its place is the card of its status pill, while the analysis statuses show)
+    if !app.preferences.viewport_analysis_status
+        && !app.session.doc.welds.is_empty()
+        && let Some(legend) = crate::weld_check_view::legend(app)
+    {
         descriptions.push((crate::weld_check_view::LEGEND, legend));
     }
     if !app.preferences.viewport_analysis_status {

@@ -190,3 +190,63 @@ fn a_lost_weld_has_the_legend_s_red_in_every_colour_vision_mode_w69() {
     assert!(seen.iter().all(|(bead, legend, _)| bead == legend), "{seen:?}");
     assert!(seen[0].0 != seen[1].0 && seen[0].2 != seen[1].2, "{seen:?}");
 }
+
+/// W222: the counts are on a status pill, the colours and the findings in its card, whose buttons work as the legend's; a fault has the
+/// pill's shape for attention. Its close turns the check off. With the analysis statuses off the legend lies in the view as before.
+#[test]
+fn the_counts_are_on_a_status_pill_and_the_legend_in_its_card_w222() {
+    use crate::ui_kit::{DetailEvent, StatusKind};
+    use solidcraft_engine::status_items::StatusId;
+    // (the texts come with the app)
+    let mut h = crate::scenario::Harness::new();
+    let said = [
+        ([0, 0, 0], None, "No welds"),
+        ([3, 0, 0], None, "Nothing off"),
+        ([3, 0, 0], Some(WeldVents::Unread), "Nothing off · Holes not read"),
+        ([3, 0, 0], Some(WeldVents::Read), "Nothing off"),
+        ([3, 2, 0], None, "Notices 2"),
+        ([0, 2, 1], Some(WeldVents::Reading), "Faults 1 · Notices 2 · Holes not read"),
+    ];
+    for (grades, vents, want) in said {
+        assert_eq!(counts(grades, vents, false), want, "{grades:?}, {vents:?}");
+    }
+    assert_eq!(counts([0; 3], None, true), "", "nothing is known of beads still being built");
+
+    let pill = |h: &crate::scenario::Harness| {
+        let effect = h.app.session.status_items().into_iter().find(|e| e.id == StatusId::WeldCheck)?;
+        crate::viewport_status::presentation(&h.app, &effect).map(|item| (item, effect))
+    };
+    h.app.run("inspect.weld_check", json!({"enabled": true})).unwrap();
+    assert_eq!(pill(&h).unwrap().0.setting, "No welds");
+    let id = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    h.app.dialog = None;
+    h.settle();
+    let (item, effect) = pill(&h).expect("a pill");
+    let grade = h.app.session.weld_grades()[&id];
+    let [ok, notice, fault] = [WeldGrade::Ok, WeldGrade::Notice, WeldGrade::Fault].map(|this| usize::from(grade == this));
+    assert_eq!((item.name.as_str(), item.setting), ("Weld Check", counts([ok, notice, fault], None, false)));
+    assert!(item.has_key && (item.kind == StatusKind::Attention) == (grade == WeldGrade::Fault), "{:?}", item.kind);
+
+    let place = |name: &str| solidcraft_ui_registry::handle_at(name);
+    let card = crate::viewport_details::description(&h.app, &effect);
+    let shown = legend(&h.app).unwrap();
+    assert_eq!(card.key.iter().map(|k| (k.colour, &k.value)).collect::<Vec<_>>(), shown.key.iter().map(|k| (k.colour, &k.value)).collect::<Vec<_>>());
+    assert!(card.caption == shown.caption && card.findings.len() == shown.findings.len());
+    // (a face analysis that is on as well has its own key, in its own card)
+    h.app.run("inspect.draft", json!({"angle": 7})).unwrap();
+    let beside = crate::viewport_details::description(&h.app, &pill(&h).expect("still a pill").1);
+    assert_eq!(beside.key.iter().map(|k| &k.label).collect::<Vec<_>>(), shown.key.iter().map(|k| &k.label).collect::<Vec<_>>());
+    h.app.run("inspect.draft", json!({"clear": true})).unwrap();
+    assert!(place(LEGEND).is_none(), "not in the view as well");
+    let owner = crate::viewport_status::identity(&effect);
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Target(format!("{id}:0")));
+    assert_eq!(crate::browser::selected_welds(&h.app), [id], "a finding's button goes to its weld");
+
+    h.app.preferences.viewport_analysis_status = false;
+    h.settle();
+    assert!(pill(&h).is_none() && place(LEGEND).is_some(), "the legend, with the statuses off");
+    h.app.preferences.viewport_analysis_status = true;
+    h.settle();
+    h.step(&json!({"click": {"handle": format!("viewport_status:{owner}:close")}})).unwrap();
+    assert!(!h.app.session.weld_check() && pill(&h).is_none(), "its close turns the check off");
+}

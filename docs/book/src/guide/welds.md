@@ -102,8 +102,8 @@ settings, the panel offers to **Fuse** them into one.
 
 ## Check the welds
 
-**Weld Check** (Solid → Inspect) colours every bead: green is fine, yellow has a notice, red does not build. The list under the legend says
-what it found, and a button there goes to the weld. See [Solid features](features.md) for what it reads.
+**Weld Check** (Solid → Inspect) colours every bead: green is fine, yellow has a notice, red does not build. The pill
+at the top of the view counts the welds that need a look. Click it for what was found, and a button there goes to the weld. See [Solid features](features.md) for what it reads.
 
 ## The symbol
 

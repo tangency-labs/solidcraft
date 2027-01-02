@@ -1,5 +1,6 @@
-//! The Weld Check view (`inspect.weld_check`, a toggle on the Inspect panel): the legend of the colours it gives the
-//! weld beads, and under it what was said of the welds, each with a button that goes to its weld.
+//! The Weld Check view (`inspect.weld_check`, a toggle on the Inspect panel): its status pill with the welds that need a
+//! look, and in the pill's card the legend of the colours it gives the weld beads, and under it what was said of the
+//! welds, each with a button that goes to its weld. With the analysis statuses off the legend lies in the view.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -10,7 +11,7 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::ui_kit::{DetailFinding, DetailKey, Details};
 
-/// The legend's place, and what its rows' clicks are kept under ([`crate::viewport_details::clicked_row`]).
+/// The legend's place in the view, and what its rows' clicks are kept under ([`crate::viewport_details::clicked_row`]).
 pub(crate) const LEGEND: &str = "weld_check:legend";
 
 /// The colour the view draws the beads of a weld of `grade` in.
@@ -38,6 +39,20 @@ fn label(grade: WeldGrade) -> &'static str {
         WeldGrade::Notice => tr!("ui.weld_check.notice"),
         WeldGrade::Fault => tr!("ui.weld_check.fault"),
     }
+}
+
+/// What the pill says: how many welds have a fault and how many a notice, the worst first, or that nothing is off; and while the vent and
+/// drain holes of a galvanised part are not read, that too, as nothing said of them is no answer. With no weld in any count it says so, but
+/// for while the beads are still `building`: nothing is known of them yet.
+pub(crate) fn counts([ok, notice, fault]: [usize; 3], vents: Option<WeldVents>, building: bool) -> String {
+    if ok + notice + fault == 0 {
+        return if building { String::new() } else { tr!("ui.weld_check.no_welds").to_owned() };
+    }
+    let faults = (fault > 0).then(|| tr!("ui.weld_check.faults", count = &fault.to_string()));
+    let notices = (notice > 0).then(|| tr!("ui.weld_check.notices", count = &notice.to_string()));
+    let fine = (notice + fault == 0).then(|| label(WeldGrade::Ok).to_owned());
+    let unread = matches!(vents, Some(WeldVents::Unread | WeldVents::Reading)).then(|| tr!("ui.weld_check.vents_unread").to_owned());
+    [faults, notices, fine, unread].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 /// The measured value and the limit it is past, as "3.60 mm / 2.50 mm".
@@ -90,14 +105,21 @@ fn vent_button(app: &SolveApp) -> Option<(String, String)> {
     Some((id.to_owned(), label.to_owned()))
 }
 
-/// Go to the weld whose row's button was pressed: selected as by a click on its row in the Welds folder, its beads framed.
+/// Do what the button of the row of [`LEGEND`] pressed this frame says.
 pub(crate) fn take_click(app: &mut SolveApp, ctx: &egui::Context) {
-    let row = crate::viewport_details::clicked_row(ctx, LEGEND);
-    if let Some(button) = row.as_deref().and_then(|row| VENTS.iter().position(|id| *id == row)) {
+    if let Some(row) = crate::viewport_details::clicked_row(ctx, LEGEND) {
+        act(app, &row);
+    }
+}
+
+/// Do what the button of `row` says: read the vent holes or stop that, or go to the row's weld, selected as by a click on its
+/// row in the Welds folder, its beads framed.
+pub(crate) fn act(app: &mut SolveApp, row: &str) {
+    if let Some(button) = VENTS.iter().position(|id| *id == row) {
         drop(app.run("inspect.weld_check", serde_json::json!({"enabled": true, "vents": button == 0})));
         return;
     }
-    let Some(weld) = row.and_then(|row| row.split(':').next()?.parse::<u64>().ok()) else { return };
+    let Some(weld) = row.split(':').next().and_then(|id| id.parse::<u64>().ok()) else { return };
     // selecting a weld clears the selection, which an open tool or dialog has its picks in
     if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         app.set_localized_status(tr!("ui.edit_in_place_busy").to_string(), true);
@@ -111,7 +133,7 @@ pub(crate) fn take_click(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// The legend: the three colours, each with how many welds have it, and the findings, while the view is on.
 pub(crate) fn legend(app: &SolveApp) -> Option<Details> {
-    if !app.session.weld_check() || app.session.doc.welds.is_empty() {
+    if !app.session.weld_check() {
         return None;
     }
     let grades = app.session.weld_grades();

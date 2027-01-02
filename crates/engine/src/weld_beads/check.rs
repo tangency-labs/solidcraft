@@ -1,7 +1,7 @@
 //! The Weld Check view (`inspect.weld_check`, #24180 W69 and W64): each weld's grade read from what its builder
 //! told of the beads held for the view, with nothing built for it. View state, never saved.
 use crate::Session;
-use crate::schema::weld_check::{WeldFinding, WeldGrade};
+use crate::schema::weld_check::{WeldFinding, WeldGrade, WeldVents};
 use solidcraft_color::AnalysisColors;
 use solidcraft_doc::weld::WeldRecord;
 use solidcraft_doc::weld_build::WeldNotice;
@@ -60,6 +60,20 @@ impl Session {
     /// What was said of the welds [`Session::weld_grades`] grades, the worst first, then in the design's order.
     pub fn weld_findings(&self) -> Arc<[WeldFinding]> {
         self.checked_welds().1
+    }
+
+    /// [`Session::weld_grades`], [`Session::weld_findings`] and [`Session::weld_vents`] as they stand together: never the holes told as read
+    /// without their findings.
+    pub(crate) fn weld_checked(&self) -> (Checked, Option<WeldVents>) {
+        // How far the holes are read is looked at before and after the findings are taken, as both can change meanwhile. A
+        // reading that ends then is told as still going on, and beads built anew then leave the holes unread.
+        let looked = self.weld_vents();
+        let checked = self.checked_welds();
+        let vents = match self.weld_vents() {
+            Some(WeldVents::Read) => looked,
+            now => now,
+        };
+        (checked, vents)
     }
 
     fn checked_welds(&self) -> Checked {
@@ -382,6 +396,30 @@ fn the_view_grades_the_beads_it_holds_w69() {
     assert_eq!(s.weld_grades().get(&id), None);
     assert_eq!(s.execute("inspect.weld_check", &json!({})).unwrap()["enabled"], false, "left out: turned off again");
     assert!(!s.weld_check());
+}
+
+/// W222: while it is on, the view is a status item with how many welds have each grade, which asks for attention once one is at fault. Its
+/// own `clear` ends it, as every status item's does.
+#[test]
+fn the_view_is_a_status_item_with_its_counts_w222() {
+    use crate::status_items::{StatusId, StatusKind, StatusSetting};
+    use serde_json::json;
+    let (mut s, _, world) = super::stem_welded();
+    s.with_weld_beads(world);
+    let shown = |s: &Session| s.status_items().into_iter().find(|item| item.id == StatusId::WeldCheck);
+    assert!(shown(&s).is_none(), "off");
+    s.execute("inspect.weld_check", &json!({"enabled": true})).unwrap();
+    let item = shown(&s).unwrap();
+    assert_eq!((item.kind, item.setting), (StatusKind::Mode, StatusSetting::WeldCheck { ok: 1, notice: 0, fault: 0, vents: None }));
+    // its stem 10 mm off the plate: not built
+    let stem = s.doc.features[1].id;
+    s.execute("timeline.edit", &json!({"feature": stem, "set": {"corner": [-50, -4, 10]}})).unwrap();
+    s.with_weld_beads(s.world_state().unwrap());
+    let item = s.newest_status_item(&[StatusId::WeldCheck]).unwrap();
+    assert_eq!((item.kind, item.setting), (StatusKind::Attention, StatusSetting::WeldCheck { ok: 0, notice: 0, fault: 1, vents: None }));
+    assert!(s.execute("inspect.weld_check", &json!({"enabled": true, "clear": true})).is_err(), "on and off at once");
+    s.execute(&item.clear.command, &serde_json::to_value(&item.clear.params).unwrap()).unwrap();
+    assert!(!s.weld_check() && shown(&s).is_none());
 }
 
 /// Two spots picked on one sheet, each over a sheet of its own: a notice, as they go through different sheets (W49). One lower

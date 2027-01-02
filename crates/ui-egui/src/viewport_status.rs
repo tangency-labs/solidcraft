@@ -21,7 +21,7 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
         ids.push(StatusId::Isolate);
     }
     if app.preferences.viewport_analysis_status {
-        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
+        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet, StatusId::WeldCheck]);
     }
     if app.preferences.viewport_section_status {
         ids.push(StatusId::Section);
@@ -170,6 +170,9 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
         StatusSetting::Section { origin_mm, normal, .. } => Text::User(section_setting(app, origin_mm, normal)?),
         StatusSetting::Isolate { hidden } => formatted("ui.viewport_status_hidden", "count", hidden.to_string()),
         StatusSetting::ControlNet { face_count } => formatted("ui.viewport_status_faces", "count", face_count.to_string()),
+        StatusSetting::WeldCheck { ok, notice, fault, vents } => {
+            Text::User(crate::weld_check_view::counts([ok, notice, fault], vents, app.session.weld_beads_building()))
+        }
     };
     let id = identity(effect);
     let name = if effect.id == StatusId::Isolate {
@@ -177,12 +180,13 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     } else {
         Text::User(crate::toolbar::persistent_button_name(app, command))
     };
-    let node = crate::modules::viewport_overlay::status_node(&id, name, setting, false, false)?;
+    let attention = effect.kind == solidcraft_engine::status_items::StatusKind::Attention;
+    let node = crate::modules::viewport_overlay::status_node(&id, name, setting, attention, false)?;
     Some((
         node,
         StatusControls {
             id,
-            kind: StatusKind::Mode,
+            kind: if attention { StatusKind::Attention } else { StatusKind::Mode },
             has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
             editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
             // Escape never ends an isolation; its own key does (#8120).
@@ -387,8 +391,12 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         .iter()
         .filter_map(|effect| {
             presentation(app, effect).map(|item| {
-                let details =
-                    if modern { crate::viewport_details::description(app, effect) } else { crate::viewport_details::legacy_description(app) };
+                // (the Weld Check's card is the same one with the live details off: it has nothing to edit)
+                let details = if modern || effect.id == StatusId::WeldCheck {
+                    crate::viewport_details::description(app, effect)
+                } else {
+                    crate::viewport_details::legacy_description(app)
+                };
                 (item.id, details)
             })
         })

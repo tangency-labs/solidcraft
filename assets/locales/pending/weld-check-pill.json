@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.weld_check.faults": "Faults {count}",
+    "ui.weld_check.no_welds": "No welds",
+    "ui.weld_check.notices": "Notices {count}",
+    "ui.weld_check.vents_unread": "Holes not read"
+  },
+  "ar": {
+    "ui.weld_check.faults": "أعطال {count}",
+    "ui.weld_check.no_welds": "لا لحامات",
+    "ui.weld_check.notices": "ملاحظات {count}",
+    "ui.weld_check.vents_unread": "لم تُفحص الثقوب"
+  },
+  "de": {
+    "ui.weld_check.faults": "Fehler {count}",
+    "ui.weld_check.no_welds": "Keine Schweißnähte",
+    "ui.weld_check.notices": "Hinweise {count}",
+    "ui.weld_check.vents_unread": "Löcher nicht geprüft"
+  },
+  "he": {
+    "ui.weld_check.faults": "תקלות {count}",
+    "ui.weld_check.no_welds": "אין ריתוכים",
+    "ui.weld_check.notices": "הערות {count}",
+    "ui.weld_check.vents_unread": "החורים לא נבדקו"
+  },
+  "ja": {
+    "ui.weld_check.faults": "不良 {count}",
+    "ui.weld_check.no_welds": "溶接なし",
+    "ui.weld_check.notices": "通知 {count}",
+    "ui.weld_check.vents_unread": "穴は未確認"
+  },
+  "ko": {
+    "ui.weld_check.faults": "결함 {count}",
+    "ui.weld_check.no_welds": "용접 없음",
+    "ui.weld_check.notices": "알림 {count}",
+    "ui.weld_check.vents_unread": "구멍 미확인"
+  },
+  "vi": {
+    "ui.weld_check.faults": "Lỗi {count}",
+    "ui.weld_check.no_welds": "Không có mối hàn",
+    "ui.weld_check.notices": "Thông báo {count}",
+    "ui.weld_check.vents_unread": "Chưa kiểm tra lỗ"
+  },
+  "zh": {
+    "ui.weld_check.faults": "缺陷 {count}",
+    "ui.weld_check.no_welds": "无焊缝",
+    "ui.weld_check.notices": "提示 {count}",
+    "ui.weld_check.vents_unread": "孔未检查"
+  }
+}

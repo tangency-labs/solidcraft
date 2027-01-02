@@ -971,8 +971,11 @@ lengths use millimetres, Draft's `angle_deg` uses degrees, directions are normal
 Continuity's `edge_count` counts the seams currently kept for shading. Section's slot is there
 while a section plane is on show: its `setting` is the first plane on show (`origin_mm`,
 `normal`) and the section's `hatch`; with every plane hidden, the Analysis folder hidden, or the
-section undone away it gives up the slot, and its `clear` takes every plane out. Labels and units are
-formatted by clients. `engine.describe {command: "view.status_items"}` exposes both schemas.
+section undone away it gives up the slot, and its `clear` takes every plane out. `weld_check` is there
+while the Weld Check view is on: its `setting` counts the welds with nothing off (`ok`), with a
+`notice` and with a `fault`, and says how far the vent and drain holes of a galvanised part are read
+(`vents`, left out without one). Its `kind` is `attention` once there is a fault.
+Labels and units are formatted by clients. `engine.describe {command: "view.status_items"}` exposes both schemas.
 
 By default, surface analyses, including Continuity, share one slot; successful replacement keeps that
 slot's position and ends the previous analysis. Section stacks independently. Clearing and
