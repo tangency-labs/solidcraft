@@ -679,7 +679,7 @@ pub(super) const SHEET_SHADOW_EXTRA_BYTES: u64 = SHEET_QUERY_HEADER + 2 * size_o
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SheetShadowPlan {
     marked_occurrences: u32,
-    triangles: u32,
+    triangle_count: u32,
     scans: u32,
     searches: u32,
 }
@@ -719,7 +719,7 @@ impl SheetShadowPlan {
             previous_marked = marked;
         }
         let searches = marked_occurrences.checked_add(1).ok_or("sheet-shadow search count overflow")?;
-        Ok(Some(Self { marked_occurrences, triangles: count, scans: count.div_ceil(SHEET_SCAN_CHUNK), searches }))
+        Ok(Some(Self { marked_occurrences, triangle_count: count, scans: count.div_ceil(SHEET_SCAN_CHUNK), searches }))
     }
     fn camera(self, camera: &mut [u8]) -> Result<()> {
         // Camera.optical_upper is the final vec4 (8016-byte uniform).
@@ -814,7 +814,7 @@ impl Run {
         let has_sheet = geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
         let sheet_plan = if has_sheet { SheetShadowPlan::from_capture(&geometry, cancel)? } else { None };
         if let Some(plan) = sheet_plan {
-            gpu.check_marked_sheet_dispatch(u64::from(plan.triangles), u64::from(pixels))?;
+            gpu.check_marked_sheet_dispatch(u64::from(plan.triangle_count), u64::from(pixels))?;
             if adaptive.is_some()
                 || caustic_data.is_some()
                 || texture_data.is_some()
@@ -837,7 +837,7 @@ impl Run {
         };
         if let Some(plan) = sheet_plan {
             let actual = u32::try_from(geo.len() as u64 / TRIANGLE_BYTES)?;
-            if !(geo.len() as u64).is_multiple_of(TRIANGLE_BYTES) || actual != plan.triangles {
+            if !(geo.len() as u64).is_multiple_of(TRIANGLE_BYTES) || actual != plan.triangle_count {
                 return Err("packed sheet-shadow geometry count mismatch".into());
             }
         }
