@@ -12343,6 +12343,31 @@ fn path_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
     Some(m)
 }
 
+/// The hasher of what a design file keeps of placements ([`placement_digest`]): std's, with every
+/// length and count hashed as 8 bytes. A `usize` is 4 bytes in a browser, so a list's length made the
+/// digest of the same placements another one there, and the cables of a design saved on a desktop
+/// were made again at every open. On a 64-bit machine the digests are those of older files.
+#[derive(Debug, Default)]
+struct FileHasher(std::collections::hash_map::DefaultHasher);
+
+impl Hasher for FileHasher {
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_u64(n as u64);
+    }
+
+    fn write_isize(&mut self, n: isize) {
+        self.0.write_i64(n as i64);
+    }
+}
+
 /// Hash a placement on a grid far finer than anything a design shows ([`QUANTUM`] mm, a
 /// thousandth of that for the rotation), so the same relative placement reached through
 /// different whole-assembly motions (each rounding a little differently) reads the same.
@@ -12486,7 +12511,7 @@ fn mirror_placements_digest(
     placements: &[Vec<u64>],
     bodies: &[crate::BodyName],
 ) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     if !placement_reuse::local_plane(plane, 0) {
         doc.component_transform(f.component).iter().flatten().for_each(|x| x.to_bits().hash(&mut h));
     }
@@ -12512,7 +12537,7 @@ fn mirror_placements_digest(
 /// What a body pattern's picked placements read: each placement's frame and the component its
 /// copies join, both in the feature's component, and each body's offset.
 fn pattern_placements_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, placements: &[Vec<u64>], bodies: &[crate::BodyName]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for (i, path) in placements.iter().enumerate() {
         let placed = resolve_migrated_placement(doc, st, bodies.get(i), path).and_then(|effective| mirror_copy_frame(doc, f.component, &effective));
         placed.is_some().hash(&mut h);
@@ -12691,7 +12716,7 @@ fn datum_paths_digest(doc: &Document, f: &Feature, datums: &[Vec<u64>], componen
         return 0;
     }
     let Some(inverse) = crate::mat_inverse(&doc.component_transform(f.component)) else { return placements_hash(doc, components) };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for path in datums {
         path.hash(&mut h);
         match path_frame(doc, path) {
@@ -12867,7 +12892,7 @@ fn gusset_placements_digest(
 ) -> u64 {
     let [first, second] = supports else { return 0 };
     let Some(st) = st else { return placements_hash(doc, components) };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for support in [first, second] {
         let PlaneRef::Face { anchor: Some(anchor), .. } = &support.plane else { return 0 };
         let Some(body) = st.body(&anchor.target.body) else {
@@ -13060,7 +13085,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     if ids.is_empty() {
         return digest;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     (digest, ids, placements_hash(doc, components)).hash(&mut h);
     h.finish() | 1
 }
@@ -13104,7 +13129,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut reads = PlacementReads::default();
     let mut frame = None;
     let mut copied = false;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
     if let FeatureKind::Mirror { plane, .. } = &f.kind
@@ -14460,7 +14485,7 @@ fn bounded_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, componen
 
 /// The bodies `placed` lists by name, and each one's placement. Never 0.
 fn bodies_digest(placed: Result<Vec<(&ModelBody, Mat)>>) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     match placed {
         Ok(placed) => {
             for (b, m) in placed {
@@ -14546,7 +14571,7 @@ pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feat
 /// Every occurrence's placement and every body offset (a feature read from a frame that cannot
 /// be inverted).
 fn placements_hash(doc: &Document, components: &FeatureComponents) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for o in &doc.occurrences {
         o.id.hash(&mut h);
         o.transform.iter().flatten().for_each(|x| x.to_bits().hash(&mut h));
@@ -54355,6 +54380,26 @@ mod fingerprint_tests {
             feature_json(f, &steps).hash(&mut old);
             assert_eq!(fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps) != old.finish(), to.len() > 1);
         }
+    }
+
+    /// What a design file keeps of placements is the same number on every platform: a length and a
+    /// count are 8 bytes each, as a 64-bit machine hashed them before, and not 4 as in a browser
+    /// (#45882). A path of two occurrences is its length, 2, and its two ids.
+    #[test]
+    fn what_a_file_keeps_of_placements_counts_lengths_in_eight_bytes_everywhere() {
+        let digest = |write: &dyn Fn(&mut FileHasher)| {
+            let mut h = FileHasher::default();
+            write(&mut h);
+            h.finish()
+        };
+        let path = vec![7_u64, 9];
+        let words = digest(&|h| [2_u64, 7, 9].iter().for_each(|n| h.write_u64(*n)));
+        assert_eq!(digest(&|h| path.hash(h)), words);
+        assert_eq!(digest(&|h| 5_usize.hash(h)), digest(&|h| 5_u64.hash(h)));
+        // The numbers in the files saved so far stay right.
+        let mut std_hasher = std::collections::hash_map::DefaultHasher::new();
+        [2_u64, 7, 9].iter().for_each(|n| std_hasher.write_u64(*n));
+        assert_eq!(words, std_hasher.finish());
     }
 
     #[test]
