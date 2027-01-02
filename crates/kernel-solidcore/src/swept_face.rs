@@ -23,7 +23,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::history::{EdgeOrigin, FaceOrigin, faces_of};
+use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side, faces_of};
 use crate::{BoolOp, KernelError, PointClass, Result};
 
 /// How closely two volumes agree, as a share of the swept space's and of the body's.
@@ -984,4 +984,701 @@ fn source(body: &Body, face: usize, sheet: &Body, swept: &Body, g: usize) -> Opt
     let from =
         sheet.history()?.edges.get(edge)?.origins.iter().find_map(|o| if let EdgeOrigin::Edge { edge, .. } = o { Some(*edge) } else { None })?;
     faces_of(body.record().edges.get(from)?).into_iter().find(|&f| f != face)
+}
+
+
+fn vec_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn box_finite(b: &Aabb3) -> bool {
+    vec_finite(b.min) && vec_finite(b.max) && b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+/// Exact projection `(min, max)` of a finite axis-aligned box onto an axis-aligned unit vector `n`.
+fn aabb_proj(b: &Aabb3, n: Vec3) -> Option<(f64, f64)> {
+    if !box_finite(b) || !vec_finite(n) {
+        return None;
+    }
+    let (lo, hi) = (b.min, b.max);
+    let (mut min_p, mut max_p) = (f64::INFINITY, f64::NEG_INFINITY);
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            for z in [lo.z, hi.z] {
+                let p = x * n.x + y * n.y + z * n.z;
+                if !p.is_finite() {
+                    return None;
+                }
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+            }
+        }
+    }
+    (min_p.is_finite() && max_p.is_finite()).then_some((min_p, max_p))
+}
+
+/// Union bounding box of all faces of `body`, rejecting empty or non-finite boxes.
+fn body_box(body: &Body) -> Option<Aabb3> {
+    let boxes = body.face_boxes()?;
+    if boxes.len() != body.face_count() || boxes.is_empty() || !boxes.iter().all(box_finite) {
+        return None;
+    }
+    let merged = boxes.iter().fold(Aabb3::EMPTY, |acc, b| acc.union(b));
+    box_finite(&merged).then_some(merged)
+}
+
+/// Returns `true` when cylindrical face `f` is strictly convex (outward normal at an interior
+/// point on the surface points away from its cylinder axis).
+fn cylinder_is_convex(body: &Body, points: &[Vec3], f: usize, origin: Vec3, axis_dir: Vec3, tol: f64) -> Result<bool> {
+    let Some(&pt) = points.get(f) else { return Ok(false) };
+    if !vec_finite(pt) {
+        return Ok(false);
+    }
+    let Some(normal) = unless_stopped(body.face_normal_at(f, pt))?.flatten() else { return Ok(false) };
+    if !vec_finite(normal) {
+        return Ok(false);
+    }
+    let rel = pt - origin;
+    let radial = rel - axis_dir * rel.dot(axis_dir);
+    let r_len = radial.length();
+    Ok(r_len.is_finite() && r_len > tol && normal.dot(radial) > 0.5 * r_len)
+}
+
+/// Faces sharing at least one edge with `target` in `body`.
+fn face_neighbours(body: &Body, target: usize) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for edge in &body.record().edges {
+        let on = faces_of(edge);
+        if on.contains(&target) {
+            for f in on {
+                if f != target {
+                    out.insert(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Shared edges between two faces `a` and `b` in `body`.
+fn shared_edges(body: &Body, a: usize, b: usize) -> Vec<usize> {
+    body.record()
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(ei, edge)| {
+            let on = faces_of(edge);
+            (on.contains(&a) && on.contains(&b)).then_some(ei)
+        })
+        .collect()
+}
+
+/// Whether `o` belongs to operand `0` (the original input body).
+fn is_operand_zero(o: FaceOrigin) -> bool {
+    matches!(o, FaceOrigin::Face { operand: 0, .. } | FaceOrigin::Edge { operand: 0, .. } | FaceOrigin::Offset { operand: 0, .. })
+}
+
+/// Project a multi-operand history (such as `split_by_plane`'s `[body, half_box]` intersection)
+/// down to a valid 1-operand history over operand `0` alone, stripping all auxiliary-tool origins.
+fn project_operand_zero(h: &History) -> History {
+    let mut faces: Vec<FaceProv> = h
+        .faces
+        .iter()
+        .map(|f| {
+            let mut origins: Vec<FaceOrigin> = f.origins.iter().copied().filter(|&o| is_operand_zero(o)).collect();
+            origins.sort_unstable();
+            origins.dedup();
+            let change = if f.change == Change::Generated || !origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) {
+                Change::Generated
+            } else if origins.len() > 1 {
+                Change::Merged
+            } else if f.change == Change::Merged {
+                Change::Modified
+            } else {
+                f.change
+            };
+            FaceProv { origins, change }
+        })
+        .collect();
+    crate::record::mark_shared_split(&mut faces);
+
+    let edges: Vec<EdgeProv> = h
+        .edges
+        .iter()
+        .map(|e| {
+            let mut origins: Vec<EdgeOrigin> = e
+                .origins
+                .iter()
+                .filter_map(|o| match o {
+                    EdgeOrigin::Edge { operand: 0, .. } => Some(o.clone()),
+                    EdgeOrigin::Edge { .. } => None,
+                    EdgeOrigin::Meet { a, b } => {
+                        let sa = Side::new(a.origins().iter().copied().filter(|&x| is_operand_zero(x)))?;
+                        let sb = Side::new(b.origins().iter().copied().filter(|&x| is_operand_zero(x)))?;
+                        let disjoint = sa.origins().iter().all(|x| !sb.origins().contains(x));
+                        disjoint.then(|| EdgeOrigin::meet(sa, sb))
+                    }
+                })
+                .collect();
+            origins.sort_unstable();
+            origins.dedup();
+            if origins.is_empty() {
+                origins = crate::record::meeting(&e.faces, &faces);
+            }
+            EdgeProv { faces: e.faces.clone(), origins }
+        })
+        .collect();
+
+    History { operands: 1, faces, edges }
+}
+
+/// Compose the 2-operand boolean history of `union` (over `[a, b]`) into a 1-operand history over
+/// `[body]`, given `a`'s 1-operand history over `[body]` and closures mapping each face/edge of
+/// operand `1` (`b`) to `(origins, kept)` in `[body]`.
+fn compose_union_over_body(
+    a_hist: &History,
+    b_face_origins: impl Fn(usize) -> (Vec<FaceOrigin>, bool),
+    b_edge_origins: impl Fn(usize) -> Vec<EdgeOrigin>,
+    union: &Body,
+) -> Option<History> {
+    if a_hist.operands != 1 {
+        return None;
+    }
+    let u_hist = union.history()?;
+    let map_face = |o: FaceOrigin| -> (Vec<FaceOrigin>, bool) {
+        match o {
+            FaceOrigin::Face { operand: 0, face } => match a_hist.faces.get(face) {
+                Some(p) => (p.origins.clone(), p.change == Change::Kept),
+                None => (Vec::new(), false),
+            },
+            FaceOrigin::Face { operand: 1, face } => b_face_origins(face),
+            // `BoolOp::Union` only emits `FaceOrigin::Face`; never alias operand-0 indices to `body`.
+            _ => (Vec::new(), false),
+        }
+    };
+    let mut faces: Vec<FaceProv> = u_hist
+        .faces
+        .iter()
+        .map(|f| {
+            let mut origins: Vec<FaceOrigin> = Vec::new();
+            let mut kept_all = f.change == Change::Kept && !f.origins.is_empty();
+            for &o in &f.origins {
+                let (mapped, kept) = map_face(o);
+                if !kept {
+                    kept_all = false;
+                }
+                origins.extend(mapped);
+            }
+            origins.sort_unstable();
+            origins.dedup();
+            let change = if f.change == Change::Generated || !origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) {
+                Change::Generated
+            } else if origins.len() > 1 {
+                Change::Merged
+            } else if kept_all {
+                Change::Kept
+            } else {
+                Change::Modified
+            };
+            FaceProv { origins, change }
+        })
+        .collect();
+    crate::record::mark_shared_split(&mut faces);
+
+    let edges: Vec<EdgeProv> = u_hist
+        .edges
+        .iter()
+        .map(|e| {
+            let mut origins: Vec<EdgeOrigin> = e
+                .origins
+                .iter()
+                .flat_map(|o| match o {
+                    EdgeOrigin::Edge { operand: 0, edge } => a_hist.edges.get(*edge).map(|p| p.origins.clone()).unwrap_or_default(),
+                    EdgeOrigin::Edge { operand: 1, edge } => b_edge_origins(*edge),
+                    EdgeOrigin::Edge { .. } => Vec::new(),
+                    EdgeOrigin::Meet { a: sa, b: sb } => {
+                        let a_side = Side::new(sa.origins().iter().copied().flat_map(|x| map_face(x).0));
+                        let b_side = Side::new(sb.origins().iter().copied().flat_map(|x| map_face(x).0));
+                        match (a_side, b_side) {
+                            (Some(a_side), Some(b_side)) if a_side.origins().iter().all(|x| !b_side.origins().contains(x)) => {
+                                vec![EdgeOrigin::meet(a_side, b_side)]
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+                })
+                .collect();
+            origins.sort_unstable();
+            origins.dedup();
+            if origins.is_empty() {
+                origins = crate::record::meeting(&e.faces, &faces);
+            }
+            EdgeProv { faces: e.faces.clone(), origins }
+        })
+        .collect();
+
+    Some(History { operands: 1, faces, edges })
+}
+
+/// Outward pull of a planar face whose adjacent corner rounds have merged into 180° full-round
+/// cylinders (leaving no flat bridge strip for `OffsetFacesExecutive` to roll along): split the
+/// solid cleanly at the merged round's apex plane (perpendicular to the pull normal), bridge the
+/// exact cross-section across `distance`, translate the moving half by `distance`, and union.
+///
+/// Guarded fail-closed: only triggers for axis-aligned outward pulls (`distance > 0`) on closed
+/// single-shell solids where at least one **convex** merged 180° cylinder tangent to `face` shares
+/// a unique apex plane strictly inside the body, and every face reaching or touching the apex
+/// plane (`max >= apex_d - tol`) is `face`, a merged round half, or runs strictly along `n` (so
+/// bosses, blind pockets on the apex plane, concave cutouts, slanted walls, and holes are never
+/// distorted).
+pub(crate) fn split_merged_round_and_pull(body: &Body, face: usize, distance: f64) -> Result<Option<Body>> {
+    if !(distance.is_finite() && distance > 0.0) || body.shell_count() != 1 {
+        return Ok(None);
+    }
+    let Some(0) = unless_stopped(body.open_edge_count())? else { return Ok(None) };
+    let Some(plane) = body.planar_face(face) else { return Ok(None) };
+    let n = plane.normal();
+    if !(vec_finite(n) && vec_finite(plane.origin)) {
+        return Ok(None);
+    }
+    // Restrict to axis-aligned pull normals so AABB projections along `n` are exact (never
+    // anti-conservative overestimates on rotated bodies).
+    if !(n.x.abs().max(n.y.abs()).max(n.z.abs()) >= SAME_WAY) {
+        return Ok(None);
+    }
+    let d_face = plane.origin.dot(n);
+    let tol = body.tolerance().max(1e-4);
+    if !(d_face.is_finite() && tol.is_finite() && tol > 0.0) {
+        return Ok(None);
+    }
+    let Some(boxes) = body.face_boxes() else { return Ok(None) };
+    if boxes.len() != body.face_count() || boxes.is_empty() || !boxes.iter().all(box_finite) {
+        return Ok(None);
+    }
+    // Find convex cylindrical faces tangent to `face` whose geometry continues past their 90°
+    // apex (either as a single 180° cylinder or paired with a coaxial 90° cylinder across the apex).
+    let mut apex_d: Option<f64> = None;
+    let mut round_faces: BTreeSet<usize> = BTreeSet::new();
+    let mut round_apex_edge: BTreeMap<usize, usize> = BTreeMap::new();
+    let neighbours = face_neighbours(body, face);
+    if neighbours.is_empty() {
+        return Ok(None);
+    }
+    let mut face_pts: Option<Vec<Vec3>> = None;
+    for adj in neighbours {
+        let Some(crate::FaceSurface::Cylinder { origin, axis, radius }) = crate::face_surface(body, adj) else {
+            continue;
+        };
+        let axis_dir = axis.vec();
+        if !(vec_finite(origin) && vec_finite(axis_dir) && radius.is_finite() && radius > tol) {
+            continue;
+        }
+        if !is_square_to(axis_dir, n, 1e-4) {
+            continue;
+        }
+        let d_axis = origin.dot(n);
+        if !(d_axis.is_finite() && ((d_face - d_axis) - radius).abs() <= tol) {
+            continue;
+        }
+        let pts = match face_pts.as_deref() {
+            Some(p) => p,
+            None => {
+                let Some(p) = unless_stopped(crate::surface_untrim::face_points(body))? else { return Ok(None) };
+                face_pts.insert(p).as_slice()
+            }
+        };
+        if !cylinder_is_convex(body, pts, adj, origin, axis_dir, tol)? {
+            continue;
+        }
+        let Some(adj_box) = boxes.get(adj) else { continue };
+        let Some((adj_min, _)) = aabb_proj(adj_box, n) else { continue };
+        let far_thresh = d_axis - 0.1 * radius;
+
+        // Case A: single 180° cylinder face wrapping past the apex.
+        let mut is_merged = adj_min < far_thresh;
+        let mut partner: Option<usize> = None;
+
+        // Case B: two coaxial convex 90° cylinder faces meeting at the apex edge (no flat strip).
+        if !is_merged {
+            for other in face_neighbours(body, adj) {
+                if other == face || other == adj {
+                    continue;
+                }
+                let Some(crate::FaceSurface::Cylinder { origin: o2, axis: a2, radius: r2 }) = crate::face_surface(body, other) else {
+                    continue;
+                };
+                let a2_dir = a2.vec();
+                if !(vec_finite(o2) && vec_finite(a2_dir) && r2.is_finite() && r2 > tol) {
+                    continue;
+                }
+                if !((r2 - radius).abs() <= tol) {
+                    continue;
+                }
+                if !directions_parallel(axis_dir.into(), a2_dir.into(), 1e-4) {
+                    continue;
+                }
+                let axis_dist = (o2 - origin).cross(axis_dir).length();
+                if !(axis_dist.is_finite() && axis_dist <= tol) {
+                    continue;
+                }
+                let Some(o_box) = boxes.get(other) else { continue };
+                let Some((o_min, _)) = aabb_proj(o_box, n) else { continue };
+                if o_min < far_thresh && cylinder_is_convex(body, pts, other, o2, a2_dir, tol)? {
+                    is_merged = true;
+                    partner = Some(other);
+                    break;
+                }
+            }
+        }
+
+        if is_merged {
+            if let Some(prev) = apex_d {
+                if !((prev - d_axis).abs() <= tol) {
+                    return Ok(None);
+                }
+            } else {
+                apex_d = Some(d_axis);
+            }
+            round_faces.insert(adj);
+            if let Some(p) = partner {
+                round_faces.insert(p);
+                let shared = shared_edges(body, adj, p);
+                if let [apex_edge] = shared.as_slice() {
+                    round_apex_edge.insert(adj, *apex_edge);
+                    round_apex_edge.insert(p, *apex_edge);
+                }
+            }
+        }
+    }
+
+    let Some(apex_d) = apex_d else { return Ok(None) };
+    let overall = boxes.iter().fold(Aabb3::EMPTY, |acc, b| acc.union(b));
+    let Some((body_min, body_max)) = aabb_proj(&overall, n) else { return Ok(None) };
+    if !(body_min < apex_d - tol && apex_d + tol < d_face && (body_max - d_face).abs() <= tol) {
+        return Ok(None);
+    }
+
+    // Fail-closed safety guard: every face touching or crossing the apex plane (`max >= apex_d - tol`)
+    // must be `face`, one of the merged round faces, or run straight along `n`. This rejects any
+    // boss/step or blind pocket terminating on `apex_plane`, slanted walls, and cross-holes.
+    for (g, bx) in boxes.iter().enumerate() {
+        let Some((_, g_max)) = aabb_proj(bx, n) else { return Ok(None) };
+        if g_max < apex_d - tol {
+            continue;
+        }
+        if g == face || round_faces.contains(&g) || runs_along(body, g, n) {
+            continue;
+        }
+        return Ok(None);
+    }
+
+    let Some(apex_plane) = Plane::from_normal(plane.origin + n * (apex_d - d_face), n) else {
+        return Ok(None);
+    };
+    let Some(parts) = unless_stopped(crate::ops::split_by_plane(body, &apex_plane))? else {
+        return Ok(None);
+    };
+    if parts.len() != 2 {
+        return Ok(None);
+    }
+    let mut stay: Option<Body> = None;
+    let mut moving: Option<Body> = None;
+    for part in parts {
+        let Some(pb) = body_box(&part) else { return Ok(None) };
+        let Some((p_min, p_max)) = aabb_proj(&pb, n) else { return Ok(None) };
+        if p_max <= apex_d + tol && p_min < apex_d - tol && stay.is_none() {
+            stay = Some(part);
+        } else if p_min >= apex_d - tol && p_max > apex_d + tol && moving.is_none() {
+            moving = Some(part);
+        } else {
+            return Ok(None);
+        }
+    }
+    let (Some(stay), Some(moving)) = (stay, moving) else { return Ok(None) };
+
+    // Collect cut faces on `stay` (+n) and `moving` (-n) lying on `apex_plane` and verify they
+    // match in count and total cross-sectional area.
+    let mut cut_faces: Vec<(usize, Plane)> = Vec::new();
+    let mut stay_cut_area = 0.0;
+    for cf in 0..stay.face_count() {
+        if let Some(cp) = stay.planar_face(cf)
+            && cp.normal().dot(n) >= SAME_WAY
+            && (cp.origin.dot(n) - apex_d).abs() <= tol
+        {
+            let Some(area) = unless_stopped(stay.face_area(cf))?.flatten() else { return Ok(None) };
+            if !(area.is_finite() && area > 0.0) {
+                return Ok(None);
+            }
+            stay_cut_area += area;
+            cut_faces.push((cf, cp));
+        }
+    }
+    let mut moving_cut_count = 0usize;
+    let mut moving_cut_area = 0.0;
+    for mf in 0..moving.face_count() {
+        if let Some(mp) = moving.planar_face(mf)
+            && mp.normal().dot(-n) >= SAME_WAY
+            && (mp.origin.dot(n) - apex_d).abs() <= tol
+        {
+            let Some(area) = unless_stopped(moving.face_area(mf))?.flatten() else { return Ok(None) };
+            if !(area.is_finite() && area > 0.0) {
+                return Ok(None);
+            }
+            moving_cut_area += area;
+            moving_cut_count += 1;
+        }
+    }
+    if cut_faces.is_empty()
+        || cut_faces.len() != moving_cut_count
+        || !((stay_cut_area - moving_cut_area).abs() <= 1e-3 * stay_cut_area)
+    {
+        return Ok(None);
+    }
+
+    let Some(before_vol) = unless_stopped(body.measured_volume())? else { return Ok(None) };
+    if !(before_vol.is_finite() && before_vol > 0.0) {
+        return Ok(None);
+    }
+    let cut_face_ids: BTreeSet<usize> = cut_faces.iter().map(|&(cf, _)| cf).collect();
+    let mut bridges: Vec<(Body, Vec<Vec<usize>>)> = Vec::with_capacity(cut_faces.len());
+    let mut bridge_vol = 0.0;
+    for (cf, cp) in cut_faces {
+        let (bridge, sources) = match unless_stopped(carried_edges(&stay, cf, &cp, distance))?.flatten() {
+            Some(space) => space,
+            None => match unless_stopped(thickened(&stay, cf, distance))?.flatten() {
+                Some(space) => space,
+                None => return Ok(None),
+            },
+        };
+        let Some(v) = unless_stopped(bridge.measured_volume())? else { return Ok(None) };
+        if !(v.is_finite() && v > 0.0) {
+            return Ok(None);
+        }
+        bridge_vol += v;
+        bridges.push((bridge, sources));
+    }
+
+    let counts = crate::record::counts(&[body]);
+    let stay_hist = stay.history().map(project_operand_zero);
+    let stay = stay.with_checked_history(stay_hist.clone(), &counts);
+    let moving_hist = moving.history().map(project_operand_zero);
+    let moving = moving.with_checked_history(moving_hist, &counts);
+
+    let Some(right_raw) = unless_stopped(crate::ops::transform(&moving, n * distance, Vec3::ZERO, Vec3::Z, 0.0))? else {
+        return Ok(None);
+    };
+    let right_moved = crate::record::after(right_raw, &moving, &counts);
+
+    let mut acc = stay;
+    for (bridge, sources) in bridges {
+        let Some(Some(next)) = unless_stopped(crate::boolean(&acc, &bridge, BoolOp::Union))? else {
+            return Ok(None);
+        };
+        let next_hist = acc.history().zip(stay_hist.as_ref()).and_then(|(ah, sh)| {
+            compose_union_over_body(
+                ah,
+                |g| {
+                    let mut out = Vec::new();
+                    for &stay_f in sources.get(g).into_iter().flatten() {
+                        if cut_face_ids.contains(&stay_f) {
+                            continue;
+                        }
+                        if let Some(prov) = sh.faces.get(stay_f) {
+                            for &o in &prov.origins {
+                                if let FaceOrigin::Face { operand: 0, face: orig_f } = o {
+                                    if round_faces.contains(&orig_f) {
+                                        // Newly opened flat tangent strip replacing the merged round's apex edge.
+                                        if let Some(&apex_e) = round_apex_edge.get(&orig_f) {
+                                            out.push(FaceOrigin::Edge { operand: 0, edge: apex_e });
+                                        }
+                                    } else {
+                                        out.push(o);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (out, false)
+                },
+                |_| Vec::new(),
+                &next,
+            )
+        });
+        acc = next.with_checked_history(next_hist, &counts);
+    }
+    let Some(Some(joined_raw)) = unless_stopped(crate::boolean(&acc, &right_moved, BoolOp::Union))? else {
+        return Ok(None);
+    };
+    let joined_hist = acc.history().zip(right_moved.history()).and_then(|(ah, rh)| {
+        compose_union_over_body(
+            ah,
+            |g| match rh.faces.get(g) {
+                Some(p) => (p.origins.clone(), p.change == Change::Kept),
+                None => (Vec::new(), false),
+            },
+            |e| rh.edges.get(e).map(|p| p.origins.clone()).unwrap_or_default(),
+            &joined_raw,
+        )
+    });
+    let joined = joined_raw.with_checked_history(joined_hist, &counts);
+
+    if joined.shell_count() != 1 {
+        return Ok(None);
+    }
+    let Some(0) = unless_stopped(joined.open_edge_count())? else { return Ok(None) };
+    let Some(after_vol) = unless_stopped(joined.measured_volume())? else { return Ok(None) };
+    let expected_vol = before_vol + bridge_vol;
+    let vol_tol = SWEPT_SHARE * bridge_vol + BODY_SHARE * before_vol;
+    if !(after_vol.is_finite() && expected_vol.is_finite() && (after_vol - expected_vol).abs() <= vol_tol) {
+        return Ok(None);
+    }
+    let history = joined.history().cloned();
+    Ok(Some(crate::offset_backend::moved_faces(joined, history, body, &[face])))
+}
+
+#[cfg(test)]
+mod split_round_tests {
+    use super::*;
+    use solidcore_record::{Loop2, Region2, Vec2};
+
+    fn box_body(w: f64, h: f64, d: f64) -> Body {
+        let rect = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)]),
+            holes: vec![],
+        };
+        crate::extrude(&Plane::XY, &[rect], 0.0, d).unwrap().pop().unwrap()
+    }
+
+    fn rounded_bar(w: f64, h: f64, d: f64, r: f64) -> Body {
+        let bar = box_body(w, h, d);
+        let corners = [
+            Vec3::new(w, h, d * 0.5),
+            Vec3::new(w, 0.0, d * 0.5),
+            Vec3::new(0.0, h, d * 0.5),
+            Vec3::new(0.0, 0.0, d * 0.5),
+        ];
+        crate::blend::fillet(&bar, &corners, r).unwrap()
+    }
+
+    fn assert_valid_split_history(body: &Body) {
+        let hist = body.history().expect("split-pull must preserve 1-operand face history");
+        assert_eq!(hist.operands, 1);
+        assert_eq!(hist.faces.len(), body.face_count());
+        assert_eq!(hist.edges.len(), body.edge_count());
+        assert!(hist.faces.iter().all(|f| !f.origins.is_empty()), "every face should have exact provenance: {:?}", hist.faces);
+        for f in &hist.faces {
+            if f.change == Change::Merged {
+                assert!(f.origins.len() >= 2, "Change::Merged requires >= 2 origins: {f:?}");
+            }
+            if f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { .. })) {
+                assert_eq!(f.change, Change::Generated, "Edge-only face must be Change::Generated: {f:?}");
+            }
+        }
+        assert!(hist.faces.iter().any(|f| f.change == Change::Modified), "pulled/extended faces must be Modified: {:?}", hist.faces);
+        assert!(
+            hist.faces.iter().any(|f| f.change == Change::Generated && f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { .. }))),
+            "opened apex strips must carry Edge origins with Change::Generated: {:?}",
+            hist.faces
+        );
+    }
+
+    fn face_at_x(body: &Body, x: f64) -> usize {
+        let boxes = body.face_boxes().unwrap();
+        (0..body.face_count())
+            .find(|&f| {
+                body.planar_face(f).is_some()
+                    && (boxes[f].min.x - x).abs() < 1e-4
+                    && (boxes[f].max.x - x).abs() < 1e-4
+            })
+            .expect("planar face at x")
+    }
+
+    /// Push a rounded-corner bar inward until its two 90° corner fillets merge into a 180° full
+    /// round, then pull outward: `split_merged_round_and_pull` splits the 180° arc at its apex,
+    /// inserts the flat tangent strip, and subsequent pulls/pushes work normally again.
+    #[test]
+    fn merged_180_degree_round_splits_at_apex_on_outward_pull() {
+        let bar = rounded_bar(39.0, 50.0, 6.0, 15.0);
+        let vol_39 = bar.measured_volume().unwrap();
+
+        // Push right end (X=39) inward by -9 mm -> width 30 mm, both ends are 180° full rounds.
+        let (merged, _) = crate::offset_backend::offset_faces(&bar, &[Vec3::new(39.0, 25.0, 3.0)], -9.0).unwrap();
+        assert_eq!(merged.open_edge_count().unwrap(), 0);
+        assert_eq!(merged.shell_count(), 1);
+
+        // Pull right end (now at X=30) outward by +9 mm -> splits at apex X=15 back to 39 mm!
+        let (pulled, _) = crate::offset_backend::offset_faces(&merged, &[Vec3::new(30.0, 25.0, 3.0)], 9.0).unwrap();
+        assert_eq!(pulled.open_edge_count().unwrap(), 0);
+        assert_eq!(pulled.shell_count(), 1);
+        assert_valid_split_history(&pulled);
+        let vol_after = pulled.measured_volume().unwrap();
+        assert!((vol_after - vol_39).abs() < 1e-3, "restored volume {vol_after} vs {vol_39}");
+
+        // Follow-up outward pull (+5 mm) and inward push (-4 mm) both succeed on the restored bar.
+        let (longer, _) = crate::offset_backend::offset_faces(&pulled, &[Vec3::new(39.0, 25.0, 3.0)], 5.0).unwrap();
+        let (shorter, _) = crate::offset_backend::offset_faces(&longer, &[Vec3::new(44.0, 25.0, 3.0)], -4.0).unwrap();
+        let right = face_at_x(&shorter, 40.0);
+        assert!(shorter.planar_face(right).is_some());
+    }
+
+    /// Outward pull on the opposite (-X) side of a merged 180° bar also splits cleanly at apex.
+    #[test]
+    fn merged_180_degree_round_splits_on_negative_normal_pull() {
+        let bar = rounded_bar(39.0, 50.0, 6.0, 15.0);
+        let vol_39 = bar.measured_volume().unwrap();
+
+        let (merged, _) = crate::offset_backend::offset_faces(&bar, &[Vec3::new(39.0, 25.0, 3.0)], -9.0).unwrap();
+        let (pulled_left, _) = crate::offset_backend::offset_faces(&merged, &[Vec3::new(0.0, 25.0, 3.0)], 9.0).unwrap();
+        assert_eq!(pulled_left.open_edge_count().unwrap(), 0);
+        assert_eq!(pulled_left.shell_count(), 1);
+        assert_valid_split_history(&pulled_left);
+        let vol_after = pulled_left.measured_volume().unwrap();
+        assert!((vol_after - vol_39).abs() < 1e-3, "restored volume {vol_after} vs {vol_39}");
+    }
+
+    /// Guard: a through-hole straddling the apex plane must NOT be stretched into a slot, and the
+    /// outward refusal message must NOT falsely say "move in too far".
+    #[test]
+    fn merged_round_with_hole_on_apex_refuses_split_stretch() {
+        let bar = rounded_bar(39.0, 50.0, 6.0, 15.0);
+        let (merged, _) = crate::offset_backend::offset_faces(&bar, &[Vec3::new(39.0, 25.0, 3.0)], -9.0).unwrap();
+        let hole = crate::build::cylinder(Vec3::new(15.0, 25.0, -1.0), Vec3::Z, 4.0, 8.0).unwrap();
+        let with_hole = crate::boolean(&merged, &hole, BoolOp::Cut).unwrap().unwrap();
+        let right = face_at_x(&with_hole, 30.0);
+        assert!(split_merged_round_and_pull(&with_hole, right, 8.0).unwrap().is_none());
+
+        let err = crate::offset_backend::offset_faces(&with_hole, &[Vec3::new(30.0, 25.0, 3.0)], 8.0)
+            .expect_err("outward pull blocked by apex hole should fail");
+        let msg = err.to_string();
+        assert!(!msg.contains("move in too far"), "misleading outward error: {msg}");
+    }
+
+    /// Guard: a boss terminating right on the apex plane (`X = 15`) must NOT be extruded by the
+    /// split-stretch fallback.
+    #[test]
+    fn merged_round_with_boss_ending_on_apex_refuses_split_stretch() {
+        let bar = rounded_bar(39.0, 50.0, 6.0, 15.0);
+        let (merged, _) = crate::offset_backend::offset_faces(&bar, &[Vec3::new(39.0, 25.0, 3.0)], -9.0).unwrap();
+        // Boss on top (Z=6..10) spanning X=5..15 -> vertical face sits right on apex plane X=15.
+        let boss_rect = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(5.0, 18.0), Vec2::new(15.0, 18.0), Vec2::new(15.0, 32.0), Vec2::new(5.0, 32.0)]),
+            holes: vec![],
+        };
+        let boss = crate::extrude(&Plane::XY, &[boss_rect], 6.0, 10.0).unwrap().pop().unwrap();
+        let with_boss = crate::boolean(&merged, &boss, BoolOp::Union).unwrap().unwrap();
+        assert!(with_boss.measured_volume().unwrap() > merged.measured_volume().unwrap() + 500.0);
+        let right = face_at_x(&with_boss, 30.0);
+        assert!(split_merged_round_and_pull(&with_boss, right, 8.0).unwrap().is_none());
+    }
+
+    /// Guard: a concave semicircular notch cut into the right face (axis at X=20, R=10, tangent to
+    /// X=30) must be rejected as concave and never stretched.
+    #[test]
+    fn concave_tangent_groove_refuses_split_stretch() {
+        let block = box_body(30.0, 50.0, 6.0);
+        let cutter = crate::build::cylinder(Vec3::new(20.0, 25.0, -1.0), Vec3::Z, 10.0, 8.0).unwrap();
+        let notched = crate::boolean(&block, &cutter, BoolOp::Cut).unwrap().unwrap();
+        let right = face_at_x(&notched, 30.0);
+        assert!(split_merged_round_and_pull(&notched, right, 8.0).unwrap().is_none());
+    }
 }
