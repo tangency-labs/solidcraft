@@ -320,7 +320,6 @@ pub fn span_along(
     }
     [lo - margin, hi + margin]
 }
-
 /// Whether `kept_vol` (the volume of the material kept inside the carried face's outline) is
 /// noticeably smaller than `fill_vol` (the full material added on the carried-on body), showing
 /// that clipping to the carried face's outline chopped off part of the blend.
@@ -352,17 +351,21 @@ pub fn bounds_overlap_2d_frame(
     reg_min: [f64; 2],
     reg_max: [f64; 2],
 ) -> bool {
+    let all_finite = fill_min
+        .iter()
+        .chain(&fill_max)
+        .chain(&reg_min)
+        .chain(&reg_max)
+        .all(|v| v.is_finite());
+    if !all_finite {
+        return true;
+    }
     let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for xi in 0..2 {
-        for yi in 0..2 {
-            for zi in 0..2 {
-                let p = Point3::new(
-                    if xi == 0 { fill_min[0] } else { fill_max[0] },
-                    if yi == 0 { fill_min[1] } else { fill_max[1] },
-                    if zi == 0 { fill_min[2] } else { fill_max[2] },
-                );
-                let rel = p - origin;
+    for &x in &[fill_min[0], fill_max[0]] {
+        for &y in &[fill_min[1], fill_max[1]] {
+            for &z in &[fill_min[2], fill_max[2]] {
+                let rel = Point3::new(x, y, z) - origin;
                 let u = rel.dot(along);
                 let v = rel.dot(across);
                 u_min = u_min.min(u);
@@ -372,7 +375,7 @@ pub fn bounds_overlap_2d_frame(
             }
         }
     }
-    !(reg_max[0] < u_min || reg_min[0] > u_max || reg_max[1] < v_min || reg_min[1] > v_max)
+    reg_max[0] >= u_min && reg_min[0] <= u_max && reg_max[1] >= v_min && reg_min[1] <= v_max
 }
 
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
@@ -4250,5 +4253,33 @@ mod tests {
         for e in leaning {
             assert!(carried_faces(&k, &mut tapered, e, 6.0).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn fill_clipped_kept_and_region_overlap_checks() {
+        let fill = 0.006_647_72;
+        assert!(!fill_clipped_kept(fill, fill));
+        assert!(!fill_clipped_kept(fill, fill * (1.0 - 5e-7)));
+        assert!(fill_clipped_kept(fill, fill * 0.99));
+        assert!(fill_clipped_kept(f64::NAN, fill));
+        // Remote 2D region does not overlap fill box; nearby region does.
+        assert!(!bounds_overlap_2d_frame(
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            [0.0, 0.0, 20.0],
+            [35.0, 20.0, 50.0],
+            [50.0, 115.0],
+            [60.0, 125.0],
+        ));
+        assert!(bounds_overlap_2d_frame(
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            [0.0, 0.0, 20.0],
+            [35.0, 20.0, 50.0],
+            [10.0, 10.0],
+            [20.0, 20.0],
+        ));
     }
 }

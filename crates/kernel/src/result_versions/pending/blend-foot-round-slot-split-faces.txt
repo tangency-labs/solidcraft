@@ -1,0 +1,1 @@
+blend: foot rounds beside a slot stop on the slot's near edge across split floor/wall faces and past the slot's far edge, and refuse cleanly instead of bridging the slot when past both the rib and slot

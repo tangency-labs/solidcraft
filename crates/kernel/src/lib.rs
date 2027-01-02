@@ -418,6 +418,12 @@ pub fn no_other_run_ons() -> NoOtherRunOnsScope {
 /// until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+/// `[largest, asked]` of a carried-on round built cut off at a sharp edge (the stub build makes no round).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn take_cut_off_round() -> Option<[f64; 2]> {
+    None
+}
 /// `[width, asked]` of a chamfer built narrower than asked (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[must_use]

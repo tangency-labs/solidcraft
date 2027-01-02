@@ -15171,6 +15171,32 @@ impl CarriedFace {
     }
 }
 
+/// The radius of the circular round of `body`'s edge at `edge` (indexed by `order`) whose chord
+/// is `chord` wide at the edge's middle ([`solidcore::blend::band_islands::chord_radius`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a chord width not finite, positive and at
+/// most [`MAX_SIZE`]; the kernel's refusals.
+pub fn chord_radius_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    chord: f64,
+) -> Result<f64> {
+    if !size_ok(chord) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chord_radius", &copy, |k, b| {
+        let Some(&e) = mapped.edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        Ok(Ok(solidcore::blend::band_islands::chord_radius(
+            k, b, e, chord,
+        )?))
+    })?
+}
+
 /// The flat faces of `body`'s edge at index `edge` that a round of radius `radius` can be
 /// carried on past (the kernel's [`solidcore::blend::carried_face::carried_faces`]): for an
 /// application building a round wider than the flat face beside its edge, by rounding the

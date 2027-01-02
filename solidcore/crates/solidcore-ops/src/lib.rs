@@ -216,6 +216,7 @@ pub use blend::chamfer_sides_ordered_with;
 pub use blend::chamfer_sides_with;
 pub use blend::chamfer_size_estimate;
 pub use blend::chamfers_cut_past;
+pub use blend::chord_radius_ordered;
 pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
 pub use blend::edge_rides_left;
