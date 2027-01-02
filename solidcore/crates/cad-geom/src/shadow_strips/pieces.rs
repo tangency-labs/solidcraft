@@ -7,22 +7,23 @@
 //! ([`ASIDE`]), and halved again if it isn't flat. Neighbouring lines are joined into triangles that
 //! share their corners, so no gap is left between two of them. Each corner keeps the surface's true normal:
 //! a flat piece near where the face turns over may lean the wrong way, and the true normals tell
-//! which side it is on. Each triangle keeps one more of them, read inside it, for a piece that holds
-//! a whole flank of a rib and has level corners. [`patches`] cuts the triangles where that side
-//! changes.
+//! which side it is on. Each triangle keeps the three that were read between its corners as well, for
+//! a piece that holds a whole flank of a rib and has level corners. [`patches`] cuts the triangles
+//! where that side changes.
 //!
 //! The work is bounded: [`COLUMNS`] columns are each halved at most [`MOST_HALVINGS`] times, by
 //! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines. The
 //! caller says how many triangles it takes at most. All lines held, those still waiting included,
 //! have no more spans between them than that, of five corners each at first. The steps along `v`
 //! double until the pieces are flat enough. How many triangles they give is worked out before any is
-//! made, and before a line is read finer, so the doubling ends, and no more than about eight corners
-//! are held for each triangle allowed. A face that still isn't flat enough then is not told. For each
+//! made, and before a line is read finer, so the doubling ends, and for each triangle allowed no more
+//! than about 600 bytes of lines are held, lists included, beside the triangles themselves. A face that still isn't flat enough then is not told. For each
 //! number of steps, two more places are read in each step of a line and four in each cell between two
 //! lines, at most once.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
+use std::cmp::Ordering;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -93,8 +94,9 @@ pub struct Corner {
 pub struct Triangle {
     /// Where it ends.
     pub corners: [Corner; 3],
-    /// The surface's own normal at a place between them, off the sides, of length one.
-    pub inside: Vec3,
+    /// The surface's own normals at three places between them, of length one: one off the sides, and two on
+    /// the side that it shares with the other triangle of its cell.
+    pub inside: [Vec3; 3],
 }
 
 /// A trimmed face as flat triangles with their corners on its surface. Between two neighbouring
@@ -174,14 +176,16 @@ fn cut(
 
     let mut found = Vec::new();
     for (left, right) in columns(&lines) {
-        for ([a, b, c, d], &[first, second]) in cells(left, right, steps).zip(&right.inside) {
+        for ([a, b, c, d], &[first, second, near, far]) in
+            cells(left, right, steps).zip(&right.inside)
+        {
             found.push(Triangle {
                 corners: [a, b, c],
-                inside: first,
+                inside: [first, near, far],
             });
             found.push(Triangle {
                 corners: [a, c, d],
-                inside: second,
+                inside: [second, near, far],
             });
         }
     }
@@ -253,8 +257,9 @@ struct Span {
     /// Those at [`ASIDE`] of each step, once all of them were found on the way.
     aside: Vec<[Corner; 2]>,
     /// Of each cell between it and the span on the line before it, once all were found flat, the normals
-    /// read inside its two triangles: of the corners [a, b, c] that [`cells`] gives, and of [a, c, d].
-    inside: Vec<[Vec3; 2]>,
+    /// read in it: inside the triangle of the corners [a, b, c] that [`cells`] gives, inside that of
+    /// [a, c, d], and two on the side a c that they share.
+    inside: Vec<[Vec3; 4]>,
 }
 
 impl Span {
@@ -421,6 +426,7 @@ impl<'a> Surface<'a> {
                 let v = part(span, step as f64 / FIRST_STEPS as f64);
                 row.push(self.corner(u, v, poll)?);
             }
+            row.shrink_to_fit();
             let aside = Vec::new();
             spans.push(Span {
                 from,
@@ -430,6 +436,7 @@ impl<'a> Surface<'a> {
                 inside: Vec::new(),
             });
         }
+        spans.shrink_to_fit();
         Ok(Line {
             u,
             spans,
@@ -585,6 +592,7 @@ impl<'a> Surface<'a> {
                     }
                     aside.push(pair);
                 }
+                aside.shrink_to_fit();
                 span.aside = aside;
             }
         }
@@ -649,7 +657,7 @@ impl<'a> Surface<'a> {
         for (a, b) in left.spans.iter().zip(&mut right.spans) {
             let mut inside = Vec::new();
             for (step, (at_a, at_b)) in a.aside.iter().zip(&b.aside).enumerate() {
-                let mut normals = [Vec3::default(); 2];
+                let mut normals = [Vec3::default(); 4];
                 for (along, (at_a, at_b)) in ASIDE.into_iter().zip(at_a.iter().zip(at_b)) {
                     let v = [a.place(step, along, steps), b.place(step, along, steps)];
                     for way in ASIDE {
@@ -658,17 +666,21 @@ impl<'a> Surface<'a> {
                         if !flat.on_the_way([at_a, at_b], way, &corner) {
                             return Ok(false);
                         }
-                        // Two of the four places lie on the diagonal, and one on either side of it.
-                        let [first, second] = &mut normals;
-                        if way > along {
-                            *first = corner.normal;
-                        } else if way < along {
-                            *second = corner.normal;
-                        }
+                        let [first, second, near, far] = &mut normals;
+                        let place = match way.total_cmp(&along) {
+                            Ordering::Greater => first,
+                            Ordering::Less => second,
+                            // On the diagonal, in the near half of it or in the far one.
+                            Ordering::Equal if way < 0.5 => near,
+                            Ordering::Equal => far,
+                        };
+                        *place = corner.normal;
                     }
                 }
                 inside.push(normals);
             }
+            // What a list has room for beyond what is in it would add up.
+            inside.shrink_to_fit();
             b.inside = inside;
         }
         Ok(true)
@@ -685,6 +697,7 @@ impl<'a> Surface<'a> {
             }
             row.push(corner);
         }
+        row.shrink_to_fit();
         span.row = row;
         Ok(())
     }
@@ -730,7 +743,8 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 ///
 /// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
 /// one side is not cut. Nor is one that holds a whole flank of a rib: it leans further than the surface
-/// does at any corner, and so does the surface as read inside it, to the same side. It looks that way.
+/// does at any corner, and so does the surface at all three places read between them, to the same side.
+/// It looks that way. Without a direction at one of these places, the corners decide.
 /// Any other with all three corners on the line is a wall. What is no wider than a hair is left out: it
 /// has no direction of its own.
 ///
@@ -796,14 +810,17 @@ pub fn patches(
             }
         };
         // The plane alone doesn't tell a flank from a wall with a step in it, lower than the chord, nor
-        // from a narrow piece of a ball. The surface's own normal inside does. One that is no number tells
-        // nothing, and the corners decide.
+        // from a narrow piece of a ball. The surface's own normals inside do. All of them must say so: at
+        // one of them there may be a narrow band, and the rest of the surface looks as the corners do.
         let lean = normal.dot(up);
-        let inner = inside.dot(up);
         let most = shares.iter().map(|(_, share)| share.abs());
         let most = most.fold(0.0, f64::max) + angle;
-        if lean.abs() > most && inner.abs() > most && lean * inner > 0.0 {
-            add(normal, up * inner.signum(), corners.map(|c| c.at).to_vec());
+        let leans = |normal: &Vec3| {
+            let normal = normal.normalized();
+            normal.is_some_and(|n| n.dot(up) * lean.signum() > most)
+        };
+        if lean.abs() > most && inside.iter().all(leans) {
+            add(normal, up * lean.signum(), corners.map(|c| c.at).to_vec());
             continue;
         }
         let mut edge_on = true;
@@ -968,7 +985,7 @@ mod tests {
     /// A triangle whose surface does inside what it does at the corners.
     fn even(corners: [Corner; 3]) -> Triangle {
         let [a, b, c] = corners.map(|corner| corner.normal);
-        let inside = (a + b + c) / 3.0;
+        let inside = [(a + b + c) / 3.0; 3];
         Triangle { corners, inside }
     }
 
@@ -1686,35 +1703,41 @@ mod tests {
         let out = |share: f64| v(det::sqrt(1.0 - share * share), 0.0, share);
         for side in [1.0, -1.0] {
             // It rises outwards by 0.5 over 10, so it leans by 0.05 / √1.0025 = 0.0499 against `side`.
-            // All of it is 50 × √1.0025. The shares of the foot, the top and inside, and what comes of
-            // it along `side`, against it, and as a wall.
+            // All of it is 50 × √1.0025. The shares of the foot, the top and the places between, and what
+            // comes of it along `side`, against it, and as a wall.
             for (foot, top, inside, want) in [
-                (0.0, 0.0, -0.07, [0, 1, 0]),
-                (0.001, -0.001, -0.07, [0, 1, 0]),
-                (0.001, 0.001, -0.07, [0, 1, 0]),
-                (0.0, 0.001, -0.07, [0, 1, 0]),
-                (0.045, -0.045, -0.07, [0, 1, 0]),
-                (0.055, -0.045, -0.07, [1, 1, 0]),
+                (0.0, 0.0, [-0.07; 3], [0, 1, 0]),
+                (0.001, -0.001, [-0.07; 3], [0, 1, 0]),
+                (0.001, 0.001, [-0.07; 3], [0, 1, 0]),
+                (0.0, 0.001, [-0.07; 3], [0, 1, 0]),
+                (0.045, -0.045, [-0.07; 3], [0, 1, 0]),
+                (0.055, -0.045, [-0.07; 3], [1, 1, 0]),
                 // The surface inside does what it does at the corners: the piece leans for a step in it.
-                (0.01, 0.01, 0.01, [1, 0, 0]),
-                (0.0, 0.0, 0.0, [0, 0, 1]),
-                (0.01, -0.01, 0.0, [1, 1, 0]),
+                (0.01, 0.01, [0.01; 3], [1, 0, 0]),
+                (0.0, 0.0, [0.0; 3], [0, 0, 1]),
+                (0.01, -0.01, [0.0; 3], [1, 1, 0]),
+                // So it does at one of the places, whichever.
+                (0.01, 0.01, [0.01, -0.07, -0.07], [1, 0, 0]),
+                (0.01, 0.01, [-0.07, 0.01, -0.07], [1, 0, 0]),
+                (0.01, 0.01, [-0.07, -0.07, 0.01], [1, 0, 0]),
                 // It leans further inside, but not as the piece does.
-                (0.01, 0.01, 0.07, [1, 0, 0]),
-                // Nothing is known of it.
-                (0.01, 0.01, f64::NAN, [1, 0, 0]),
+                (0.01, 0.01, [0.07; 3], [1, 0, 0]),
+                // Nothing is known of one place.
+                (0.01, 0.01, [-0.07, f64::NAN, -0.07], [1, 0, 0]),
             ] {
                 let corner = |x: f64, y: f64, z: f64, share: f64| Corner {
                     at: v(x, y, z * side),
                     normal: out(share * side),
                 };
+                // However long the normals inside are, if that can be told.
+                let long = if foot == 0.001 { 1e6 } else { 1.0 };
                 let flank = Triangle {
                     corners: [
                         corner(0.0, 0.0, 0.0, foot),
                         corner(0.0, 10.0, 0.0, foot),
                         corner(0.5, 0.0, 10.0, top),
                     ],
-                    inside: out(inside * side),
+                    inside: inside.map(|share| out(share * side) * long),
                 };
                 let got = patches(0, 0, &[flank], up, CHORD, 1e-6);
                 let share = |patch: &Patch| match patch.shape {
@@ -1722,7 +1745,7 @@ mod tests {
                     _ => panic!("no piece: {patch:?}"),
                 };
                 let sides = [1.0, -1.0, 0.0].map(|s| got.iter().filter(|p| share(p) == s).count());
-                assert_eq!(sides, want, "{foot}, {top}, {inside}");
+                assert_eq!(sides, want, "{foot}, {top}, {inside:?}");
                 // A wall is measured upright.
                 let whole = if want[2] == 1 {
                     50.0
@@ -1777,6 +1800,33 @@ mod tests {
         }
     }
 
+    /// The unit square, looking down by 0.007 but for a band 0.015 wide that looks up by 0.163, steep enough to
+    /// lean the whole column it is in the other way. It lies where the surface is read inside one triangle of
+    /// that column, and at one place on the diagonal, but not at the other one nor at a corner.
+    #[test]
+    fn a_band_at_one_place_inside_turns_no_piece_over() {
+        for way in ASIDE {
+            let from = 0.625 + way * 0.125 - 0.0075;
+            let face = over_the_unit_square(move |p, q| {
+                let past = (p - from).clamp(0.0, 0.015);
+                let slope = if past > 0.0 && past < 0.015 {
+                    -0.1655
+                } else {
+                    0.00698
+                };
+                let out = v(1.0, 0.0, -slope);
+                let at = v(0.00698 * (p - past) - 0.1655 * past, q, p);
+                (at, out / out.len(), out.len())
+            });
+            // The column goes back by 0.00698 × 0.11 - 0.1655 × 0.015 = -0.0017 over 0.125, so its plane looks
+            // up by 0.014. Nothing but the band itself, 0.015 of the square, looks up in truth, and no corner
+            // is in it. So all of 1 looks down, and nothing is over or under anything.
+            let [above, below, covered] = shaded(face, v(0.0, 0.0, 1.0));
+            assert_eq!([above, covered], [0.0, 0.0], "{way}: {below}");
+            near(below, 1.0, 0.001);
+        }
+    }
+
     /// The normal inside a triangle is read on its own side of the cell's diagonal: closer to the corner off it
     /// than to the two on it. In the first triangle of a cell that is the second corner, and in the other
     /// one the last.
@@ -1784,8 +1834,19 @@ mod tests {
     fn the_normal_inside_a_triangle_is_read_there() {
         for face in [ball(15.0, 1.0), ball_on_its_side(15.0), ring(20.0, 5.0)] {
             for (i, triangle) in read(face).unwrap().iter().enumerate() {
-                near(triangle.inside.len(), 1.0, 1e-12);
-                let far = triangle.corners.map(|c| c.normal.dist(triangle.inside));
+                let [own, near_first, near_last] = triangle.inside;
+                for normal in triangle.inside {
+                    near(normal.len(), 1.0, 1e-12);
+                }
+                // The other two lie on the diagonal, one in either half.
+                let [first, second, last] = triangle.corners.map(|corner| corner.normal);
+                let end = if i % 2 == 0 { last } else { second };
+                assert!(
+                    near_first.dist(first) <= near_first.dist(end) + 1e-12,
+                    "{i}"
+                );
+                assert!(near_last.dist(end) <= near_last.dist(first) + 1e-12, "{i}");
+                let far = triangle.corners.map(|c| c.normal.dist(own));
                 let off = far[1 + i % 2];
                 assert!(
                     far.iter().all(|other| off <= *other + 1e-12),
