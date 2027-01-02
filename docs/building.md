@@ -19,6 +19,7 @@ cargo run --release -p solidcraft-cli -- render examples/render-studio.json --ou
 cargo run --release -p solidcraft -- part.step          # open a STEP file as a new design
 cargo run --release -p solidcraft-cli -- eval part.step # measure an imported STEP file
 cargo xtask ci                                          # before pushing: runs what your change needs
+cargo xtask ci --affected                               # or this: only the tests your change is likely to break
 ```
 
 ## Faster builds while developing

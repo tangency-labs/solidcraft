@@ -374,7 +374,7 @@ fn check_process_failure(e: &BytesStart, test: &str) -> Result<bool, String> {
     }
 }
 
-fn attribute(e: &BytesStart, name: &str) -> Result<String, String> {
+pub(crate) fn attribute(e: &BytesStart, name: &str) -> Result<String, String> {
     let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
     let a = e.try_get_attribute(name).map_err(|err| format!("<{tag}>: {err}"))?.ok_or_else(|| format!("<{tag}> has no {name}"))?;
     a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.into_owned()).map_err(|err| format!("<{tag} {name}>: {err}"))
