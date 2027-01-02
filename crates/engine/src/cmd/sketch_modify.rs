@@ -8142,8 +8142,10 @@ fn carried_by_offsets(sk: &Sketch, moving: &[usize]) -> Vec<usize> {
         let before = carried.len();
         for (sources, outputs) in &offsets {
             if sources.iter().all(|id| points(id).iter().all(|p| moving.contains(p) || carried.contains(p))) {
+                // A point shared with an original (a circle offset's centre) keeps its own hold.
+                let shared: Vec<usize> = sources.iter().flat_map(|id| points(id)).collect();
                 for p in outputs.iter().flat_map(|id| points(id)) {
-                    if !carried.contains(&p) {
+                    if !carried.contains(&p) && !shared.contains(&p) {
                         carried.push(p);
                     }
                 }
@@ -9007,9 +9009,8 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
             if let ConstraintKind::OffsetDistance { output, .. } = &c.kind {
                 return offset_pairs(sk).iter().any(|(sources, outputs)| {
                     outputs.contains(&output)
-                        && sources.iter().chain(outputs).all(|id| {
-                            sk.curve_index(id).and_then(|ci| sk.curves.get(ci)).is_some_and(|c| c.kind.point_ids().iter().all(|p| points.contains(p)))
-                        })
+                        // By curve: two circles share their centre, so its points don't say which was picked.
+                        && sources.iter().chain(outputs).all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
                 });
             }
             let pts = sk.constraint_points(&c.kind);
