@@ -63,6 +63,7 @@ fn replay(report: &Value) -> Result<(), String> {
         Some(d) => super::load(d)?,
         None => solidcraft_engine::Session::default(),
     };
+    crash::replay_on_its_kernel(&mut s, report)?;
     // The ids the session drew from there, so the commands give the same objects the same ids.
     if let Some(seed) = script["ids"].as_u64() {
         s.seed_ids(seed);
