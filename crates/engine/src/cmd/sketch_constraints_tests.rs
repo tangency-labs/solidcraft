@@ -67,6 +67,33 @@ fn concentric_centres_a_circle_or_arc_on_a_point_in_either_order() {
     }
 }
 
+/// #33826: Parallel explains when two round curves can use Equal.
+#[test]
+fn parallel_explains_which_curves_can_use_equal() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 8, "id": "c2"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 0], "start": [45, 0], "end": [40, 5], "id": "a1"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [60, 0], "start": [67, 0], "end": [60, 7], "id": "a2"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 20]], "ids": ["l1"]}));
+    let before = s.doc.to_json();
+    let cmd = "sketch.constraint.parallel";
+    for (a, b, suggest_equal) in
+        [("c1", "c2", true), ("a1", "a2", true), ("c1", "a1", true), ("a1", "c1", true), ("l1", "c2", false), ("a1", "l1", false)]
+    {
+        run(&mut s, "select.set", json!({"items": [{"type": "sketch_curve", "id": a}, {"type": "sketch_curve", "id": b}]}));
+        assert!(crate::sketch_selection::params_for(cmd, &s, &s.selection).is_none());
+        let params = crate::sketch_selection::parallel_picks(&s).expect("Parallel takes the two preselected curves to report the refusal");
+        let err = s.execute(cmd, &params).unwrap_err().to_string();
+        let expected =
+            if suggest_equal { "Parallel needs two lines. Use Equal to give circles or arcs the same radius." } else { "Parallel needs two lines." };
+        assert_eq!(err, format!("invalid parameters for `{cmd}`: {expected}"), "{a}, {b}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "sketch.line", json!({"points": [[30, 10], [45, 20]], "ids": ["l2"]}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": "l2"}));
+}
+
 /// #29416: Perpendicular between a line and a circle or arc, in either order, holds the line
 /// normal to the curve: its line runs through the centre, one undo step. Two circles still need a
 /// line.
