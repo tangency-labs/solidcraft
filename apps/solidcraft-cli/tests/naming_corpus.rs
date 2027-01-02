@@ -1145,7 +1145,12 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 2] = [
+const KNOWN: [(&str, &str, &str); 3] = [
+    (
+        "fixtures/fillet-closed-spline-corner-0.77.0",
+        "stored names that find nothing, in features that build:\n  ref Fillet1 (3) edge 0 `F2:side:s1#1|F2:side:s1#2` -> gone",
+        "#45052: the spline's wall was cut in strips then, and the names of the two beside the corner are gone; the round finds the corner by its place and says so, which this lookup by name doesn't",
+    ),
     (
         "regressions/ball_pieces_joined_without_a_volume",
         "does not load: step 19 (solid.combine): ",

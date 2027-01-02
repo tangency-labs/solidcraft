@@ -1240,6 +1240,11 @@ pub struct Sketch {
     /// joint deleted stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wires_joined: bool,
+    /// A loop one piece of a spline makes alone, from a corner back to it, is one piece of its region,
+    /// for one wall that meets itself there, as 0.78.0 made it: a design saved before such a loop was
+    /// two walls has something that stands on the one (#45052). Off for a new sketch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_wall_loops: bool,
     /// Translation of this sketch from its construction plane, in the sketch component's
     /// coordinates. A paste can request this independently of the plane's captured placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1293,6 +1298,7 @@ impl Sketch {
             wires,
             wire_constraints,
             wires_joined,
+            one_wall_loops: _,    // Read for its regions, not solved.
             plane_translation: _, // Already included in the resolved frame.
             plane_placement: _,   // So is this.
             equations,
@@ -1305,6 +1311,47 @@ impl Sketch {
         format!(
             "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
         )
+    }
+}
+
+impl Sketch {
+    /// Whether its points and curves are where they were drawn, whatever the parameters and the model
+    /// are: nothing solves, places or rebuilds them. Every field is named, so a new one has to be
+    /// decided on here.
+    pub fn stays_as_drawn(&self) -> bool {
+        let Sketch {
+            points,
+            curves: _,
+            constraints,
+            patterns,
+            groups,
+            links,
+            earlier_curves: _, // Names only.
+            offsets,
+            freeform_offsets,
+            freeform_chain_offsets,
+            wires: _, // Curves in space, beside the sketch's own.
+            wire_constraints: _,
+            wires_joined: _,
+            one_wall_loops: _,
+            plane_translation: _, // The plane moves, not what is on it.
+            plane_placement: _,
+            frame: _,
+            equations,
+            counters: _,
+            offset_leftovers: _,
+            diametral_tapers: _,
+            view: _,
+        } = self;
+        constraints.is_empty()
+            && patterns.is_empty()
+            && groups.is_empty()
+            && links.is_empty()
+            && offsets.is_empty()
+            && freeform_offsets.is_empty()
+            && freeform_chain_offsets.is_empty()
+            && equations.is_empty()
+            && points.iter().all(|p| p.exprs.is_none())
     }
 }
 
@@ -1353,6 +1400,7 @@ impl Sketch {
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,
+            one_wall_loops: false,
             plane_translation: None,
             plane_placement: None,
             frame: SketchFrame(None),
@@ -2845,6 +2893,26 @@ impl Sketch {
             }
             _ => None,
         }
+    }
+
+    /// Whether one piece of the curve `ci`, as it is now, may bound a loop alone: it closes, or crosses or
+    /// touches itself. `false` is certain ([`cad_geom::bezier::chain_meets_itself`]). It is asked with the
+    /// points in units of 10 m, where "touches" is nearer than 0.01 mm. A region's ends and crossings are
+    /// found within 0.002 mm, so no loop is closed over a gap either.
+    pub fn may_loop_alone(&self, ci: usize) -> bool {
+        const UNIT: f64 = 1e4;
+        let at = |p: Vec2, w: f64| cad_geom::bezier::HPoint { x: p.x * w, y: p.y * w, z: 0.0, w: w * UNIT };
+        let Some(pieces) = self.exact_segs(ci) else { return true };
+        pieces.iter().any(|piece| {
+            let controls = match *piece {
+                Seg2::Line { .. } => return false,
+                Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].map(|p| at(p, 1.0)).to_vec(),
+                Seg2::Conic { a, apex, b, w } => vec![at(a, 1.0), at(apex, w), at(b, 1.0)],
+                Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).map(|p| at(*p, 1.0)).collect(),
+                Seg2::Arc { .. } => return true,
+            };
+            cad_geom::bezier::chain_meets_itself(&[controls], false)
+        })
     }
 
     /// The exact [`Seg2`] pieces of a curve of any kind, in the curve's own direction of travel:

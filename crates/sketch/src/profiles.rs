@@ -792,6 +792,7 @@ fn restore_exact(
     (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
     straight_conics: &std::collections::HashMap<usize, Seg2>,
     corners: Option<(&HashSet<usize>, &[Vec2])>,
+    one_wall_loops: bool,
 ) -> (Vec<Seg2>, Vec<LoopSegSource>, Vec<usize>) {
     let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, .. } = walk;
     let source = |x: usize| {
@@ -932,12 +933,14 @@ fn restore_exact(
             }
         }
     }
-    // A closed curve that is the loop from end to end stays the one piece it was drawn as.
-    let part_of_one = matches!(&runs[..], [Run::Exact { t0, t1, .. }] if *t0 > 0.0 || *t1 < 1.0);
+    // As 0.78.0 had it ([`Sketch::one_wall_loops`]), a whole curve is one piece, and a part of one is cut
+    // only where one wall could not be made of it.
+    let whole = !matches!(&runs[..], [Run::Exact { t0, t1, .. }] if *t0 > 0.0 || *t1 < 1.0);
     let into_loop = |runs: Vec<Run>, together: bool| -> (Vec<Seg2>, Vec<LoopSegSource>) {
         let (mut segs, mut sources) = (Vec::new(), Vec::new());
         runs.into_iter().for_each(|r| r.push_into(together, &mut segs, &mut sources));
-        if part_of_one { cut_where_narrow(segs, sources) } else { (segs, sources) }
+        let widest = if one_wall_loops { NARROW_CLOSE } else { std::f64::consts::PI - CORNER_TURN };
+        if one_wall_loops && whole { (segs, sources) } else { cut_at_corner(segs, sources, widest) }
     };
     let Some((by_chords, at)) = corners else {
         let (segs, sources) = into_loop(runs, false);
@@ -1170,10 +1173,16 @@ impl Run {
     }
 }
 
-/// How narrow a loop made of one piece of a curve may be where it meets itself before it goes on as
-/// several pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
-/// turn, and SMLib's check refuses a wall that turns back by more than 170°
-/// (`Bad NonMonotonic CPts`), extruded, revolved or lofted.
+/// How much a loop made of one piece of a curve turns where it meets itself before it goes on as
+/// several pieces: 0.5° (radians), what the kernel takes for an edge to draw and to round
+/// (`smooth_edges::ANGLE`). Over one closed piece the edge there has the same wall on both sides, and
+/// Fillet and Chamfer refuse it (#45052). A loop that closes narrowly turns back by more than 170°
+/// there, and SMLib's check refuses the wall (`Bad NonMonotonic CPts`), extruded or revolved. A loop
+/// that closes smoothly has no edge there, and stays one piece.
+const CORNER_TURN: f64 = 0.008_726_646_259_971_648;
+
+/// How narrow a loop made of a part of a curve was cut before that, in 0.78.0: 10.1° (radians), what
+/// SMLib's check takes over one wall.
 const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
 
 /// How narrow such a loop is cut off its middle: 3° (radians). Cut half-way, a loop narrower than
@@ -1185,23 +1194,58 @@ const NEEDLE_CLOSE: f64 = 0.052_359_877_559_829_9;
 /// walls meet at the first cut.
 const NEEDLE_CUTS: [f64; 2] = [0.4, 0.7];
 
-/// `segs`, the loop a part of a curve makes from its crossing back to it, cut where it meets itself
-/// more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls. Half-way, and at
-/// [`NEEDLE_CUTS`] below [`NEEDLE_CLOSE`]. Each piece has its share of the source's parameters.
-fn cut_where_narrow(segs: Vec<Seg2>, sources: Vec<LoopSegSource>) -> (Vec<Seg2>, Vec<LoopSegSource>) {
-    let ([seg], [source]) = (&segs[..], &sources[..]) else { return (segs, sources) };
+/// The parts, in its parameter, a loop goes on as that `seg` makes alone, where it meets itself at a
+/// corner ([`CORNER_TURN`]): two halves, and three parts at [`NEEDLE_CUTS`] below [`NEEDLE_CLOSE`].
+/// None where it stays one piece: it doesn't end where it starts, or closes at more than `widest`.
+fn corner_parts(seg: &Seg2, widest: f64) -> Vec<[f64; 2]> {
     if matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) || seg.start().dist(seg.end()) > MERGE_TOL {
-        return (segs, sources);
+        return Vec::new();
     }
     let between = (seg.start_tangent().angle() - (-seg.end_tangent()).angle()).rem_euclid(TAU);
     let between = between.min(TAU - between);
-    if between > NARROW_CLOSE {
-        return (segs, sources);
+    if between > widest {
+        return Vec::new();
     }
     let [first, second] = NEEDLE_CUTS;
-    let needle = [0.0, first, second, 1.0];
-    let ends: &[f64] = if between < NEEDLE_CLOSE { &needle } else { &[0.0, 0.5, 1.0] };
-    ends.windows(2).map(|w| (seg.part(w[0], w[1]), source.part(w[0], w[1]))).unzip()
+    if between < NEEDLE_CLOSE { vec![[0.0, first], [first, second], [second, 1.0]] } else { vec![[0.0, 0.5], [0.5, 1.0]] }
+}
+
+/// `segs`, cut where it is the loop one piece of a curve makes alone, from a corner back to it: the
+/// same curve, for two walls that meet there. The piece is a whole curve, or the part of one from its
+/// own crossing back to it. Each part has its share of the source's parameters.
+fn cut_at_corner(segs: Vec<Seg2>, sources: Vec<LoopSegSource>, widest: f64) -> (Vec<Seg2>, Vec<LoopSegSource>) {
+    let ([seg], [source]) = (&segs[..], &sources[..]) else { return (segs, sources) };
+    let parts = corner_parts(seg, widest);
+    if parts.is_empty() {
+        return (segs, sources);
+    }
+    parts.into_iter().map(|[from, to]| (seg.part(from, to), source.part(from, to))).unzip()
+}
+
+/// Whether `piece` is one of the pieces a region has for the closed curve `whole` of one span, which
+/// meets itself at a corner, run either way: to within a rounding of its points.
+pub fn is_cut_from_closed(whole: &Seg2, piece: &Seg2) -> bool {
+    let corner = |s: &Seg2| corner_parts(s, std::f64::consts::PI - CORNER_TURN);
+    if corner(whole).is_empty() {
+        return false;
+    }
+    let controls = |s: &Seg2| match *s {
+        Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
+        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        _ => Vec::new(),
+    };
+    let want = controls(piece);
+    if want.is_empty() || want.len() != controls(whole).len() {
+        return false;
+    }
+    let size = want.iter().fold(1.0, |size: f64, p| size.max(p.len()));
+    let same = |s: &Seg2| controls(s).iter().zip(&want).all(|(p, q)| p.dist(*q) <= 1e-12 * size);
+    [*whole, whole.reversed()].iter().any(|way| {
+        corner(way).into_iter().any(|[from, to]| {
+            let part = way.part(from, to);
+            same(&part) || same(&part.reversed())
+        })
+    })
 }
 
 /// The plain piece with its end moved to `p`, and a chord's parameter there with it.
@@ -2978,7 +3022,7 @@ fn fingerprint(sk: &Sketch, curves: &[usize], max_edges: usize) -> u128 {
     let mut h = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
     1u8.hash(&mut h[1]);
     let mut put = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| h.iter_mut().for_each(f);
-    put(&|x| (max_edges, curves.len()).hash(x));
+    put(&|x| (max_edges, curves.len(), sk.one_wall_loops).hash(x));
     let pt = |x: &mut std::collections::hash_map::DefaultHasher, p: Option<Vec2>| match p {
         Some(p) => (1u8, p.x.to_bits(), p.y.to_bits()).hash(x),
         None => 0u8.hash(x),
@@ -4162,7 +4206,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             let mut more: HashSet<usize> = HashSet::new();
             for &i in &again {
                 let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
-                let (segs, sources, without) = restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)));
+                let (segs, sources, without) =
+                    restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)), sk.one_wall_loops);
                 *to = (segs, sources);
                 more.extend(without);
             }
@@ -6228,7 +6273,7 @@ mod tests {
             for degree in 3..=5 {
                 for turned in [false, true] {
                     let sk = with_double_points(std::slice::from_ref(&spline), std::slice::from_ref(&closing));
-                    check_regions(&format!("degree {degree}, turned {turned}"), &sk, &[(low, 3), (loop_area, 1)]);
+                    check_regions(&format!("degree {degree}, turned {turned}"), &sk, &[(low, 3), (loop_area, 2)]);
                     spline.reverse();
                 }
                 spline = raised(&spline);
@@ -6236,14 +6281,15 @@ mod tests {
         }
     }
 
-    /// A loop that meets itself more narrowly than 10.1° is two pieces of the curve, one narrower than
-    /// 3° three, and one wider than 10.1° one: over one closed piece, SMLib's check refuses the wall.
+    /// A loop that meets itself at a corner is two pieces of the curve, one narrower than 3° three:
+    /// over one closed piece the edge at the corner can't be rounded (#45052), and where it is narrower
+    /// than 10.1° SMLib's check refuses the wall.
     /// From 2.9° to 3.2° no region of this curve is found at all, nor was in 0.74.0. The curves are
     /// x = 40 (t^3 - t) and y = k (1/4 - t^2) with t from -1.1 to 1.1, which cross themselves at
     /// t = 1 and -1 at the angle 2 atan(40 / k). The loop has an area of 8/15 of 40 k.
     #[test]
     fn a_loop_that_closes_narrowly_is_cut() {
-        for (degrees, pieces) in [(1.5_f64, 3), (2.8, 3), (3.3, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 1), (15.0, 1), (60.0, 1)] {
+        for (degrees, pieces) in [(1.5_f64, 3), (2.8, 3), (3.3, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 2), (15.0, 2), (60.0, 2), (150.0, 2)] {
             let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
             // Bézier points of the cubic from t = -1.1 to 1.1: x is odd and y even about t = 0.
             let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
@@ -6265,7 +6311,7 @@ mod tests {
     fn a_spline_closed_as_an_eight_bounds_both_lobes() {
         let mut eight = vec![(0.0, 0.0), (12.3, -2.4), (46.0 / 15.0, -148.0 / 15.0), (2.3, 7.6), (0.0, 0.0)];
         for way in ["as drawn", "turned"] {
-            check_regions(way, &with_double_points(std::slice::from_ref(&eight), &[]), &[(43.0 / 35.0, 1), (167.0 / 35.0, 2)]);
+            check_regions(way, &with_double_points(std::slice::from_ref(&eight), &[]), &[(43.0 / 35.0, 2), (167.0 / 35.0, 2)]);
             eight.reverse();
         }
     }
@@ -6313,15 +6359,116 @@ mod tests {
         assert!((beside - 2.9761).abs() < 1e-3 && (inside - 9.0267).abs() < 1e-3, "{areas:?}");
     }
 
-    /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
-    /// came back as its 141 chords, the walk round it starting next to where the curve closes, not
-    /// there (#41751). The area is the curve's integral, 18.
+    /// A closed spline of one span is its two halves whichever way round it is drawn, so that two walls
+    /// meet at its corner (#45052). Drawn clockwise it came back as its 141 chords, the walk round it
+    /// starting next to where the curve closes, not there (#41751). The area is the curve's integral, 18.
     #[test]
-    fn a_closed_spline_of_one_span_is_one_piece_either_way_round() {
+    fn a_closed_spline_of_one_span_is_its_two_halves_either_way_round() {
         let mut points = vec![(0.0, 0.0), (5.0, -8.0), (15.0, 0.0), (0.0, 0.0)];
-        for way in ["as drawn", "turned"] {
-            check_regions(way, &with_double_points(std::slice::from_ref(&points), &[]), &[(18.0, 1)]);
-            points.reverse();
+        for degree in 3..=5 {
+            for way in ["as drawn", "turned"] {
+                let sk = with_double_points(std::slice::from_ref(&points), &[]);
+                check_regions(&format!("degree {degree}, {way}"), &sk, &[(18.0, 2)]);
+                let whole = sk.exact_segs(0).unwrap()[0];
+                let halves = find_profiles(&sk)[0].region.outer.segs.clone();
+                assert!(halves.iter().all(|half| is_cut_from_closed(&whole, half) && is_cut_from_closed(&whole, &half.reversed())));
+                assert!(halves[0].start().dist(Vec2::ZERO) < 1e-9 || halves[1].start().dist(Vec2::ZERO) < 1e-9, "cut at the corner: {halves:?}");
+                assert!(!is_cut_from_closed(&whole, &whole.part(0.0, 0.6)) && !is_cut_from_closed(&whole, &whole));
+                points.reverse();
+            }
+            points = raised(&points);
+        }
+    }
+
+    /// In a sketch saved before (`one_wall_loops`) a loop is as many pieces as 0.78.0 made it: a whole
+    /// curve one at any corner, a part of one two only below 10.1° (#45052).
+    #[test]
+    fn a_sketch_saved_before_keeps_its_loops_in_one_piece() {
+        let pieces = |mut sk: Sketch| {
+            let count = |sk: &Sketch| find_profiles(sk).iter().map(|p| p.region.outer.segs.len()).min().unwrap();
+            let now = count(&sk);
+            sk.one_wall_loops = true;
+            (now, count(&sk))
+        };
+        let mut drop = vec![(100.0, 0.0), (160.0, 50.0), (160.0, 0.0), (100.0, 0.0)];
+        for _ in 0..2 {
+            assert_eq!(pieces(with_double_points(std::slice::from_ref(&drop), &[])), (2, 1));
+            drop.reverse();
+        }
+        for (degrees, before) in [(5.0_f64, 2), (15.0, 1), (60.0, 1)] {
+            let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
+            let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+            let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+            let spline = vec![(-end, edge), (-inner, top), (inner, top), (end, edge)];
+            assert_eq!(pieces(with_double_points(std::slice::from_ref(&spline), &[vec![spline[3], spline[0]]])), (2, before), "{degrees}");
+        }
+    }
+
+    /// A spline of one piece loops alone only where it closes or crosses itself. Ends 0.05 mm apart are
+    /// apart; where they are 0.005 mm apart it isn't certain (#45052).
+    #[test]
+    fn a_spline_loops_alone_where_it_closes_or_crosses_itself() {
+        let drop_to = |x: f64| vec![(100.0, 0.0), (160.0, 50.0), (160.0, 0.0), (x, 0.0)];
+        for (what, points, may) in [
+            ("open", drop_to(120.0), false),
+            ("nearly closed", drop_to(100.05), false),
+            ("as good as closed", drop_to(100.005), true),
+            ("closed", drop_to(100.0), true),
+            ("closed, of degree 5", raised(&raised(&drop_to(100.0))), true),
+            ("half a turn", vec![(0.0, 0.0), (0.0, 13.3), (20.0, 13.3), (20.0, 0.0)], false),
+            ("open, of degree 5", raised(&raised(&drop_to(120.0))), false),
+            ("open, of degree 2", vec![(0.0, 0.0), (10.0, 20.0), (0.0, 5.0)], false),
+            ("closed, of degree 2", vec![(0.0, 0.0), (10.0, 20.0), (0.0, 0.0)], true),
+            ("crossing itself", vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], true),
+        ] {
+            assert_eq!(with_double_points(&[points], &[]).may_loop_alone(0), may, "{what}");
+        }
+        assert!(with_double_points(&[], &[]).may_loop_alone(0), "no such curve");
+    }
+
+    /// Where a sketch's spline can't loop alone, its regions have the same pieces with `one_wall_loops`
+    /// and without, so an older design loses nothing where that is left out. Splines of any shape, some
+    /// flat, some with their ends together or next to it, alone and closed by a line (#45052).
+    #[test]
+    fn a_spline_that_cannot_loop_alone_makes_the_same_regions_in_an_older_sketch() {
+        let mut seed = 45052_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            100.0 * ((seed >> 33) as f64 / (1_u64 << 31) as f64) - 50.0
+        };
+        let (mut the_same, mut cut) = (0, 0);
+        for (i, gap) in [0.0, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 2e-3, 5e-3, 1e-2, 0.02, 0.1, f64::NAN].iter().cycle().take(360).enumerate() {
+            let high = if i % 5 == 0 { 0.05 } else { 1.0 };
+            let mut points: Vec<(f64, f64)> = (0..4).map(|_| (random(), high * random())).collect();
+            // As far apart as they come for every other one, and where no gap is given.
+            if i / 12 % 2 == 0 && gap.is_finite() {
+                points[3] = (points[0].0 + gap, points[0].1);
+            }
+            let line = if i / 24 % 2 == 0 { Vec::new() } else { vec![vec![points[3], points[0]]] };
+            let mut sk = with_double_points(std::slice::from_ref(&points), &line);
+            let pieces = |sk: &Sketch| -> Vec<Vec<Seg2>> { find_profiles(sk).iter().map(|p| p.region.outer.segs.clone()).collect() };
+            let now = pieces(&sk);
+            sk.one_wall_loops = true;
+            let before = pieces(&sk);
+            if sk.may_loop_alone(0) {
+                cut += usize::from(now != before);
+            } else {
+                assert_eq!(now, before, "{points:?}");
+                the_same += 1;
+            }
+        }
+        assert!(the_same > 100 && cut > 10, "{the_same} can't loop alone, {cut} were cut");
+    }
+
+    /// Only a loop that meets itself at a corner is cut, at 0.5° and more. This one turns by twice
+    /// atan(h / 40) where it closes, from and to (0, 0) along (40, h) and (-40, h).
+    #[test]
+    fn a_closed_spline_that_closes_smoothly_stays_one_piece() {
+        for (turn, pieces) in [(0.0_f64, 1), (0.4, 1), (0.6, 2), (5.0, 2)] {
+            let h = 40.0 * (turn * 0.5).to_radians().det_tan();
+            let points = vec![(0.0, 0.0), (40.0, h), (30.0, 50.0), (-30.0, 50.0), (-40.0, h), (0.0, 0.0)];
+            let found = find_profiles(&with_double_points(&[points], &[]));
+            assert_eq!(found.iter().map(|p| p.region.outer.segs.len()).collect::<Vec<_>>(), [pieces], "{turn}");
         }
     }
 
@@ -6349,7 +6496,7 @@ mod tests {
         let samples = Seg2::Cubic { p0, p1, p2, p3 }.polyline(SAMPLE_TOL).len() - 1;
         assert_eq!(samples % 4, 0, "no sample at the crossing");
         let sk = with_double_points(&[points.to_vec()], &[vec![points[3], points[0]]]);
-        check_regions("on a sample", &sk, &[(0.9801 * 40.0 / 3.0, 1), (0.9801 * 1160.0 / 3.0, 3)]);
+        check_regions("on a sample", &sk, &[(0.9801 * 40.0 / 3.0, 2), (0.9801 * 1160.0 / 3.0, 3)]);
 
         let spline = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
         let closing = vec![(30.0, 0.0), (0.0, 0.0)];
@@ -8646,7 +8793,7 @@ mod tests {
 
     /// The pieces of a spline that crosses itself (#41751): each region's pieces join end to end, their
     /// parameters give their ends back on the curve, and the regions cover the curve once. A loop that
-    /// closes narrowly is two or three segments of its region (`cut_where_narrow`) and still one piece.
+    /// meets itself at a corner is two or three segments of its region (`cut_at_corner`) and still one piece.
     #[test]
     fn profile_pieces_cover_a_spline_that_crosses_itself_once() {
         let narrow = |degrees: f64| {
@@ -8656,7 +8803,7 @@ mod tests {
             vec![(-end, edge), (-inner, top), (inner, top), (end, edge)]
         };
         let wide = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
-        for (name, points, loop_segs) in [("wide", wide, 1), ("5 degrees", narrow(5.0), 2), ("2.5 degrees", narrow(2.5), 3)] {
+        for (name, points, loop_segs) in [("wide", wide, 2), ("5 degrees", narrow(5.0), 2), ("2.5 degrees", narrow(2.5), 3)] {
             for turned in [false, true] {
                 let mut points = points.clone();
                 if turned {

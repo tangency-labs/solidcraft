@@ -476,20 +476,33 @@ impl<'a> ExactSketchCurves<'a> {
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
-    /// whole piece of, or a trimmed part of a cubic span, either way round. A segment
-    /// two curves share stays ambiguous.
+    /// whole piece of, or a trimmed part of a cubic span, or one of the pieces a closed span of any
+    /// degree is cut into at its corner, either way round. A segment two curves share stays ambiguous.
     pub(crate) fn find_free_form(&self, generated: &Seg2) -> Option<String> {
-        let reversed = generated.reversed();
         let mut found: Option<Option<&str>> = None;
         for (id, originals) in &self.free_form {
-            if originals
-                .iter()
-                .any(|original| *original == *generated || *original == reversed || solidcraft_kernel::affine::cubic_contains(original, generated))
-            {
+            if originals.iter().any(|original| is_piece_of(original, generated)) {
                 found = Some(if found.is_some() { None } else { Some(*id) });
             }
         }
         found.flatten().map(str::to_owned)
+    }
+
+    /// Whether the generated segments `s` and `t` are pieces of one free-form curve that go in as one
+    /// wall. The two halves of a loop one span makes alone don't: a region has such a loop in halves so
+    /// that two walls meet at its corner, where Fillet and Chamfer refuse an edge with one wall on both
+    /// sides (#45052).
+    pub(crate) fn one_wall(&self, s: &Seg2, t: &Seg2) -> bool {
+        !self.halves_of_a_loop(s, t) && self.find_free_form(s).is_some_and(|id| self.find_free_form(t).is_some_and(|other| other == id))
+    }
+
+    /// Whether `s` and `t` are two pieces of one span that close on each other at both their ends.
+    pub(crate) fn halves_of_a_loop(&self, s: &Seg2, t: &Seg2) -> bool {
+        let meet = |a: Vec2, b: Vec2| a.dist(b) <= solidcraft_sketch::ENDPOINT_JOIN_TOL;
+        *s != *t
+            && meet(s.end(), t.start())
+            && meet(t.end(), s.start())
+            && self.free_form.iter().flat_map(|(_, originals)| originals).any(|original| is_piece_of(original, s) && is_piece_of(original, t))
     }
 
     /// The one sketch curve a generated segment lies on. A curve drawn over projected
@@ -711,6 +724,15 @@ impl ExactSketchCurves<'_> {
         }
         roles
     }
+}
+
+/// Whether `generated` is the free-form span `original`, a trimmed part of it where it is a cubic, or
+/// one of the pieces it is cut into where it closes on itself at a corner, either way round.
+fn is_piece_of(original: &Seg2, generated: &Seg2) -> bool {
+    *original == *generated
+        || *original == generated.reversed()
+        || solidcraft_kernel::affine::cubic_contains(original, generated)
+        || solidcraft_sketch::is_cut_from_closed(original, generated)
 }
 
 fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
@@ -1220,6 +1242,29 @@ mod tests {
         assert_eq!(sources.find_free_form(&different), None);
         sources.free_form.push(("s2", vec![trimmed]));
         assert_eq!(sources.find_free_form(&trimmed), None);
+    }
+
+    /// The halves of a closed span are its curve's at any degree, and two walls; pieces that don't close
+    /// on each other, as at a crossing, go in as one (#45052).
+    #[test]
+    fn the_halves_of_a_closed_span_are_two_walls_of_its_curve() {
+        let at = |x: f64, y: f64| Vec2::new(x, y);
+        let cubic = Seg2::Cubic { p0: at(100., 0.), p1: at(160., 50.), p2: at(160., 0.), p3: at(100., 0.) };
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        for (slot, q) in p.iter_mut().zip([at(100., 0.), at(130., 45.), at(160., 60.), at(185., 20.), at(165., -10.), at(100., 0.)]) {
+            *slot = q;
+        }
+        for span in [cubic, Seg2::Bezier { n: 5, p }] {
+            let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
+            let halves = [span.part(0., 0.5), span.part(0.5, 1.)];
+            for [s, t] in [halves, [halves[1].reversed(), halves[0].reversed()]] {
+                assert_eq!((sources.find_free_form(&s).as_deref(), sources.find_free_form(&t).as_deref()), (Some("s1"), Some("s1")));
+                assert!(!sources.one_wall(&s, &t) && !sources.one_wall(&t, &s));
+            }
+            assert!(sources.one_wall(&span, &span));
+        }
+        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![cubic])], chords: false };
+        assert!(sources.one_wall(&cubic.part(0.1, 0.4), &cubic.part(0.4, 0.8)));
     }
 
     #[test]

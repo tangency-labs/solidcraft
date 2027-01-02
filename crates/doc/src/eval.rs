@@ -24495,7 +24495,9 @@ pub(crate) fn blend_edges_on(
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
-                if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
+                // #45052: so does the pick on the corner of a closed spline, whose wall was strips.
+                let on_edge = |n: &str| at_pick(n, None).or_else(|| crate::name_lookup::edge_between_walls_of_one_curve(mb, n, p, dir));
+                if named.filter(|_| unmoved).and_then(on_edge).is_some() {
                     only_by_place += 1;
                     out.push((i, p));
                     continue;
@@ -28839,9 +28841,7 @@ fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &
         return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
     }
     let curves = crate::config::ExactSketchCurves::new(ss);
-    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-    };
+    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| curves.one_wall(s, t);
     Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
 }
 
@@ -28874,6 +28874,10 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
         crate::lineage::ThinWallRoles::drawn_of(thin, s).iter().find_map(|piece| curves.find_free_form(piece))
     };
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
+        // The halves of a loop one span makes alone are two walls, that meet at its corner (#45052).
+        if curves.as_ref().is_some_and(|c| c.halves_of_a_loop(s, t)) {
+            return false;
+        }
         free_form(s).is_some_and(|id| free_form(t).is_some_and(|other| other == id)) || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
     };
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
@@ -30794,9 +30798,7 @@ fn feature_tools_with_constructor(
                 }
                 // The same sides as a Revolve by angle makes (`join_profile_arcs` is on here).
                 let curves = crate::config::ExactSketchCurves::new(&ss);
-                let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-                    curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-                };
+                let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| curves.one_wall(s, t);
                 let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
                     let made = if *join_profile_curves {
                         kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
@@ -30845,9 +30847,7 @@ fn feature_tools_with_constructor(
             // `join_profile_curves` keeps a face per span, and one saved before
             // `join_profile_arcs` a face per piece of its arcs too.
             let curves = crate::config::ExactSketchCurves::new(&ss);
-            let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-                curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-            };
+            let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| curves.one_wall(s, t);
             let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
                 let made = if *join_profile_curves {
                     kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
