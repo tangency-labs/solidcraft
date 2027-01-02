@@ -150,6 +150,36 @@ fn a_block_on_parts_0_72_0_left_apart_for_a_shared_edge_stays_on_its_face() {
     }
 }
 
+/// #45543: `convert-mesh-cubes-on-an-edge-0.80.0.sc`, saved by the 0.80.0 release CLI: two 10 mm cubes that share the
+/// edge x = y = 10, made a solid by Convert Mesh with Repair, and a round of 1 mm on the edge x = y = 0. The repair of
+/// 0.80.0 took a facet of each cube off the shared edge, so the body has slanted faces from one to the other,
+/// `2000 - 500 / 3 = 1833.333` mm3, less the round's `10 (1 - PI / 4)`.
+///
+/// Now the mesh is refused, so both steps fail, and the open says so. The body stays as it was saved, also when every
+/// step is worked out again. Undo gives the mesh as it was inserted, 24 triangles and 2000 mm3.
+#[test]
+fn cubes_0_80_0_joined_at_an_edge_open_as_saved_and_undo_gives_the_mesh() {
+    let saved = 2000.0 - 500.0 / 3.0 - 10.0 * (1.0 - PI / 4.0);
+    let (mut s, said) = opened("convert-mesh-cubes-on-an-edge-0.80.0.sc");
+    for step in ["ConvertMesh1", "Fillet1"] {
+        assert!(said.contains(&format!("{step} can't be rebuilt in this version")), "{said}");
+        assert!(s.model.results.iter().any(|r| r.name == step && r.error.is_some()), "{:?}", s.model.results);
+    }
+    assert!(said.contains("closed shells appear to share edges") && said.contains("two-cubes came out differently"), "{said}");
+    let (volume, _) = body_of(&mut s, "two-cubes");
+    assert!(rel(volume, saved) < 1e-9, "kept as saved: {volume}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    let (volume, _) = body_of(&mut s, "two-cubes");
+    assert!(rel(volume, saved) < 1e-9, "worked out again: {volume}");
+    assert!(convert_error(&s).contains("share edges"), "{:?}", s.model.results);
+    run(&mut s, "edit.undo", json!({}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let mesh = &m["bodies"][0];
+    assert!(m["body_count"] == 1 && mesh["measured_by"] == "mesh" && mesh["faces"] == 24, "the mesh as inserted: {m}");
+    assert!(rel(mesh["volume_mm3"].as_f64().unwrap(), 2000.0) < 1e-9, "{m}");
+    assert!(convert_error(&s).contains("share edges"), "{:?}", s.model.results);
+}
+
 /// The same design of 0.71.0 opened and saved over in 0.72.0, which kept the three bodies as they were
 /// saved, each in a step of its own ("Mesh Saved Model"). It opens as 0.72.0 left it: the same steps
 /// and bodies, and nothing new comes out differently.
