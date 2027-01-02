@@ -63,7 +63,8 @@ pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap
 
 /// A note about a part that came in as a body (what was read is there, with this flaw).
 pub fn body_kind(kind: IssueKind) -> bool {
-    !lost_kind(kind) && !matches!(kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed)
+    use IssueKind::{File, PositionUnitAssumed, StatedDiffers, StatedNotChecked, UnitAssumed};
+    !lost_kind(kind) && !matches!(kind, File | UnitAssumed | PositionUnitAssumed | StatedDiffers | StatedNotChecked)
 }
 
 /// What the note of a body that stayed as it was says: its file, read again, gave nothing usable.
@@ -199,7 +200,7 @@ impl RepairedImports {
             let left = kernel::ImportReport { issues, ..(**report).clone() };
             let warning = crate::eval::import_warning(&left.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
             // A check still running is kept: it is settled into the import as read.
-            let left = (!left.issues.is_empty() || !left.checks.is_empty()).then(|| Arc::new(left));
+            let left = (!left.is_blank() || !left.checks.is_empty()).then(|| Arc::new(left));
             let was = (std::mem::replace(&mut r.warning, warning), std::mem::replace(&mut r.import_report, left));
             self.read.entry(id).or_insert(was);
         }
@@ -312,6 +313,46 @@ mod tests {
         assert_eq!(holders(&doc, top, &issue, true), BTreeSet::from([left, right]));
         let file = ImportIssue { kind: IssueKind::File, item: None, paths: Vec::new(), ..issue };
         assert_eq!(holders(&doc, top, &file, true), BTreeSet::from([top]));
+    }
+
+    /// A value the file states that differs or was not checked is about the import: it marks no body
+    /// as one with a flaw and names no part as missing.
+    #[test]
+    fn a_stated_value_is_no_flaw_of_a_body() {
+        for kind in [IssueKind::StatedDiffers, IssueKind::StatedNotChecked] {
+            assert!(!body_kind(kind) && !lost_kind(kind), "{kind:?}");
+        }
+    }
+
+    /// The last note of a repaired import goes. What was found of the values its file states stays,
+    /// and only an import whose file states none is left without a report.
+    #[test]
+    fn a_repaired_import_without_a_note_left_keeps_the_files_stated_values() {
+        let mut doc = Document::new("repaired");
+        doc.add_feature(FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: Default::default() }, None).unwrap();
+        let mut model = Model::default();
+        model.evaluate(&doc);
+        let id = model.results[0].id;
+        let note = ImportIssue {
+            kind: IssueKind::NeedsRepair,
+            item: Some(1),
+            part: "Part".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "solid 'Part': needs repair before it can be modelled".into(),
+        };
+        let stated = kernel::StatedChecks { rows: Vec::new(), not_stated: 1 };
+        for stated in [Some(stated), None] {
+            let report = kernel::ImportReport { parts: 1, solids: 1, issues: vec![note.clone()], stated: stated.clone(), ..Default::default() };
+            (model.results[0].warning, model.results[0].import_report) = (Some(note.detail.clone()), Some(Arc::new(report.clone())));
+            let mut repaired = RepairedImports { parts: BTreeMap::from([((id, 1), true)]), ..Default::default() };
+            repaired.apply(&mut model.results);
+            let left = stated.is_some().then(|| kernel::ImportReport { issues: Vec::new(), ..report.clone() });
+            assert_eq!((&model.results[0].warning, model.results[0].import_report.as_deref()), (&None, left.as_ref()));
+            repaired.restore(&mut model.results);
+            assert_eq!(model.results[0].import_report.as_deref(), Some(&report), "the repair undone");
+        }
     }
 
     #[test]

@@ -133,7 +133,8 @@ pub use held::{
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
-    ImportedBody, IssueKind, LeftOut, PartShape, StepImport, StepMetadata, StepNode,
+    ImportedBody, IssueKind, LeftOut, PartShape, StatedCheck, StatedChecks, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue,
+    StepImport, StepMetadata, StepNode,
 };
 pub use import_records::{ImportRecords, KernelForm, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 pub use kernel_case::KernelCase;

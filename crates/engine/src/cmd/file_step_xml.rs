@@ -664,6 +664,8 @@ impl Build<'_> {
             step_tasks,
             step_import: None,
             pmi: None,
+            // Its files' values are not listed: the warnings say, by file, which differ or were not checked.
+            checks: None,
         };
         serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
     }
