@@ -239,6 +239,34 @@ fn cancelling_releases_the_run_and_cannot_report_a_pass() {
 }
 
 #[test]
+fn a_lost_reply_can_be_cancelled_without_advancing_or_replacing_the_run() {
+    let mut s = crate::session();
+    let mut p = gap(json!(null));
+    p["trials"] = json!(10);
+    p["batch"] = json!(2);
+    let first = s.execute(CMD, &p).unwrap();
+    let blocked = s.execute(CMD, &p).unwrap_err().to_string();
+    assert!(blocked.contains("cancel") && blocked.contains("without resume"), "{blocked}");
+    p["resume"] = first["resume"].clone();
+    s.execute(CMD, &p).unwrap(); // The second reply never reached the client.
+    p.as_object_mut().unwrap().remove("batch");
+    p["cancel"] = json!(true);
+    assert!(s.execute(CMD, &p).is_err(), "a stale token cannot cancel");
+    p.as_object_mut().unwrap().remove("resume");
+    let mut other = p.clone();
+    other["trials"] = json!(11);
+    assert!(s.execute(CMD, &other).is_err(), "a different study cannot take the run");
+    let end = s.execute(CMD, &p).unwrap();
+    assert_eq!(end["status"], "cancelled");
+    assert_eq!(end["completed"], 4);
+    assert_eq!(end["cancelled"], 6);
+    assert!(end.get("assembly").is_none() && end.get("resume").is_none());
+    assert!(s.execute(CMD, &p).is_err(), "nothing left to cancel");
+    p["cancel"] = json!(false);
+    assert_eq!(s.execute(CMD, &p).unwrap()["status"], "complete");
+}
+
+#[test]
 fn a_changed_input_discards_the_partial_sample() {
     let mut s = crate::session();
     for (field, replacement) in [

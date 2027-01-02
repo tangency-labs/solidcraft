@@ -35,7 +35,8 @@ pub struct ToleranceSimulationParams {
     /// Continue the last running reply in this session. Repeat its definition, trials, seed and confidence.
     #[serde(default)]
     pub resume: Option<u32>,
-    /// Discard a run with `resume` and report its progress without a verdict. Omit `batch` and `progress`.
+    /// Discard the run with the same inputs and report progress without a verdict. Omit `batch`
+    /// and `progress`. If the last reply was lost, omit `resume` too.
     #[serde(default)]
     pub cancel: bool,
 }

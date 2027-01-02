@@ -490,8 +490,15 @@ fn applies_sweep(id: &str, params: &Value) -> bool {
     id == "joint.sweep" && params.get("apply").and_then(Value::as_bool) == Some(true)
 }
 
+/// Only the one-call report can run on a scratch copy. Progress and cooperative slices
+/// keep their worker or samples in the tab's session between requests.
+fn session_simulation(id: &str, params: &Value) -> bool {
+    id == "tolerance.study.simulate"
+        && (params["progress"] == true || params["cancel"] == true || !params["batch"].is_null() || !params["resume"].is_null())
+}
+
 fn changes_copy_read(id: &str, params: &Value) -> bool {
-    colours_faces(id, params) || applies_sweep(id, params)
+    colours_faces(id, params) || applies_sweep(id, params) || session_simulation(id, params)
 }
 
 /// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
@@ -501,8 +508,7 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
         return None;
     }
-    // Colouring the regions' faces or applying a joint sweep is an undo step: it must land in the
-    // window's design.
+    // A design change or an unfinished simulation belongs to the live session.
     if changes_copy_read(id, &params) {
         return None;
     }
@@ -621,8 +627,8 @@ fn runs_on_a_copy(command: &str, params: &Value) -> bool {
     if id == "component.break_link" {
         return true;
     }
-    // A dry run's copy has no checkpoints.
-    if id == INSPECT_PICK {
+    // A dry run's copy has neither checkpoints nor a place to keep a simulation between calls.
+    if id == INSPECT_PICK || session_simulation(id, params) {
         return false;
     }
     if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
@@ -9458,6 +9464,64 @@ mod tests {
             Some(entry.as_str()),
             "adopted background sketch batch must record material.assign entry in library_recent"
         );
+    }
+
+    #[test]
+    fn queued_simulation_keeps_its_run_between_control_requests() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let mut call = |params: Value| {
+            let (reply, _) = h.call_queued("engine.execute", json!({"command": "tolerance.study.simulate", "params": params}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply["result"].clone()
+        };
+        let study = json!({"trials": 10, "definition": {
+            "variables": [{"id": "pin", "nominal": {"expression": "10 mm"}, "limits": {"deviations": {"lower": "-0.1 mm", "upper": "0.1 mm"}}}],
+            "measures": [{"id": "size", "equation": {"linear": [{"variable": "pin", "factor": 1}]}}]
+        }});
+        let mut p = study.clone();
+        p["batch"] = json!(2);
+        let first = call(p.clone());
+        assert_eq!(first["completed"], 2);
+        p["resume"] = first["resume"].clone();
+        let next = call(p.clone());
+        assert_eq!(next["completed"], 4);
+        p.as_object_mut().unwrap().remove("batch");
+        assert!(next["resume"].is_u64());
+        p["resume"] = next["resume"].clone();
+        p["cancel"] = json!(true);
+        let end = call(p);
+        assert_eq!(end["status"], "cancelled");
+        assert_eq!(end["cancelled"], 6);
+
+        // Lose the first reply from a worker. Cancellation must still reach that same tab.
+        let mut start = study.clone();
+        start["progress"] = json!(true);
+        assert_eq!(call(start)["status"], "running");
+        let mut stop = study;
+        stop["cancel"] = json!(true);
+        assert_eq!(call(stop)["status"], "cancelled");
+    }
+
+    #[test]
+    fn only_one_call_simulations_can_be_answered_on_a_copy() {
+        let h = crate::scenario::Harness::new();
+        let id = "tolerance.study.simulate";
+        for (params, copy) in [
+            (json!({}), true),
+            (json!({"progress": false, "cancel": false, "batch": null, "resume": null}), true),
+            (json!({"progress": true}), false),
+            (json!({"batch": 1}), false),
+            (json!({"resume": 1}), false),
+            (json!({"cancel": true}), false),
+        ] {
+            let (req, _) = ControlRequest::new("command", json!({"id": id, "params": params}));
+            assert_eq!(copy_read_for(&h.app.session, &req).is_some(), copy, "{params}");
+            assert_eq!(steady(id, &params), copy, "{params}");
+            assert_eq!(answered_ahead(id, &params), copy, "{params}");
+            assert_eq!(runs_on_a_copy(id, &params), copy, "{params}");
+        }
     }
 
     #[test]

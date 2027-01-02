@@ -251,7 +251,8 @@ outcomes. After sampling, each cooperative call reduces one measure. Wait for `c
 even when all attempts have been counted.
 
 To discard an unfinished run, send the same inputs with `resume` and `"cancel": true`.
-Omit both start options. The `cancelled` reply counts discarded attempts and gives no verdict.
+Omit both start options. If the last reply was lost, omit `resume` too. A stale token is rejected.
+The `cancelled` reply counts discarded attempts and gives no verdict. You can then start a new run.
 Closing the session drops the run. There is no on-disk checkpoint.
 
 Each session holds at most one pending run. Changing the definition, resolved inputs, trial budget, seed or

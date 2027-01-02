@@ -39,12 +39,12 @@ pub(super) enum Step {
 
 /// Check the requested mode before consuming a cursor. An invalid poll can be corrected
 /// with the same token. Changed study inputs still invalidate the run.
-pub(super) fn take(s: &mut Session, options: &ToleranceSimulationParams) -> Result<Option<Box<Pending>>> {
+pub(super) fn take(s: &mut Session, options: &ToleranceSimulationParams, definition: &Value, plan: Plan) -> Result<Option<Box<Pending>>> {
     if options.progress && (options.batch.is_some() || options.resume.is_some() || options.cancel) {
         return Err(bad(CMD, "use progress only to start a run without batch, resume or cancel"));
     }
-    if options.cancel && (options.resume.is_none() || options.batch.is_some()) {
-        return Err(bad(CMD, "cancel requires a resume token without batch"));
+    if options.cancel && options.batch.is_some() {
+        return Err(bad(CMD, "omit batch when cancelling a simulation"));
     }
     if options.batch.is_some_and(|n| !(1..=1024).contains(&n)) {
         return Err(bad(CMD, "batch must be 1 to 1024"));
@@ -57,8 +57,12 @@ pub(super) fn take(s: &mut Session, options: &ToleranceSimulationParams) -> Resu
             }
             Ok(s.tolerance_run.take())
         }
-        (Some(_), _) => Err(bad(CMD, "no matching run in this session: use the latest resume token or start again")),
-        (None, Some(_)) => Err(bad(CMD, "resume or cancel the unfinished simulation first")),
+        (Some(_), _) => Err(bad(CMD, "no matching run in this session: use the latest token or repeat the inputs with cancel: true without resume")),
+        // A lost reply leaves no usable token. Only an explicit cancellation of the same inputs
+        // may take the run without one. A stale token never falls back to this path.
+        (None, Some(job)) if options.cancel && job.definition == *definition && job.plan == plan => Ok(s.tolerance_run.take()),
+        (None, _) if options.cancel => Err(bad(CMD, "no unfinished simulation matches these inputs in this session")),
+        (None, Some(_)) => Err(bad(CMD, "resume the unfinished simulation or repeat its inputs with cancel: true without resume or batch")),
         (None, None) => Ok(None),
     }
 }
