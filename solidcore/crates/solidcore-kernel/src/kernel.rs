@@ -2321,6 +2321,8 @@ pub struct WorkCounters {
     split_child_classifications: Cell<u64>,
     split_face_definitions: Cell<u64>,
     strip_face_pairs: Cell<u64>,
+    crossed_face_edges: Cell<u64>,
+    solid_face_boxes: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -2905,6 +2907,24 @@ impl WorkCounters {
         self.strip_face_pairs.get()
     }
 
+    /// Edges of the faces that cross a face of the other operand which a boolean looks at for a
+    /// seam, or for a B-spline curve, that a crossing may run along
+    /// (`boolean::topology_intersector`): each edge of a face once for either, however many
+    /// faces cross it (tangency-labs/solidcraft#33108). Not the fork's.
+    #[must_use]
+    pub fn crossed_face_edges(&self) -> u64 {
+        self.crossed_face_edges.get()
+    }
+
+    /// Faces of a body's solids boxed to find the solids that touch
+    /// ([`group_boxes`](crate::boolean::apart::group_boxes)): none of a body of one solid
+    /// unless the other operand has solids that do (tangency-labs/solidcraft#33108). Not the
+    /// fork's.
+    #[must_use]
+    pub fn solid_face_boxes(&self) -> u64 {
+        self.solid_face_boxes.get()
+    }
+
     /// Points a fillet's split-face update classifies on the two faces a target face was
     /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
     /// for each vertex or rail the update reaches that is not proved apart from the
@@ -3383,6 +3403,8 @@ impl WorkCounters {
         self.split_child_classifications.set(0);
         self.split_face_definitions.set(0);
         self.strip_face_pairs.set(0);
+        self.crossed_face_edges.set(0);
+        self.solid_face_boxes.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -3665,6 +3687,18 @@ impl WorkCounters {
     pub(crate) fn add_strip_face_pair(&self) {
         self.strip_face_pairs
             .set(self.strip_face_pairs.get().saturating_add(1));
+    }
+
+    /// Counts one edge of a crossed face looked at for a seam or a B-spline curve.
+    pub(crate) fn add_crossed_face_edge(&self) {
+        self.crossed_face_edges
+            .set(self.crossed_face_edges.get().saturating_add(1));
+    }
+
+    /// Counts one face boxed to find the solids of a body that touch.
+    pub(crate) fn add_solid_face_box(&self) {
+        self.solid_face_boxes
+            .set(self.solid_face_boxes.get().saturating_add(1));
     }
 
     /// Counts one point a fillet's split-face update classifies on the two faces a
@@ -4014,6 +4048,8 @@ impl WorkCounters {
             split_child_classifications,
             split_face_definitions,
             strip_face_pairs,
+            crossed_face_edges,
+            solid_face_boxes,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -4131,6 +4167,8 @@ impl WorkCounters {
             split_child_classifications,
             split_face_definitions,
             strip_face_pairs,
+            crossed_face_edges,
+            solid_face_boxes,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,

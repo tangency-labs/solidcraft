@@ -319,18 +319,44 @@ pub(super) fn few_at_a_time(
 ) -> Result<Option<Taken>> {
     // every boolean asks this first, so it only counts the regions of material
     let several = |body: &Body| !body.is_poisoned() && read_locked(body, |b| solids_in(b) > 1);
-    if !several(a) && !several(b) {
+    let of_several = (several(a), several(b));
+    if of_several == (false, false) {
         return Ok(None);
     }
-    match steps(a, b, op, contract) {
+    match steps(a, b, of_several, op, contract) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(done) => Ok(done),
         Err(_) => Ok(None),
     }
 }
 
-fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option<Taken>> {
-    let (Some(of_a), Some(of_b)) = (Solids::of(a)?, Solids::of(b)?) else {
+/// Those of `body` where two of them touch at faces.
+fn face_to_face(body: &Body) -> Result<Option<Solids>> {
+    Ok(Solids::of(body)?.filter(|solids| solids.face_to_face))
+}
+
+/// [`few_at_a_time`], with whether each of the two bodies has several solids.
+fn steps(
+    a: &Body,
+    b: &Body,
+    of_several: (bool, bool),
+    op: BooleanOp,
+    contract: Contract,
+) -> Result<Option<Taken>> {
+    // No two solids of a body of one touch, so the other body's tell alone whether any do. Only
+    // then is the one solid asked for its box, which takes one of each of its faces (#33108).
+    let (of_a, of_b) = match of_several {
+        (false, _) => match face_to_face(b)? {
+            Some(of_b) => (Solids::of(a)?, Some(of_b)),
+            None => return Ok(None),
+        },
+        (_, false) => match face_to_face(a)? {
+            Some(of_a) => (Some(of_a), Solids::of(b)?),
+            None => return Ok(None),
+        },
+        _ => (Solids::of(a)?, Solids::of(b)?),
+    };
+    let (Some(of_a), Some(of_b)) = (of_a, of_b) else {
         return Ok(None);
     };
     if !of_a.face_to_face && !of_b.face_to_face {
