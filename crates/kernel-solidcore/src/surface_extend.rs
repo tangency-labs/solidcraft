@@ -11810,7 +11810,7 @@ mod tests {
     /// z the edge passes (0, 0) at t = −1 and again at t = 1, 2 higher. And a point of the edge.
     fn below_a_loop() -> (Body, Vec3) {
         let edge = [(1.25, -1.875, -1.5), (-1.75, 3.875, -0.5), (-1.75, -3.875, 0.5), (1.25, 1.875, 1.5)];
-        let net: Vec<Vec3> = edge.iter().flat_map(|&(x, y, z)| [Vec3::new(x, y, z - 0.5), Vec3::new(x, y, z)]).collect();
+        let net: Vec<Vec3> = [-0.5, 0.0].iter().flat_map(|up| edge.map(|(x, y, z)| Vec3::new(x, y, z + up))).collect();
         let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
         (crate::nurbs_sheet(&NurbsSurface::new([3, 1], knots, &net, &[1.0; 8]).unwrap()).unwrap(), Vec3::new(-1.0, 0.0, 0.0))
     }

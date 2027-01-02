@@ -165,16 +165,15 @@ impl Parts {
 
     /// The two halves of part `i`, each with its shape.
     fn halves(&mut self, i: usize) -> Option<[(usize, Shape); 2]> {
-        let [a, b] = match self.0.get(i)?.halves {
-            Some(made) => made,
-            None => {
-                let (a, b) = halves(&self.0.get(i)?.points);
-                let first = self.0.len();
-                self.0.extend([Part::of(a), Part::of(b)]);
-                let made = [first, first + 1];
-                self.0.get_mut(i)?.halves = Some(made);
-                made
-            }
+        let [a, b] = if let Some(made) = self.0.get(i)?.halves {
+            made
+        } else {
+            let (a, b) = halves(&self.0.get(i)?.points);
+            let first = self.0.len();
+            self.0.extend([Part::of(a), Part::of(b)]);
+            let made = [first, first + 1];
+            self.0.get_mut(i)?.halves = Some(made);
+            made
         };
         Some([(a, self.shape(a)?), (b, self.shape(b)?)])
     }
