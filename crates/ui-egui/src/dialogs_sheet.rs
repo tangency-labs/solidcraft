@@ -742,7 +742,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "sheet.hardware" => (
             Sm::Hardware { kind: 0, thread: "M3".into(), length: crate::dialogs::length_default(&app.session, "10") },
-            vec![SelInput { multi: true, ..SelInput::face_place("ui.hardware_place") }],
+            vec![SelInput { multi: true, ..SelInput::face_place("ui.hardware_place") }.places()],
         ),
         "sheet.flat_pattern" => (
             Sm::FlatPattern { data: None, key: None, status: None, export: None, hardware_notes: false, profile: None },

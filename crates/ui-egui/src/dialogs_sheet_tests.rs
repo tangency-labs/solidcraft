@@ -4023,6 +4023,38 @@ fn press_in_hardware_dialog_takes_sketch_points_and_edits_them() {
     assert_eq!((h.kind.name(), h.thread.as_str()), ("standoff", "M3"), "the hardware is kept by the edit");
 }
 
+/// Two sketch points clicked on one face are two places; a second click on one takes that one out. OK puts
+/// hardware at both (#46558).
+#[test]
+fn press_in_hardware_takes_two_clicked_points_of_one_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.set_origin_shown(false);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pins"})),
+        ("sketch.point", json!({"point": [20, 30], "id": "a"})),
+        ("sketch.point", json!({"point": [80, 30], "id": "b"})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "sheet.hardware"})).unwrap();
+    let places = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs[0].items.len();
+    for (x, count) in [(20, 1), (80, 2), (20, 1), (20, 2)] {
+        h.step(&json!({"click": {"world": [x, 30, 2.5]}})).unwrap();
+        assert_eq!(places(&h), count, "after the click at {x}: {:?}", h.app.dialog.as_ref().unwrap().inputs[0].items);
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(h.app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["hardware"].as_array().map(Vec::len), Some(2));
+}
+
 /// The form: a nut has no length row and a stud has one; its thread is one the table has for the
 /// kind (a thread the new kind lacks falls back to its first); the table's numbers show.
 #[test]
