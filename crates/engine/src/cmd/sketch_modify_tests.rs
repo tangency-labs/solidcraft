@@ -12640,6 +12640,87 @@ fn quarter_turns_of_a_rectangle_swap_or_keep_horizontal_and_vertical() {
     }
 }
 
+/// The centres of a sketch's circles, in the order the circles were made.
+fn circle_centres(s: &Session) -> Vec<Vec2> {
+    let sk = sketch(s);
+    (0..sk.curves.len()).filter_map(|i| sk.center(i)).collect()
+}
+
+fn assert_places(s: &Session, want: &[[f64; 2]], what: &str) {
+    let at = circle_centres(s);
+    assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, w)| a.dist(Vec2::new(w[0], w[1])) < 1e-6), "{what}: {at:?}, not {want:?}");
+}
+
+/// A rectangular pattern turned whole, its original and every copy picked, turns as one shape:
+/// its copies don't go back to the direction it had. Its spacing stays the one it was given, and
+/// a turn of the original alone still leaves the direction.
+#[test]
+fn a_rectangular_pattern_turned_whole_turns_its_directions() {
+    for command in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 2, "spacing": "10", "count2": 2, "spacing2": "6"}));
+        assert_places(&s, &[[5.0, 0.0], [5.0, 6.0], [15.0, 0.0], [15.0, 6.0]], command);
+        let all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        let out = run(&mut s, command, json!({"entities": all, "angle": 90, "center": [0, 0]}));
+        assert_eq!(out["sketch"]["solved"], true, "{command}: {out}");
+        assert!(out["released"].as_array().is_none_or(Vec::is_empty) && out["warning"].is_null(), "{command}: {out}");
+        assert_places(&s, &[[0.0, 5.0], [-6.0, 5.0], [0.0, 15.0], [-6.0, 15.0]], command);
+        // The spacing still sets how far apart the copies are, along the turned direction.
+        run(
+            &mut s,
+            "sketch.pattern.rectangular",
+            json!({"pattern": made["pattern"], "entities": ["c1"], "count": 2, "spacing": "20",
+            "dir": [0, 1], "count2": 2, "spacing2": "6"}),
+        );
+        assert_places(&s, &[[0.0, 5.0], [-6.0, 5.0], [0.0, 25.0], [-6.0, 25.0]], command);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_places(&s, &[[5.0, 0.0], [5.0, 6.0], [15.0, 0.0], [15.0, 6.0]], command);
+        run(&mut s, command, json!({"entities": ["c1"], "angle": 90, "center": [0, 0]}));
+        assert_places(&s, &[[0.0, 5.0], [0.0, 11.0], [10.0, 5.0], [10.0, 11.0]], command);
+    }
+}
+
+/// A pattern that runs along a sketch line: the line turned with it keeps setting the direction.
+/// A line left behind sets it no longer, and turning that line later moves no copy.
+#[test]
+fn a_pattern_along_a_line_turns_with_the_line_or_without_it() {
+    for with_line in [true, false] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, -20], [50, -20]], "ids": ["g"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "10", "direction": "g"}));
+        let mut all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        if with_line {
+            all.push("g".into());
+        }
+        run(&mut s, "sketch.move", json!({"entities": all, "angle": 30, "center": [5, 0]}));
+        let (sin, cos) = 30f64.to_radians().det_sin_cos();
+        let want: Vec<[f64; 2]> = [0.0, 10.0, 20.0].map(|d| [5.0 + d * cos, d * sin]).to_vec();
+        assert_places(&s, &want, "turned");
+        run(&mut s, "sketch.move", json!({"entities": ["g"], "angle": 60, "center": "g.start"}));
+        let after = if with_line { vec![[5.0, 0.0], [5.0, 10.0], [5.0, 20.0]] } else { want };
+        assert_places(&s, &after, "line turned afterwards");
+    }
+}
+
+/// A direction line that is not picked but starts at the original's centre: its start turns with the
+/// circle, so the line points elsewhere by then. The copies turn from where it pointed before.
+#[test]
+fn a_pattern_along_a_line_that_shares_its_centre_turns_once() {
+    for command in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [15, 0]], "ids": ["g"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": "g.start", "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "10", "direction": "g"}));
+        let all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        assert_places(&s, &[[5.0, 0.0], [15.0, 0.0], [25.0, 0.0]], command);
+        run(&mut s, command, json!({"entities": all, "angle": 90, "center": [15, 0]}));
+        assert_places(&s, &[[15.0, -10.0], [15.0, 0.0], [15.0, 10.0]], command);
+    }
+}
+
 /// A lone horizontal line turned 30 degrees just loses its horizontal: no vertical, nothing added.
 #[test]
 fn a_lone_horizontal_line_turned_loses_its_horizontal_and_gains_nothing() {
