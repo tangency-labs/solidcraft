@@ -161,9 +161,10 @@ fn outer_edges(r: &b::Brep, face: usize) -> Result<Vec<usize>> {
 }
 
 /// Face `face` of `body` without its holes as a sheet on a net of its own, its four sides the sides
-/// of that net's box ([`ops::sides_patch`]), and how far the sheet is from the face. A face cut from
-/// a larger surface along that surface's own lines is read on the part of it the face spans.
-/// Refused where the face's boundary leaves those lines: a corner cut, a notch.
+/// of that net's box ([`ops::sides_patch`]), and how far the sheet is from the face. The box is that
+/// of a spline face's own surface, and of an analytic one (a cylinder) the part the face spans.
+/// Refused where the face's boundary is not the sides of that box: a corner cut, a notch, and a
+/// spline face cut smaller than its surface.
 fn patch(body: &Body, face: usize) -> Result<(b::Brep, f64)> {
     use crate::surface_untrim::{UntrimHoles, UntrimOuter, untrim};
 

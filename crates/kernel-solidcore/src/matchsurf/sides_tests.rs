@@ -1,7 +1,7 @@
 //! Several sides of one face matched together (#46636), each against the equation its neighbours
 //! were made from.
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 use super::*;
 
@@ -203,4 +203,55 @@ fn a_hole_stays() {
         // hole square onto it.
         assert!(((p.x - 15.0).det_hypot(p.y - 15.0) - 3.0).abs() < 1e-4 && p.z.abs() < 1e-6, "{p}");
     }
+}
+
+/// A face of a cylinder (radius 50, an arc 30 wide from x = 0 to 30 whose middle is 2 mm up, 30 long)
+/// has no net of its own: one within the refit's share of its size takes its place, which is said, and
+/// all four sides of that hold.
+#[test]
+fn a_cylinders_face_is_matched_on_a_net_of_its_own() {
+    // Seen along -y (x right, z up) the arc runs from the angle whose cosine is 15 / 50 to its mirror.
+    let start = 0.3f64.det_acos();
+    let arc = Seg2::Arc { center: Vec2::new(15.0, -48.0), radius: 50.0, start, sweep: std::f64::consts::PI - 2.0 * start };
+    // The plane's normal is X x Z = -Y.
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let wall = crate::extrude_sheet(&upright, &[vec![arc]], -30.0, 0.0).unwrap();
+    let all: Vec<_> = (0..4).map(|w| beside(BOWL, w)).collect();
+    let (made, warning) = matched(&wall, MIDDLE, &all, Continuity::G2).unwrap();
+    let said = warning.unwrap();
+    assert!(said.starts_with("the face has no net of its own") && !said.contains("; "), "{said}");
+    for (w, (target, pick)) in all.iter().enumerate() {
+        assert!(off(&made, BOWL, w) < 1e-6, "side {w} off by {}", off(&made, BOWL, w));
+        let (gap, degrees, order) = seam_continuity(&made, target, pick).unwrap();
+        assert!(order.conditions() >= Continuity::G2.conditions(), "side {w} holds {order:?}, {gap} mm, {degrees} deg");
+    }
+}
+
+/// Another face of the sheet stays, joined along the side no entry is for. The flat face over x from
+/// 5 to 25 is moved to x = 0 on its left and keeps y = 0 in front, where its second target is: 25 x 30
+/// is 750 mm², and the wall 10 high on its side x = 25 stays 300.
+#[test]
+fn another_face_of_the_sheet_stays_joined() {
+    let at = Vec3::new;
+    let wall = sheet([1, 1], &[at(25.0, 0.0, 0.0), at(25.0, 30.0, 0.0), at(25.0, 0.0, 10.0), at(25.0, 30.0, 10.0)]);
+    let bent = crate::stitch(&[&FLAT.over([5.0, 25.0], [0.0, 30.0]), &wall], 1e-6).unwrap();
+    let joined = |b: &Body| b.record().edges.iter().filter(|e| e.uses.len() == 2).count();
+    assert_eq!((bent.face_count(), joined(&bent)), (2, 1));
+    let front = (FLAT.over([0.0, 25.0], [-20.0, 0.0]), [at(12.5, 0.0, 0.0)]);
+    let (made, _) = matched(&bent, at(15.0, 15.0, 0.0), &[beside(FLAT, 0), front], Continuity::G1).unwrap();
+    assert_eq!((made.face_count(), joined(&made)), (2, 1));
+    assert_eq!(made.history().unwrap().operands, 3, "over the body and both targets");
+    let area = crate::measure(&made).unwrap().area;
+    assert!((area - 1050.0).abs() < 1e-6, "{area}");
+}
+
+/// A spline face cut smaller than its surface is refused by the cut, for now: here a 60 x 60 one cut
+/// at x = 30, whose side there is no side of the net.
+#[test]
+fn a_face_cut_from_a_larger_one_is_refused() {
+    let whole = Graph { up: 2.0, ..BOWL }.over([0.0, 60.0], [0.0, 30.0]);
+    let cut = crate::SplitTool::Plane(Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z });
+    let part = crate::trim(&whole, &cut, MIDDLE).unwrap();
+    let why = matched(&part, MIDDLE, &[beside(BOWL, 0), beside(BOWL, 2)], Continuity::G2).unwrap_err().to_string();
+    assert!(why.contains("along a line that is not a side of its surface"), "{why}");
 }
