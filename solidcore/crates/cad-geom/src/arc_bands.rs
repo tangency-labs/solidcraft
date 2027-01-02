@@ -16,6 +16,7 @@ use std::f64::consts::PI;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
+use crate::bernstein::Bernstein;
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
@@ -406,95 +407,6 @@ fn hodograph(c: &[Vec2]) -> Vec<Vec2> {
         .zip(c.iter().skip(1))
         .map(|(p, q)| (*q - *p) * n)
         .collect()
-}
-
-/// A polynomial on 0..1 by its Bernstein coefficients, each with a bound on how far rounding has taken
-/// it from the one worked out exactly.
-#[derive(Clone)]
-struct Bernstein {
-    c: Vec<f64>,
-    e: Vec<f64>,
-}
-
-/// `n` choose `k`, exactly for the degrees here.
-fn choose(n: usize, k: usize) -> f64 {
-    (0..k).fold(1.0, |x, i| x * (n - i) as f64 / (i + 1) as f64)
-}
-
-impl Bernstein {
-    /// The coordinate `pick` takes of the hodograph of control points that are exact.
-    fn of(points: &[Vec2], pick: fn(Vec2) -> f64) -> Self {
-        let c: Vec<f64> = points.iter().map(|p| pick(*p)).collect();
-        // (A difference of two doubles, scaled by the degree: rounded once each.)
-        let e = c.iter().map(|x| 2.0 * ROUND * x.abs()).collect();
-        Self { c, e }
-    }
-
-    fn times(&self, o: &Self) -> Self {
-        let (m, n) = (self.c.len() - 1, o.c.len() - 1);
-        let (mut c, mut e) = (vec![0.0; m + n + 1], vec![0.0; m + n + 1]);
-        let rounds = (m + n + 8) as f64 * ROUND;
-        for (i, (a, ea)) in self.c.iter().zip(&self.e).enumerate() {
-            for (j, (b, eb)) in o.c.iter().zip(&o.e).enumerate() {
-                let w = choose(m, i) * choose(n, j) / choose(m + n, i + j);
-                if let (Some(c), Some(e)) = (c.get_mut(i + j), e.get_mut(i + j)) {
-                    *c += w * a * b;
-                    *e += w * (a.abs() * eb + ea * b.abs() + ea * eb) + rounds * w * (a * b).abs();
-                }
-            }
-        }
-        Self { c, e }
-    }
-
-    /// `self` less `k` times `o`, of the same degree.
-    fn less(&self, k: f64, o: &Self) -> Self {
-        let c = self.c.iter().zip(&o.c).map(|(a, b)| a - k * b).collect();
-        let e = self
-            .c
-            .iter()
-            .zip(&o.c)
-            .zip(self.e.iter().zip(&o.e))
-            .map(|((a, b), (ea, eb))| ea + k.abs() * eb + 3.0 * ROUND * (a.abs() + (k * b).abs()))
-            .collect();
-        Self { c, e }
-    }
-
-    fn plus(&self, o: &Self) -> Self {
-        self.less(-1.0, o)
-    }
-
-    fn derivative(&self) -> Self {
-        let n = (self.c.len() - 1) as f64;
-        let pairs = |v: &[f64]| {
-            v.iter()
-                .zip(v.iter().skip(1))
-                .map(|(x, y)| (*x, *y))
-                .collect::<Vec<_>>()
-        };
-        let c = pairs(&self.c)
-            .into_iter()
-            .map(|(x, y)| n * (y - x))
-            .collect();
-        let e = pairs(&self.c)
-            .into_iter()
-            .zip(pairs(&self.e))
-            .map(|((x, y), (ex, ey))| n * (ex + ey) + 3.0 * ROUND * n * (x.abs() + y.abs()))
-            .collect();
-        Self { c, e }
-    }
-
-    /// 1 or -1 where every coefficient has that sign beyond its rounding, and so the polynomial has all
-    /// over 0..1 (it is a weighted mean of them); 0 otherwise.
-    fn sign(&self) -> f64 {
-        let clear = |s: f64| self.c.iter().zip(&self.e).all(|(c, e)| s * c > *e);
-        if clear(1.0) {
-            1.0
-        } else if clear(-1.0) {
-            -1.0
-        } else {
-            0.0
-        }
-    }
 }
 
 /// Of the Bézier piece over `c`, the coordinates of its first and second derivatives, each coefficient

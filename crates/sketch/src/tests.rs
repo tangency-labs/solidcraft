@@ -5500,6 +5500,108 @@ fn a_spline_ending_where_two_lines_cross_a_circle_does_not_stop_the_cut() {
     }
 }
 
+/// The circles of radius `r1` round the origin and `r2` round `(d, 0)`, and a conic of rho 0.5 from
+/// `a` on the first to `b`, the top of the second, with its apex at `apex`.
+fn two_circles_and_a_conic(r1: f64, r2: f64, d: f64, a: Vec2, b: Vec2, apex: Vec2) -> Sketch {
+    let mut sk = Sketch::new();
+    sk.add_circle(v(0.0, 0.0), r1, None, Some("large")).unwrap();
+    sk.add_circle(v(d, 0.0), r2, None, Some("small")).unwrap();
+    let (a, b, apex) = (sk.add_point(a, None).unwrap(), sk.add_point(b, None).unwrap(), sk.add_point(apex, None).unwrap());
+    sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, Some("conic")).unwrap();
+    sk
+}
+
+/// #46551: circles of radius 10 round the origin and 5 round (12, 0), and a conic (rho 0.5) from
+/// (6, 8) on the first to (12, 5), the top of the second. With its apex at (10, 5) it leaves the
+/// large circle along its tangent. With the apex at (9.99, 5) it leaves it 0.0012 rad inside the
+/// tangent, runs at most 5.8e-6 inside the circle and comes out 0.0193 from its start, inside the
+/// first chord of its polyline (0.33 long), which stays outside: the crossing was missed, and the
+/// region between the three curves and the large circle's crescent were lost (on main: 2 profiles,
+/// the small circle's disc and a loop round both circles).
+///
+/// The region's areas, by Green's theorem over its exact boundary (the conic from where it comes
+/// out of the large circle, found by bisection on the sign of |P(t)|² - 100, to its end, then the
+/// small circle to the circles' crossing at x = 219 / 24 and the large one back), for the apex at
+/// 9.999, 9.99 and 9.98: 3.5041850673, 3.4951851422 and 3.4851856674. The lens is
+/// r1² acos(219 / 240) + r2² acos(69 / 120) - √(3 · 17 · 7 · 27) / 2 = 17.0098001046, the small
+/// circle's crescent 25π less it, and the large circle's 100π less it and less the sliver between
+/// the conic and the large circle (less than 0.039 · 2.3e-5 = 9e-7).
+#[test]
+fn a_conic_a_hair_inside_a_circle_before_it_ends_on_it_bounds_the_region_beside_it() {
+    let lens = 17.009800104552426;
+    for (apex, region) in [(9.999, 3.5041850673347312), (9.99, 3.495185142227342), (9.98, 3.4851856673562764)] {
+        let sk = two_circles_and_a_conic(10.0, 5.0, 12.0, v(6.0, 8.0), v(12.0, 5.0), v(apex, 5.0));
+        let ps = find_profiles(&sk);
+        let area_at = |p: Vec2| profile_at_point(&ps, p).map(|i| ps[i].area);
+        let found = area_at(v(9.5, 4.5));
+        assert!(found.is_some_and(|a| (a - region).abs() < 1e-9), "apex {apex}: {found:?}, not {region}: {ps:?}");
+        let found = area_at(v(9.0, 0.0));
+        assert!(found.is_some_and(|a| (a - lens).abs() < 1e-9), "apex {apex}: lens {found:?}");
+        let found = area_at(v(15.0, 0.0));
+        assert!(found.is_some_and(|a| (a - (25.0 * PI - lens)).abs() < 1e-9), "apex {apex}: small crescent {found:?}");
+        let found = area_at(v(-5.0, 0.0));
+        assert!(found.is_some_and(|a| (a - (100.0 * PI - lens)).abs() < 1e-6), "apex {apex}: large crescent {found:?}");
+    }
+}
+
+/// #46551, the second sketch: circles of radius 15 round the origin and 6 round (18, 0), and a conic
+/// from (9, 12) to (18, 6), tangent to both with its apex at (17, 6). With the apex at 16.999,
+/// 16.99 and 16.98 it runs into the large circle and out again 0.0019 to 0.039 from its start. The
+/// region's areas, by Green's theorem over its exact boundary as above: 10.0967321881,
+/// 10.0787322178 and 10.0587324260 (times 4 mm, the 40.387, 40.315 and 40.235 mm³ the report
+/// works out).
+#[test]
+fn the_second_sketch_of_a_conic_a_hair_inside_a_circle_finds_its_region_too() {
+    for (apex, region) in [(16.999, 10.096732188089717), (16.99, 10.07873221776596), (16.98, 10.058732426020967)] {
+        let sk = two_circles_and_a_conic(15.0, 6.0, 18.0, v(9.0, 12.0), v(18.0, 6.0), v(apex, 6.0));
+        let ps = find_profiles(&sk);
+        let found = profile_at_point(&ps, v(14.0, 7.0)).map(|i| ps[i].area);
+        assert!(found.is_some_and(|a| (a - region).abs() < 1e-9), "apex {apex}: {found:?}, not {region}: {ps:?}");
+    }
+}
+
+/// #46551 with one circle: the circle of radius 10 round the origin, the conic from (6, 8) to (12, 5)
+/// of the first sketch, and lines from (12, 5) down to (12, 0) and back to (10, 0) on the circle. The
+/// region the four close is found (on main the sketch has no closed profile), with its area by Green's
+/// theorem over its exact boundary: 14.6252391749 for the apex at 9.99, 14.6152397000 at 9.98.
+#[test]
+fn a_conic_a_hair_inside_a_circle_closes_a_region_with_two_lines() {
+    for (apex, region) in [(9.99, 14.625239174887247), (9.98, 14.615239700017014)] {
+        let mut sk = Sketch::new();
+        sk.add_circle(v(0.0, 0.0), 10.0, None, Some("circle")).unwrap();
+        let (a, b, x) =
+            (sk.add_point(v(6.0, 8.0), None).unwrap(), sk.add_point(v(12.0, 5.0), None).unwrap(), sk.add_point(v(apex, 5.0), None).unwrap());
+        sk.add_curve(CurveKind::Conic { a, b, apex: x, rho: 0.5 }, Some("conic")).unwrap();
+        sk.add_line(v(12.0, 5.0), v(12.0, 0.0), Some(b), None, Some("down")).unwrap();
+        let corner = sk.curves[2].kind.ends().unwrap().1;
+        sk.add_line(v(12.0, 0.0), v(10.0, 0.0), Some(corner), None, Some("back")).unwrap();
+        let ps = find_profiles(&sk);
+        let found = profile_at_point(&ps, v(11.0, 2.0)).map(|i| ps[i].area);
+        assert!(found.is_some_and(|a| (a - region).abs() < 1e-9), "apex {apex}: {found:?}, not {region}: {ps:?}");
+    }
+}
+
+/// #46551 with a spline: the first sketch's two circles, and a cubic control point spline in the
+/// conic's place, from (6, 8) through controls 0.4 of the way to the apex from either end to
+/// (12, 5). With the apex at (9.99, 5) it runs at most 3.3e-6 inside the large circle and comes out
+/// 0.011 from its start; at (9.98, 5), 1.3e-5 inside and 0.022 out. The region's areas, by Green's
+/// theorem over its exact boundary: 4.2027050910 and 4.1962252568.
+#[test]
+fn a_spline_a_hair_inside_a_circle_before_it_ends_on_it_bounds_the_region_beside_it() {
+    for (apex, region) in [(9.99, 4.202705091005388), (9.98, 4.196225256793937)] {
+        let mut sk = Sketch::new();
+        sk.add_circle(v(0.0, 0.0), 10.0, None, Some("large")).unwrap();
+        sk.add_circle(v(12.0, 0.0), 5.0, None, Some("small")).unwrap();
+        let (a, b, apex) = (v(6.0, 8.0), v(12.0, 5.0), v(apex, 5.0));
+        let controls = [a, a + (apex - a) * 0.4, b + (apex - b) * 0.4, b];
+        let pts: Vec<usize> = controls.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("spline")).unwrap();
+        let ps = find_profiles(&sk);
+        let found = profile_at_point(&ps, v(9.5, 4.5)).map(|i| ps[i].area);
+        assert!(found.is_some_and(|a| (a - region).abs() < 1e-9), "apex {apex:?}: {found:?}, not {region}: {ps:?}");
+    }
+}
+
 /// A band of rounded caps over the top of a ring (two arcs of radius 15 tangent to the ring's
 /// sides, joined by a line). On the left the cap's arc and the ring's corner arc leave the ring's
 /// side along one tangent, apart only by the solver's round-off; on the right the cap's arc ends

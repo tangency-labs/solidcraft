@@ -457,8 +457,15 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
     }
 }
 
-/// Number of uniform chord steps along the segment that keep every chord within `tol` of it.
+/// Number of uniform chord steps along the segment that keep every chord within `tol` of it: at
+/// least two for a curve ([`seg_polyline_steps_at_least`]).
 pub fn seg_polyline_steps(s: &Seg2, tol: f64) -> usize {
+    seg_polyline_steps_at_least(s, tol, 2)
+}
+
+/// [`seg_polyline_steps`] with at least `least` steps for a curve (one at the fewest), where fewer
+/// keep every chord within `tol` of it, and 4096 at the most.
+pub fn seg_polyline_steps_at_least(s: &Seg2, tol: f64, least: usize) -> usize {
     if matches!(*s, Seg2::Line { .. }) {
         return 1;
     }
@@ -468,15 +475,24 @@ pub fn seg_polyline_steps(s: &Seg2, tol: f64) -> usize {
         tol
     }
     .max(1e-9);
-    (seg_chords(s, tol).ceil() as usize).clamp(2, 4096)
+    (seg_chords(s, tol).ceil() as usize)
+        .max(least.max(1))
+        .min(4096)
 }
 
-/// Points along the segment from its start to its end, every chord within `tol` of it.
+/// Points along the segment from its start to its end, every chord within `tol` of it: at least
+/// two chords for a curve ([`seg_polyline_at_least`]).
 pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
+    seg_polyline_at_least(s, tol, 2)
+}
+
+/// [`seg_polyline`] in at least `least` chords for a curve (one at the fewest), where fewer keep
+/// every chord within `tol` of it ([`seg_polyline_steps_at_least`]).
+pub fn seg_polyline_at_least(s: &Seg2, tol: f64, least: usize) -> Vec<Vec2> {
     if let Seg2::Line { a, b } = *s {
         return vec![a, b];
     }
-    let n = seg_polyline_steps(s, tol);
+    let n = seg_polyline_steps_at_least(s, tol, least);
     (0..=n)
         .map(|i| seg_point_at(s, i as f64 / n as f64))
         .collect()
@@ -1667,6 +1683,47 @@ pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool 
 mod tests {
     use super::*;
     use crate::vec_geom::Vec2Geom;
+
+    /// A curve short and flat enough for one chord takes two by default and one at the fewest; a
+    /// longer one takes as many either way, and a line one.
+    #[test]
+    fn a_polyline_takes_at_least_the_chords_asked_for() {
+        let v = Vec2::new;
+        // The parabola y = x² over x in 0..0.01 bows by 2.5e-5 off its chord, under a tolerance of
+        // 1e-3: one chord keeps within it.
+        let short = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(0.005, 0.0),
+            b: v(0.01, 1e-4),
+            w: 1.0,
+        };
+        assert_eq!(seg_polyline_steps(&short, 1e-3), 2);
+        assert_eq!(seg_polyline_steps_at_least(&short, 1e-3, 1), 1);
+        assert_eq!(
+            seg_polyline_at_least(&short, 1e-3, 1),
+            vec![seg_point_at(&short, 0.0), seg_point_at(&short, 1.0)]
+        );
+        assert_eq!(
+            seg_polyline(&short, 1e-3),
+            seg_polyline_at_least(&short, 1e-3, 2)
+        );
+        let long = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(10.0, 20.0),
+            b: v(20.0, 0.0),
+            w: 0.7,
+        };
+        assert!(seg_polyline_steps(&long, 1e-3) > 2);
+        assert_eq!(
+            seg_polyline_at_least(&long, 1e-3, 1),
+            seg_polyline(&long, 1e-3)
+        );
+        let line = Seg2::Line {
+            a: v(0.0, 0.0),
+            b: v(1.0, 2.0),
+        };
+        assert_eq!(seg_polyline_steps_at_least(&line, 1e-3, 3), 1);
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.
