@@ -63,7 +63,7 @@ pub use bead_end::{
     BeadEnd,
 };
 use bead_end::{
-    continuing_faces, held_on_any, reach_box, reaching_support, rims_fall_away, with_holes,
+    continuing_faces, held_on_any, reach_box, reaching_support, rims_read, with_holes,
     FacesWithHoles,
 };
 
@@ -3606,7 +3606,7 @@ impl FootBlend {
     /// Whether the bead is built over what `strip` read under side `i`'s toe at the legs `legs`:
     /// `off` the first station's toe off the face, with its station.
     /// Refused ([`SideToes::Off`]): a piece of the boundary in the strip that is not proved to fall away
-    /// ([`rims_fall_away`]), an opening that cuts the joint ([`FootBlend::joint_cut`]), and a toe
+    /// ([`rims_read`]), or on one part to rise, an opening that cuts the joint ([`FootBlend::joint_cut`]), and a toe
     /// past the face's own end ([`FootBlend::over_openings`]). A proof that stopped, or a
     /// curved support's strip with no
     /// enclosure to tell what lies in it, is no opening shown: refused as it was. Else the places
@@ -3614,7 +3614,7 @@ impl FootBlend {
     ///
     /// # Errors
     ///
-    /// Those of the evaluations and of [`rims_fall_away`].
+    /// Those of the evaluations and of [`rims_read`].
     #[allow(clippy::too_many_arguments)]
     fn opened(
         &self,
@@ -3646,14 +3646,22 @@ impl FootBlend {
             });
         }
         let rims = strip.rims();
-        let falls = if rims.is_empty() {
+        let read = if rims.is_empty() {
             Vec::new()
         } else {
-            rims_fall_away(k, target, &rims)?
+            rims_read(k, target, &rims)?
         };
+        // the bead is built over an edge the material falls away from, and on one part over one it
+        // is proved to rise from too (a rib, a boss): it keeps its legs and runs into the part there,
+        // which [`FootBlend::strip_unproved_on`] tells once it is built. Between two parts that is
+        // refused, and so is, on either, an edge proved neither way
         let falls_at = |hit: &StripHit| {
-            hit.rim
-                .is_some_and(|eu| rims.iter().zip(&falls).any(|(&r, &falls)| falls && r == eu))
+            hit.rim.is_some_and(|eu| {
+                let read = rims.iter().zip(&read).find(|(&r, _)| r == eu);
+                read.is_some_and(|(_, &falls)| {
+                    falls == Some(true) || (!prove && falls == Some(false))
+                })
+            })
         };
         let mut open = None;
         for hit in strip.hits.iter().filter(|hit| !falls_at(hit)) {
@@ -4296,6 +4304,18 @@ enum SideToes {
     Missed(Miss, LegLaw),
 }
 
+/// A place along a bead's joint where its strip is not proved on its face
+/// ([`FootBlend::strip_unproved_on`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripOpen {
+    /// A point of the face's boundary there; `None` where the place is not known.
+    pub at: Option<Point3>,
+    /// The bead is proved to run into the part there: the boundary is proved in the strip, and the
+    /// material to rise from the face at it (a rib, a boss). Else nothing is proved but that the
+    /// face may end there.
+    pub rises: bool,
+}
+
 /// What [`FootBlend::strip_off_faces`] read of a support's strip.
 #[derive(Debug, Default)]
 struct StripRead {
@@ -4342,6 +4362,18 @@ impl StripRead {
     /// interval) too. A gap no longer than the margins of two ends does not part them, as nothing
     /// is asked there.
     fn places(&self, ring: Option<[f64; 2]>) -> Vec<Point3> {
+        let read = self.places_read(ring, |_| false);
+        read.into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// [`StripRead::places`], each with whether one of its pieces `rises`; such a piece names its
+    /// place.
+    fn places_read(
+        &self,
+        ring: Option<[f64; 2]>,
+        rises: impl Fn(&StripHit) -> bool,
+    ) -> Vec<(Point3, bool)> {
+        let rank = |hit: &StripHit| (rises(hit), hit.proved);
         let apart = 2.0 * self.margin;
         let mut hits: Vec<&StripHit> = self.hits.iter().collect();
         hits.sort_by(|a, b| a.ts.lo.total_cmp(&b.ts.lo));
@@ -4351,7 +4383,7 @@ impl StripRead {
             match places.last_mut() {
                 Some(([_, to], named)) if hit.ts.lo <= *to + apart => {
                     *to = to.max(hit.ts.hi);
-                    if hit.proved && !named.proved {
+                    if rank(hit) > rank(named) {
                         *named = hit;
                     }
                 }
@@ -4360,13 +4392,20 @@ impl StripRead {
         }
         if let (Some([lo, hi]), [([from, _], _), .., ([_, to], _)]) = (ring, places.as_slice()) {
             if *from <= lo + apart && *to >= hi - apart {
-                places.pop();
+                if let (Some((_, last)), Some((_, first))) = (places.pop(), places.first_mut()) {
+                    if rank(last) > rank(first) {
+                        *first = last;
+                    }
+                }
             }
         }
         if places.is_empty() {
-            return self.anchor.into_iter().collect();
+            return self.anchor.into_iter().map(|at| (at, false)).collect();
         }
-        places.into_iter().map(|(_, hit)| hit.at).collect()
+        places
+            .into_iter()
+            .map(|(_, hit)| (hit.at, rises(hit)))
+            .collect()
     }
 }
 
@@ -5386,7 +5425,8 @@ impl FootBlend {
     /// Where the strips from the root to the toes at the legs `legs`, over the spans `within`
     /// (none: the whole joint), are not proved on their faces of `target`, the one part both faces
     /// are of: one point of the face's boundary for each place along the joint, the first support's
-    /// first; and last a `None` where part of a strip is not known, as the proof stopped at its
+    /// first, with whether the part is proved to rise there ([`StripOpen::rises`]); and last a
+    /// `None` where part of a strip is not known, as the proof stopped at its
     /// limit ([`STRIP_PAIRS`] pairs a face), failed, or had no enclosure of a curved support's
     /// strip to place a piece by. None of either where both strips are proved.
     /// [`FootBlend::toes_on_faces`] reads the toes at its stations only and the bead is built on
@@ -5408,11 +5448,12 @@ impl FootBlend {
         within: &[[f64; 2]],
         ends: [BeadEnd; 2],
         excused: &dyn Fn(Point3) -> bool,
-    ) -> Result<Vec<Option<Point3>>> {
+    ) -> Result<Vec<StripOpen>> {
+        let unproved = |at: Option<Point3>| StripOpen { at, rises: false };
         let laws = match self.toe_laws(k, legs, within, ends) {
             Ok(laws) => laws,
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => return Ok(vec![None]),
+            Err(_) => return Ok(vec![unproved(None)]),
         };
         let legs = StripLegs { legs, laws: &laws };
         let (mut places, mut unknown) = (Vec::new(), false);
@@ -5426,14 +5467,37 @@ impl FootBlend {
                     let loose = strip.loose && !strip.held();
                     unknown |= strip.stopped.is_some() || loose;
                     if !loose {
-                        places.extend(strip.places(self.ring()).into_iter().map(Some));
+                        let rims = strip.rims();
+                        let read = if rims.is_empty() {
+                            Vec::new()
+                        } else {
+                            match rims_read(k, target, &rims) {
+                                Ok(read) => read,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                // nothing proved of them: told as not proved
+                                Err(_) => Vec::new(),
+                            }
+                        };
+                        let rises = |hit: &StripHit| {
+                            hit.proved
+                                && hit.rim.is_some_and(|eu| {
+                                    rims.iter()
+                                        .zip(&read)
+                                        .any(|(&r, &falls)| r == eu && falls == Some(false))
+                                })
+                        };
+                        let found = strip.places_read(self.ring(), rises);
+                        places.extend(found.into_iter().map(|(at, rises)| StripOpen {
+                            at: Some(at),
+                            rises,
+                        }));
                     }
                 }
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(_) => unknown = true,
             }
         }
-        places.extend(unknown.then_some(None));
+        places.extend(unknown.then(|| unproved(None)));
         Ok(places)
     }
 

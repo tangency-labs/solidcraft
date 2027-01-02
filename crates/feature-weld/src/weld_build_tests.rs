@@ -24604,6 +24604,57 @@ fn tacks_lie_along_a_spline_foot_freecurve() {
     assert!((middles[2] - middles[0]).abs() > 30.0, "{middles:?}");
 }
 
+/// W27: a bead the kernel tells to run into its part is told as cut where something was cut out of it there, once, and
+/// else as a place to look at: a hair of a rib under the toe is left in.
+#[test]
+fn a_bead_is_told_as_cut_only_where_it_was() {
+    use crate::weld_fillet::FilletNotice;
+    let at = [10.5, 1.0, 0.0];
+    let told = |met: &[Body]| {
+        let met: Vec<_> = met.iter().map(|b| b.exact_bounds().unwrap()).collect();
+        let mut notices = vec![WeldNotice::Fillet(FilletNotice::RunsIntoPart { joint: 1, at })];
+        super::in_the_way_told(&met, &mut notices);
+        notices
+    };
+    assert_eq!(told(&[block([10.0, 1.0, 0.0], [11.0, 4.0, 3.0])]), [WeldNotice::InTheWay { at }]);
+    assert_eq!(told(&[]), [WeldNotice::Fillet(FilletNotice::ToeNotProved { joint: 1, at: Some(at) })]);
+}
+
+/// W27: a fillet a3 along a web on a plate with a rib of that plate, 1 wide and 5 high from 1 off the
+/// web out, standing in its way keeps its size and is cut at the rib, which the weld tells: the bead without the rib less what
+/// the rib takes, wherever along the joint the rib stands.
+#[test]
+fn a_rib_of_the_part_in_a_fillet_s_way_is_cut_out_and_told() {
+    let plate = block([-50.0, -30.0, -8.0], [50.0, 30.0, 0.0]);
+    let web = block([-50.0, -4.0, -1.0], [50.0, 0.0, 40.0]);
+    let bare = solidcraft_kernel::boolean(&plate, &web, BoolOp::Union).unwrap().unwrap();
+    let weld = |parts: &[(&str, &Body)]| {
+        let edges = parts[0].1.edge_faces_and_points();
+        let foot = (0..edges.len()).find(|&i| edges[i].1.iter().all(|q| q.y.abs() < 1e-9 && q.z.abs() < 1e-9)).expect("the web's foot");
+        let pick = edge_pick("part", foot, [10.0, 0.0, 0.0]);
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick])], |s| s.face = "flat".into());
+        let got = build_weld(&s, parts).unwrap();
+        let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        let way =
+            |n: &&WeldNotice| matches!(n, WeldNotice::InTheWay { .. } | WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RunsIntoPart { .. }));
+        (volume, got.notices.iter().filter(way).count())
+    };
+    let (whole, told) = weld(&[("part", &bare)]);
+    assert!((whole - 900.0).abs() < 1e-3 && told == 0, "{whole}, {told}");
+    // the rib takes the bead's triangle from 1 off the web: legs 3 sqrt 2 less 1, 1 wide
+    let left = 3.0 * 2f64.sqrt() - 1.0;
+    let taken = left * left / 2.0;
+    for x in [-21.0, -12.5, 0.3, 17.0] {
+        let rib = block([x, 1.0, -1.0], [x + 1.0, 20.0, 5.0]);
+        let part = solidcraft_kernel::boolean(&bare, &rib, BoolOp::Union).unwrap().unwrap();
+        let (volume, told) = weld(&[("part", &part)]);
+        assert!((volume - (whole - taken)).abs() < 1e-3 && told == 1, "a rib at {x}: {volume} for {}, told {told}", whole - taken);
+    }
+    // a gusset across the joint, a part of its own, holds some of the root: cut out as ever, not told
+    let (volume, told) = weld(&[("part", &bare), ("gusset", &block([-16.0, 0.0, 0.0], [-10.0, 20.0, 20.0]))]);
+    assert!((volume - (whole - 54.0)).abs() < 1e-3 && told == 0, "a gusset: {volume}, told {told}");
+}
+
 /// F6 (19 Dec, the app: "the blend could not be certified … (318 spans halved, 322 stations)"
 /// after a long freeze): a fillet a3 along TA20's free-curve (one cubic) web foot builds one bead,
 /// at the origin and laid out at (650, -550) (T348 was refused only away from the origin), each with

@@ -374,6 +374,9 @@ pub enum FilletNotice {
     /// near `at` it runs over an edge of the part, a notch or a cut, or may (W27). One for each such
     /// place; with no place where the kernel's proof did not get so far, or failed.
     ToeNotProved { joint: usize, at: Option<[f64; 3]> },
+    /// The bead on joint `joint` is built, and is proved to run into the part at `at`: a rib or a boss
+    /// stands under a toe of it (W27). One for each such place.
+    RunsIntoPart { joint: usize, at: [f64; 3] },
     /// The intermittent lengths ([`Row`]) reach past the end of joint `joint`, `length` long
     /// (T345): `built` of the `saved` lengths are built, the last one cut at the joint's end where
     /// it runs past; none of them on a joint that ends before the first one starts, beside others
@@ -1816,7 +1819,10 @@ fn hole_notices(parts: &[&Body], placed: &[Placed], joints: &[usize], face: Bead
 fn toe_notices(toes: Vec<ToeUnproved>, joints: &[usize], notices: &mut Vec<FilletNotice>) {
     for toe in toes {
         let Some(&joint) = joints.get(toe.joint) else { continue };
-        let told = FilletNotice::ToeNotProved { joint, at: toe.at };
+        let told = match toe.at {
+            Some(at) if toe.runs_into => FilletNotice::RunsIntoPart { joint, at },
+            at => FilletNotice::ToeNotProved { joint, at },
+        };
         if !notices.contains(&told) {
             notices.push(told);
         }
