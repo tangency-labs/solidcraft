@@ -531,7 +531,7 @@ fn direction_ref(sk: &Sketch, p: &Value, key: &str, cmd: &str) -> Result<Option<
     }
 }
 
-fn line_direction(sk: &Sketch, id: Option<&str>) -> Option<Vec2> {
+pub(super) fn line_direction(sk: &Sketch, id: Option<&str>) -> Option<Vec2> {
     let Shape::Line { a, b } = sk.shape(sk.curve_index(id?)?)? else { return None };
     (b - a).normalized()
 }

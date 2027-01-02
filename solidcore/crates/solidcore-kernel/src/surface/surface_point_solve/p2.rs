@@ -73,12 +73,12 @@ use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::{line_closest_point, vec_lin_comb_two_vectors};
-use crate::geom::global_solver::SolverOperation;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve_nd::TerminationReason;
 use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, SolutionType, SortKey};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
-use crate::geom::vector3d::{sqrt, Point3};
+use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{min2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
@@ -1294,6 +1294,17 @@ impl SurfPtGlobalSolver<'_> {
                 sol = nearer;
                 stat_ok = true;
             }
+            // Not upstream (#42820): nor does a small net show every minimum. A patch of few control
+            // points can come back beside itself inside a single cell.
+            if sol.start.solution_value > loose_tol
+                && !k.caches.net_minima_only.get()
+                && self.small_net_reaches(sol.start.solution_value - loose_tol)?
+            {
+                if let Some(nearer) = self.nearer_by_tree(k, surface_obj, &sol)? {
+                    sol = nearer;
+                    stat_ok = true;
+                }
+            }
         }
 
         // Not upstream (#20438; `cpdOptTargetDistance` is `NotUsed` there): a target
@@ -1335,6 +1346,12 @@ impl SurfPtGlobalSolver<'_> {
         Ok((solutions, omitted))
     }
 }
+
+/// The most control points of a net on which a minimum is looked for with the tree solve too
+/// ([`SurfPtGlobalSolver::small_net_reaches`]). Its cost grows with the net: about 0.1 ms a
+/// point on 8 by 8 control points and 4 ms on 32 by 32, where the starts from the net's own
+/// cells take 0.03 and 0.05 ms. A larger net keeps those starts alone.
+const TREE_NET: usize = 64;
 
 impl SurfPtGlobalSolver<'_> {
     /// A minimum nearer than `found` by more than the loose tolerance, from a start in each
@@ -1410,6 +1427,83 @@ impl SurfPtGlobalSolver<'_> {
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     _ => {}
                 }
+            }
+        }
+        Ok(nearer)
+    }
+
+    /// Whether the surface is a spline surface or an extruded curve with a control net of at
+    /// most [`TREE_NET`] points whose box comes nearer the test point than `within`. The
+    /// surface lies in the hull of its net, so where the box does not, no point of it does. An
+    /// offset surface is left out: its tree takes thousands of boxes even on a small net.
+    fn small_net_reaches(&self, within: f64) -> Result<bool> {
+        if !matches!(
+            self.base.surface().kind(),
+            SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
+        ) {
+            return Ok(false);
+        }
+        let Some(bspl) = self.base.b_spline() else {
+            return Ok(false);
+        };
+        let (num_u, num_v, cpts) = bspl
+            .control_rows()
+            .map_err(|e| chained(OP_SOLVE, SurfaceFailure::NoControlPoints, e))?;
+        if num_u.saturating_mul(num_v) > TREE_NET {
+            return Ok(false);
+        }
+        let rational = bspl.is_rational();
+        let mut lo = Point3::new(f64::MAX, f64::MAX, f64::MAX);
+        let mut hi = Point3::new(f64::MIN, f64::MIN, f64::MIN);
+        for i in 0..num_u {
+            for j in 0..num_v {
+                let c = control_point(&cpts, i, j, rational)?;
+                lo = Point3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
+                hi = Point3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
+            }
+        }
+        let p = self.base.test_point();
+        let gap = Vec3::new(
+            (lo.x - p.x).max(p.x - hi.x).max(0.0),
+            (lo.y - p.y).max(p.y - hi.y).max(0.0),
+            (lo.z - p.z).max(p.z - hi.z).max(0.0),
+        );
+        Ok(gap.length() < within)
+    }
+
+    /// A minimum nearer than `found` by more than the loose tolerance, from the tree solve. It
+    /// leaves out only parts of the surface whose boxes are farther than the nearest point so
+    /// far, so what it finds does not depend on where a search starts. `None` where it finds
+    /// none nearer or fails: `found` then stands.
+    fn nearer_by_tree<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+        found: &Solution<O>,
+    ) -> Result<Option<Solution<O>>> {
+        let loose_tol = self.base.loose_tol();
+        let value = found.start.solution_value;
+        let tree = self.base.surface().tree_solve_within_target(
+            k,
+            self.base.domain(),
+            SolverOperation::Minimize,
+            self.base.test_point(),
+            loose_tol,
+            Some(value),
+            SolutionRequested::Single,
+            surface_obj,
+        );
+        let solutions = match tree {
+            Ok(Some((solutions, _))) => solutions,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            _ => return Ok(None),
+        };
+        let mut best = value - loose_tol;
+        let mut nearer = None;
+        for s in solutions.as_slice() {
+            if s.start.solution_value < best {
+                best = s.start.solution_value;
+                nearer = Some(*s);
             }
         }
         Ok(nearer)
@@ -2006,7 +2100,7 @@ impl SurfPtSolveStepper<'_> {
             // An affine plane has constant tangents. Project directly in their
             // basis, sharing the determinant guard and domain handling below.
             // Retain the zero addends for the sign of zero at parameter seams.
-            let zero = pv.gap.dot(crate::geom::vector3d::Vec3::ZERO);
+            let zero = pv.gap.dot(Vec3::ZERO);
             (
                 fu1 + zero,
                 gv1 + zero,
@@ -3066,6 +3160,112 @@ mod tests {
                 .map(|x| x.start.solution_value)
                 .fold(f64::INFINITY, f64::min);
             assert!(nearest < 1e-9, "u {u}: {nearest}");
+        }
+    }
+
+    /// The wall 40 high over the cubic with control points `p`, and its domain.
+    fn cubic_wall(p: [[f64; 2]; 4]) -> (Surface, Extent2d) {
+        let rows: Vec<Vec<CPoint>> = p
+            .iter()
+            .map(|q| {
+                [0.0, 40.0]
+                    .into_iter()
+                    .map(|z| CPoint::from_point(Point3::new(q[0], q[1], z)))
+                    .collect()
+            })
+            .collect();
+        let u = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(
+            BSplineSurface::from_data(3, 1, 3, 1, 7, 3, &rows, &u, &[0.0, 0.0, 1.0, 1.0]).unwrap(),
+        );
+        (s, Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0))
+    }
+
+    fn nearest_on(s: &Surface, domain: &Extent2d, p: Point3) -> f64 {
+        let k = Kernel::default();
+        s.global_point_solve::<crate::surface::surface::p4::NoObject>(
+            &k,
+            None,
+            domain,
+            SolverOperation::Minimize,
+            p,
+            1e-5,
+            None,
+            SolutionRequested::All,
+        )
+        .unwrap()
+        .as_slice()
+        .iter()
+        .map(|x| x.start.solution_value)
+        .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The cubic with control points `p` at `t`, by its Bernstein polynomials.
+    fn cubic_at(p: [[f64; 2]; 4], t: f64) -> [f64; 2] {
+        let s = 1.0 - t;
+        let b = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        [0, 1].map(|i| (0..4).map(|j| b[j] * p[j][i]).sum())
+    }
+
+    /// Walls whose four control points show one minimum of the distance, which is not the
+    /// nearest one. The first two curves turn back by more than a right angle between two legs
+    /// of their polygon, the other two by less. The expected distance is the least over 20,001
+    /// points of the cubic itself. A parameter lies within 2.5e-5 of one of them, and the curve
+    /// is at most 3 * 30 long per unit of it, so that point is within 0.0023 of the foot, along
+    /// the wall. The distances here are over 2.5, and none of the curves bends in to the point
+    /// more than a circle around it does, so the least is too large by at most
+    /// 0.0023^2 / 2.5 = 2.1e-6.
+    #[test]
+    fn a_point_beside_a_wall_that_bends_back_finds_the_nearest_of_two_feet() {
+        for (p, at) in [
+            (
+                [[0.0, 0.0], [5.6, -6.0], [16.4, 15.2], [1.4, 17.8]],
+                [3.9, 3.9],
+            ),
+            (
+                [[0.0, 0.0], [20.2, -4.2], [19.4, 11.7], [15.5, 10.6]],
+                [14.9, 6.2],
+            ),
+            (
+                [[0.0, 0.0], [12.1, 7.8], [17.0, 15.8], [15.6, 18.5]],
+                [11.1, 16.1],
+            ),
+            (
+                [[0.0, 0.0], [10.0, -1.5], [14.1, 15.0], [12.4, 17.5]],
+                [7.3, 14.2],
+            ),
+        ] {
+            let (s, domain) = cubic_wall(p);
+            let want = (0..=20_000)
+                .map(|i| {
+                    let q = cubic_at(p, f64::from(i) / 20_000.0);
+                    det::hypot(q[0] - at[0], q[1] - at[1])
+                })
+                .fold(f64::INFINITY, f64::min);
+            let got = nearest_on(&s, &domain, Point3::new(at[0], at[1], 20.0));
+            assert!(
+                got <= want + 1e-9 && want - got < 2.1e-6,
+                "{p:?}: {got}, not {want}"
+            );
+        }
+    }
+
+    /// A wall over a cubic whose last leg turns back sharply: its own points are 0 from it,
+    /// on its lower edge too, drawn from either end.
+    #[test]
+    fn a_point_on_a_wall_with_a_sharp_hook_is_on_it() {
+        let p = [[0.0, 0.0], [9.5, 1.5], [21.0, 7.2], [20.9, 7.3]];
+        let mut back = p;
+        back.reverse();
+        for p in [p, back] {
+            let (s, domain) = cubic_wall(p);
+            for i in 0..=200 {
+                let q = cubic_at(p, f64::from(i) / 200.0);
+                for z in [0.0, 13.0] {
+                    let d = nearest_on(&s, &domain, Point3::new(q[0], q[1], z));
+                    assert!(d < 1e-9, "point {i} at {z}: {d}");
+                }
+            }
         }
     }
 

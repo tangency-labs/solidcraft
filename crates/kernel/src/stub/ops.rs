@@ -526,7 +526,8 @@ pub fn sweep_helix_radial(
     refused("sweep helix radial")
 }
 
-/// A ring torus about the z axis through `center`; needs `major > minor > 0`.
+/// A torus about the z axis through `center`; needs `major > 0` and `minor > 0`. With `minor` at
+/// least `major` it has no hole: the tube reaches the axis.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -3324,6 +3325,38 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _first: impl Into<FirstFace>) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// Loft edge section.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_edge_section(_body: &Body, _picks: &[Vec3]) -> Result<SpaceLoftSection> {
+    refused("loft edge section")
+}
+
+/// Loft sheet merge tangent.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_sheet_merge_tangent(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _faced: bool, _shape: &LoftShape) -> Result<Body> {
+    refused("loft sheet merge tangent")
+}
+
+/// Adapt boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn adapt_boundary_guide(_path: &PointPath, _sections: &[BoundaryCurve]) -> Result<PointPath> {
+    refused("adapt boundary guide")
+}
+
+/// Align boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn align_boundary_guide(_path: &PointPath, _sections: &[BoundaryCurve], _selected: [bool; 2]) -> Result<PointPath> {
+    refused("align boundary guide")
 }
 
 /// `f` as it is: the stub refuses every round before any size is named.

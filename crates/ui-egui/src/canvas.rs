@@ -745,18 +745,36 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
+    let cancel_triads = |ctx: &egui::Context| {
+        crate::gizmo::cancel(ctx, sketch_move_id);
+        for id in ["sc_move_triad", crate::dialogs_capture::TRIAD_ID] {
+            crate::gizmo::cancel(ctx, egui::Id::unique(id));
+        }
+    };
     if app.applying.is_some() {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
+        // The dialog comes back when OK fails: a drag that was under way must not go on then.
+        if let Some(d) = app.dialog.as_mut() {
+            if matches!(d.kind, Kind::Move { .. }) {
+                crate::dialogs_move::end_drag(d);
+            }
+            crate::dialogs_capture::end_drag(d);
+        }
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
         return;
     };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
+        app.dialog = Some(d);
+        return;
+    }
+    if let Kind::CheckBody(k) = &d.kind {
+        crate::dialogs_check_body::overlay(app, painter, proj, k);
         app.dialog = Some(d);
         return;
     }
@@ -815,17 +833,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // Capture Position: Move/Copy's triad on the part, where the feature puts it.
     if matches!(d.kind, Kind::CapturePosition(_)) {
-        if let Some(t) = crate::dialogs_capture::triad(app, &d)
-            && let Some(g) = crate::gizmo::show(
-                ui,
-                painter,
-                proj,
-                egui::Id::unique(crate::dialogs_capture::TRIAD_ID),
-                &t,
-                snap_step(app.cam.half_height(), grid_ctx),
-            )
-        {
-            crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+        let id = egui::Id::unique(crate::dialogs_capture::TRIAD_ID);
+        if let Some(t) = crate::dialogs_capture::triad(app, &d) {
+            if let Some(g) = crate::gizmo::show(ui, painter, proj, id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
+                crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+            }
+        } else {
+            crate::gizmo::cancel(ui.ctx(), id);
+            crate::dialogs_capture::end_drag(&mut d);
         }
         app.dialog = Some(d);
         return;
@@ -854,6 +869,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                 // A click on a handle, with no drag, still shows the value it drives.
                 released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
             }
+        } else {
+            crate::gizmo::cancel(ui.ctx(), triad_id);
+            crate::dialogs_move::end_drag(&mut d);
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
@@ -939,7 +957,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     let step = crate::sketch_move_ui::grid_step(app, grid_ctx);
                     crate::gizmo::show_with_snap(ui, painter, proj, sketch_move_id, &t, (step > 0.0).then_some(step))
                 } else {
-                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
+                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, crate::sketch_move_ui::arrow_step(app, grid_ctx))
                 };
                 if let Some(g) = drag {
                     dragged = !anchor_mode && crate::dialogs_move::show_handle_value(app, &mut d, g.handle);
@@ -1200,7 +1218,7 @@ pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bo
 }
 
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
-fn sketch_move_drag(
+pub(crate) fn sketch_move_drag(
     app: &SolveApp,
     d: &mut Dialog,
     t: &crate::gizmo::Triad,
@@ -1225,7 +1243,7 @@ fn sketch_move_drag(
         if crate::tool_modifiers::manipulator_free() {
             return format_len(&app.session.doc, mm);
         }
-        let step = snap_step(app.cam.half_height(), grid_ctx);
+        let step = crate::sketch_move_ui::arrow_step(app, grid_ctx);
         match arrow_from {
             Some(from) => format_len_arrow_drag(&app.session.doc, from, mm, step, app.preferences.length_decimals),
             None => format_len_triad_drag(&app.session.doc, mm, step, app.preferences.length_decimals),
@@ -4215,7 +4233,8 @@ fn radius_spline_handles(
     });
     if let Some((p, u)) = near {
         crate::scenario::publish_handle("fillet_curve", p);
-        if ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique("sc_fillet_curve"), egui::Sense::click()).double_clicked()
+        if crate::motion::over_views(ui, egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique("sc_fillet_curve"), egui::Sense::click())
+            .double_clicked()
         {
             edit = Some(Edit::Insert(u));
         }

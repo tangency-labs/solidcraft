@@ -8796,23 +8796,30 @@ pub fn bracket_with_drawing_views() -> Vec<u8> {
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
 pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
-    let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
-    let declared: String = views.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
-    let data: String = views
+    with_objects(bytes, &[("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")], "Source", of)
+}
+
+/// The FreeCAD file `bytes` with `objects` (type and name) added, each naming its object `of` in a
+/// list of links called `property`.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_objects(bytes: &[u8], objects: &[(&str, &str)], property: &str, of: &str) -> Vec<u8> {
+    let declared: String = objects.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+    let data: String = objects
         .iter()
         .map(|(_, n)| {
             format!(
-                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
+                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="{property}" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
             )
         })
         .collect();
-    let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
+    let depends: String = objects.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
     with_document_xml(bytes, |xml| {
         // Each list says how many objects it holds.
         let counted = |xml: String, list: &str| {
             let at = xml.find(list).unwrap() + list.len();
             let end = at + xml[at..].find('"').unwrap();
-            let count = xml[at..end].parse::<usize>().unwrap() + views.len();
+            let count = xml[at..end].parse::<usize>().unwrap() + objects.len();
             format!("{}{count}{}", &xml[..at], &xml[end..])
         };
         counted(counted(xml, r#"<Objects Count=""#), r#"<ObjectData Count=""#)
@@ -8821,6 +8828,46 @@ pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
             .replace("</Objects>", &format!("{declared}</Objects>"))
             .replace("</ObjectData>", &format!("{data}</ObjectData>"))
     })
+}
+
+/// The FreeCAD file `bytes`, saved without a window, with the `Visibility` of its objects `own` set,
+/// and saved with one, whose views show or hide the objects `views`, unless there are none.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_visibility(bytes: &[u8], own: &[(&str, bool)], views: &[(&str, bool)]) -> Vec<u8> {
+    use std::io::Write;
+
+    let bytes = with_document_xml(bytes, |mut xml| {
+        for (name, shown) in own {
+            let mut at = xml.find("<ObjectData").unwrap();
+            for step in [&format!(r#"<Object name="{name}""#), r#"<Property name="Visibility""#, r#"<Bool value=""#] {
+                at += xml[at..].find(step).unwrap() + step.len();
+            }
+            let end = at + xml[at..].find('"').unwrap();
+            xml.replace_range(at..end, &shown.to_string());
+        }
+        xml
+    });
+    if views.is_empty() {
+        return bytes;
+    }
+    let data: String = views
+        .iter()
+        .map(|(name, shown)| {
+            format!(
+                r#"<ViewProvider name="{name}" expanded="0"><Properties Count="1" TransientCount="0"><Property name="Visibility" type="App::PropertyBool"><Bool value="{shown}"/></Property></Properties></ViewProvider>"#
+            )
+        })
+        .collect();
+    let mut out = zip::ZipWriter::new_append(std::io::Cursor::new(bytes)).unwrap();
+    out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    let count = views.len();
+    write!(
+        out,
+        r#"<?xml version="1.0" encoding="utf-8"?><Document SchemaVersion="1"><ViewProviderData Count="{count}">{data}</ViewProviderData></Document>"#
+    )
+    .unwrap();
+    out.finish().unwrap().into_inner()
 }
 
 /// The FreeCAD file `bytes` with its Document.xml changed by `edit`.

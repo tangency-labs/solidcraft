@@ -522,6 +522,11 @@ impl SolveApp {
     /// Undo or Redo (`id`) from its keys or its button. While a command computes off the window
     /// thread it waits its turn, so it takes back that command and not the step before it.
     pub(crate) fn undo_or_redo(&mut self, id: &str) {
+        // A drag on a drawing's sheet moves what it drags on release: going on after this, it would
+        // move it then, and nothing this takes back could be redone.
+        if crate::dim_view::preview().is_some() {
+            crate::dim_view::drag_end();
+        }
         drop(if self.deferred.is_some() { self.run_heavy(id, serde_json::json!({})) } else { self.run(id, serde_json::json!({})) });
     }
 

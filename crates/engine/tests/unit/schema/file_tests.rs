@@ -157,6 +157,7 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "tendons",
+            "thread_clearance",
             "units",
             "unnamed_solid",
             "velocity",

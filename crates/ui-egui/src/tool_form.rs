@@ -6,6 +6,7 @@ mod catalog;
 pub(crate) mod draft_id;
 mod drawing;
 mod geometry_pick;
+mod grouped;
 pub(crate) mod groups;
 pub(crate) mod host;
 pub(crate) mod presets;
@@ -26,7 +27,7 @@ pub(crate) mod shaft_figure;
 mod sketch_controls;
 mod tiles;
 pub(crate) use solidcraft_ui_intent::form::{
-    Accessory, CatalogItem, Content, Control, Element, Field, ModeOption, Numeric, PaletteItem, Report, Swatch,
+    Accessory, CatalogItem, Content, Control, Element, Field, GroupedOption, Numeric, PaletteItem, Report, Swatch,
 };
 
 use crate::ui_kit as kit;

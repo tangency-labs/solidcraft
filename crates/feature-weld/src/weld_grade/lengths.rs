@@ -9,10 +9,14 @@ use crate::weld_fillet::{MIN_THROAT_PARTS, row_spans};
 use crate::weld_tolerance::Family;
 use solidcraft_kernel::Body;
 
-const EN_GAP: &str = "EN 1993-1-8:2005 4.3.2.2(2), Figure 4.1";
-const EN_ENDS: &str = "EN 1993-1-8:2005 4.3.2.2(4)";
-const EN_MEMBER: &str = "EN 1993-1-8:2005 4.3.2.2(5), Figure 4.1";
-const EN_LENGTH: &str = "EN 1993-1-8:2005 4.5.1(2)";
+/// The gap in a member in tension, the same in both editions.
+const EN_GAP: &str = "EN 1993-1-8:2005 4.3.2.2(2), Figure 4.1, EN 1993-1-8:2024 6.3.2.3(4), Figure 6.2";
+/// The gap in a member in compression or shear: 12 times the thickness in the 2005 edition alone. The 2024 edition multiplies that by
+/// √(235/fy), so it asks for less in steel above 235 N/mm² (9.8 times in S355). The steel's strength is not known here: it is said.
+const EN_GAP_PRESSED: &str = "EN 1993-1-8:2005 4.3.2.2(2), Figure 4.1";
+const EN_ENDS: &str = "EN 1993-1-8:2005 4.3.2.2(4), EN 1993-1-8:2024 6.3.2.3(2)";
+const EN_MEMBER: &str = "EN 1993-1-8:2005 4.3.2.2(5), Figure 4.1, EN 1993-1-8:2024 6.3.2.3(4), Figure 6.2";
+const EN_LENGTH: &str = "EN 1993-1-8:2005 4.5.1(2), EN 1993-1-8:2024 6.5.1(2)";
 const AWS_GAP: &str = "AWS D1.1:2025 4.13.2.1";
 const AWS_LENGTH: &str = "AWS D1.1:2025 4.5.2.4";
 
@@ -156,11 +160,14 @@ fn en_gap(gap: f64, thinner: Option<f64>) -> Option<Finding> {
         None => "the thickness of the parts could not be read, which can ask for less".to_owned(),
     };
     let text = format!(
-        "The gaps between the intermittent lengths are up to {gap:.2} mm: at most {tension:.2} mm is asked in a built-up member in tension, \
-         {compression:.2} mm in one in compression or shear ({EN_GAP}: {by}). In compression or shear a quarter of the plate's width is a limit \
-         too, which is not checked. The load is not known here: a notice only, the weld is not changed for it."
+        "The gaps between the intermittent lengths are up to {gap:.2} mm: at most {tension:.2} mm is asked in a built-up member in tension \
+         ({EN_GAP}), {compression:.2} mm in one in compression or shear ({EN_GAP_PRESSED}): {by}. EN 1993-1-8:2024 6.3.2.3(4), Figure 6.2 asks for \
+         less in compression or shear where the steel's yield strength fy is above 235 N/mm²: 12 times the thinner part times √(235/fy). In \
+         compression or shear a quarter of the plate's width is a limit too, which is not checked. The load is not known here: a notice only, the \
+         weld is not changed for it."
     );
-    Some(row("intermittent_gap", gap, if gap > tension + READ { tension } else { compression }, EN_GAP, text))
+    let (limit, source) = if gap > tension + READ { (tension, EN_GAP) } else { (compression, EN_GAP_PRESSED) };
+    Some(row("intermittent_gap", gap, limit, source, text))
 }
 
 /// At most 24 times the thinner plate and 12 in [300 mm], whatever the load; members in compression have their own limit.
@@ -311,5 +318,30 @@ mod tests {
         assert_eq!(told(&WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..fillet(4.0, 32.0, 60.0) }, 8.0), [("fillet_length", 32.0, 38.0)]);
         assert!(told(&WeldSettings { quality: Some("ISO 10042-C".into()), ..fillet(4.0, 20.0, 60.0) }, 8.0).is_empty());
         assert!(told(&fillet(4.0, 20.0, 60.0), 3.0).is_empty());
+    }
+
+    /// W230: the limits of the lengths are cited from both editions of EN 1993-1-8, each with its clause. But for the 12 times of a gap in
+    /// compression or shear: the 2024 edition asks for less in steel above 235 N/mm², which the words say.
+    #[test]
+    fn the_length_sources_name_both_editions_w230() {
+        for (source, clauses) in [
+            (EN_GAP, ["4.3.2.2(2)", "6.3.2.3(4), Figure 6.2"]),
+            (EN_ENDS, ["4.3.2.2(4)", "6.3.2.3(2)"]),
+            (EN_MEMBER, ["4.3.2.2(5)", "6.3.2.3(4), Figure 6.2"]),
+            (EN_LENGTH, ["4.5.1(2)", "6.5.1(2)"]),
+        ] {
+            let named = ["EN 1993-1-8:2005 ", "EN 1993-1-8:2024 "]
+                .iter()
+                .zip(clauses)
+                .all(|(edition, clause)| source.contains(&format!("{edition}{clause}")));
+            assert!(named, "{source}");
+        }
+        // on parts of 8: a gap of 110 is over 12 t = 96 alone, one of 160 over 16 t = 128 as well
+        for (pitch, limit, both) in [(150.0, 96.0, false), (200.0, 128.0, true)] {
+            let gap = &of_lengths(&fillet(4.0, 40.0, pitch), Some(8.0))[0];
+            let source = gap.source.unwrap();
+            assert_eq!((gap.limit, source.contains(":2024")), (Some(limit), both), "{source}");
+            assert!(gap.text.contains("12 times the thinner part times √(235/fy)") && gap.text.contains(source), "{}", gap.text);
+        }
     }
 }

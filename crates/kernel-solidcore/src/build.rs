@@ -38,10 +38,29 @@ fn oriented(r: &Region2) -> Result<NumberedRegion> {
     numbered_region(r).map(|n| n.oriented())
 }
 
-/// The outer loop a tapered extrusion takes: counterclockwise, collinear lines merged.
+/// The outer loop a tapered extrusion takes: counterclockwise, its curves end to end, collinear
+/// lines merged.
 pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
-    Ok(oriented(r)?.map_loops(|l| l.merged_lines(continues_straight)).outer.lp)
+    Ok(oriented_to_taper(r)?.outer.lp)
 }
+
+/// [`oriented`] for a tapered extrusion: its curves end to end, collinear lines merged.
+fn oriented_to_taper(r: &Region2) -> Result<NumberedRegion> {
+    Ok(oriented(r)?.map_loops(|l| l.end_to_end(TAPER_GAP, JOINT_MOVE).merged_lines(continues_straight)))
+}
+
+/// How far apart (mm) the ends of a tapered extrusion's curves are left: a little under the 1e-6
+/// the kernel's draft takes for one closed loop, for the rounding of the ends.
+const TAPER_GAP: f64 = 0.9e-6;
+
+/// How far apart the ends of a straight extrusion's curves are left, as a part of the kernel's
+/// zone tolerance, within which it takes two ends for one vertex: a little under it, likewise.
+const STRAIGHT_GAP: f64 = 0.9;
+
+/// How far (mm) a point of a profile's curve may move to put its end on the next one's: as far as
+/// a path's ([`solidcraft_kernel_api::PATH_JOIN`]). The sketch joins ends up to 1e-4 apart, or
+/// 2.5e-4 where two curves touch.
+const JOINT_MOVE: f64 = solidcraft_kernel_api::PATH_JOIN;
 
 /// A profile the kernel can build on: an area above the square of the kernel's zone tolerance (a
 /// square no wider than the tolerance has none it can tell from a point), and finite numbers.
@@ -184,16 +203,19 @@ pub(crate) fn extrusion_plans<'a, T>(
     mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
 ) -> Result<Vec<T>> {
     let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
+    let zone = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("extrude: zone tolerance: {e}")))?;
+    let open = STRAIGHT_GAP * zone;
     regions
         .iter()
         .map(|r| {
             region_ok(r)?;
-            let pieces = oriented(r)?;
+            let drawn = oriented(r)?;
+            let pieces = drawn.map_loops(|l| l.end_to_end(open, JOINT_MOVE));
             let plan = |pieces| ExtrusionPlan { pieces, region: r, from: lo, distance: hi - lo };
             let Some(one_curve) = one_curve else {
-                return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &pieces)));
+                return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &drawn)));
             };
-            each(plan(whole_side_pieces(&pieces, one_curve)))
+            each(plan(whole_side_pieces(&pieces, &drawn, one_curve)))
         })
         .collect()
 }
@@ -202,11 +224,11 @@ pub(crate) fn extrusion_plans<'a, T>(
 /// lines that carry on one another in a straight line one piece, and each run of free-form
 /// segments of one degree that `one_curve` says are pieces of one curve marked to go in as one
 /// curve ([`crate::smlib_sweeps::Piece::joins_previous`]). Each loop starts where such a run
-/// starts, so no run wraps round its end.
-fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
+/// starts, so no run wraps round its end. `drawn` is the region before its ends were put together.
+fn whole_side_pieces(pieces: &NumberedRegion, drawn: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
     let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
     let numbered = pieces.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
-    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, pieces);
+    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, drawn);
     let mut k = 0;
     for l in numbered.loops() {
         for i in 1..l.lp.segs.len() {
@@ -652,15 +674,16 @@ pub fn sphere(center: Vec3, radius: f64) -> Result<Body> {
     crate::smlib_sweeps::sphere(center, radius)
 }
 
-/// Torus about the Z axis through `center`.
+/// Torus about the Z axis through `center`. With `minor` at least `major` the tube reaches the axis
+/// and the solid has no hole (tangency-labs/solidcraft#15325).
 pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "torus");
     let (major, minor) = (finite(major, "major radius")?, finite(minor, "minor radius")?);
     if !center.is_finite() {
         return Err(KernelError::Invalid("torus center must be finite".into()));
     }
-    if !(minor > 1e-6 && major > minor) {
-        return Err(KernelError::Invalid("torus needs major > minor > 0".into()));
+    if !(minor > 1e-6 && major > 1e-6) {
+        return Err(KernelError::Invalid("torus needs major > 0 and minor > 0".into()));
     }
     crate::smlib_sweeps::torus(center, major, minor)
 }
@@ -1222,7 +1245,7 @@ pub fn extrude_tapered_between(
 /// nothing.
 #[allow(clippy::too_many_arguments)]
 fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64, sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
-    let joined = oriented(region)?.map_loops(|l| l.merged_lines(continues_straight));
+    let joined = oriented_to_taper(region)?;
     // A loop's section `at` along the extrusion: counter-clockwise, grown by `taper` (a hole's
     // the other way, as the wall of the material round it leans).
     let section = |l: &NumberedLoop, at: f64, taper: f64| -> Result<NumberedLoop> {
@@ -2119,7 +2142,7 @@ fn smlib_sweep(
     let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     let pieces = oriented(region)?;
     let pieces = match one_curve {
-        Some(one_curve) => whole_side_pieces(&pieces, one_curve),
+        Some(one_curve) => whole_side_pieces(&pieces, &pieces, one_curve),
         None => crate::smlib_sweeps::pieces(pieces.loops()),
     };
     crate::smlib_sweeps::sweep(plane, &pieces, path, translate)

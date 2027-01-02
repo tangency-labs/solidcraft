@@ -14,6 +14,7 @@ use solidcraft_engine::schema::edit::PlaybackAction;
 use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
+use crate::undo_merge::GestureStart;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::KeptSeparate;
 use solidcraft_engine::doc::ids::ObjectId;
@@ -52,6 +53,46 @@ pub(crate) fn run_transport(app: &mut SolveApp, control: crate::ui_kit::HistoryT
     };
     let params = if position < n { json!({"position":position}) } else { json!({}) };
     let _ = app.run_heavy("timeline.roll_to", params);
+}
+
+/// A drag of the history marker rolls the model as it goes (#24323), and is one undo step: its
+/// rolls are folded into one as each lands, also a late one that an Undo is waiting behind.
+pub(crate) struct MarkerDrag {
+    session: u64,
+    /// When the button went down.
+    press: f64,
+    start: GestureStart,
+}
+
+/// Called before each roll of a marker drag.
+pub(crate) fn note_marker_drag(app: &mut SolveApp, ctx: &egui::Context) {
+    // None on the frame of the release: its roll belongs to the drag that ends there.
+    let press = ctx.input(|i| i.pointer.press_start_time());
+    let session = app.session.uid;
+    if app.marker_drag.as_ref().is_none_or(|drag| drag.session != session || press.is_some_and(|press| press != drag.press)) {
+        app.marker_drag = Some(MarkerDrag { session, press: press.unwrap_or_default(), start: GestureStart::of(&app.session.undo) });
+    }
+}
+
+/// Called after each roll that lands: the steps of the drag become one.
+pub(crate) fn fold_marker_drag(app: &mut SolveApp) {
+    let Some(drag) = app.marker_drag.as_ref().filter(|drag| drag.session == app.session.uid) else { return };
+    // Anything else done since keeps its own step.
+    let rolls = |step: &solidcraft_engine::Snapshot| step.label == "Roll History Marker";
+    let only_rolls =
+        drag.start.first_step(&app.session.undo).is_some_and(|first| app.session.undo.iter().skip_while(|s| s.id != first.id).all(rolls));
+    if only_rolls {
+        drag.start.fold(&mut app.session.undo);
+    }
+}
+
+/// Forget the drag once the button is up and its last roll has landed, so that a later roll is a
+/// step of its own. Not on the frame of the release, whose roll may not have been asked for yet.
+pub(crate) fn marker_drag_frame(app: &mut SolveApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.primary_down() || i.pointer.any_released()) || app.deferred.is_some() || !app.deferred_queue.is_empty() {
+        return;
+    }
+    app.marker_drag = None;
 }
 
 /// Where a step control (not Play) takes the marker from `marker`, or `None` when it keeps it.
@@ -2174,6 +2215,7 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
             }
             history_bar::Action::Seek { slot, before } => {
                 let slot = position(slot, before);
+                note_marker_drag(app, ui.ctx());
                 let _ = app.run_heavy("timeline.roll_to", if slot >= n { json!({}) } else { json!({ "position": slot }) });
             }
             // Crossing the marker rolls the feature back or forward, in the same step.
@@ -5374,6 +5416,113 @@ mod tests {
             assert_eq!(h.app.session.doc.marker, None);
         }
     }
+    /// One drag of the history marker is one undo step, however many slots it rolls across, in
+    /// both strips that roll as it goes.
+    #[test]
+    fn one_drag_of_the_history_marker_is_one_undo_step() {
+        for two_d in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.timeline_2d = two_d;
+            for _ in 0..3 {
+                h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+            }
+            h.settle();
+            h.frames(4);
+            let (from, to) = if two_d {
+                let head = crate::scenario::handle_at("timeline_2d:marker_head").unwrap();
+                let first = crate::scenario::handle_at("timeline_2d:Box1").unwrap();
+                (head, egui::pos2(first.x - 20.0, head.y))
+            } else {
+                let marker = crate::scenario::rect_of("history:marker").unwrap().center();
+                let first = crate::scenario::handle_at("timeline:Box1").unwrap();
+                (marker, egui::pos2(first.x - 12.0, first.y))
+            };
+            let undo = h.app.session.undo.len();
+            // Crossing one slot at a time, as a hand does.
+            let mut steps = vec![json!([from.x, from.y])];
+            steps.extend((1..=20).map(|i| {
+                let at = from.lerp(to, i as f32 / 20.0);
+                json!([at.x, at.y])
+            }));
+            h.step(&json!({"drag": steps})).unwrap();
+            h.settle();
+            h.frames(4);
+            assert_eq!(h.app.session.doc.marker, Some(0), "2d={two_d}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "2d={two_d}: the drag is one step");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.marker, None, "2d={two_d}: one Undo puts the marker back");
+        }
+    }
+    /// The roll asked for on the frame of the release belongs to the drag too.
+    #[test]
+    fn a_marker_drag_that_ends_on_a_new_slot_is_one_undo_step() {
+        let (mut h, marker, second, first) = marker_drag_rig();
+        let undo = h.app.session.undo.len();
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(marker), button(true, marker)]);
+        h.frame_with(vec![egui::Event::PointerMoved(second)]);
+        h.frame_with(vec![egui::Event::PointerMoved(second)]);
+        h.frame_with(vec![egui::Event::PointerMoved(first), button(false, first)]);
+        h.frames(4);
+        assert_eq!(h.app.session.doc.marker, Some(0));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "the drag is one step");
+    }
+
+    /// An Undo asked for while the drag's last roll is still computing takes the whole drag back.
+    #[test]
+    fn undo_asked_for_while_a_marker_drag_computes_takes_the_whole_drag_back() {
+        let (mut h, marker, second, first) = marker_drag_rig();
+        let (let_go, gate) = std::sync::mpsc::channel();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        let idle = |h: &mut Harness| {
+            for _ in 0..500 {
+                if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                h.frames(1);
+            }
+            assert!(h.app.deferred.is_none() && h.app.deferred_queue.is_empty());
+        };
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(marker), button(true, marker)]);
+        h.frame_with(vec![egui::Event::PointerMoved(second)]);
+        h.frame_with(vec![egui::Event::PointerMoved(second)]);
+        // The first roll lands while the button is still down.
+        let_go.send(()).unwrap();
+        idle(&mut h);
+        assert_eq!(h.app.session.doc.marker, Some(1));
+        h.frame_with(vec![egui::Event::PointerMoved(first)]);
+        h.frame_with(vec![button(false, first)]);
+        assert!(h.app.deferred.is_some(), "the last roll is still computing");
+        h.app.undo_or_redo("edit.undo");
+        drop(let_go);
+        idle(&mut h);
+        h.frames(4);
+        assert_eq!(h.app.session.doc.marker, None, "one Undo puts the marker back where the drag began");
+    }
+
+    /// Three boxes in the History bar: the window, the marker, and the places before the second
+    /// and the first feature.
+    fn marker_drag_rig() -> (Harness, egui::Pos2, egui::Pos2, egui::Pos2) {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for _ in 0..3 {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+        }
+        h.settle();
+        h.frames(4);
+        let marker = crate::scenario::rect_of("history:marker").unwrap().center();
+        let before = |name: &str| {
+            let chip = crate::scenario::handle_at(name).unwrap();
+            egui::pos2(chip.x - 12.0, chip.y)
+        };
+        let (second, first) = (before("timeline:Box2"), before("timeline:Box1"));
+        (h, marker, second, first)
+    }
+
     /// A feature dropped just past the history marker is rolled back, and dropped just before it
     /// is active again, in both strips.
     #[test]
@@ -5675,6 +5824,23 @@ mod tests {
         assert!(handle_at("timeline:A").is_none());
         menu(&mut h, "Pair", "Show Each Feature");
         assert!(handle_at("timeline:A").is_some());
+        // The whole folder at once, and back with one Undo (#45179).
+        let off = |h: &Harness| ["A", "B", "C"].map(|name| h.app.session.doc.find_feature(name).unwrap().suppressed);
+        let modify = |h: &mut Harness, item: &str| {
+            h.step(&json!({"click": {"handle": "timeline-folder-chip:Pair"}, "button": "right"})).unwrap();
+            assert!(handle_at("menu:ui.history.suppressFolders").is_none(), "not in the first list");
+            h.step(&json!({"move": {"handle": "menu:ui.menu.modify"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": item})).unwrap();
+        };
+        modify(&mut h, "Suppress Features");
+        assert_eq!(off(&h), [true, true, false]);
+        modify(&mut h, "Unsuppress Features");
+        assert_eq!(off(&h), [false; 3]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(off(&h), [true, true, false], "one step for the folder");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
         menu(&mut h, "Pair", "Rename");
         h.step(&json!({"text": "Renamed"})).unwrap();
         h.step(&json!({"key": "Enter"})).unwrap();

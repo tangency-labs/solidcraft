@@ -189,6 +189,10 @@ pub struct CanvasEditParams {
     /// and Delete until it is unlocked; its opacity, visibility and name can still change.
     #[serde(default)]
     pub locked: Option<bool>,
+    /// For an image placed on a face: show all of it (true), also where it reaches past the face,
+    /// or only the part on the face (false, as it starts). An image on a plane always shows whole.
+    #[serde(default)]
+    pub whole: Option<bool>,
     /// The sketch points the image's corners follow, or `null` to let its own centre, width and
     /// angle place it again. An anchored canvas refuses a new centre, width or angle, Calibrate
     /// and Straighten.

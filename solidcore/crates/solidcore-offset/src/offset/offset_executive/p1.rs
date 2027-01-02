@@ -370,8 +370,8 @@ pub struct OffsetExecutive {
     /// operation beside a crossing edge, joined by the section of its curved face by a face
     /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
     pub(super) opened_corners: BTreeSet<VertexId>,
-    /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
-    /// convex round thinner than the wall), mated across instead of offset
+    /// Not upstream (WR-346): the original faces whose offset collapses (a convex round
+    /// on an inset, a concave round on an outset), mated across instead of offset
     /// (`m_sCollapsedFaces`).
     pub(super) collapsed_faces: Vec<FaceId>,
     /// Not upstream (WR-346): for each of [`Self::collapsed_faces`], the signed distance its
@@ -1141,8 +1141,8 @@ impl OffsetExecutive {
         self.faceuse_to_faces.seconds(original)
     }
 
-    /// Not upstream (WR-346, `IsCollapsedFace`): whether original face `face` is an
-    /// inset face whose offset collapsed.
+    /// Not upstream (WR-346, `IsCollapsedFace`): whether original face `face` is a
+    /// face whose offset collapsed.
     pub fn is_collapsed_face(&self, face: FaceId) -> bool {
         self.collapsed_faces.contains(&face)
     }

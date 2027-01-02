@@ -112,6 +112,56 @@ fn dimensioning_another_sketchs_curve_projects_it() {
     crate::dim_view::cancel();
 }
 
+/// A click on a line's end instead of the line: the next click says what to do and lets go of the
+/// point, so the line can be measured right after.
+#[test]
+fn one_point_alone_says_to_click_the_line_and_is_let_go() {
+    let mut h = line([10.0, 0.0]);
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks.len(), 1, "the end point is picked");
+    // (5, 6) is 6 mm above the line and 5 mm right of the y axis: empty space.
+    h.step(&json!({"click":{"world":[5,6,0]}})).unwrap();
+    assert!(!crate::dim_view::editing());
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty()), "the tool stays on without the point");
+    let (said, _, error) = h.app.status.clone().unwrap();
+    assert!(error, "{said}");
+    assert_eq!(said, tr!("sketch.dimension_one_point"));
+    // 2 mm short of the line's middle and 3 mm from its start, so the click is on the line itself.
+    h.step(&json!({"click":{"world":[3,0,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks, ["l1"], "the line alone is picked");
+    assert!(crate::dim_view::editing(), "the line is measured");
+    crate::dim_view::cancel();
+}
+
+/// A body's vertex picked alone is one point too: it gets the same words, and nothing of the body
+/// is projected into the sketch for it.
+#[test]
+fn a_body_vertex_alone_is_let_go_with_the_same_words() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"operation":"new"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 80.0;
+    h.app.cam.target = cad_values::Vec3::new(10.0, 5.0, 0.0);
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    // The top corner farthest from the origin: 0 + 20 along x and y, 10 up. It is 20 mm from both
+    // axes and carries nothing of the sketch.
+    h.step(&json!({"click":{"world":[20,20,10]}})).unwrap();
+    let picks = h.app.tool.as_ref().unwrap().picks.clone();
+    assert!(matches!(picks.as_slice(), [pick] if pick.contains("\"vertex\"")), "the vertex is picked: {picks:?}");
+    // (10, -10) is 10 mm in front of the box and 10 mm from both axes: empty space.
+    h.step(&json!({"click":{"world":[10,-10,0]}})).unwrap();
+    assert!(!crate::dim_view::editing());
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty()), "the tool stays on without the vertex");
+    assert_eq!(h.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((tr!("sketch.dimension_one_point"), true)));
+    let sid = h.app.session.active_sketch.unwrap();
+    assert!(h.app.session.doc.sketch(sid).unwrap().links.is_empty(), "nothing is projected");
+    crate::dim_view::cancel();
+}
+
 /// Two dimensioned lines, editing `d2` with `typed` in its value field.
 fn editing_d2(typed: &str) -> Harness {
     let mut h = line([20., 0.]);
@@ -5083,6 +5133,31 @@ fn editing_a_dimension_to_a_definition_names_its_parameter() {
     assert!(sk.constraints.iter().any(|c| c.param.as_deref() == Some("width") && c.kind.value().is_some_and(|v| (v - 30.0).abs() < 1e-6)));
 }
 
+/// A variable created over a dimension takes its size, whichever unit the dimension and the design
+/// are in: a saved bare number is in the dimension's own unit.
+#[test]
+fn a_created_variable_takes_the_size_of_a_dimension_with_another_unit() {
+    for (saved, unit, design, mm) in
+        [("20", "in", "mm", 508.0), ("20", "in", "in", 508.0), ("12 + 8", "mm", "in", 20.0), ("12 + 8", "cm", "mm", 200.0), ("=20", "mm", "mm", 20.0)]
+    {
+        let mut h = line([30., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"30 mm"})).unwrap();
+        h.app.run("document.units", json!({"units":design})).unwrap();
+        h.app.run("parameters.change", json!({"name":"d1","expression":saved,"unit":unit})).unwrap();
+        h.settle();
+        crate::dim_view::edit_param(&h.app, "d1");
+        h.settle();
+        type_value(&mut h, "breite");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dim:create_variable"}})).unwrap();
+        h.settle();
+        let value = h.app.session.doc.eval("breite", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((value - mm).abs() < 1e-9, "{saved} {unit} in a {design} design: {value} mm, {:?}", h.app.status);
+        crate::dim_view::cancel();
+    }
+}
+
 /// #18721: mistyping an unknown parameter must preserve the error. A single explicit
 /// Create variable action then seeds the new parameter with the dimension's value, in
 /// one undo step; cancelling instead creates nothing.
@@ -6973,6 +7048,59 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     crate::documents::switch(&mut h.app, first);
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
+}
+
+/// #41133: beside a second Model tile, which shows the sketch too, the tile that edits a sketch still
+/// picks what it drew: a click on a dimension's value selects it and a double-click opens it, a click
+/// on a constraint's glyph selects the constraint, and a double-click on a group's glyph opens the
+/// group.
+#[test]
+fn a_sketchs_values_and_glyphs_are_picked_beside_a_second_tile() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sides = h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]})).unwrap()["created"]["curves"].clone();
+    let made = h.app.run("sketch.dimension", json!({"entities": [sides[0]], "text_at": [30, 15]})).unwrap();
+    let value = made["created"]["dimensions"][0].as_str().unwrap().to_string();
+    let circle = h.app.run("sketch.circle.center", json!({"center": [45, 8], "radius": 4})).unwrap()["created"]["curves"].clone();
+    let group =
+        h.app.run("sketch.group.make", json!({"curves": circle, "scale": "fixed", "name": "Round"})).unwrap()["group"].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    let shown = h.app.viewport.rect.unwrap();
+    let free = |h: &Harness, at: egui::Pos2| shown.contains(at) && !crate::shell::covered(&h.app, at);
+    let picked = |h: &Harness| h.app.session.selection.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>();
+
+    let at = crate::dim_view::text_at(&value).expect("the value is drawn");
+    assert!(free(&h, at), "the value lies free in the shown tile: {at:?}");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id: value.clone() }], "{:?}", picked(&h));
+    // Past the double-click time: else the click above counts as the first of three, the second
+    // opens the value and the third, outside its box, accepts and closes it.
+    h.frames(40);
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "a double-click opens the value");
+    crate::dim_view::cancel();
+    h.app.session.selection.clear();
+    h.frames(40);
+
+    let glyphs = crate::sketch_tools::glyph_positions();
+    let (id, at) = glyphs.iter().find(|(_, at)| free(&h, *at)).cloned().unwrap_or_else(|| panic!("a free glyph: {glyphs:?}"));
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id }], "{:?}", picked(&h));
+    h.app.session.selection.clear();
+    h.frames(40);
+
+    let at = crate::scenario::handle_at(&format!("sketch:group-glyph:{group}")).expect("the group's glyph is drawn");
+    assert!(free(&h, at), "the group's glyph lies free in the shown tile: {at:?}");
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "a double-click opens the group's window");
 }
 
 /// The names of the driven dimensions of the sketch being edited, in order.

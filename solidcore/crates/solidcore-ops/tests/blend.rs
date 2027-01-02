@@ -6988,9 +6988,9 @@ struct Rim<'a> {
 /// cut at its equator, r 38) lies between the constant rounds.
 ///
 /// The radius lies where the law puts it: the round leaves the flat top, square to the wall, r
-/// from the rim, so its edge there runs through 20 - 1 at the rim's vertex and 20 - 2 opposite
-/// on the cylinder. And the wall's seam is back where it was: its other end, where a round of the
-/// wall's other rim starts its law, is the vertex it was, on the cylinder (20, 0, 0).
+/// from the rim, so its edge there runs through 20 - 1 at the start point, (0, -20), and 20 - 2
+/// opposite on the cylinder. And the wall's seam is back where it was: its other end is the vertex
+/// it was, on the cylinder (20, 0, 0).
 fn a_round_turning_where_the_rim_closes(body: &Rim<'_>, [lo, hi]: [f64; 2]) {
     let &Rim {
         made,
@@ -7053,7 +7053,7 @@ fn a_round_turning_where_the_rim_closes(body: &Rim<'_>, [lo, hi]: [f64; 2]) {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        for p in [Vec3::new(20.0 - lo, 0.0, z), Vec3::new(hi - 20.0, 0.0, z)] {
+        for p in [Vec3::new(0.0, lo - 20.0, z), Vec3::new(0.0, 20.0 - hi, z)] {
             assert!(off(p) < 1e-4, "{what}: no edge at {p:?}, {} off", off(p));
         }
     }
@@ -7246,6 +7246,241 @@ fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_bu
         wall: None,
     };
     a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
+}
+
+/// A variable round of a closed rim runs its law from the start point where that lies on the rim,
+/// in the rim's own direction, as it runs from the end nearest the start point on an open edge: it
+/// is laid as on a body whose wall's seam lies there (tangency-labs/solidcraft#43216). It ran from
+/// the rim's vertex, where the wall's seam ends, whatever the start point.
+///
+/// The round leaves the flat face square to the wall, each ball touching it straight above or
+/// below its centre, so its edge on that face runs r from the rim: inward on a cylinder's top rim
+/// (r 20, 60 high, its seam at (20, 0)), outward on the rim of a hole (r 20.97) through a disc. The
+/// law has 4 at the start, 2 at the share `at` of the rim and 4 back at the start (0.899, 1.592 and
+/// 0.899 on the hole). So the edge runs through 20 - 4 at the start point's angle and 20 - 2 at the
+/// angle of the share `at` on from it, read in the rim's own parameter ([`share_of_the_rim`]): a
+/// half and a quarter of it are a half and a quarter of the turn exactly, 0.3 is 107.1 degrees on.
+/// The volume is [`off_the_rim`]'s, the means of r^2 and r^3 summed over the rim's angle from the
+/// start, as for the hole's rim in `a_variable_round_of_a_hole_s_rim_whose_law_turns_where_it_closes_builds`.
+/// A start point 10 above the rim on the cylinder through it, seen along the rim's axis on the
+/// rim at its angle, starts the law there too. The wall's seam is put back where it was: its other
+/// end is still the vertex it was.
+///
+/// A start point off the rim asks for no place on it, and the law is laid from the vertex, as
+/// before: above and outside the rim at 200 degrees, inside the flat face, on the axis, and 30 out
+/// and 15 above 0.0007 radians round from the seam, where its distance from the vertex is within
+/// 1e-5 of its distance from the rim. So is a start on the rim 1e-5 radians round from the vertex,
+/// 0.0002 from it: started there, the law (whose slope is at most 4 per share of the rim, 2 over
+/// half of it) changes no radius by more than 4 x 1e-5 / (2 pi) = 6.4e-6, within the vertex's
+/// tolerance, 1e-5. Each gives the body the start at the vertex gives, to the bit.
+#[test]
+fn a_variable_round_of_a_closed_rim_starts_at_its_start_point_on_the_rim() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let hole = || {
+        let disc = make_cylinder([0.0; 3], 50.0, 42.35).unwrap();
+        let tool = make_cylinder([0.0, 0.0, -1.0], 20.97, 44.35).unwrap();
+        boolean(disc, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let at_angle = |r: f64, a: f64, z: f64| [r * det::cos(a), r * det::sin(a), z];
+    // the nearest an edge of `b` comes to `p`
+    let off = |b: &Body, [x, y, z]: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        brep.edge_list()
+            .iter()
+            .map(|&e| {
+                let near = edge_closest_point(&k, &brep, e, Vec3::new(x, y, z)).unwrap();
+                near.closest.distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    // the body, the rim's radius and height, the side of the rim the round's edge runs on, the
+    // radii at the start and at `at`, and the shares `at`
+    #[allow(clippy::type_complexity)] // a table of cases
+    let rims: [(&dyn Fn() -> Body, f64, f64, f64, [f64; 2], &[f64]); 2] = [
+        (&cylinder, 20.0, 60.0, -1.0, [4.0, 2.0], &[0.5, 0.25, 0.3]),
+        (&hole, 20.97, 42.35, 1.0, [0.899, 1.592], &[0.5]),
+    ];
+    for (made, rim, z, side, [ends, middle], shares) in rims {
+        let round = |start: [f64; 3], at: f64| {
+            let b = made();
+            let e = edge_at(&b, [0.0, -rim, z]);
+            let law = [ends, middle, ends];
+            fillet_variable_from(&b, e, start, 1, &[0.0, 0.0, at, 1.0, 1.0], &law).unwrap();
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "rim {rim}, {start:?}"
+            );
+            b
+        };
+        let (whole, foot) = (volume(&made()), vertices_on_ring(&made(), rim));
+        let round_length = 2.0 * PI * rim;
+        for &at in shares {
+            // the means of r^2 and r^3 over the rim and of r^2 r'^2, which bounds what the
+            // sections leave out, the law read in the rim's parameter from the start
+            let radius = |u: f64| {
+                if u < at {
+                    ends + (middle - ends) * u / at
+                } else {
+                    middle + (ends - middle) * (u - at) / (1.0 - at)
+                }
+            };
+            let (steps, mut r2, mut r3, mut tilt) = (4000_u32, 0.0, 0.0, 0.0);
+            for i in 0..steps {
+                let step = |i: f64| i / f64::from(steps);
+                let (u, w) = (step(f64::from(i)), step(f64::from(i) + 1.0));
+                let share = share_of_the_rim(w) - share_of_the_rim(u);
+                let r = radius(0.5 * (u + w));
+                let slope = (radius(w) - radius(u)) / (share * round_length);
+                r2 += r * r * share;
+                r3 += r * r * r * share;
+                tilt += r * r * slope * slope * share;
+            }
+            let want = whole + side * off_the_rim(-side * rim, PI / 2.0, r2, r3);
+            let within = round_length * tilt;
+            let turn = 2.0 * PI * share_of_the_rim(at);
+            for degrees in [90.0, 200.0, 359.9] {
+                let a = degrees * PI / 180.0;
+                for start in [at_angle(rim, a, z), at_angle(rim, a, z + 10.0)] {
+                    let what = format!("rim {rim}, {degrees} degrees, {middle} at {at}, {start:?}");
+                    let b = round(start, at);
+                    let v = volume(&b);
+                    assert!(
+                        (v - want).abs() < within,
+                        "{what}: {v}, want {want} within {within}"
+                    );
+                    let edges = [
+                        at_angle(rim + side * ends, a, z),
+                        at_angle(rim + side * middle, a + turn, z),
+                    ];
+                    for p in edges {
+                        let d = off(&b, p);
+                        assert!(d < 1e-4, "{what}: no edge at {p:?}, {d} off");
+                    }
+                    let back = vertices_on_ring(&b, rim);
+                    assert!(
+                        foot.len() == 1 && back.len() == 1 && back[0].distance(foot[0]) < 1e-6,
+                        "{what}: the seam ended at {foot:?}, and now at {back:?}"
+                    );
+                }
+            }
+        }
+        let at_seam = round([rim, 0.0, z], 0.5).to_record().unwrap().0;
+        let a = 200.0 * PI / 180.0;
+        let off_the_rim = [
+            at_angle(1.5 * rim, a, z + 15.0),
+            at_angle(rim + side * 5.0, a, z),
+            [0.0, 0.0, z + 30.0],
+            at_angle(1.5 * rim, 0.0007, z + 15.0),
+        ];
+        for start in off_the_rim.into_iter().chain([at_angle(rim, 1e-5, z)]) {
+            let b = round(start, 0.5);
+            assert_eq!(b.to_record().unwrap().0, at_seam, "rim {rim}, {start:?}");
+        }
+    }
+}
+
+/// One start point serves every edge a fillet takes, and the Fillet window fills in a point of the
+/// first: on another rim it lies off that rim and asks for no place on it. A plate 200 x 100 x 30
+/// with two holes of radius 20 through it, at x = -50 and 50: the second hole's rim rounded 4, 2
+/// halfway round and 4 back, started at the first rim's vertex, is the round started at its own
+/// vertex, to the bit. Taken for the second rim's point nearest it, the start turned that round.
+#[test]
+fn a_variable_round_of_a_rim_started_on_another_rim_starts_at_its_own_vertex() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let plate = || {
+        let mut plate = make_box([-100.0, -50.0, 0.0], [200.0, 100.0, 30.0]).unwrap();
+        for x in [-50.0, 50.0] {
+            let tool = make_cylinder([x, 0.0, -5.0], 20.0, 40.0).unwrap();
+            plate = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        plate
+    };
+    // the vertex of the top rim of the hole at `x`
+    let vertex = |x: f64| {
+        let b = plate();
+        let e = edge_at(&b, [x, -20.0, 30.0]);
+        let (_, brep) = kernel_copy(&b);
+        let v = edge::start_vertex(&brep, brep.edge_list()[e])
+            .unwrap()
+            .unwrap();
+        let p = brep.vertex(v).unwrap().point;
+        [p.x, p.y, p.z]
+    };
+    let round = |start: [f64; 3]| {
+        let b = plate();
+        let e = edge_at(&b, [50.0, -20.0, 30.0]);
+        let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+        fillet_variable_from(&b, e, start, 1, &middle, &[4.0, 2.0, 4.0]).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{start:?}");
+        b.to_record().unwrap().0
+    };
+    assert_eq!(round(vertex(-50.0)), round(vertex(50.0)));
+}
+
+/// A law with jumps round the top rim of a cylinder (r 20, 60 high, its seam at (20, 0)) starts at
+/// its start point, half a turn from the seam. The law is degree 1 over the knots 0 0 1/4 1/4 3/4
+/// 3/4 1 1 with the radii 4 4 2 2 4 4. The curve's construction takes the mean of the radii at a knot
+/// held more than the degree times, so the round is built with 4 at the start, 3 at a quarter and at
+/// three quarters, and 4 back at the start. Read as given, the radii are flat between the jumps and
+/// the law had no slope, so the start was taken for the seam itself. Started at (-20, 0), the
+/// round's edge on the flat top runs r in from the rim: through 20 - 4 there, and through 20 - 3
+/// opposite, at (17, 0), where the law is 3 from a quarter to three quarters.
+#[test]
+fn a_closed_rim_s_round_whose_law_jumps_starts_half_a_turn_from_the_seam() {
+    all_fixes();
+    // the nearest an edge of `b` comes to `p`
+    let off = |b: &Body, [x, y, z]: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        brep.edge_list()
+            .iter()
+            .map(|&e| {
+                let near = edge_closest_point(&k, &brep, e, Vec3::new(x, y, z)).unwrap();
+                near.closest.distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let jumps = [0.0, 0.0, 0.25, 0.25, 0.75, 0.75, 1.0, 1.0];
+    fillet_variable_from(
+        &b,
+        e,
+        [-20.0, 0.0, 60.0],
+        1,
+        &jumps,
+        &[4.0, 4.0, 2.0, 2.0, 4.0, 4.0],
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    for p in [[-16.0, 0.0, 60.0], [17.0, 0.0, 60.0]] {
+        let d = off(&b, p);
+        assert!(d < 1e-4, "no edge at {p:?}, {d} off");
+    }
+}
+
+/// A round of a cylinder's top rim (r 20, 60 high, its seam at (20, 0)) with 2 at the start and 30
+/// halfway round, a ball wider than the rim, started a quarter round from the seam, is refused as too
+/// large, as it is from the seam, not as one whose law turns where the rim closes, and the body is
+/// left as it was.
+#[test]
+fn a_closed_rim_s_round_too_large_and_started_off_the_seam_is_refused_by_its_size() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let before = b.to_record().unwrap().0;
+    let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let refused = fillet_variable_from(&b, e, [0.0, 20.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]);
+    assert!(
+        matches!(
+            refused,
+            Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
 }
 
 /// A radius law smooth inside a rim that turns only where the rim closes builds (#43544), along
@@ -12119,6 +12354,78 @@ fn l_cut_by_a_slope(height: f64, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2]) -> Body
     .unwrap()
 }
 
+/// An L plate 20 high: 80 by 20 in plan with 40 by 10 more behind its right half, the inside
+/// corner at (40, 20) rounded to 3 about (37, 23). Left of x = 40 its top falls at 30 degrees
+/// from y = 15 back, z = 20 - (y - 15) / sqrt 3. The low edge at the back runs straight to
+/// x = 37 and on along the corner's round, up to the end face x = 40, which it meets tangent.
+///
+/// A round of the two edges ends on x = 40 across the joint of its two surfaces, where its
+/// sections change speed. At many sizes it was refused as not certified, after
+/// 1016 halvings.
+///
+/// The volume it takes. Beside the straight edge, 37 long, the faces turn by 60 degrees:
+/// 37 r^2 (tan 30 - pi / 6). Along the corner a ball of radius r rolls inside both faces: its
+/// centre is on the cylinder of radius 3 + r about (37, 23), r / cos 30 under the slope, and
+/// touches the wall towards the axis and the slope along its normal. The material between the
+/// slope and the arc between those contacts, for x < 40, integrated over the plan with 40
+/// Gauss points each way (24 give the same to 3e-11).
+#[test]
+fn a_round_ends_on_a_tangent_wall_across_the_joint_of_two_edges() {
+    all_fixes();
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let pulled = |profile: &[Curve], along: [f64; 3], length: f64| {
+        extrude(profile, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let plate = pulled(
+        &[
+            line([0.0, 0.0, 0.0], [80.0, 0.0, 0.0]),
+            line([80.0, 0.0, 0.0], [80.0, 30.0, 0.0]),
+            line([80.0, 30.0, 0.0], [40.0, 30.0, 0.0]),
+            line([40.0, 30.0, 0.0], [40.0, 23.0, 0.0]),
+            Curve::Arc {
+                center: [37.0, 23.0, 0.0],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 3.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([37.0, 20.0, 0.0], [0.0, 20.0, 0.0]),
+            line([0.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+        ],
+        [0.0, 0.0, 1.0],
+        20.0,
+    );
+    let slope = |y: f64| 20.0 - (y - 15.0) / 3.0_f64.sqrt();
+    let above = pulled(
+        &[
+            line([-5.0, 15.0, 20.0], [-5.0, 40.0, slope(40.0)]),
+            line([-5.0, 40.0, slope(40.0)], [-5.0, 40.0, 25.0]),
+            line([-5.0, 40.0, 25.0], [-5.0, 15.0, 25.0]),
+            line([-5.0, 15.0, 25.0], [-5.0, 15.0, 20.0]),
+        ],
+        [1.0, 0.0, 0.0],
+        45.0,
+    );
+    let plate = solidcore_ops::boolean::boolean(plate, above, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let on_corner = 3.0 * 0.5_f64.sqrt();
+    let y = 23.0 - on_corner;
+    let edges = [[15.0, 20.0, slope(20.0)], [37.0 + on_corner, y, slope(y)]];
+    for (r, corner) in [
+        (0.5, 0.097542913),
+        (1.0, 0.351713220),
+        (1.5, 0.737316226),
+        (2.9, 2.426350093),
+    ] {
+        let b = rounded_together(&plate, &[(&edges, r)], &format!("r {r}"));
+        let want = 37.0 * r * r * ((PI / 6.0).tan() - PI / 6.0) + corner;
+        let taken = volume(&plate) - volume(&b);
+        assert!((taken - want).abs() < 2e-6, "r {r}: {taken} for {want}");
+    }
+}
+
 /// An L in the yz plane: y -9..7 above z 0, y 0..7 below it, z -16..16.
 /// Its left end is x -16; its right end is the cylinder x^2 + (y + 1)^2 = 100.
 /// The inside edge is y = z = 0.
@@ -12241,7 +12548,7 @@ fn a_round_running_out_at_an_end_wall_keeps_the_slot_behind_its_support() {
     }
 }
 
-/// The L above, 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge
+/// The L of [`l_cut_by_a_slope`], 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge
 /// at (20, 20) now runs from the flat bottom to that plane, 20 up. The plane holds the normal
 /// of the edge's face y = 20 and not that of its face x = 20, so a round is carried on past
 /// the first only. Its slab's outline lies in y = 20 with two corners on the bottom and two
@@ -46747,6 +47054,195 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
             "{knives:?}: volume {v}, not {want_v}"
         );
         assert!(rel(a, want_a) <= 1e-9, "{knives:?}: area {a}, not {want_a}");
+    }
+}
+
+/// A post of radius 30 whose lower end runs on smoothly into a half ball, with a rod of `rod`
+/// from its side at the origin, the ball's centre at height `centre`.
+fn round_ended_post_with_a_rod(rod: f64, centre: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let ball = solidcore_ops::make_sphere([0.0, 0.0, centre], 30.0).unwrap();
+    let post = make_cylinder([0.0, 0.0, centre], 30.0, 60.0).unwrap();
+    let arm = make_cylinder([0.0; 3], rod, 90.0).unwrap();
+    // its axis from +z to one of the y directions
+    arm.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let post = boolean(ball, post, BooleanOp::Union).unwrap().unwrap();
+    boolean(post, arm, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// #17390: a round of constant chord along a rod's foot that runs from a post's side onto the
+/// post's round end. The two rounds meet at one ball, where the side runs on smoothly into the
+/// ball end; the chord's ball changes its radius at another rate on each, so each round ended on
+/// its own circle of that ball, 0.018 mm apart at the chord 3, and the body came apart there.
+/// They now end on one arc.
+///
+/// The volume added is a flux integral over the region between the round and the two faces it
+/// touches: at each turn about the rod's axis the ball's centre lies `r` outside the rod and `r`
+/// outside the post, `r` solved for feet one chord apart, and the round is the circle where the
+/// balls' envelope touches the ball. Computed apart from the kernel with 8,000 turns and 128
+/// steps across, extrapolated from half of each.
+#[test]
+fn a_chord_round_runs_from_a_post_s_side_onto_its_round_end() {
+    all_fixes();
+    for (rod, centre, chord, added) in [
+        (20.0, -10.0, 1.0, 8.310_25),
+        (20.0, -10.0, 3.0, 75.057_17),
+        (20.0, -10.0, 8.0, 537.565_3),
+        (16.0, -10.0, 3.0, 67.930_86),
+        (20.0, 0.0, 3.0, 64.730_40),
+    ] {
+        let b = round_ended_post_with_a_rod(rod, centre);
+        let before = b.volume(1e-10).unwrap();
+        let foot = [-30.0, 30.0]
+            .map(|y| {
+                let seed = nearest_edge(&b, [0.0, y, rod]);
+                tangent_chain(&b, None, &[seed], &[], 2.0_f64.to_radians())
+                    .unwrap()
+                    .members
+            })
+            .into_iter()
+            .max_by_key(Vec::len)
+            .unwrap();
+        assert!(foot.len() >= 2, "the foot runs over the side and the ball");
+        let sizes = vec![chord; foot.len()];
+        blend(&b, Blend::Chord, &foot, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("rod {rod}, centre {centre}, chord {chord}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = b.volume(1e-10).unwrap() - before;
+        assert!(
+            rel(got, added) < 1.5e-4,
+            "rod {rod}, centre {centre}, chord {chord}: {got} {added}"
+        );
+    }
+}
+
+/// The ball of a constant-chord round between a rod about the y axis and a round-ended post
+/// ([`round_ended_post_with_a_rod`]), `turn` about the rod's axis: its centre and radius, and
+/// which way from the centre the feet on the rod and the post lie. `on_side` takes the post's
+/// side for its end's ball.
+fn chord_ball(
+    (rod, centre, chord): (f64, f64, f64),
+    turn: f64,
+    on_side: bool,
+) -> (Vec3, f64, [Vec3; 2]) {
+    let at = |r: f64| {
+        let (x, z) = ((rod + r) * turn.cos(), (rod + r) * turn.sin());
+        let up = if on_side { 0.0 } else { z - centre };
+        let y = ((30.0 + r).powi(2) - x * x - up * up).sqrt();
+        let to_rod = -Vec3::new(turn.cos(), 0.0, turn.sin());
+        let to_post = -Vec3::new(x, y, up) / (30.0 + r);
+        (Vec3::new(x, y, z), [to_rod, to_post])
+    };
+    let (mut low, mut high) = (0.4 * chord, 4.0 * chord);
+    for _ in 0..80 {
+        let r = 0.5 * (low + high);
+        let (_, [a, b]) = at(r);
+        if r * a.distance(b) < chord {
+            low = r;
+        } else {
+            high = r;
+        }
+    }
+    let r = 0.5 * (low + high);
+    let (c, feet) = at(r);
+    (c, r, feet)
+}
+
+/// #17390: where the two rounds of the test above meet, the shared ball itself shows between
+/// their two end circles (0.018 mm at the chord 3, 0.11 at 8). The body follows it there, and
+/// each round's own balls beside it.
+#[test]
+fn chord_rounds_that_share_a_ball_follow_it_between_their_ends() {
+    all_fixes();
+    for (rod, centre, chord) in [(20.0, -10.0, 3.0), (20.0, -10.0, 8.0), (16.0, -10.0, 3.0)] {
+        let shape = (rod, centre, chord);
+        let b = round_ended_post_with_a_rod(rod, centre);
+        let foot = [-30.0, 30.0].map(|y| {
+            let seed = nearest_edge(&b, [0.0, y, rod]);
+            tangent_chain(&b, None, &[seed], &[], 2.0_f64.to_radians())
+                .unwrap()
+                .members
+        });
+        let side = if foot[0].len() > foot[1].len() {
+            -1.0
+        } else {
+            1.0
+        };
+        let foot = foot.into_iter().max_by_key(Vec::len).unwrap();
+        let sizes = vec![chord; foot.len()];
+        blend(&b, Blend::Chord, &foot, &sizes, &[], Corners::Filled).unwrap();
+        let record = b.to_record().unwrap().0;
+        let query = solidcore_ops::query::Query::new(&record);
+
+        // the turn at which the ball's centre passes the height where the post's end begins
+        let (mut low, mut high) = (-1.5_f64, 0.0_f64);
+        for _ in 0..80 {
+            let turn = 0.5 * (low + high);
+            if chord_ball(shape, turn, true).0.z < centre {
+                low = turn;
+            } else {
+                high = turn;
+            }
+        }
+        let join = 0.5 * (low + high);
+        // the circle where the balls about `turn` touch their round, as ways from the centre
+        let circle = |turn: f64, on_side: bool, across: f64| {
+            let step = 1e-5;
+            let (before, r0, _) = chord_ball(shape, turn - step, on_side);
+            let (after, r1, _) = chord_ball(shape, turn + step, on_side);
+            let (_, _, feet) = chord_ball(shape, turn, on_side);
+            let axis = (after - before).length_and_unit().unwrap().1;
+            let lean = (r0 - r1) / after.distance(before);
+            let [p, q] = feet.map(|f| f - axis * f.dot(axis));
+            let way = (p * (1.0 - across) + q * across)
+                .length_and_unit()
+                .unwrap()
+                .1;
+            way * (1.0 - lean * lean).sqrt() + axis * lean
+        };
+        let mut farthest = 0.0_f64;
+        let mut measure = |c: Vec3, r: f64, way: Vec3| {
+            let p = c + way.length_and_unit().unwrap().1 * r;
+            for x in [p.x, -p.x] {
+                let p = solidcore_record::Vec3::new(x, side * p.y, p.z);
+                let off = (0..record.faces.len())
+                    .filter(|&f| query.face_contains(f, p, 0.01))
+                    .filter_map(|f| {
+                        let near = query.face_uv(f, p, 0.01)?;
+                        query.face_foot(f, p, near).map(|(_, off)| off)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                farthest = farthest.max(off);
+            }
+        };
+        for across in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            let (c, r, _) = chord_ball(shape, join, true);
+            let (on_end, on_side) = (circle(join, false, across), circle(join, true, across));
+            for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                measure(c, r, on_end * (1.0 - part) + on_side * part);
+            }
+            for beside in [2e-4, 1e-3, 3e-3, 0.01] {
+                for on_side in [false, true] {
+                    let turn = if on_side {
+                        join + beside
+                    } else {
+                        join - beside
+                    };
+                    let (c, r, _) = chord_ball(shape, turn, on_side);
+                    measure(c, r, circle(turn, on_side, across));
+                }
+            }
+        }
+        assert!(
+            farthest < 3e-5,
+            "rod {rod}, centre {centre}, chord {chord}: {farthest}"
+        );
     }
 }
 

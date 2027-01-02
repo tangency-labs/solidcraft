@@ -196,26 +196,45 @@ impl Place<'_> {
         self.s.doc.feature(feature).map_or(0, |f| f.component)
     }
 
-    /// [`Place::world`] for a pick on the model; with `body` in it, that body alone. Every
-    /// placement of a part has the same edges and faces, so only the body's own name in the view
-    /// (`Block (Block:2)`) says which placement was picked where two of them touch.
-    fn picked_on(&self, pick: &Value) -> Result<Arc<ModelState>> {
+    /// [`Place::world`] for a pick on the model, and whether the placement it was made on is known. Every
+    /// placement of a part has the same edges and faces. `path`, the occurrence ids of one, tells it from the
+    /// others for good, and only its bodies are looked at: a name such as `Block (Block:2)` can be another
+    /// placement's once one was deleted, an id can't.
+    fn picked_placement(&self, pick: &Value) -> Result<(Arc<ModelState>, bool)> {
         let world = self.world()?;
-        let Some(body) = pick.get("body").filter(|v| !v.is_null()) else { return Ok(world) };
+        let Some(path) = pick.get("path").filter(|v| !v.is_null()) else { return Ok((world, false)) };
+        let path = super::path_ids(path).map_err(|why| self.refuse(why))?;
+        let placed = self.s.doc.body_frames(&self.s.model.state());
+        let names: std::collections::HashSet<String> = placed.into_iter().filter(|(_, _, at, _)| *at == path).map(|(name, ..)| name).collect();
+        let mut only = (*world).clone();
+        only.bodies.retain(|b| names.contains(&b.name));
+        if only.bodies.is_empty() {
+            return Err(self.refuse("the placement picked is no longer there: pick it again"));
+        }
+        Ok((Arc::new(only), true))
+    }
+
+    /// [`Place::picked_placement`]; with `body` in the pick, that body alone. Without `path` only the body's
+    /// own name in the view (`Block (Block:2)`) says which placement was picked where two of them touch.
+    fn picked_on(&self, pick: &Value) -> Result<(Arc<ModelState>, bool)> {
+        let (world, placement_known) = self.picked_placement(pick)?;
+        let Some(body) = pick.get("body").filter(|v| !v.is_null()) else { return Ok((world, placement_known)) };
         let name = body.as_str().ok_or_else(|| self.refuse("`body` must be a body's name"))?;
         if world.body(name).is_none() {
-            return Err(self.refuse(format_args!("no body `{name}`")));
+            // The placement picked can have other names since.
+            return if placement_known { Ok((world, true)) } else { Err(self.refuse(format_args!("no body `{name}`"))) };
         }
         let mut only = (*world).clone();
         only.bodies.retain(|b| b.name == name);
-        Ok(Arc::new(only))
+        Ok((Arc::new(only), placement_known))
     }
 
     fn point(&self, point: PointRef<'_>) -> Result<Vec3> {
         match point {
             PointRef::Fixed(p) => Ok(p),
             PointRef::Vertex { at, edges, given } => {
-                construct::measured_vertex(&self.s.doc, &*self.picked_on(given)?, at, edges.as_deref()).map_err(|e| self.lost(e, "vertex"))
+                let (placed, placement_known) = self.picked_on(given)?;
+                construct::measured_vertex(&self.s.doc, &placed, at, edges.as_deref(), placement_known).map_err(|e| self.lost(e, "vertex"))
             }
             PointRef::Construction(feature) => self.construction_point(feature),
             PointRef::Datum(datum) => self.origin_point(&datum),
@@ -260,15 +279,17 @@ impl Place<'_> {
             };
             // A face kept by its name is looked for on the body it was saved on first, then on the one
             // that has it now: that body may have another name since, or be joined to another.
-            let placed = if matches!(pick, GeoRef::Face { name: Some(_), .. }) { self.world()? } else { self.picked_on(axis)? };
-            return construct::measured_axis(&self.s.doc, &placed, &pick).map_err(|e| self.lost(e, what));
+            let by_name = matches!(pick, GeoRef::Face { name: Some(_), .. });
+            let (placed, placement_known) = if by_name { self.picked_placement(axis)? } else { self.picked_on(axis)? };
+            return construct::measured_axis(&self.s.doc, &placed, &pick, placement_known).map_err(|e| self.lost(e, what));
         }
         if let Some(name) = stored_axis_key(axis).as_deref().or_else(|| axis.as_str()) {
             return self.named_axis(name);
         }
         if is_sketch_curve_ref(axis) {
             let line = super::super::construct::geo(self.s, Some(axis), self.cmd, "about")?;
-            let (origin, direction) = construct::measured_axis(&self.s.doc, &*self.world()?, &line).map_err(|e| self.lost(e, "sketch line"))?;
+            let (origin, direction) =
+                construct::measured_axis(&self.s.doc, &*self.world()?, &line, false).map_err(|e| self.lost(e, "sketch line"))?;
             let GeoRef::SketchCurve { sketch, curve } = line else { return Ok((origin, direction)) };
             // A 3D line kept in the design's coordinates, as older designs have them, is in no
             // placement: it stays where it is whichever one is measured.

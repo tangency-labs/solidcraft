@@ -7237,7 +7237,7 @@ fn a_planar_cut_across_a_rounded_cylinder_moves_inward() {
     body.check_solid().unwrap();
     assert!(rim_has_kind(&body, &o, |kind| matches!(
         kind,
-        SurfaceKind::BSpline(_)
+        SurfaceKind::SurfOfRevolution(_)
     )));
     assert_offset_plane(
         &body,
@@ -9696,6 +9696,110 @@ fn transform_face_retrims_two_tangent_step_rounds() {
         assert!(
             (measured - v).abs() <= tol * 50.0 * PI,
             "moved {d}: volume {measured} against {v}"
+        );
+    }
+}
+
+/// Moving a planar cut face bordering a cylinder's plane-cylinder fillet round both outward
+/// (extending the kept circular rails beyond the old trimmed edges) and inward (including
+/// onto an exact NURBS knot breakpoint at `x = 0`), plus oblique cuts at 22.5 and 45 degrees
+/// where crossings fall inside a single circular Bézier span and between `row_meets` grid
+/// samples. Every move must match a fresh boolean cut at the new plane position.
+#[test]
+#[allow(clippy::disallowed_methods)] // test placement and oracle comparison, not ops geometry
+fn transform_face_planar_cut_bordering_round_moves_outward_and_obliquely() {
+    all_fixes();
+    let rounded_cyl = || {
+        let cyl = make_cylinder([0.0; 3], 20.0, 20.0).unwrap();
+        let rim = edge_at(&cyl, [0.0, 20.0, 20.0]);
+        blend(&cyl, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+        cyl
+    };
+    let cut_at = |x: f64| {
+        let cyl = rounded_cyl();
+        let cut = make_box([x, -25.0, -1.0], [45.0, 50.0, 26.0]).unwrap();
+        crate::boolean::boolean(cyl, cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Axis-aligned cut at x = 15 moved outward (dx = 0.5..1.9, still inside the R = 17 top
+    // circle) and inward (dx = -2.0, and dx = -15.0 landing on the x = 0 knot breakpoint).
+    for dx in [-15.0, -2.0, 0.5, 1.0, 1.5, 1.9] {
+        let body = cut_at(15.0);
+        let o = order(&body);
+        let planar_cut = through(&body, &o, [15.0, 0.0, 10.0]);
+        assert!(
+            transform_face(
+                &body,
+                &o,
+                planar_cut,
+                [dx, 0.0, 0.0],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                0.0,
+            )
+            .unwrap_or_else(|e| panic!("transform_face dx={dx} failed: {e:?}")),
+            "dx={dx} should modify the body"
+        );
+        body.check_solid()
+            .unwrap_or_else(|e| panic!("dx={dx} check_solid failed: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "dx={dx} not manifold");
+        assert_eq!(body.counts().unwrap()[0], 5, "dx={dx} face count");
+        let expected = volume(&cut_at(15.0 + dx));
+        let measured = volume(&body);
+        assert!(
+            (measured - expected).abs() < 1.0e-3,
+            "dx={dx}: volume {measured} vs fresh cut {expected}"
+        );
+    }
+
+    // Oblique planar cuts at 45 and 67.5 degrees from +X moved outward by +1.5 (from d = 15
+    // to d = 16.5): by rotational symmetry about Z, the volume matches cut_at(16.5). At 67.5
+    // degrees both new corners on the R = 17 top rail lie strictly between the GUESS_GRID = 8
+    // samples at 45 and 90 degrees, and both new corners on the R = 20 cylinder rail lie inside
+    // the single [0, 90]-degree Bézier span whose endpoints share a sign.
+    let expected_16_5 = volume(&cut_at(16.5));
+    for angle_deg in [45.0_f64, 67.5] {
+        let angle = angle_deg * PI / 180.0;
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let cyl = rounded_cyl();
+        let cut = make_box([15.0, -25.0, -1.0], [45.0, 50.0, 26.0]).unwrap();
+        cut.transform(&[
+            [cos, sin, 0.0, 0.0],
+            [-sin, cos, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let body = crate::boolean::boolean(cyl, cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let planar_cut = through(&body, &o, [15.0 * cos, 15.0 * sin, 10.0]);
+        assert!(
+            transform_face(
+                &body,
+                &o,
+                planar_cut,
+                [1.5 * cos, 1.5 * sin, 0.0],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                0.0,
+            )
+            .unwrap_or_else(|e| panic!("oblique {angle_deg} deg failed: {e:?}")),
+            "oblique {angle_deg} deg should modify the body"
+        );
+        body.check_solid()
+            .unwrap_or_else(|e| panic!("oblique {angle_deg} deg check_solid failed: {e:?}"));
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "oblique {angle_deg} deg not manifold"
+        );
+        let measured = volume(&body);
+        assert!(
+            (measured - expected_16_5).abs() < 1.0e-3,
+            "oblique {angle_deg} deg: volume {measured} vs {expected_16_5}"
         );
     }
 }
@@ -36239,22 +36343,68 @@ fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {
 /// them: the hollow was 4 high, with no word, since the opening counted as an outside of the wall
 /// and lies nearer to that floor than 8. Such a shell is refused, or right.
 ///
+/// So is a cone that widens upwards, of radius 14 at the bottom and 19.83 at z = 20, its top edge
+/// rounded 12.5 (solidcraft#43457): the round's arc is about r = 3.166, z = 7.5 and meets the cone
+/// at z = 4.002. By 9 the floor's inset cuts the round's, an arc of radius 3.5, 1.5 above its
+/// middle, and the hollow builds. By 10 it only touches that arc and by more it passes it, and the
+/// hollow is the opening's circle straight down to the floor's wall. The false floor, 10 above the
+/// side's end, is within the wall of the round's rim, 6.8 from it on the axis, but the first place
+/// past the wall is not: at height 10.02 it is 10.47 from the rim.
+///
 /// A plate with a thin pin under it, its open top nearer to the pin's foot than the wall is
 /// thick on the way to it, still builds with the pin solid.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
     all_fixes();
-    let b = make_cylinder([0.0; 3], 30.0, 15.0).unwrap();
-    let rim = edge_at(&b, [0.0, 30.0, 15.0]);
-    blend(&b, Blend::Round, &[rim], &[12.0], &[], Corners::Filled).unwrap();
     let whole = 2700.0 * PI + turned_arc(18.0, 12.0, 0.0, 12.0);
-    assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
-    let o = order(&b);
-    let open = through(&b, &o, [3.0, 4.0, 15.0]);
-    if shell(&b, &o, &[open], -8.0).is_ok() {
-        let want = whole - 324.0 * 7.0 * PI;
-        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    let lean = 5.83 / 20.0;
+    let long = 1.0_f64.hypot(lean);
+    // the opening's radius, and where the cone runs into the round
+    let mouth = 14.0 + 7.5 * lean - 12.5 * long;
+    let joint = 7.5 - 12.5 * lean / long;
+    let there = 14.0 + lean * joint;
+    let wide_whole = PI * joint / 3.0 * (196.0 + 14.0 * there + there * there)
+        + turned_arc(mouth, 12.5, joint - 7.5, 12.5);
+    let straight = |r: f64, high: f64| PI * r * r * high;
+    let cut = turned_arc(mouth, 3.5, 1.5, 3.5) + straight(mouth, 9.0);
+    // (wall, hollow, whether it has to build)
+    let of_tank = [(8.0, straight(18.0, 7.0), false)];
+    let of_wide = [
+        (9.0, cut, true),
+        (10.0, straight(mouth, 10.0), false),
+        (10.1, straight(mouth, 9.9), false),
+    ];
+    for (foot, r, height, round, whole, walls) in [
+        (30.0, 30.0, 15.0, 12.0, whole, &of_tank[..]),
+        (14.0, 19.83, 20.0, 12.5, wide_whole, &of_wide[..]),
+    ] {
+        for &(wall, hollow, builds) in walls {
+            let what = format!("height {height}, wall {wall}");
+            let b = if foot < r {
+                crate::make_cone([0.0; 3], foot, r, height).unwrap()
+            } else {
+                make_cylinder([0.0; 3], r, height).unwrap()
+            };
+            let rim = edge_at(&b, [0.0, r, height]);
+            blend(&b, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            let is = |want: f64| {
+                let v = volume(&b);
+                assert!(rel(v, want) < 1e-9, "{what}: {v} {want}");
+            };
+            is(whole);
+            let o = order(&b);
+            let open = through(&b, &o, [1.0, 2.0, height]);
+            match shell(&b, &o, &[open], -wall) {
+                Ok(()) => is(whole - hollow),
+                // the shell's own refusal, the side and the floor not taken off
+                Err(Error::OffsetRefused {
+                    why: crate::OffsetRefusal::EdgeVanishes { .. },
+                    ..
+                }) if !builds => is(whole),
+                Err(other) => panic!("{what}: {other:?}"),
+            }
+        }
     }
 
     for (height, wall) in [(6.0, 3.5), (20.0, 3.5)] {

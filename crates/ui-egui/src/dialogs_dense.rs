@@ -120,6 +120,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         }),
         Kind::Part(_) => Some("parts.insert"),
         Kind::PartSize(_) => Some("parts.resize"),
+        Kind::CheckBody(_) => Some("inspect.check_body"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export_urdf_options"),
         Kind::SdfExport(_) => Some("file.export_sdf"),
@@ -1009,6 +1010,14 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
     note_rows(app, d, ui);
+    // The least wall to leave round a hole, checked on every rebuild; empty for none. Below the
+    // notes too: the Hole window scrolls to a new one, and a row more above it would push the sizes
+    // and the presets out of view.
+    if let Kind::Hole { opts, .. } = &mut d.kind {
+        let mut host =
+            super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names.facing(&app.cam), app.issue_report.draft.is_none());
+        enter |= render(&mut host, [Field::expr("min_wall", "ui.hole_min_wall", &mut opts.min_wall, tr!("None"))]) | host.enter;
+    }
     enter
 }
 
@@ -1197,6 +1206,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
+        Kind::CheckBody(k) => {
+            enter |= crate::dialogs_check_body::rows(app, host, k, &d.inputs);
+            d.edit_source_bodies = crate::dialogs_check_body::shown_for_its_row(app, k);
+        }
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
@@ -1834,7 +1847,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
             }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
-            // finished hole.
+            // finished hole. A wall thinner than the least one asked for is said here too, before OK.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
                 render(host, [Field::hint("hole_past_body", note)]);
             }
@@ -3465,7 +3478,7 @@ fn measure_panel(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 
 /// The Measure panel's modes: one or two items, hole spacing or loop area.
 fn measure_modes(host: &mut impl ToolBody, spacing: &mut bool, enclosed: &mut bool) {
-    let mode = |label, target, help| crate::tool_form::ModeOption { label, target, help };
+    let mode = |label, target, help| solidcraft_ui_intent::form::ModeOption { label, target, help };
     let mut selected = MeasureOptions { spacing: *spacing, enclosed: *enclosed, ..Default::default() }.mode();
     let modes = crate::tool_form::Accessory::Modes {
         label: tr!("measure.mode"),
