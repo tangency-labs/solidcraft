@@ -3749,12 +3749,12 @@ mod tests {
         assert!((volume(&s, "Box") - 7500.0).abs() < 1e-9);
     }
 
-    /// `surface-fillet-mitred-corner-0.79.0.sc` was saved by SolidCraft 0.79.0 (`solidcraft-cli run
+    /// `surface-fillet-mitred-corner-0.80.0.sc` was saved by SolidCraft 0.80.0 (`solidcraft-cli run
     /// --save`): the L on a floor above, rounded outside its corner at radius 2, before a Surface
     /// Fillet had a turn. It opens mitred, and built again it is the same, with nothing said.
     #[test]
-    fn a_surface_fillet_saved_by_0_79_0_without_a_turn_stays_mitred() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-mitred-corner-0.79.0.sc");
+    fn a_surface_fillet_saved_by_0_80_0_without_a_turn_stays_mitred() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-mitred-corner-0.80.0.sc");
         let want = 320.0 + 266.0 + 44.0 * std::f64::consts::PI - 8.0;
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
@@ -3762,6 +3762,21 @@ mod tests {
         assert!(s.settle_recheck(true).is_empty(), "came out the same");
         one_surface(&s, "L", 5, want, "rebuilt");
         assert!(!s.doc.to_json().contains("\"turn\""));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        one_surface(&cold, "L", 5, want, "built from nothing");
+        // Edited to radius 1 by either way of editing, and undone; at r the walls keep 400 - 40r, the
+        // floor 350 - 40r - r^2, and the rounds are pi r (20 + r) - 2r^2.
+        let feature = s.doc.features.last().unwrap().name.clone();
+        let edited = 360.0 + 309.0 + 21.0 * std::f64::consts::PI - 2.0;
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"radius": "1 mm"}}));
+        one_surface(&s, "L", 5, edited, "edited");
+        run(&mut s, "edit.undo", json!({}));
+        let again = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [25, -3, 0]}, "radius": 1});
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.fillet", "params": again}));
+        one_surface(&s, "L", 5, edited, "sent again");
+        run(&mut s, "edit.undo", json!({}));
+        one_surface(&s, "L", 5, want, "undone");
+        run(&mut s, "surface.thicken", json!({"bodies": ["L"], "thickness": 1}));
     }
 
     /// Only a constant round sweeps its corners (#32435): with a chord or curvature-continuous
