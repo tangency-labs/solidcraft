@@ -283,6 +283,8 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   literal value (`20 mm`, `45°`) by about a hundredth of its size per point, on that step's
   grid, Shift ten times finer and Ctrl/Cmd ten times coarser. It keeps the unit and decimal
   mark as typed, never makes a size negative, and leaves expressions and parameters alone.
+  `hint_row_whole` (`Field::with_quantity(Quantity::Count)`) is a hinted row for a whole number:
+  its label scrubs by one every ten points and never leaves a fraction.
 - `Panel::workspace` owns grip-based left/right placement and bounded width resizing for
   floating workspace cards, including in Compact ribbon layouts. It reuses the 40 pt
   Panel/Window header and padded body, with no second top inset below the ribbon.

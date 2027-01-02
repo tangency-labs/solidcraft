@@ -262,8 +262,9 @@ fn show(
     scoped: Option<&str>,
 ) -> bool {
     match element {
-        Element::Expression { label, value, hint, positive, .. } => {
+        Element::Expression { label, value, hint, positive, quantity } => {
             let enter = match (positive, hint.is_empty()) {
+                _ if quantity == Some(solidcraft_ui_intent::form::Quantity::Count) => kit::hint_row_whole(ui, label, value, hint),
                 (false, true) => kit::expr_row(ui, label, value),
                 (true, true) => kit::expr_row_positive(ui, label, value),
                 (false, false) => kit::hint_row(ui, label, value, hint),

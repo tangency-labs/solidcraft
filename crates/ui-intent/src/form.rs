@@ -27,6 +27,8 @@ pub enum Quantity {
     Length,
     Angle,
     Unitless,
+    /// A whole number of things: dragging the row's label keeps it whole.
+    Count,
 }
 
 /// Why the user may need to inspect a reference when the tool opens.

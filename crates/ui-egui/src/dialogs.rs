@@ -2672,8 +2672,9 @@ impl Dialog {
                 continue;
             }
             // Sketch modify commands edit only the open sketch; never pre-fill their inputs with
-            // curves, points or profiles preselected from another sketch (#33394).
-            if matches!(d.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, sel) {
+            // curves, points or profiles preselected from another sketch (#33394), nor Rebuild
+            // Spline's with a curve that is no spline.
+            if matches!(&d.kind, Kind::SketchModify(k) if crate::sketch_modify_ui::leaves_out(s, k, sel)) {
                 continue;
             }
             // A curve or point of a finished sketch, as a click in the view selects it, is the pick
@@ -4210,7 +4211,7 @@ impl Dialog {
                 return;
             }
         }
-        if matches!(self.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, &sel) {
+        if matches!(&self.kind, Kind::SketchModify(k) if crate::sketch_modify_ui::leaves_out(s, k, &sel)) {
             return;
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
@@ -4524,7 +4525,7 @@ impl Dialog {
                 let in_sketch: Vec<Sel> = sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect();
                 crate::sketch_group_tree::whole_groups(s, in_sketch)
             }
-            Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
+            Kind::SketchModify(k) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::leaves_out(s, k, x)).collect(),
             _ => sels,
         };
         // A marquee that takes nothing leaves the picks as they are (#27315): a click whose
@@ -8174,9 +8175,10 @@ fn missing_pick(error: &str) -> bool {
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
 /// Frame Member took back a pick that would make it fail, or every body is hidden (#26199), or no
-/// part generator is installed (#45612).
+/// part generator is installed (#45612), or Rebuild Spline refuses its values or its spline.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error)
+    crate::sketch_modify_ui::rebuild_guidance(app, d, error)
+        || already_linked(error)
         || command_disabled(app, d, error)
         || crate::dialogs_frame::refused_pick(error)
         || feature_pick_refusal(error)
@@ -8416,9 +8418,21 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 
 /// Why the dialog refuses, with what helps, held in view between its form and its buttons: under
 /// the fields it was below the fold (#8454), and a preview's stayed there while a field had the
-/// keyboard (#39149). `new`: it is another refusal than the last one drawn.
+/// keyboard (#39149). `new`: it is another refusal than the last one drawn. What a Rebuild Spline
+/// does to the curve is held there too, while nothing is refused.
 pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui, new: bool) {
     use crate::tool_form::{Accessory, Content, Field, render, render_refusal};
+    // How far the curve moves, before OK, and what goes with the old points.
+    let rebuilt = [
+        ("rebuild_spline_within", crate::sketch_modify_ui::rebuild_note(app, d)),
+        ("rebuild_spline_removes", crate::sketch_modify_ui::rebuild_loss(app, d)),
+        ("rebuild_spline_releases", crate::sketch_modify_ui::rebuild_released(app, d)),
+    ];
+    for (id, note) in &rebuilt {
+        if let Some(note) = note {
+            render(ui, [Field::status(id, note)]);
+        }
+    }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Rebuild spline</title>
+  <path d="M8 25C15 4 26 4 32 16C38 28 49 28 56 7" fill="none" stroke="#8e9faf" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="8" cy="25" r="3.07" fill="#6f879c"/>
+  <circle cx="16" cy="10.67" r="3.07" fill="#6f879c"/>
+  <circle cx="24.67" cy="8.33" r="3.07" fill="#6f879c"/>
+  <circle cx="32" cy="16" r="3.07" fill="#6f879c"/>
+  <circle cx="39.33" cy="23.67" r="3.07" fill="#6f879c"/>
+  <circle cx="48" cy="21.33" r="3.07" fill="#6f879c"/>
+  <circle cx="56" cy="7" r="3.07" fill="#6f879c"/>
+  <path d="M8 57C15 36 26 36 32 48C38 60 49 60 56 39" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="8" cy="57" r="5.8" fill="#ffffff"/>
+  <circle cx="8" cy="57" r="3.4" fill="#236ead"/>
+  <circle cx="32" cy="48" r="5.8" fill="#ffffff"/>
+  <circle cx="32" cy="48" r="3.4" fill="#236ead"/>
+  <circle cx="56" cy="39" r="5.8" fill="#ffffff"/>
+  <circle cx="56" cy="39" r="3.4" fill="#236ead"/>
+</svg>

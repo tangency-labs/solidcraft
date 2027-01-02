@@ -497,6 +497,19 @@ const SCRUB_WRAP_WAIT: u8 = 10;
 /// follow, and the dialog's OK still makes the one command (and the one undo step). A field
 /// holding an expression or a parameter is left alone. Returns whether the text changed.
 pub(super) fn scrub(ui: &Ui, label: &Response, value: &mut String, clamp_positive: bool) -> bool {
+    scrub_by(ui, label, value, clamp_positive, false)
+}
+
+/// How much one point of drag changes a whole number, before Shift or Ctrl.
+const WHOLE_SCRUB_STEP: f64 = 0.1;
+
+/// [`scrub`] for a whole number of things: one more or fewer every ten points of drag, never
+/// below zero and never a fraction.
+pub(super) fn scrub_whole(ui: &Ui, label: &Response, value: &mut String) -> bool {
+    scrub_by(ui, label, value, true, true)
+}
+
+fn scrub_by(ui: &Ui, label: &Response, value: &mut String, clamp_positive: bool, whole: bool) -> bool {
     let id = label.id.with("sc_scrub");
     let Some(expr) = expressions(ui.ctx()) else {
         set_scrubbing(ui.ctx(), id, false);
@@ -531,7 +544,7 @@ pub(super) fn scrub(ui: &Ui, label: &Response, value: &mut String, clamp_positiv
         return false;
     };
     let base = ui.ctx().data(|data| data.get_temp::<Scrub>(id));
-    let base_step = expr.scrub_step(&now.unit, viewport_half_height(ui.ctx()), now.number);
+    let base_step = if whole { WHOLE_SCRUB_STEP } else { expr.scrub_step(&now.unit, viewport_half_height(ui.ctx()), now.number) };
     let target_step = base_step * factor;
     // A new drag starts from where it was pressed.
     let mut state = base.unwrap_or(Scrub { anchor: now.number, origin: pressed, step: target_step, last: x, jump: None, waited: 0, stuck: false });
@@ -569,7 +582,9 @@ pub(super) fn scrub(ui: &Ui, label: &Response, value: &mut String, clamp_positiv
         state.waited = 0;
     }
     let points = x - state.origin;
-    let text = scrub_text(scrubbed(state.anchor, if points.is_finite() { points } else { 0.0 }, state.step, clamp_positive), state.step, &now);
+    let moved = scrubbed(state.anchor, if points.is_finite() { points } else { 0.0 }, state.step, clamp_positive);
+    // Rounded only as text: the drag goes on from where it is, so slow drags add up.
+    let text = if whole { scrub_text(moved.round(), 1.0, &now) } else { scrub_text(moved, state.step, &now) };
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
     if text == *value {
         return false;

@@ -383,6 +383,7 @@ sketch_mirror	false
 sketch_move	false
 sketch_rect_pattern	false
 sketch_scale	false
+sketch_spline_rebuild	false
 sketch_text	false
 slot	false
 slot_center	false

@@ -77,6 +77,10 @@ fn picked(h: &Harness, command: &str) -> Dialog {
         } else {
             Sel::SketchCurve { id: sk.curves[0].id.clone(), sketch: None }
         }];
+        if matches!(k, Mod::RebuildSpline { .. }) {
+            // The spline `form` drew after the rectangle.
+            d.inputs[0].items = vec![Sel::SketchCurve { id: sk.curves.last().unwrap().id.clone(), sketch: None }];
+        }
         if matches!(k, Mod::Mirror) {
             d.inputs[1].items = vec![Sel::SketchCurve { id: sk.curves[3].id.clone(), sketch: None }];
         }
@@ -105,6 +109,10 @@ fn card(h: &Harness) {
 
 fn form(command: &str, labels: &[&str]) {
     let mut h = fixture();
+    if command == "sketch.spline.rebuild" {
+        h.app.run("sketch.spline.fit_point", json!({"points":[[0,40],[10,50],[20,40],[30,50],[40,40]]})).unwrap();
+        h.frames(3);
+    }
     let d = picked(&h, command);
     let expected = apply_commands(&h.app, &d).unwrap();
     assert_eq!(expected[0].0, command);
@@ -163,6 +171,7 @@ form_case!(fillet, "sketch.fillet", ["Radius", "Continuity"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
 form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distance 1", "Distance 2"]);
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);
+form_case!(rebuild_spline, "sketch.spline.rebuild", ["Tolerance", "ui.points"]);
 form_case!(equation_curve, "sketch.equation_curve", ["Form", "Coordinates", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
 
 /// #32977: the Equation Curve window is two cards wide, so a formula with a few parameter names

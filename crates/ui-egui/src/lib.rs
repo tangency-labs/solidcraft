@@ -3706,6 +3706,9 @@ impl SolveApp {
                 if id == "sketch.fillet" {
                     used_up_status(self, language, v);
                 }
+                if id == "sketch.spline.rebuild" {
+                    sketch_modify_ui::rebuild_status(self, language, v);
+                }
                 if matches!(id, "sketch.delete" | "selection.delete")
                     && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
                 {

@@ -372,6 +372,17 @@ pub fn hint_row_positive(ui: &mut Ui, label: &str, value: &mut String, hint: &st
     })
 }
 
+/// Expression row with a hint for a whole number: its scrubbed value stays whole and stops at
+/// zero. Tokens: `row, hint_field`.
+pub fn hint_row_whole(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
+    scrub_row(ui, label, |ui, scrub| {
+        if let Some(scrub) = scrub {
+            super::fields::scrub_whole(ui, scrub, value);
+        }
+        super::hint_field(ui, value, hint)
+    })
+}
+
 /// Expression row with an empty-value hint and step arrows; `next` steps the text as
 /// [`super::stepped_field`] describes, and `step` names the amount the arrows add. Its label
 /// scrubs a literal value as `expr_row`'s does. Tokens: `row, stepped_field`.

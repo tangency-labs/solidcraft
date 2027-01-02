@@ -342,6 +342,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.spline.control_point_5",
     "sketch.spline.fit_point",
     "sketch.spline.fit_tolerance",
+    "sketch.spline.rebuild",
     "sketch.spline3d",
     "sketch.spline3d.control_point",
     "sketch.spun_profile",

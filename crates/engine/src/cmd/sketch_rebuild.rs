@@ -31,7 +31,8 @@ const CONTRACT: TypedContract<RebuildParams> = TypedContract::new();
 const MAX_DEGREE: f64 = cad_values::MAX_BEZIER_DEGREE as f64;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.spline.rebuild", "Rebuild Spline", crate::checked!("sketch.spline.rebuild", rebuild))
-    .icon("spline")
+    .at("SKETCH", "MODIFY")
+    .icon("sketch_spline_rebuild")
     .enabled(in_sketch)
     .contract(&CONTRACT)
     .output(output_schema_for::<RebuildResult>)

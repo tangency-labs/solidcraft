@@ -1978,12 +1978,16 @@ fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerRe
     }
 }
 
-/// `outcome` with the revision its evaluation ran on ([`Evaluation::revision`]).
+/// `outcome` with the revision its evaluation ran on ([`Evaluation::revision`], and
+/// [`ASKED_REVISION`] in a report that keeps what it was asked for).
 fn with_revision(mut outcome: WorkerResult, revision: u64) -> WorkerResult {
-    if let Ok(b) = &mut outcome.job
-        && let Some(e) = b.evaluated.as_mut()
-    {
-        e.revision = revision;
+    if let Ok(b) = &mut outcome.job {
+        if let Some(e) = b.evaluated.as_mut() {
+            e.revision = revision;
+        }
+        if let Some(report) = b.report.as_mut().and_then(Value::as_object_mut).filter(|report| report.contains_key(ASKED)) {
+            report.insert(ASKED_REVISION.into(), revision.into());
+        }
     }
     outcome
 }
@@ -2065,6 +2069,7 @@ fn compute_visible(s: &Session, cmds: &[(String, Value)], colors: Colors, corner
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut built = build(&preview.before, &preview.after, colors);
             built.bounds = state_bounds(&preview.after);
+            built.report = report(cmds, &preview.replies);
             built
         }))
         .map_err(|_| "the preview failed".to_string()),
@@ -2112,6 +2117,7 @@ fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Worke
                 | "sketch.pattern.circular"
                 | "sketch.offset"
                 | "sketch.point.divide"
+                | "sketch.spline.rebuild"
                 | "sketch.fillet"
                 | "sketch.chamfer.equal_distance"
                 | "sketch.chamfer.two_distance"
@@ -2432,12 +2438,27 @@ const REPORTS: &[&str] = &[
     "surface.tspline.replace",
     "weld.part.place",
     "weld.part.edit",
+    "sketch.spline.rebuild",
 ];
+
+/// Where [`report`] keeps what a Rebuild Spline preview was asked for. A sketch preview has no
+/// [`Built::evaluated`] to compare, and its last reply stays while the next is computed: the
+/// window shows the distance only while these are still its values.
+pub(crate) const ASKED: &str = "asked";
+/// Beside [`ASKED`]: the design's revision that preview ran on. Undo can change the spline while
+/// the window's values stay as they are.
+pub(crate) const ASKED_REVISION: &str = "asked_revision";
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
 fn report(cmds: &[(String, Value)], replies: &[Value]) -> Option<Value> {
-    let mut r = cmds.iter().zip(replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone())?;
+    let ((command, params), reply) = cmds.iter().zip(replies).find(|((c, _), _)| REPORTS.contains(&c.as_str()))?;
+    let mut r = reply.clone();
+    if command == "sketch.spline.rebuild"
+        && let Some(o) = r.as_object_mut()
+    {
+        o.insert(ASKED.into(), params.clone());
+    }
     if let (Some(o), Some(left_out)) = (r.as_object_mut(), replies.first().and_then(|f| f.get("left_out"))) {
         o.insert("left_out".into(), left_out.clone());
     }
