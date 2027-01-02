@@ -17,6 +17,56 @@ fn paragraph_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Co
     }
 }
 
+/// A table of grouped results that fold, whose rows are clicked ([`Control::PickedResults`]): a click
+/// is written to `picked` as the row's group and place in it, and the `selected` row is drawn so.
+fn picked_results(
+    ui: &mut egui::Ui,
+    id: &str,
+    [first, second]: [&str; 2],
+    groups: Vec<solidcraft_ui_intent::form::ResultGroup>,
+    selected: Option<(usize, usize)>,
+    picked: &mut Option<(usize, usize)>,
+) {
+    use solidcraft_ui_intent::form::ResultSeverity;
+    let t = solidcraft_theme::Tokens::get();
+    // A picked row's name is a place on a body; what was found there is the longer text.
+    let columns = [ui_kit::Column::new(first, 1.0).flex(), ui_kit::Column::new(second, 1.7).flex()];
+    ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
+        for (g, group) in groups.into_iter().enumerate() {
+            let fold = ui.make_persistent_id((id, &group.key));
+            let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(true);
+            table.group(ui, &group.key, &group.label, group.rows.len(), &mut open);
+            ui.data_mut(|data| data.insert_temp(fold, open));
+            if !open {
+                continue;
+            }
+            let ink = match group.severity {
+                ResultSeverity::Normal => t.text,
+                ResultSeverity::Warning => t.warning,
+                ResultSeverity::Error => t.error,
+            };
+            for (i, row) in group.rows.into_iter().enumerate() {
+                // Two rows may read the same: their place tells them apart.
+                let key = format!("{}:{i}", group.key);
+                // The text cells take the click over the row, so each counts.
+                let mut clicked = false;
+                let response = table.row(ui, &key, selected == Some((g, i)), |cells| {
+                    let label = cells.cell(|ui| ui_kit::text(ui, &row.label, ui_kit::Text::Cell));
+                    let value = cells
+                        .cell(|ui| ui.add(egui::Label::new(egui::RichText::new(&row.value).color(ink)).truncate()).backing_on_hover_text(&row.help));
+                    clicked = label.clicked() || value.clicked();
+                    crate::scenario::publish_rect(&format!("dialog:label:{}", row.label), label.rect);
+                    crate::scenario::publish_rect(&format!("dialog:control:{}", row.label), value.rect);
+                });
+                crate::scenario::publish_target(&format!("dialog:row:{key}"), response.rect);
+                if clicked || response.clicked() {
+                    *picked = Some((g, i));
+                }
+            }
+        }
+    });
+}
+
 /// The symbol of a vertical alignment: "Ag" with an accent line where the text's anchor is, at the
 /// capitals' tops, halfway down them, on the baseline or under the g's tail.
 fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Color32) {
@@ -109,6 +159,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                     }
                 }
             });
+        }
+        Control::PickedResults { id, answer, columns, groups, selected, clicked } => {
+            ui.push_id(answer, |ui| picked_results(ui, id, columns, groups, selected, clicked));
         }
         Control::Results { id, columns: [first, second], groups, mut picked, mut reveal } => {
             use solidcraft_ui_intent::form::ResultSeverity;

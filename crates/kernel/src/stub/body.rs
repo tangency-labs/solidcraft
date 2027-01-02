@@ -673,6 +673,14 @@ impl Body {
         refused("the area of a face")
     }
 
+    /// The area of face `face_index`, for work that may be told to stop.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_area_until_stopped(&self, _face_index: usize) -> Result<Option<f64>> {
+        refused("the area of a face")
+    }
+
     /// The area of face `face_index` and its centroid.
     ///
     /// # Errors
@@ -2109,6 +2117,31 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
 /// Always, in the stub build: it measures no face.
 pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> Result<Option<BodyDistance>> {
     refused("the closest points between faces")
+}
+
+/// What a hole leaves standing, where it is less than was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoleWall {
+    /// The thinnest wall beside the hole, in mm; 0 where the hole breaks out through its side.
+    pub side: Option<f64>,
+    /// The thinnest floor past the end of a blind hole, in mm.
+    pub floor: Option<f64>,
+}
+
+/// The least material `body` has beside and under a hole of this `outline`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn hole_wall(_body: &Body, _start: Vec3, _dir: Vec3, _outline: &[[f64; 2]], _through: bool, _least: f64) -> Result<HoleWall> {
+    refused("the wall beside a hole")
+}
+
+/// Where the straight line from `from` to `to` runs in the material of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn solid_along(_body: &Body, _from: Vec3, _to: Vec3) -> Result<Vec<[f64; 2]>> {
+    refused("the material along a line")
 }
 
 /// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.

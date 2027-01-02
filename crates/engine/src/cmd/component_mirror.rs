@@ -8,7 +8,7 @@ use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
-use crate::params::{bad, bool_, string_list};
+use crate::params::{bad, string_list};
 use crate::schema::component::{MirrorComponentsResult, MirroredOccurrence};
 use crate::{EngineError, Result, Session};
 
@@ -58,7 +58,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         Some(v) => mirror_symmetry_form(v).map_err(|e| bad(cmd, e))?,
         None => None,
     };
-    let follow = bool_(p, "follow").unwrap_or(true);
+    let follow = super::optional_flag(p, "follow", true, cmd)?;
     let names = string_list(cmd, p, "components")?;
     if names.is_empty() || names.len() > 1000 {
         return Err(bad(cmd, "`components` must list 1…1000 component or occurrence names"));
