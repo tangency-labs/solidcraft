@@ -2652,7 +2652,10 @@ fn linked_groups(
 /// where the other's surface crosses it, which is what the intersection keeps.
 ///
 /// So with a block whose end leans, standing at the end of an upper edge: its walls carried on reach
-/// [`ABOVE`] sizes down, into the round of the lower edge that runs on under the block.
+/// [`ABOVE`] sizes down, into the round of the lower edge that runs on under the block. Beside such
+/// walls edges that do not meet are parted wherever the other lies: the walls are then carried on for
+/// the lower edge, and would count at the upper one's end too, each on its own, where the blend alone
+/// stops on the corner they make.
 ///
 /// `None` where no column reaches another set's edge, and where one is of another kind than a wall
 /// loop or an open run of planes with a leaning one ([`WallColumn::told_apart`]).
@@ -2674,7 +2677,7 @@ pub fn sets_apart(
         ends_of.push(ends(b, e)?);
     }
     let whole = linked_groups(&ends_of, |_| false);
-    if let Some(sets) = sets_of(k, b, picked, columns, size, &ends_of, &whole)? {
+    if let Some(sets) = sets_of(k, b, picked, columns, size, &ends_of, &whole, true)? {
         return Ok(Some(sets));
     }
     let corners = mitres(k, b, picked, &ends_of)?;
@@ -2682,10 +2685,11 @@ pub fn sets_apart(
         return Ok(None);
     }
     let parted = linked_groups(&ends_of, |v| corners.contains(&v));
-    sets_of(k, b, picked, columns, size, &ends_of, &parted)
+    sets_of(k, b, picked, columns, size, &ends_of, &parted, false)
 }
 
-/// [`sets_apart`] for the edges in the groups `group`.
+/// [`sets_apart`] for the edges in the groups `group`; `unmet`: those of two groups do not meet.
+#[allow(clippy::too_many_arguments)]
 fn sets_of(
     k: &Kernel,
     b: &Brep,
@@ -2694,6 +2698,7 @@ fn sets_of(
     size: f64,
     ends_of: &[Option<[VertexId; 2]>],
     group: &[usize],
+    unmet: bool,
 ) -> Result<Option<Vec<Vec<usize>>>> {
     let mut alone: Vec<usize> = Vec::new();
     for column in columns {
@@ -2713,7 +2718,7 @@ fn sets_of(
             // size already)
             let meets = vs.iter().flatten().any(|v| corners.contains(&v));
             let by = if meets { 0.0 } else { (REACH - 1.0) * size };
-            if column.reaches_under(k, b, e, size, by)? {
+            if (unmet && column.open()) || column.reaches_under(k, b, e, size, by)? {
                 alone.append(&mut own);
                 break;
             }

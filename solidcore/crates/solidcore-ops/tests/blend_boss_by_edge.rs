@@ -223,7 +223,8 @@ fn lower_band(kind: Blend, length: f64, wall: f64) -> f64 {
 
 /// One round or chamfer on a plate's upper edge, which ends at a block with a leaning end, and on its
 /// lower edge, which runs on under the block (#46312): the block's material stays out of the lower
-/// one. It is carried on three sizes deep, so a plate of 20 had it there and one of 30 not.
+/// one. It is carried on three sizes deep, so a plate of 20 had it there. In one of 30 or 40 it was
+/// the upper one that took too little, by 2.178 at its end for a round.
 #[test]
 fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
     all_fixes();
@@ -234,6 +235,7 @@ fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
             (120.0, 20.0, 3.0),
             (200.0, 20.0, 5.0),
             (120.0, 30.0, 5.0),
+            (120.0, 40.0, 5.0),
         ] {
             let what = format!("{kind:?}, length {length}, height {height}, wall {wall}");
             let off = |at: &[[f64; 3]]| {
