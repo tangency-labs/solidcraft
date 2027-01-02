@@ -314,7 +314,7 @@ fn low_plate(width: f64, depth: f64, lean: Option<f64>) -> (Session, f64) {
 /// The box from (-5, -5, -5) to (`x`, `y`, 20), cut from the part: with a box, which is read off the
 /// cut body, or with an Extrude of its rectangle, which is read from the sketch. What the cut said
 /// where it was refused.
-fn corner_cut(s: &mut Session, x: f64, y: f64, by_box: bool) -> Result<(), String> {
+fn corner_cut(s: &mut Session, x: f64, y: f64, by_box: bool) -> std::result::Result<(), String> {
     let cut = if by_box {
         s.execute("solid.box", &json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 25, "operation": "cut"}))
     } else {
