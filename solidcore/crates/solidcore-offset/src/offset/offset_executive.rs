@@ -25,6 +25,7 @@ mod covered_opening;
 mod covered_recess;
 mod crossing_loops;
 mod curved_strip;
+mod dip_corners;
 mod edgeuse;
 mod eliminated_strip;
 mod empty;
