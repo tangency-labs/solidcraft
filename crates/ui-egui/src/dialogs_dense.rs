@@ -2813,12 +2813,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 // Ticked at first, as the Browser's move captured.
                 d.extra.entry("capture").or_insert(json!(true));
                 let capture = ("Capture All Positions", "capture");
-                let mut options = if pasted { vec![capture] } else { vec![("Create Copy", "copy"), capture] };
-                // Captured with a timeline entry or without one: the tool remembers which (#42112).
-                if d.extra.get("capture").and_then(Value::as_bool) == Some(true) {
-                    d.extra.entry("capture_in_timeline").or_insert(json!(app.preferences.capture_in_timeline));
-                    options.push(("Add to Timeline", "capture_in_timeline"));
-                }
+                // Captured with a timeline entry or without one: the tool remembers which (#42112). A move left to
+                // be captured later keeps to it too, and with it off it is kept without a question.
+                d.extra.entry("capture_in_timeline").or_insert(json!(app.preferences.capture_in_timeline));
+                let entry = ("Add to Timeline", "capture_in_timeline");
+                let options = if pasted { vec![capture, entry] } else { vec![("Create Copy", "copy"), capture, entry] };
                 extra_options(host, "move_options", &mut d.extra, &options);
                 if let Some(entry) = d.extra.get("capture_in_timeline").and_then(Value::as_bool) {
                     app.preferences.capture_in_timeline = entry;

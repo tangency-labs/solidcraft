@@ -776,3 +776,42 @@ fn a_joint_kept_without_an_entry_does_not_depend_on_the_entry_before() {
         assert!((value(&s) - kept).abs() < 1e-9, "suppressed {suppressed}: {} for {kept} after the delete", value(&s));
     }
 }
+
+/// #42112: a part kept without an entry leaves the joints alone that stand as they were captured. A hinge captured at
+/// two values keeps both, so the first is back once the second entry is deleted, while a hinge driven since then is
+/// kept at its new value.
+#[test]
+fn a_part_kept_without_an_entry_leaves_the_captured_values_of_the_joints() {
+    for other_driven in [false, true] {
+        let mut s = crate::session();
+        let [(_, base), (_, arm), (_, other), (_, free)] =
+            [("Base", 0.0), ("Arm", 10.0), ("Other", 20.0), ("Free", 60.0)].map(|(n, z)| part(&mut s, n, [0.0, 0.0, z]));
+        let hinge = |s: &mut Session, name: &str, to: u64, z: f64| {
+            let at = |o: u64| json!({"occurrence": o, "point": [0, 0, z], "z": [0, 0, 1]});
+            run(s, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(to), "flip": true, "name": name}));
+        };
+        hinge(&mut s, "Hinge", arm, 10.0);
+        hinge(&mut s, "Second", other, 20.0);
+        let value = |s: &Session, k: usize| solidcraft_doc::joints::joint_values(&s.doc.assembly)[&s.doc.assembly.joints[k].id][0];
+        let captured = |s: &mut Session, degrees: f64| {
+            run(s, "joint.drive", json!({"joint": "Hinge", "value": degrees}));
+            (value(s, 0), run(s, "component.capture_position", json!({}))["feature"].as_u64().unwrap())
+        };
+        let ((first, _), (second, entry)) = (captured(&mut s, 30.0), captured(&mut s, 60.0));
+        assert!((second - first).abs() > 0.1, "{first} and {second}");
+
+        run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [5, 0, 0], "capture": false}));
+        if other_driven {
+            run(&mut s, "joint.drive", json!({"joint": "Second", "value": 40}));
+        }
+        let driven = value(&s, 1);
+        run(&mut s, "component.capture_position", json!({"timeline": false}));
+        assert!(!s.has_uncaptured_positions() && (value(&s, 0) - second).abs() < 1e-9, "{}", value(&s, 0));
+        near(origin(&s, &[free]), [5.0, 0.0, 0.0]);
+
+        run(&mut s, "timeline.delete", json!({"feature": entry}));
+        assert!((value(&s, 0) - first).abs() < 1e-9, "other driven {other_driven}: {} for {first}", value(&s, 0));
+        assert!((value(&s, 1) - driven).abs() < 1e-9, "other driven {other_driven}: {} for {driven}", value(&s, 1));
+        near(origin(&s, &[free]), [5.0, 0.0, 0.0]);
+    }
+}

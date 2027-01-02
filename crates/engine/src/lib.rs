@@ -4215,16 +4215,21 @@ impl Session {
     /// Number of non-rigid joints whose current pose/expressions differ from their captured (or
     /// pre-drive baseline) pose and are not yet captured into the timeline.
     pub fn uncaptured_joint_count(&self) -> usize {
+        self.uncaptured_joints().len()
+    }
+
+    /// The joints [`Session::uncaptured_joint_count`] counts.
+    pub(crate) fn uncaptured_joints(&self) -> std::collections::BTreeSet<u64> {
         let has_non_rigid = self.doc.assembly.joints.iter().any(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid);
+        let mut changed = std::collections::BTreeSet::new();
         if !has_non_rigid && self.pending_joint_bases.is_empty() {
-            return 0;
+            return changed;
         }
         let current_joints = solidcraft_doc::joints::joint_values(&self.doc.assembly);
         let resolved_joints = self.doc.has_capture_position_timeline().then(|| self.model.resolved_joints());
-        let mut count = 0usize;
         for j in self.doc.assembly.joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid) {
             if self.pending_joint_bases.contains_key(&j.id) {
-                count += 1;
+                changed.insert(j.id);
                 continue;
             }
             let Some(captured) = &j.captured else { continue };
@@ -4246,10 +4251,10 @@ impl Session {
                 Vec::new()
             };
             if captured != &q || exprs != prev_exprs {
-                count += 1;
+                changed.insert(j.id);
             }
         }
-        count
+        changed
     }
 
     /// Count of uncaptured component moves (excluding an active exploded view) plus uncaptured
