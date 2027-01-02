@@ -553,7 +553,25 @@ function bind(name) {{
 }}
 var names = {names};
 for (var i = 0; i < names.length; i++) bind(names[i]);
-function show(x) {{ return typeof x === 'string' ? x : (x === undefined ? 'undefined' : JSON.stringify(x)); }}
+// What JSON writes as `{{}}`, `null` or nothing (an error, NaN, a function) or refuses (a BigInt) is
+// written as its own words, so printing a caught error says what went wrong.
+var ErrorType = Error, text = String;
+// A proxy's trap may throw on the question: it is then no error, and prints as JSON writes it.
+function isError(v) {{ try {{ return v instanceof ErrorType; }} catch (e) {{ return false; }} }}
+function reveal(k, v) {{
+  if (isError(v)) return text(v);
+  if (typeof v === 'bigint' || (typeof v === 'number' && !finite(v))) return text(v);
+  return v;
+}}
+function show(x) {{
+  if (typeof x === 'string') return x;
+  if (typeof x === 'function') return '[function]';
+  var shown = reveal('', x);
+  if (shown !== x) return shown;
+  var json = JSON.stringify(x, reveal);
+  // An object whose `toJSON` gives nothing may have no words of its own either.
+  return json !== undefined ? json : (typeof x === 'symbol' ? text(x) : 'undefined');
+}}
 var log = function () {{ print(Array.prototype.map.call(arguments, show).join(' ')); }};
 g.console = {{ log: log, info: log, warn: log, error: log, debug: log }};
 g.print = log;

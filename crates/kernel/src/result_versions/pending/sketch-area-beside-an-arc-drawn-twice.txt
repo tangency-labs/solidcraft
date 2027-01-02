@@ -1,0 +1,1 @@
+sketch: an area beside another is found with its corner arc drawn twice (#44824)
