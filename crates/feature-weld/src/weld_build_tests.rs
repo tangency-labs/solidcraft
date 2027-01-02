@@ -17465,6 +17465,53 @@ fn a_straight_beads_lengths_are_the_ones_cut_out_of_it_w203lengths() {
     }
 }
 
+/// A tube of radius `r`, its wall 4, leaning `degrees` through the top of a plate at the origin, its foot cut off there: the parts,
+/// and the pick of its outer edge at the plate's top on the side y = r.
+fn lean_tube_w211(degrees: f64, r: f64) -> ([Body; 2], WeldPick) {
+    let a = degrees.to_radians();
+    let (d, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+    let round = |r: f64| solidcraft_kernel::cylinder(from.into(), d.into(), r, 260.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&round(r), &round(r - 4.0), BoolOp::Cut).unwrap().unwrap();
+    let tube = solidcraft_kernel::boolean(&tube, &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]), BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+    let rim = [0.0, r, 8.0];
+    let edge = tube.nearest_edge(rim.into(), 0.1).unwrap().unwrap().0;
+    ([plate, tube], edge_pick("T", edge, rim))
+}
+
+/// A flat fillet with a throat of 2.5 on `pick`, all round, in the lengths `spans`.
+fn lengths_w211(pick: &WeldPick, spans: WeldSpans) -> WeldSettings {
+    saved("fillet", &[("a", 2.5)], vec![("line", vec![pick.clone()])], move |s| {
+        (s.face, s.all_around) = ("flat".into(), true);
+        s.spans = Some(spans);
+    })
+}
+
+/// W211: four lengths on a tube leaning 45 degrees are cut from their bead with all the knives that come near no other at once. They
+/// are the beads the cuts one by one gave (the volumes below, built before the change), and in their order, because they are numbered
+/// by it: with room between them, 1 mm apart, and 0.05 mm apart, where the kernel refuses the knives together and the cuts are made
+/// one by one, from the whole bead. How often the kernel asks whether to stop counts its work (not a time, which a loaded machine
+/// stretches): over 760 000 times for each of them one by one.
+#[test]
+fn lengths_on_a_leaning_tube_are_cut_together_and_keep_their_order_w211() {
+    let (parts, pick) = lean_tube_w211(45.0, 30.0);
+    let parts = [("Plate", &parts[0]), ("T", &parts[1])];
+    for (length_mm, pitch_mm, most, wanted) in [
+        (30.0, 51.8, Some(100_000), [157.775858, 183.766214, 139.616805, 187.045048]),
+        (50.8, 51.8, Some(300_000), [285.319780, 292.649520, 255.065593, 310.688973]),
+        (30.0, 30.05, None, [177.331899, 157.775858, 185.526150, 142.756897]),
+    ] {
+        let s = lengths_w211(&pick, WeldSpans { count: 4, length_mm, pitch_mm });
+        let (got, stopped) = solidcraft_kernel::within_polls(most.unwrap_or(u64::MAX), || build_weld(&s, &parts));
+        assert!(!stopped, "{length_mm} at {pitch_mm}: more than {most:?} polls");
+        let volumes: Vec<f64> = got.unwrap().bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        assert_eq!(volumes.len(), 4, "{length_mm} at {pitch_mm}: {volumes:?}");
+        for (v, want) in volumes.iter().zip(wanted) {
+            assert!((v - want).abs() < 1e-5 * want, "{length_mm} at {pitch_mm}: {volumes:?}, one by one {wanted:?}");
+        }
+    }
+}
+
 /// W203: the least and the farthest distance between two parts, found from the points that decide,
 /// are the ones over every point: two blocks 2 apart, the far one 60 long, 2 and 62; as many points
 /// as make it search (each block's edges' ends many times over).
@@ -20442,6 +20489,49 @@ fn the_inside_of_a_leaning_box_section_is_told_as_not_built_yet_w476() {
     let (post, plate) = (brace(0.0, 70.0), block([-60.0, -40.0, -8.0], [160.0, 80.0, 0.0]));
     let s = both(foot_edges_w442(&post, &[[28.0, 0.0, 0.0]]));
     assert_eq!(no_other_side(&s, &[("tube", &post), ("plate", &plate)]), Some(NO_INSIDE), "a solid brace");
+}
+
+/// W240: the bead inside a leaning tube closes, whichever of the two edges of its bore is picked. At 20 degrees an 80 x 4 tube's long
+/// one was taken for the outside, and the short one, an eighth of the ring, had no bead: 1244 mm3 of 1373.
+/// A tube cut off 30 to 40 mm above the plate is as whole: a section square to its axis is whole only in the few mm between its two ends.
+#[test]
+fn the_bead_inside_a_leaning_tube_closes_from_either_edge_w240() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let long = [(0.0_f64, 30.0), (19.0, 40.0), (20.0, 40.0), (24.0, 30.0), (24.0, 40.0), (24.0, 50.0), (45.0, 30.0)].map(|(a, r)| (a, r, 200.0));
+    for (degrees, outer, high) in long.into_iter().chain([(20.0, 40.0, 30.0), (22.0, 40.0, 32.0), (22.0, 40.0, 10.0), (25.0, 50.0, 40.0)]) {
+        let a = degrees.to_radians();
+        let (way, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+        let round = |r: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, 260.0).unwrap();
+        let tube = cut(&cut(&round(outer), &round(outer - 4.0)), &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]));
+        let tube = if high < 200.0 { cut(&tube, &block([-300.0, -300.0, 8.0 + high], [300.0, 300.0, 500.0])) } else { tube };
+        let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+        let what = format!("{degrees} degrees, radius {outer}, {high} high");
+        // the bore's edges on the plate, each by its middle: nearer the axis, which meets the plate at the origin
+        let bore = (0..tube.edge_count()).filter_map(|e| {
+            let curve = tube.edge_curve(e)?;
+            let [a, b] = curve.interval();
+            let [p, q, r] = [a, 0.5 * (a + b), b].map(|t| curve.point(t).map(|p| [p.x, p.y, p.z]));
+            let q = q?;
+            let on_foot = [p?, q, r?].iter().all(|p| (p[2] - 8.0).abs() < 1e-6);
+            let off = (q[0] * degrees.to_radians().det_cos()).det_hypot(q[1]);
+            (on_foot && off < outer - 2.0).then_some((e, q))
+        });
+        let rings: Vec<f64> = bore
+            .map(|(edge, at)| {
+                let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| {
+                    (s.face, s.all_around) = ("flat".into(), true);
+                });
+                volume_of(&build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap_or_else(|e| panic!("{what}: {e}")).bodies)
+            })
+            .collect();
+        // (at least what it is standing square: 6.25 mm2 round the bore at the middle of the section)
+        let square = 6.25 * std::f64::consts::TAU * (outer - 4.0 - 2.5 * std::f64::consts::SQRT_2 / 3.0);
+        assert!(!rings.is_empty(), "{what}: no edge of the bore found");
+        for v in &rings {
+            assert!((v - rings[0]).abs() < 1e-3, "{what}: the same ring from each edge of the bore, {rings:?}");
+            assert!(*v > square - 1e-3 && *v < 1.1 * square, "{what}: {v} for {square} standing square");
+        }
+    }
 }
 
 /// W143: two leaning braces on one plate, a foot edge of each picked: a closed bead round each, its

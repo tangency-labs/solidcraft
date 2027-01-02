@@ -9205,6 +9205,7 @@ fn hostile_params_never_panic() {
         "fit_holes",
         "fixed",
         "fixing",
+        "follow_edge_lines",
         "format",
         "frame",
         "friction",
