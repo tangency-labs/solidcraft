@@ -159,6 +159,105 @@ fn a_damaged_stpz_does_not_hide_the_wrl_beside_it() {
     assert_the_model_comes_in(&board_with_model_files("stpz-damaged", "part.step", &[("part.wrl", wrl), ("part.stpZ", b"not a zip".to_vec())]));
 }
 
+/// The warnings of opening `board`, and how many models came in with it.
+fn opened_models(board: &std::path::Path) -> (Vec<String>, u64) {
+    let r = run(&mut Session::default(), "doc.open", json!({"path": board.to_string_lossy()}));
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    (warnings.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect(), r["subcomponents"].as_u64().unwrap_or(0))
+}
+
+/// A board whose one footprint (U1) names `model`.
+fn board_naming(model: &str) -> String {
+    format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (footprint "part" (at 5 5) (layer "F.Cu") (property "Reference" "U1") (model "{model}")))"#
+    )
+}
+
+/// A VRML model for a board to name.
+const WRL_BOX: &[u8] = b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }";
+
+/// A script may name a board by a relative path: the models in its project folder come in as they
+/// do by the full path, from the current folder too, and a missing one is told the same way (#46571).
+#[test]
+fn a_board_opened_by_a_relative_path_finds_the_models_in_its_folder() {
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::Builder::new().prefix("kicad-relative-").tempdir_in(&cwd).unwrap();
+    let folder = temp.path().strip_prefix(&cwd).unwrap();
+    let board = folder.join("board.kicad_pcb");
+    assert!(board.is_relative());
+    std::fs::create_dir(temp.path().join("lib")).unwrap();
+    std::fs::write(temp.path().join("lib/part.wrl"), WRL_BOX).unwrap();
+    std::fs::write(temp.path().join("board.kicad_pro"), r#"{"text_variables": {"SC_TEST_RELATIVE_LIB": "${KIPRJMOD}/lib"}}"#).unwrap();
+    for model in ["${KIPRJMOD}/lib/part.wrl", "${SC_TEST_RELATIVE_LIB}/part.wrl", "lib/part.wrl", "./lib/part.wrl"] {
+        std::fs::write(temp.path().join("board.kicad_pcb"), board_naming(model)).unwrap();
+        for path in [&board, &temp.path().join("board.kicad_pcb")] {
+            let (warnings, models) = opened_models(path);
+            assert_eq!(models, 1, "{model} of {}: {warnings:?}", path.display());
+            assert!(warnings.iter().all(|w| !w.contains("part.wrl")), "{model} of {}: {warnings:?}", path.display());
+        }
+    }
+
+    // The same through Insert Board.
+    std::fs::write(temp.path().join("board.kicad_pcb"), board_naming("${KIPRJMOD}/lib/part.wrl")).unwrap();
+    let r = run(&mut Session::default(), "file.insert_gerber", json!({"set": board.to_string_lossy()}));
+    assert_eq!(r["subcomponents"], json!(1), "{r}");
+
+    // A model that is not there is told from the board's folder, by either path.
+    std::fs::write(temp.path().join("board.kicad_pcb"), board_naming("${KIPRJMOD}/lib/gone.wrl")).unwrap();
+    for path in [&board, &temp.path().join("board.kicad_pcb")] {
+        let (warnings, models) = opened_models(path);
+        assert_eq!(models, 0, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w == "gone.wrl: not found in the board's folder, lib"), "{}: {warnings:?}", path.display());
+    }
+
+    // A board in the current folder, named by its file name alone.
+    let model = tempfile::Builder::new().prefix("kicad-relative-").suffix(".wrl").tempfile_in(&cwd).unwrap();
+    std::fs::write(model.path(), WRL_BOX).unwrap();
+    let here = tempfile::Builder::new().prefix("kicad-relative-").suffix(".kicad_pcb").tempfile_in(&cwd).unwrap();
+    std::fs::write(here.path(), board_naming(&format!("${{KIPRJMOD}}/{}", model.path().file_name().unwrap().to_string_lossy()))).unwrap();
+    let (warnings, models) = opened_models(std::path::Path::new(here.path().file_name().unwrap()));
+    assert_eq!(models, 1, "{warnings:?}");
+}
+
+/// A board an agent opens by a relative path reads the models in the agent's folder and no others:
+/// `..` and links that lead out of it stay refused, as they are by the full path.
+#[test]
+fn a_board_opened_by_a_relative_path_reads_no_model_outside_the_agents_folder() {
+    use solidcraft_io::vfs::{PathScope, scoped};
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::Builder::new().prefix("kicad-relative-").tempdir_in(&cwd).unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("part.wrl"), WRL_BOX).unwrap();
+    std::fs::write(temp.path().join("outside.wrl"), WRL_BOX).unwrap();
+    let board = project.join("board.kicad_pcb");
+    let relative = board.strip_prefix(&cwd).unwrap();
+    let open = |model: &str, path: &std::path::Path| {
+        std::fs::write(&board, board_naming(model)).unwrap();
+        scoped(Some(PathScope::new([project.clone()])), || opened_models(path))
+    };
+    let mut outside = vec!["${KIPRJMOD}/../outside.wrl", "../outside.wrl"];
+    if cfg!(unix) {
+        outside.push("${KIPRJMOD}/link.wrl");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("outside.wrl"), project.join("link.wrl")).unwrap();
+    }
+    for path in [relative, board.as_path()] {
+        let (warnings, models) = open("${KIPRJMOD}/part.wrl", path);
+        assert_eq!(models, 1, "{}: {warnings:?}", path.display());
+        for model in &outside {
+            let (warnings, models) = open(model, path);
+            assert_eq!(models, 0, "{model} of {}: {warnings:?}", path.display());
+            assert!(warnings.iter().any(|w| w.contains("outside the folders this agent may use")), "{model} of {}: {warnings:?}", path.display());
+        }
+    }
+    // With no agent's folders to keep to, the one beside the project is read, as KiCad does.
+    std::fs::write(&board, board_naming("${KIPRJMOD}/../outside.wrl")).unwrap();
+    assert_eq!(opened_models(relative).1, 1);
+}
+
 /// Three footprints share one model: one component named after the model, and each placement
 /// is named after its own footprint's reference. Two footprints that both say `R1` keep apart.
 #[test]
