@@ -644,6 +644,7 @@ const Z: [f64; 3] = [0., 0., 1.];
 /// Where a step's side runs into a cove of 0.5 at its foot, the centre is 4 + 0.5 from the cove's axis,
 /// 1.5 under it. Either way the arc from the flat side to the contact turns by `asin(1 / 3)`.
 #[test]
+#[allow(clippy::disallowed_methods)] // the closed forms the test checks against
 fn a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing() {
     all_fixes();
     let plate = || make_box([0.; 3], PLATE).unwrap();
@@ -678,7 +679,7 @@ fn a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing() {
         (10., 10.5),
     ];
     let (edge, step) = ([20., 0., 10.], [20., 10., 13.]);
-    for (what, b, pick, d, taken) in vec![
+    for (what, b, pick, d, taken) in [
         (
             "a line on the top",
             split_at(&plate(), top, line(2.)),
