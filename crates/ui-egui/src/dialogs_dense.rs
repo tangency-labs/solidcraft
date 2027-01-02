@@ -1317,7 +1317,39 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [Field::accessory("edit_parameter", crate::tool_form::Accessory::InitialFocus { label: name, text: expr, expression: true })],
             );
         }
-        Kind::Extrude { distance, direction, operation, auto_op, smart, distance2, to_offset, all, all2, to_offset2, .. } => {
+        Kind::Extrude {
+            distance,
+            direction,
+            operation,
+            auto_op,
+            smart,
+            distance2,
+            to_offset,
+            all,
+            all2,
+            to_offset2,
+            start,
+            offset_start,
+            symmetric_offset,
+            ..
+        } => {
+            // Start is a main row right under Profiles, with its pick and its offset (#21620).
+            let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
+            let mut start_mode = old_start;
+            let mut fields =
+                vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
+            if old_start != 0 {
+                fields.push(Field::expr("start_offset", "Offset", start, ""));
+            }
+            if *direction == 2 && old_start == 1 {
+                fields.push(Field::toggle("symmetric_offset", "Symmetric Offset", symmetric_offset));
+            }
+            enter |= render(host, fields);
+            if start_mode != old_start {
+                *offset_start = start_mode == 1;
+                d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
+                d.mode_drafts.start_changed(start, old_start, start_mode, length_default(&app.session, "5"));
+            }
             let mut name = d.extra.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let old_name = name.clone();
             let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
@@ -1446,7 +1478,6 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 taper2,
                 profile_offset,
                 all2,
-                start,
                 offset_start,
                 symmetric_offset,
                 thin,
@@ -1510,39 +1541,28 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     }
                 }
             }
-            let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
-            let mut start_mode = old_start;
-            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty() || !profile_offset.trim().is_empty();
-            let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
-            let mut fields =
-                vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
-            if old_start != 0 {
-                fields.push(Field::expr("start_offset", "Offset", start, ""));
-            }
-            let symmetric = *symmetric_offset;
-            if *direction == 2 && old_start == 1 {
-                fields.push(Field::toggle("symmetric_offset", "Symmetric Offset", symmetric_offset));
-            }
             let first = taper.clone();
             let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
             let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
-            if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
-                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first).with_help(&taper_tip));
-                if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
-                    fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
+            let from_offset = *offset_start && !object_on(&d.inputs, FROM_OBJECT);
+            let taper_shown = extrude_taper_shown(*direction, *thin, from_offset && *symmetric_offset);
+            if taper_shown || !*thin {
+                let expanded = *taper_present || !taper2.trim().is_empty() || !profile_offset.trim().is_empty();
+                let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
+                let mut fields = Vec::new();
+                if taper_shown {
+                    fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first).with_help(&taper_tip));
+                    if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
+                        fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
+                    }
                 }
+                if !*thin {
+                    fields.push(Field::expr("profile_offset", "ui.profile_offset", profile_offset, "0").with_help(tr!("ui.profile_offset_tip")));
+                }
+                enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
             }
-            if !*thin {
-                fields.push(Field::expr("profile_offset", "ui.profile_offset", profile_offset, "0").with_help(tr!("ui.profile_offset_tip")));
-            }
-            enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
             if *taper != first {
                 *taper_present = !taper.trim().is_empty();
-            }
-            if start_mode != old_start {
-                *offset_start = start_mode == 1;
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
-                d.mode_drafts.start_changed(start, old_start, start_mode, length_default(&app.session, "5"));
             }
         }
         Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
