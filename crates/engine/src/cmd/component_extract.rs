@@ -2587,14 +2587,14 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     // ordinary components with the bodies the link read; `component.break_link` forgot each
     // flexible occurrence's own joints and pose first, so they show the design as it was saved.
     if link.tree.as_ref().is_some_and(|tree| !tree.components.is_empty() || !tree.occurrences.is_empty()) {
-        s.doc_mut().links.remove(&comp);
+        s.doc_mut().forget_link(comp);
         out.notices.push(format!(
             "{name} kept the linked design's components: they stay as ordinary components with the bodies the link read, since the design's history would add its components a second time. Open the linked design to edit the parts it places; any configuration table of that design also stays in its file"
         ));
         return Ok(out);
     }
     if !link.is_design() {
-        s.doc_mut().links.remove(&comp);
+        s.doc_mut().forget_link(comp);
         out.notices.push(format!(
             "{name} was linked to a file a STEP reader or an importer read, which has no history: it keeps its bodies as imported bodies"
         ));
@@ -2661,7 +2661,7 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
             out.history = true;
         }
         Err(why) => {
-            s.doc_mut().links.remove(&comp);
+            s.doc_mut().forget_link(comp);
             let warning = format!("the history of {name} couldn't be brought in, so it keeps its bodies as they are, without history: {why}");
             out.missed.push(warning.clone());
             out.warnings.push(warning);
@@ -2796,7 +2796,7 @@ fn open_linked(
         let name = part.doc.components.iter().find(|x| x.id == c).map(|x| x.name.clone()).unwrap_or_default();
         let inner_file = resolve(part.design_path(), &inner.path).display().to_string();
         if !inner.is_design() {
-            part.doc_mut().links.remove(&c);
+            part.doc_mut().forget_link(c);
             out.notices.push(format!("{name} in {shown} was linked to {inner_file}, which has no history: it comes in as imported bodies"));
             continue;
         }
@@ -2811,7 +2811,7 @@ fn open_linked(
                 out.nested_links.push(inner_file);
             }
             Err(why) => {
-                part.doc_mut().links.remove(&c);
+                part.doc_mut().forget_link(c);
                 let warning =
                     format!("the history of {name} in {shown} couldn't be brought in, so it comes in as its bodies, without history: {why}");
                 out.missed.push(warning.clone());
@@ -3081,7 +3081,7 @@ fn history_brought_in(
     for old in old_bodies.iter().filter(|b| from_link(b)) {
         t.doc_mut().materials.remove(&old.name);
     }
-    t.doc_mut().links.remove(&comp);
+    t.doc_mut().forget_link(comp);
     let at = t.doc.feature_index(link.feature).unwrap_or(t.doc.features.len());
     for id in [Some(link.feature), mesh].into_iter().flatten() {
         t.doc_mut().delete_feature(id).map_err(|e| e.to_string())?;

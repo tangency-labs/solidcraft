@@ -204,6 +204,72 @@ fn a_route_anchor_pins_a_directly_linked_step_file_by_its_own_fingerprint() {
     assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
 }
 
+/// Break Link and Package take the links out of a design whose parts stay where they are: the
+/// cables on those parts, and their bodies, stay too. A cable whose source had changed before
+/// still asks to be attached again.
+#[test]
+fn a_cable_on_linked_parts_stays_when_their_links_are_broken() {
+    let dir = scratch("route-unlink");
+    let unit = save_unit(&dir);
+    let plate = dir.join("plate.sc");
+    for structure in [false, true] {
+        let source = if structure { &unit } else { &plate };
+        let mut host = Session::default();
+        let linked = run(&mut host, "component.insert_design", json!({"path": source, "name": "Part", "structure": structure}));
+        let link = linked["component"].as_u64().unwrap();
+        let (at, other) = if structure { ("plate:1", "pin:1") } else { ("Part:1", "Part:1") };
+        run(
+            &mut host,
+            "route.create",
+            json!({"name": "Cable", "od": 1, "lengths": [70], "anchors": [
+                {"occurrence": at, "point": [0, 10, 5], "direction": [0, 0, 1]},
+                {"occurrence": other, "point": [40, 10, 5], "direction": [0, 0, -1]}
+            ]}),
+        );
+        run(&mut host, "route.body", json!({"route": "Cable", "body_name": "Wire"}));
+        let sound = |s: &mut Session, when: &str| {
+            let routes = run(s, "route.list", json!({}));
+            for anchor in routes["routes"][0]["anchors"].as_array().unwrap() {
+                assert_eq!(anchor["state"], "at", "{when}, structure {structure}: {routes}");
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results.iter().find_map(|r| r.error.clone()));
+            run(s, "inspect.measure", json!({"bodies": ["Wire"]}))["total"]["volume_mm3"].as_f64().unwrap()
+        };
+        let before = sound(&mut host, "linked");
+        let whole = volume(&mut host);
+
+        let package = dir.join(format!("package-{structure}.sc"));
+        run(&mut host, "file.package", json!({"path": package}));
+        assert!(!host.doc.links.is_empty(), "the design itself keeps its links");
+        // The package holds no model, so opening it builds the cable's body again.
+        let mut packed = open(&package);
+        assert!(packed.doc.links.is_empty());
+        assert!((sound(&mut packed, "packaged") - before).abs() < 1e-6);
+        assert!((volume(&mut packed) - whole).abs() < 1e-6);
+
+        let saved = dir.join(format!("assembly-{structure}.sc"));
+        run(&mut host, "file.save", json!({"path": saved}));
+        let mut unlinked = open(&saved);
+        run(&mut unlinked, "component.break_link", json!({"component": link}));
+        assert!(!unlinked.doc.links.contains_key(&link));
+        assert!((sound(&mut unlinked, "link broken") - before).abs() < 1e-6);
+        assert!((volume(&mut unlinked) - whole).abs() < 1e-6);
+
+        // A re-read source had broken the cable before its link goes: breaking the link does not
+        // take the changed part for the one the cable was attached to.
+        let mut stale = Session::default();
+        std::mem::swap(&mut stale, &mut host);
+        for route in &mut stale.doc_mut().cable_routes {
+            for source in route.anchors.iter_mut().flat_map(|a| a.sources.iter_mut()) {
+                source.fingerprint = Some("another file".into());
+            }
+        }
+        run(&mut stale, "component.break_link", json!({"component": link}));
+        let routes = run(&mut stale, "route.list", json!({}));
+        assert_eq!(routes["routes"][0]["anchors"][0]["reason"], "source", "{routes}");
+    }
+}
+
 /// A bill of materials as (part number, count), in its order.
 fn counts(bom: &Value) -> Vec<(String, u64)> {
     bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect()
