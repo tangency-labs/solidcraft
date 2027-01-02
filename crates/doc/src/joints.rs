@@ -5414,19 +5414,9 @@ fn solve_built(
     }
     placed.remove(&0);
     // A placement that is not a rigid motion within range (values that ran off to infinity, say)
-    // is not applied: the joints placing that occurrence report it. A world placement is the
-    // product of the placements down to it, and a joint takes one from the other side's, so it
-    // carries the rounding of as many placements as the design's deepest nesting holds.
-    // (The nesting is measured only when a placement needs it.)
-    let mut measured = None;
-    let mut deepest = || {
-        *measured.get_or_insert_with(|| {
-            let index = OccurrenceIndex::new(doc);
-            doc.occurrences.iter().map(|o| index.depth(o.id) + 1).max().unwrap_or(1)
-        })
-    };
-    let bad: Vec<u64> =
-        placed.iter().filter(|(_, m)| !crate::is_placement(m) && !crate::is_composed_placement(m, deepest())).map(|(occ, _)| *occ).collect();
+    // is not applied: the joints placing that occurrence report it.
+    let mut applies = applied_placement(doc);
+    let bad: Vec<u64> = placed.iter().filter(|(_, m)| !applies(m)).map(|(occ, _)| *occ).collect();
     for occ in bad {
         placed.remove(&occ);
         jointed_copies.remove(&occ);
@@ -5439,6 +5429,21 @@ fn solve_built(
     sol.ungrounded = afloat.clone();
     sol.jointed_copies = jointed_copies;
     sol
+}
+
+/// Whether a solve of `doc` applies a world placement: a rigid motion within range. A world
+/// placement is the product of the placements down to it, and a joint takes one from the other
+/// side's, so it carries the rounding of as many placements as the design's deepest nesting holds.
+/// (The nesting is measured once, and only when a placement needs it.)
+fn applied_placement(doc: &Document) -> impl FnMut(&Mat) -> bool + '_ {
+    let mut measured = None;
+    let mut deepest = move || {
+        *measured.get_or_insert_with(|| {
+            let index = OccurrenceIndex::new(doc);
+            doc.occurrences.iter().map(|o| index.depth(o.id) + 1).max().unwrap_or(1)
+        })
+    };
+    move |m| crate::is_placement(m) || crate::is_composed_placement(m, deepest())
 }
 
 /// A placement solve laid out once and solved for many sets of stored values of some joints:
@@ -5518,6 +5523,32 @@ impl<'a> Prepared<'a> {
         })
     }
 
+    /// Where [`Prepared::solve_stored`] with nothing held places `occurrences` for `stored`, with none of
+    /// the other parts placed but those on the way to them. `None` where that is not told so: a design
+    /// with loops to close, values the layout does not serve on the way to one of them, and a placement
+    /// that solve does not apply ([`applied_placement`]).
+    pub fn places_stored(&mut self, stored: &[(u64, Vec<f64>)], occurrences: &[u64]) -> Option<Vec<Option<Mat>>> {
+        if !self.closing.is_empty() || !stored.iter().flat_map(|(_, q)| q).all(|v| v.is_finite()) {
+            return None;
+        }
+        self.store(stored);
+        let vals = joint_values_storing(&self.doc.assembly, &self.tree.stored);
+        let mut workspace = PlacementWorkspace::new(&self.tree);
+        let mut placed = workspace.at(&vals);
+        let place = |occurrence: &u64| {
+            let known = self.tree.parent.contains_key(occurrence) || self.tree.fixed.contains_key(occurrence);
+            if known { placed.world(*occurrence).map(Some) } else { Some(None) }
+        };
+        let told: Vec<Option<Mat>> = occurrences.iter().map(place).collect::<Option<_>>()?;
+        told.iter().flatten().all(applied_placement(self.doc)).then_some(told)
+    }
+
+    /// Takes `stored` as the values those joints store (any joint not the design's own is passed over).
+    fn store(&mut self, stored: &[(u64, Vec<f64>)]) {
+        let joints = &self.doc.assembly.joints;
+        self.tree.stored = stored.iter().filter(|(id, _)| joints.iter().any(|j| j.id == *id)).cloned().collect();
+    }
+
     /// The placement solve of the design with `stored` as the values those joints store (any
     /// joint not the design's own is passed over, as storing it would be), `held` kept as
     /// [`solve_holding`] keeps them. `None` where the layout does not serve these values (one
@@ -5526,9 +5557,9 @@ impl<'a> Prepared<'a> {
         if !stored.iter().flat_map(|(_, q)| q).all(|v| v.is_finite()) {
             return None;
         }
+        self.store(stored);
         let doc = self.doc;
         let asm = &doc.assembly;
-        self.tree.stored = stored.iter().filter(|(id, _)| asm.joints.iter().any(|j| j.id == *id)).cloned().collect();
         let mut vals = joint_values_storing(asm, &self.tree.stored);
         let placed = self.tree.place(&vals);
         if placed.len() != self.places {
@@ -6709,7 +6740,7 @@ mod relations;
 
 #[path = "joints_combine.rs"]
 pub mod combine;
-pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame, reach_frame_on, reach_on};
+pub use reach::{FrameCarry, REACH_TOL, Reach, ReachDesign, ReachScope, Reached, Reaches, reach, reach_frame, reach_frame_on, reach_on};
 pub use relations::relation_values;
 
 #[path = "joints_component_ties.rs"]
@@ -8695,7 +8726,7 @@ mod tests {
     /// A planar linkage: a crank (1), a coupler (2) and a rocker (3) pinned to a base and to each
     /// other by four revolute joints, one of which closes the loop. The base is the design itself
     /// (`base` 0) or a grounded part (`base` 4), placed off the origin.
-    fn linkage(base: u64) -> Document {
+    pub(super) fn linkage(base: u64) -> Document {
         let pin =
             |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None, slot_faces: None });
         let mut asm = chain(4, 0.5);
@@ -8727,6 +8758,25 @@ mod tests {
         doc
     }
 
+    /// An open chain of `n` links 10 long, pinned end to end from the design itself, each pin turned
+    /// a little about an axis of its own.
+    pub(super) fn open_chain(n: u64) -> Document {
+        let mut asm = chain(n, 0.1);
+        asm.links.clear();
+        for j in &mut asm.joints {
+            let axis = Vec3::new(0.1 * (j.id % 3) as f64, 0.05 * (j.id % 2) as f64, 1.0).normalized();
+            let pin =
+                |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: axis, x: None, slot_faces: None });
+            (j.a, j.b) = (pin(j.id - 1, if j.id == 1 { 0.0 } else { 10.0 }), pin(j.id, 0.0));
+            (j.values, j.limits) = (vec![0.03 * j.id as f64 - 0.2], vec![None]);
+        }
+        let mut occurrences = linkage(0).occurrences;
+        let one = occurrences.swap_remove(0);
+        let occurrences =
+            (1..=n).map(|id| crate::Occurrence { id, component: id, name: format!("O{id}"), transform: crate::IDENTITY, ..one.clone() });
+        Document { assembly: asm, occurrences: occurrences.collect(), ..Document::default() }
+    }
+
     /// Two solves the same, to the last bit.
     fn same_solve(a: &Solution, b: &Solution, what: &str) {
         let bits =
@@ -8740,7 +8790,7 @@ mod tests {
     }
 
     /// Two reaches the same, to the last bit.
-    fn same_reach(a: &std::result::Result<Reached, String>, b: &std::result::Result<Reached, String>, what: &str) {
+    pub(super) fn same_reach(a: &std::result::Result<Reached, String>, b: &std::result::Result<Reached, String>, what: &str) {
         let bits = |r: &std::result::Result<Reached, String>| {
             r.as_ref()
                 .map(|x| {
@@ -8850,6 +8900,47 @@ mod tests {
         let sol = solve_holding_on(&doc, &other, &Held::new(), Analysis::Placement, &mut layout);
         same_solve(&sol, &solve_holding_with_analysis(&doc, &other, &Held::new(), Analysis::Placement), "another model state");
         assert_eq!(layout.counts(), (2, 0), "another model state");
+    }
+
+    /// Where a slider with no loop puts its part, asked for alone, is where the solve of the whole design
+    /// puts it, and is not told where that solve refuses the placement: 1.6e9 mm out, past the 1e9 mm a
+    /// placement may have. A part whose placement carries the rounding of the two it is nested in, more
+    /// than one placement may have, is told as the solve places it.
+    #[test]
+    fn a_part_the_solve_refuses_to_place_out_of_range_is_not_told_either() {
+        // A rotation a little out of square, within what one placement may have but not what two carry.
+        let mut rounded = IDENTITY;
+        rounded[0][0] = 1.0 + 0.9 * crate::ROTATION_TOLERANCE;
+        for (what, nested) in [("at the top", false), ("nested", true)] {
+            let mut doc = linkage(0);
+            doc.assembly.joints.truncate(1);
+            doc.occurrences.iter_mut().for_each(|o| o.transform = IDENTITY);
+            let slide = |occurrence, x| {
+                JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: Some(Vec3::X), x: None, slot_faces: None })
+            };
+            let joint = &mut doc.assembly.joints[0];
+            (joint.kind, joint.a, joint.b, joint.values) = (JointKind::Slider, slide(1, 8e8), slide(2, 0.0), vec![0.0]);
+            doc.occurrences[0].grounded = true;
+            if nested {
+                doc.occurrences[2].grounded = true;
+                doc.occurrences[0].parent = 3;
+                (doc.occurrences[0].transform, doc.occurrences[2].transform) = (rounded, rounded);
+            }
+            let st = ModelState::default();
+            let mut prepared = Prepared::new(&doc, &st, &[]).expect("a slider is laid out once");
+            for (value, in_range) in [(1e8, true), (8e8, false), (-8e8, true)] {
+                let stored = [(1, vec![value])];
+                let told = prepared.places_stored(&stored, &[1, 2]);
+                let sol = prepared.solve_stored(&stored, &Held::new()).unwrap();
+                let what = format!("{what}, slid {value:e}: told {told:?}, solved {:?}, errors {:?}", sol.world.get(&2), sol.errors);
+                assert_eq!((sol.world.contains_key(&2), sol.errors.is_empty()), (in_range, in_range), "{what}");
+                let solved = [1, 2].map(|occ| sol.world.get(&occ).copied()).to_vec();
+                assert_eq!(told, in_range.then_some(solved), "{what}");
+                if in_range {
+                    assert_eq!(sol.world.get(&2).is_some_and(crate::is_placement), !nested, "{what}");
+                }
+            }
+        }
     }
 
     /// A joint whose origin on the base reads where another part stands (that part's own axis or
