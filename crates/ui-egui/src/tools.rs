@@ -142,6 +142,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it only reads a body and returns a report, called with its parameters",
         })
     },
+    crate::dialogs_mechanism::gear_pair_definition,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "mesh.check",

@@ -218,6 +218,7 @@ pub const SECTIONS: &[Section] = &[
             "assembly.constraint.create",
             "joint.limits",
             "joint.gear",
+            "joint.gear_pair",
             "joint.rack_pinion",
             "joint.screw",
             "joint.cam",
