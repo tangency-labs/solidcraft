@@ -13,16 +13,19 @@ const VERIFY: TypedContract<VerifyParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.keygen", "Create Configuration Signing Key", crate::checked!("config.keygen", keygen))
         .icon("shield")
+        .params("out (a new file for the private key; the public key goes beside it in <out>.pub, and neither file may exist yet) → {path, public_key}: makes the Ed25519 key pair an organization signs its configuration document with")
         .noundo()
         .contract(&KEYGEN)
         .output(output_schema_for::<ConfigReply>),
     CommandSpec::new("config.sign", "Sign Configuration", crate::checked!("config.sign", sign))
         .icon("shield")
+        .params("document (a JSON configuration file, at most 256 KB); key (the private key file from config.keygen) → {path}: writes the signature to <document>.sig, which is published beside the document")
         .noundo()
         .contract(&SIGN)
         .output(output_schema_for::<ConfigReply>),
     CommandSpec::new("config.verify", "Verify Configuration", crate::checked!("config.verify", verify))
         .icon("shield")
+        .params("document (the configuration file, its signature beside it in <document>.sig); public_key (the text of the .pub file) → {path} when the signature matches the document, an error when it does not")
         .noundo()
         .contract(&VERIFY)
         .output(output_schema_for::<ConfigReply>),
