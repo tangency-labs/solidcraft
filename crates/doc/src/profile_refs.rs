@@ -832,51 +832,19 @@ fn quoted(ids: &[String]) -> String {
 /// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
 /// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option<(Vec<usize>, String)> {
-    let sketch = &ss.sketch;
-    let analytic_loop = is_analytic_loop(sketch, curves);
-    let deduped: Vec<String> = if analytic_loop {
-        let mut seen = BTreeSet::new();
-        curves.iter().filter(|id| seen.insert(id.as_str())).cloned().collect()
-    } else {
-        curves.to_vec()
-    };
-    let curves = deduped.as_slice();
+    let curves = fallback_curves(ss, curves)?;
+    closed_alone(ss, &curves)
+        .ok()
+        .and_then(|region| pieces_inside(ss, &curves, &region, out, |_| true))
+        .or_else(|| closest_profile(ss, &curves).map(|(index, note)| (vec![index], note)))
+}
+
+/// Step 2 of [`fallback_loop`].
+fn closest_profile(ss: &SolvedSketch, curves: &[String]) -> Option<(usize, String)> {
+    if curves.iter().any(|id| is_offset_output(&ss.sketch, id)) {
+        return None;
+    }
     let stored: BTreeSet<&str> = curves.iter().map(String::as_str).collect();
-    if stored.is_empty() || stored.len() != curves.len() || curves.len() > 512 || ss.profiles.len() > 10_000 {
-        return None;
-    }
-    if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
-        return None;
-    }
-    let from_offset = stored.iter().any(|id| is_offset_output(sketch, id));
-    if from_offset && !analytic_loop {
-        return None;
-    }
-    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
-    // 1. The loop alone still closes: take the pieces of the region it bounds.
-    if stored.iter().all(|id| drawn(id)) {
-        let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
-        if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
-            && let Some(region) = loops.get(index).map(|profile| &profile.region)
-        {
-            let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
-            let (pieces, left_out) = without_outlines(ss, pieces, out);
-            if !pieces.is_empty() {
-                let note = format!(
-                    "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS}){}",
-                    ss.name,
-                    quoted(curves),
-                    pieces.len(),
-                    left_out
-                );
-                return Some((pieces, note));
-            }
-        }
-    }
-    if from_offset {
-        return None;
-    }
-    // 2. The closest loop by the curves it shares.
     let count = |profile: &solidcraft_sketch::Profile, inside: bool| {
         profile.outer_curves.iter().map(String::as_str).filter(|id| stored.contains(id) == inside).collect::<BTreeSet<_>>().len()
     };
@@ -901,7 +869,7 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option
     if !new.is_empty() {
         changes.push(format!("{} new", quoted(&new)));
     }
-    Some((vec![index], shared_curves_note(ss, curves, &changes.join(", "), best)))
+    Some((index, shared_curves_note(ss, curves, &changes.join(", "), best)))
 }
 
 /// The note for a profile that shares `shared` of the saved `curves`, with what changed.
@@ -913,6 +881,118 @@ fn shared_curves_note(ss: &SolvedSketch, curves: &[String], changes: &str, share
         quoted(curves),
         curves.len()
     )
+}
+
+/// The curves of a saved loop that may fall back, each once; `None` for a loop that keeps its exact
+/// meaning ([`fallback_loop`]).
+fn fallback_curves(ss: &SolvedSketch, curves: &[String]) -> Option<Vec<String>> {
+    let sketch = &ss.sketch;
+    let analytic_loop = is_analytic_loop(sketch, curves);
+    let deduped: Vec<String> = if analytic_loop {
+        let mut seen = BTreeSet::new();
+        curves.iter().filter(|id| seen.insert(id.as_str())).cloned().collect()
+    } else {
+        curves.to_vec()
+    };
+    let stored: BTreeSet<&str> = deduped.iter().map(String::as_str).collect();
+    if stored.is_empty() || stored.len() != deduped.len() || deduped.len() > 512 || ss.profiles.len() > 10_000 {
+        return None;
+    }
+    if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
+        return None;
+    }
+    let from_offset = stored.iter().any(|id| is_offset_output(sketch, id));
+    if from_offset && !analytic_loop {
+        return None;
+    }
+    Some(deduped)
+}
+
+/// The region that the saved `curves` bound on their own. `Missing` when they bound none, or one of
+/// them is not drawn any more.
+fn closed_alone(ss: &SolvedSketch, curves: &[String]) -> std::result::Result<cad_values::Region2, solidcraft_sketch::CurvePick> {
+    let sketch = &ss.sketch;
+    let stored: BTreeSet<&str> = curves.iter().map(String::as_str).collect();
+    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
+    if !stored.iter().all(|id| drawn(id)) {
+        return Err(solidcraft_sketch::CurvePick::Missing);
+    }
+    let mut loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
+    solidcraft_sketch::profile_by_curves(&loops, curves).map(|index| loops.swap_remove(index).region)
+}
+
+/// Step 1 of [`fallback_loop`]: the pieces of the `region` that `curves` alone close, where `fits`
+/// takes the ones found inside it, those that stay `out` among them.
+fn pieces_inside(
+    ss: &SolvedSketch,
+    curves: &[String],
+    region: &cad_values::Region2,
+    out: &StaysOut,
+    fits: impl Fn(&[usize]) -> bool,
+) -> Option<(Vec<usize>, String)> {
+    let stored: BTreeSet<&str> = curves.iter().map(String::as_str).collect();
+    let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
+    if !fits(&pieces) {
+        return None;
+    }
+    let (pieces, left_out) = without_outlines(ss, pieces, out);
+    if pieces.is_empty() {
+        return None;
+    }
+    let note = format!(
+        "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS}){}",
+        ss.name,
+        quoted(curves),
+        pieces.len(),
+        left_out
+    );
+    Some((pieces, note))
+}
+
+/// The profiles of a saved loop that names curves drawn twice and may be a crumb between the two
+/// drawings ([`solidcraft_sketch::DrawnTwicePick::Crumb`]), or an area that changed (#42752). Its
+/// names don't tell which, the outline they close does: a crumb is as thin as a hairline.
+/// [`fallback_loop`]'s steps, each only where it can't take the area beside a crumb: the pieces
+/// have to fill the outline, as one that reaches past it is another area now that the second
+/// drawing divides nothing; and where lines, arcs and circles close no outline any more, as after a
+/// corner is rounded, each of them has to be on the closest profile by its own name or by that of a
+/// curve in exactly its place, and no two of them in one place. Splines that overlap leave crumbs
+/// with the names of the whole outline, so a pick with one is refused there.
+fn changed_beside_a_second_drawing(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option<(Vec<usize>, String)> {
+    let curves = fallback_curves(ss, curves)?;
+    let outline = match closed_alone(ss, &curves) {
+        Ok(outline) => outline,
+        Err(solidcraft_sketch::CurvePick::Missing) if is_analytic_loop(&ss.sketch, &curves) => {
+            let (index, note) = closest_profile(ss, &curves)?;
+            let on_it = &ss.profiles.get(index)?.outer_curves;
+            let on_outline = |id: &String| on_it.contains(id) || on_it.iter().any(|other| in_one_place(&ss.sketch, id, other));
+            // The area between two curves that an edit has laid on each other is gone.
+            let gone = curves.iter().enumerate().any(|(i, id)| curves.iter().skip(i + 1).any(|other| in_one_place(&ss.sketch, id, other)));
+            return (!gone && curves.iter().all(on_outline)).then(|| (vec![index], note));
+        }
+        Err(_) => return None,
+    };
+    pieces_inside(ss, &curves, &outline, out, |pieces| {
+        let regions: Vec<_> = pieces.iter().filter_map(|&index| ss.profiles.get(index)).map(|profile| &profile.region).collect();
+        // Up to their outer loops, so that an island counts as filled, whether it is picked or not.
+        let in_a_hole = |p: cad_values::Vec2| regions.iter().any(|other| other.holes.iter().any(|hole| hole.contains(p)));
+        let filled: f64 = regions.iter().filter(|region| !in_a_hole(region.interior_point())).map(|region| region.outer.signed_area().abs()).sum();
+        let (area, crumb) = (outline.outer.signed_area().abs(), solidcraft_sketch::crumb_area(&outline.outer));
+        area > crumb && (filled - area).abs() <= crumb
+    })
+}
+
+/// Whether two lines, arcs or circles of the sketch are the same one, drawn twice in one place.
+fn in_one_place(sketch: &solidcraft_sketch::Sketch, id: &str, other: &str) -> bool {
+    use solidcraft_sketch::CurveKind::{Arc, Circle, Line};
+    let kind = |id: &str| sketch.curves.iter().find(|curve| curve.id == id).map(|curve| &curve.kind);
+    let same = |p: usize, q: usize| p == q || matches!((sketch.points.get(p), sketch.points.get(q)), (Some(p), Some(q)) if p.pos.dist(q.pos) <= 1e-9);
+    match (kind(id), kind(other)) {
+        (Some(&Line { a, b }), Some(&Line { a: c, b: d })) => (same(a, c) && same(b, d)) || (same(a, d) && same(b, c)),
+        (Some(&Arc { c, a, b }), Some(&Arc { c: d, a: e, b: f })) => same(c, d) && same(a, e) && same(b, f),
+        (Some(&Circle { c, r }), Some(&Circle { c: d, r: s })) => same(c, d) && (r - s).abs() <= 1e-9,
+        _ => false,
+    }
 }
 
 /// The note for a profile found by [`same_but_pattern_count`] without the saved curves `gone`.
@@ -1160,6 +1240,14 @@ fn selection_indices_in(
             // so it is used only with one entry per loop. The loops as sets, made when one needs them.
             let holes = if holes.len() == loops.len() { holes.as_slice() } else { &[] };
             let mut picked = None;
+            let mut stays_out = |k: usize, curves: &[String]| {
+                let holes = holes.get(k).map(Vec::as_slice).unwrap_or_default();
+                if holes.is_empty() && beside.is_empty() {
+                    return StaysOut::default();
+                }
+                let picked = picked.get_or_insert_with(|| curve_sets(loops));
+                StaysOut { holes: holes_of_loop(curves, holes, picked), beside: holes_of_loop(curves, beside, picked) }
+            };
             for (k, curves) in loops.iter().enumerate() {
                 starts.push(indices.len());
                 if let Some(index) = projected_boundary(ss, curves) {
@@ -1205,6 +1293,13 @@ fn selection_indices_in(
                             solidcraft_sketch::DrawnTwicePick::Profile(index) => add(index),
                             solidcraft_sketch::DrawnTwicePick::Divided(parts) => parts.into_iter().for_each(add),
                             solidcraft_sketch::DrawnTwicePick::Crumb => {
+                                if let Some((pieces, note)) = changed_beside_a_second_drawing(ss, curves, &stays_out(k, curves)) {
+                                    if let Some(notes) = notes.as_deref_mut() {
+                                        notes.push(note);
+                                    }
+                                    pieces.into_iter().for_each(add);
+                                    continue;
+                                }
                                 gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                             }
                         }
@@ -1281,13 +1376,7 @@ fn selection_indices_in(
                                 }
                                 continue;
                             }
-                            let holes = holes.get(k).map(Vec::as_slice).unwrap_or_default();
-                            let out = if holes.is_empty() && beside.is_empty() {
-                                StaysOut::default()
-                            } else {
-                                let picked = picked.get_or_insert_with(|| curve_sets(loops));
-                                StaysOut { holes: holes_of_loop(curves, holes, picked), beside: holes_of_loop(curves, beside, picked) }
-                            };
+                            let out = stays_out(k, curves);
                             // A curve now cuts the region the saved sides name: its pieces, together.
                             let pieces = || {
                                 let want = saved?.iter().map(|sided| (sided.curve.as_str(), sided.side)).collect();
@@ -3508,5 +3597,198 @@ mod tests {
             ends: Default::default(),
         };
         assert!(profile_selection_indices_lenient(&ell_ss2, &ell_sel).is_err(), "changed hole set must still be refused");
+    }
+
+    /// A sketch of curves by name: two points a line, three an arc (centre first), four a cubic.
+    fn solved_curves(curves: &[(&str, &[[f64; 2]])]) -> SolvedSketch {
+        let mut sketch = Sketch::new();
+        for (id, points) in curves {
+            let points: Vec<Vec2> = points.iter().map(|[x, y]| Vec2::new(*x, *y)).collect();
+            match points.as_slice() {
+                [a, b] => sketch.add_line(*a, *b, None, None, Some(id)).unwrap(),
+                [center, a, b] => sketch.add_arc(*center, *a, *b, [None; 3], Some(id)).unwrap(),
+                _ => {
+                    let pts = points.iter().map(|p| sketch.add_point(*p, None).unwrap()).collect();
+                    let kind =
+                        solidcraft_sketch::CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+                    sketch.add_curve(kind, Some(id)).unwrap()
+                }
+            };
+        }
+        let report = solve(&mut sketch);
+        let profiles = find_profiles(&sketch);
+        SolvedSketch {
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+            guessed_side_names: false,
+        }
+    }
+
+    fn area_by_names(ss: &SolvedSketch, pick: &[&str]) -> Result<f64> {
+        let loops = vec![pick.iter().map(|id| id.to_string()).collect()];
+        let (found, _) =
+            profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() })?;
+        Ok(found.iter().map(|&index| ss.profiles[index].area).sum())
+    }
+
+    /// #42752: the segment between a line and an arc, one of them drawn twice, picked by any of the
+    /// names, is its pieces when another curve cuts it.
+    #[test]
+    fn a_pick_by_a_side_drawn_twice_takes_the_pieces_of_a_cut_area() {
+        let l1: (&str, &[[f64; 2]]) = ("l1", &[[10., 30.], [-10., 30.]]);
+        let arc: &[[f64; 2]] = &[[0., 54.], [-10., 30.], [10., 30.]];
+        let (a1, a2) = (("a1", arc), ("a2", arc));
+        let long: (&str, &[[f64; 2]]) = ("l1", &[[10., 30.], [-2., 30.]]);
+        let overlap: (&str, &[[f64; 2]]) = ("l2", &[[2., 30.], [-10., 30.]]);
+        let whole = 26.0 * 26.0 * (10.0_f64 / 26.0).det_asin() - 10.0 * 24.0;
+        let middle: (&str, &[[f64; 2]]) = ("c1", &[[0., 31.], [0., 27.]]);
+        let right: (&str, &[[f64; 2]]) = ("c1", &[[5., 31.], [5., 27.]]);
+        let left: (&str, &[[f64; 2]]) = ("c2", &[[-5., 31.], [-5., 27.]]);
+        let across: (&str, &[[f64; 2]]) = ("c1", &[[-12., 29.2], [12., 29.2]]);
+        let twice = [l1, a1, a2];
+        for (drawn, pick) in [
+            (&twice[..], &["l1", "a1"][..]),
+            (&twice, &["l1", "a2"]),
+            (&twice, &["l1", "a1", "a2"]),
+            (&[long, overlap, a1], &["l1", "l2", "a1"]),
+            (&[long, overlap, a1, a2], &["l1", "l2", "a2"]),
+        ] {
+            for cuts in [&[][..], &[middle], &[right], &[right, left], &[across]] {
+                let curves = [drawn, cuts].concat();
+                let area = area_by_names(&solved_curves(&curves), pick);
+                assert!(matches!(area, Ok(area) if (area - whole).abs() < 1e-3), "{pick:?} cut by {cuts:?}: {area:?} for {whole}");
+            }
+        }
+        // An island in the area stays a hole, and doesn't keep the pieces from filling it.
+        let island: [(&str, &[[f64; 2]]); 4] = [
+            ("h1", &[[3., 28.8], [3.5, 28.8]]),
+            ("h2", &[[3.5, 28.8], [3.5, 29.3]]),
+            ("h3", &[[3.5, 29.3], [3., 29.3]]),
+            ("h4", &[[3., 29.3], [3., 28.8]]),
+        ];
+        let area = area_by_names(&solved_curves(&[&twice[..], &island, &[middle]].concat()), &["l1", "a2"]);
+        assert!(matches!(area, Ok(area) if (area - (whole - 0.25)).abs() < 1e-3), "with an island: {area:?} for {whole} - 0.25");
+        // The island saved as a hole, and the cut goes through it: its pieces stay out, and still count
+        // as filling the outline.
+        let ss = solved_curves(&[&twice[..], &island, &[("c1", &[[3.2, 31.], [3.2, 27.]])]].concat());
+        let names = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| id.to_string()).collect() };
+        let pick = ProfileSel::Curves {
+            loops: vec![names(&["l1", "a2"])],
+            sides: Vec::new(),
+            holes: vec![vec![names(&["h1", "h2", "h3", "h4"])]],
+            beside: Vec::new(),
+        };
+        let (found, _) = profile_selection_indices_lenient(&ss, &pick).unwrap();
+        let area: f64 = found.iter().map(|&index| ss.profiles[index].area).sum();
+        assert!((area - (whole - 0.25)).abs() < 1e-3, "with a hole that is cut: {area} for {whole} - 0.25");
+    }
+
+    /// #42752: a corner of the picked area is cut off, so the curves of the pick close nothing on their
+    /// own. The top is two lines that overlap, or one line drawn twice in one place; the area with
+    /// all of the curves is the one picked.
+    #[test]
+    fn a_pick_by_overlapping_lines_follows_a_corner_that_is_cut_off() {
+        let sides: [(&str, &[[f64; 2]]); 3] = [("d", &[[0., 10.], [0., 0.]]), ("c", &[[20., 10.], [8., 10.]]), ("c2", &[[12., 10.], [0., 10.]])];
+        let whole: [(&str, &[[f64; 2]]); 2] = [("a", &[[0., 0.], [20., 0.]]), ("b", &[[20., 0.], [20., 10.]])];
+        let cut: [(&str, &[[f64; 2]]); 3] = [("a", &[[0., 0.], [17., 0.]]), ("b", &[[20., 3.], [20., 10.]]), ("e", &[[17., 0.], [20., 3.]])];
+        for (more, want) in [(&whole[..], 200.), (&cut, 195.5)] {
+            let area = area_by_names(&solved_curves(&[&sides[..], more].concat()), &["a", "b", "c", "c2", "d"]);
+            assert!(matches!(area, Ok(area) if (area - want).abs() < 1e-9), "{area:?} for {want}");
+            let twice: [(&str, &[[f64; 2]]); 3] = [("d", &[[0., 10.], [0., 0.]]), ("c", &[[20., 10.], [0., 10.]]), ("c2", &[[0., 10.], [20., 10.]])];
+            for top in ["c", "c2"] {
+                let area = area_by_names(&solved_curves(&[&twice[..], more].concat()), &["a", "b", top, "d"]);
+                assert!(matches!(area, Ok(area) if (area - want).abs() < 1e-9), "{top}: {area:?} for {want}");
+            }
+        }
+    }
+
+    /// The other side of #42752: a saved sliver between the second drawing and a line, which is
+    /// part of the area beside it now, is refused. It never becomes that area. Where the second
+    /// drawing divides an area, a pick of one part takes that part alone.
+    #[test]
+    fn a_pick_of_a_sliver_beside_a_side_drawn_twice_never_becomes_the_area_beside_it() {
+        let corner = solved_curves(&[
+            ("l", &[[0., 0.], [20., 0.]]),
+            ("r", &[[20., 0.], [20., 10.]]),
+            ("s1", &[[0., 0.], [8., 0.], [16., 0.], [20., 10.]]),
+            ("s2", &[[0., 0.], [8., -0.008], [16., 0.], [20., 10.]]),
+        ]);
+        let cubic = |middle: f64| {
+            let control = 2. * middle - 0.1;
+            let y = (0.1 + 2. * control) / 3.;
+            [[0., 0.1], [20. / 3., y], [40. / 3., y], [20., 0.1]]
+        };
+        let plate = solved_curves(&[
+            ("l", &[[0., 0.], [20., 0.]]),
+            ("r", &[[20., 0.], [20., 0.1]]),
+            ("t", &[[0., 0.1], [0., 0.]]),
+            ("s1", &cubic(0.0005)),
+            ("s2", &cubic(-0.004)),
+        ]);
+        for pick in [&["l", "s2"][..], &["l", "s1", "s2"]] {
+            let area = area_by_names(&corner, pick);
+            assert!(area.is_err(), "{pick:?}: {area:?} of {:?}", corner.profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+        }
+        // `s2` cuts the plate into areas of their own: what it closes under the line, 2/3 · 0.004 · 3.92
+        // by its curves, and the corner to the left of that. Each pick takes its own, not one beside it.
+        for (pick, want) in [(&["l", "s2"][..], 0.0105), (&["l", "s2", "t"], 0.3119)] {
+            let area = area_by_names(&plate, pick);
+            let areas = plate.profiles.iter().map(|p| p.area).collect::<Vec<_>>();
+            assert!(matches!(area, Ok(area) if (area - want).abs() < 0.004), "{pick:?}: {area:?} for {want} of {areas:?}");
+        }
+
+        // The triangle between `c` and `c2` is gone once the end of `c2` is moved onto the corner.
+        for (y, want) in [(13., Some(30.)), (10., None)] {
+            let triangle = solved_curves(&[
+                ("a", &[[0., 0.], [20., 0.]]),
+                ("b", &[[20., 0.], [20., 13.]]),
+                ("d", &[[0., 10.], [0., 0.]]),
+                ("c", &[[0., 10.], [20., 10.]]),
+                ("c2", &[[0., 10.], [20., y]]),
+            ]);
+            let area = area_by_names(&triangle, &["c", "c2", "b"]).ok();
+            assert!(area.is_some() == want.is_some() && area.zip(want).is_none_or(|(a, b)| (a - b).abs() < 1e-9), "{y}: {area:?}");
+        }
+
+        // A plate whose top is four splines that overlap. `s1` and `s2` close three crumbs on their own
+        // and are both on its outline by their own names.
+        let overlapping = solved_curves(&[
+            ("a", &[[0., 0.], [20., 0.]]),
+            ("b", &[[20., 0.], [20., 10.]]),
+            ("d", &[[0., 10.], [0., 0.]]),
+            ("s1", &[[0., 10.], [3.15986, 6.84013], [6.31973, 5.17798], [9.47959, 5.01353]]),
+            ("s2", &[[4.4276, 6.55258], [8.88137, 4.07076], [13.33513, 4.56435], [17.7889, 8.03335]]),
+            ("s3", &[[14.07886, 5.83184], [15.3801, 6.36261], [16.68133, 7.14736], [17.98256, 8.18608]]),
+            ("s4", &[[15.64301, 6.59219], [17.09534, 7.41172], [18.54767, 8.54767], [20., 10.]]),
+        ]);
+        let area = area_by_names(&overlapping, &["s1", "s2"]);
+        assert!(area.is_err(), "{area:?} of {:?}", overlapping.profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+
+        // A plate of 150 whose top, drawn twice, comes within 0.001 of the bottom and past it, so that
+        // the second drawing divides it there: into 133.28 and 16.65 by its curves.
+        let plate: [(&str, &[[f64; 2]]); 5] = [
+            ("l", &[[0., 0.], [30., 0.]]),
+            ("r", &[[30., 0.], [30., 5.]]),
+            ("t", &[[0., 20.], [0., 0.]]),
+            ("s1", &[[0., 20.], [10., 0.0015], [20., -4.9985], [30., 5.]]),
+            ("s2", &[[0., 20.], [10., -0.0045], [20., -5.0045], [30., 5.]]),
+        ];
+        // The large half has a hole of 30.
+        let hole: [(&str, &[[f64; 2]]); 4] =
+            [("h1", &[[2., 1.], [7., 1.]]), ("h2", &[[7., 1.], [7., 7.]]), ("h3", &[[7., 7.], [2., 7.]]), ("h4", &[[2., 7.], [2., 1.]])];
+        // The small half is cut: its two pieces are taken, and nothing of the large half.
+        let cut: [(&str, &[[f64; 2]]); 1] = [("c1", &[[28., -1.], [28., 8.]])];
+        for (more, pick, want) in [(&hole[..], ["l", "s2", "t"], 103.28), (&cut, ["l", "s2", "r"], 16.65)] {
+            let ss = solved_curves(&[&plate[..], more].concat());
+            let area = area_by_names(&ss, &pick);
+            let areas = ss.profiles.iter().map(|p| p.area).collect::<Vec<_>>();
+            assert!(matches!(area, Ok(area) if (area - want).abs() < 0.02), "{pick:?}: {area:?} for {want} of {areas:?}");
+        }
     }
 }
