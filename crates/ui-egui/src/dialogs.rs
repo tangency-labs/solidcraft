@@ -8263,17 +8263,6 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
             render_region(ui, [Field::hint("missing_pick", &pick_first(input)).target("dialog:missing_pick")]);
         }
     }
-    // A Rebuild Spline says how far the curve moves, before OK.
-    if let Some(note) = crate::sketch_modify_ui::rebuild_note(app, d) {
-        render_region(ui, [Field::status("rebuild_spline_within", &note)]);
-    }
-    // And what goes with the old points.
-    if let Some(note) = crate::sketch_modify_ui::rebuild_loss(app, d) {
-        render_region(ui, [Field::status("rebuild_spline_removes", &note)]);
-    }
-    if let Some(note) = crate::sketch_modify_ui::rebuild_released(app, d) {
-        render_region(ui, [Field::status("rebuild_spline_releases", &note)]);
-    }
     // A click the waiting pick field does not take: what that field is for, plainly (#10428).
     // Under the fold in a short window, a new note scrolls into view once, as a refusal does.
     let note_shown_id = egui::Id::unique("sc_dialog_pick_refused_shown");
@@ -8317,9 +8306,21 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 
 /// Why the dialog refuses, with what helps, held in view between its form and its buttons: under
 /// the fields it was below the fold (#8454), and a preview's stayed there while a field had the
-/// keyboard (#39149). `new`: it is another refusal than the last one drawn.
+/// keyboard (#39149). `new`: it is another refusal than the last one drawn. What a Rebuild Spline
+/// does to the curve is held there too, while nothing is refused.
 pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui, new: bool) {
     use crate::tool_form::{Accessory, Content, Field, render, render_refusal};
+    // How far the curve moves, before OK, and what goes with the old points.
+    let rebuilt = [
+        ("rebuild_spline_within", crate::sketch_modify_ui::rebuild_note(app, d)),
+        ("rebuild_spline_removes", crate::sketch_modify_ui::rebuild_loss(app, d)),
+        ("rebuild_spline_releases", crate::sketch_modify_ui::rebuild_released(app, d)),
+    ];
+    for (id, note) in &rebuilt {
+        if let Some(note) = note {
+            render(ui, [Field::status(id, note)]);
+        }
+    }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.

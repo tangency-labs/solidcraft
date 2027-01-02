@@ -1938,12 +1938,16 @@ fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerRe
     }
 }
 
-/// `outcome` with the revision its evaluation ran on ([`Evaluation::revision`]).
+/// `outcome` with the revision its evaluation ran on ([`Evaluation::revision`], and
+/// [`ASKED_REVISION`] in a report that keeps what it was asked for).
 fn with_revision(mut outcome: WorkerResult, revision: u64) -> WorkerResult {
-    if let Ok(b) = &mut outcome.job
-        && let Some(e) = b.evaluated.as_mut()
-    {
-        e.revision = revision;
+    if let Ok(b) = &mut outcome.job {
+        if let Some(e) = b.evaluated.as_mut() {
+            e.revision = revision;
+        }
+        if let Some(report) = b.report.as_mut().and_then(Value::as_object_mut).filter(|report| report.contains_key(ASKED)) {
+            report.insert(ASKED_REVISION.into(), revision.into());
+        }
     }
     outcome
 }
@@ -2391,6 +2395,9 @@ const REPORTS: &[&str] = &[
 /// [`Built::evaluated`] to compare, and its last reply stays while the next is computed: the
 /// window shows the distance only while these are still its values.
 pub(crate) const ASKED: &str = "asked";
+/// Beside [`ASKED`]: the design's revision that preview ran on. Undo can change the spline while
+/// the window's values stay as they are.
+pub(crate) const ASKED_REVISION: &str = "asked_revision";
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.

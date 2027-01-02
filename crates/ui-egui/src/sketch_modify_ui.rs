@@ -963,13 +963,17 @@ pub(crate) fn repeatable(k: &Mod) -> bool {
 }
 
 /// The preview's reply for a Rebuild Spline window, or `None` for another window, while the
-/// preview is refused or not built, and once a value or the pick differs from what the preview
-/// was asked for ([`crate::preview::ASKED`]): the last reply stays while the next is computed.
+/// preview is refused or not built, and once a value, the pick or the design differs from what the
+/// preview was asked for ([`crate::preview::ASKED`], [`crate::preview::ASKED_REVISION`]): the last
+/// reply stays while the next is computed.
 fn rebuild_reply<'a>(app: &'a SolveApp, d: &Dialog) -> Option<&'a Value> {
     if !matches!(d.kind, Kind::SketchModify(Mod::RebuildSpline { .. })) || d.error.is_some() || app.preview.error.is_some() {
         return None;
     }
     let reply = app.preview.report.as_ref()?;
+    if reply.get(crate::preview::ASKED_REVISION).and_then(Value::as_u64) != Some(app.session.revision) {
+        return None;
+    }
     let now = crate::dialogs::preview_commands(app, d).ok()?;
     let (_, params) = now.iter().find(|(command, _)| command == REBUILD_COMMAND)?;
     (reply.get(crate::preview::ASKED) == Some(params)).then_some(reply)
@@ -1046,11 +1050,11 @@ pub(crate) fn rebuild_guidance(app: &SolveApp, d: &Dialog, error: &str) -> bool 
 
 /// The Rebuild Spline window's rows, as it shows them and as its definition names them.
 fn rebuild_rows<'a>(tolerance: &'a mut String, points: &'a mut String, degree: &'a mut usize) -> [Field<'a>; 3] {
+    // An empty Points box means as few as the tolerance allows; without a tolerance it needs a number.
+    let no_points = if tolerance.trim().is_empty() { tr!("ui.rebuild_spline_type_points") } else { tr!("ui.rebuild_spline_fewest") };
     [
         Field::positive("tolerance", "Tolerance", tolerance, tr!("ui.rebuild_spline_any")).with_help(tr!("ui.rebuild_spline_tolerance_tip")),
-        Field::positive("points", "ui.points", points, tr!("ui.rebuild_spline_fewest"))
-            .with_quantity(Quantity::Count)
-            .with_help(tr!("ui.rebuild_spline_points_tip")),
+        Field::positive("points", "ui.points", points, no_points).with_quantity(Quantity::Count).with_help(tr!("ui.rebuild_spline_points_tip")),
         Field::advanced(
             "rebuild_spline_advanced",
             vec![Field::choice("degree", "ui.spline_degree", degree, &REBUILD_DEGREES).with_help(tr!("ui.rebuild_spline_degree_tip"))],
