@@ -2,6 +2,8 @@
   "label": "SolidWorks",
   "provenance": "Written for SolidCraft. The keys are the defaults listed in Dassault Systèmes' public SOLIDWORKS blog posts on keyboard shortcuts.",
   "keys": {
+    "timeline.compute_all": ["Ctrl+B", "Ctrl+Q"],
+    "view.browser": "F9",
     "view.fit": "F"
   }
 }
