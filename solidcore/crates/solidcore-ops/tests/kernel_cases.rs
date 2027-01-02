@@ -87,7 +87,9 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet_measured, shrink_sheet, Continuation, Measure};
+use solidcore_ops::extend::{
+    extend_flat_sheet, extend_sheet_measured, shrink_sheet, Continuation, Measure,
+};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
 use solidcore_ops::sweep::{
@@ -118,6 +120,7 @@ const PORTED: &[&str] = &[
     "split_faces",
     "extend_sheet",
     "shrink_sheet",
+    "extend_flat_sheet",
     "draft",
     "thicken",
     "untrim_face",
@@ -726,6 +729,26 @@ fn call_with_copy(
             let edges = record_picks("shrink_sheet", &p["edges"], "edge", order.edges.len())?;
             let distance = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             made(shrink_sheet(&s.body, order, &edges, distance))
+        }
+        "extend_flat_sheet" => {
+            if ins.len() != 1 {
+                return Err(bad("one input"));
+            }
+            let mut source = first()?;
+            ensure_order(&mut source, "extend_flat_sheet")?;
+            // Map the source record's indices through the preparation copy.
+            let s = copy_for_edit(&source)?;
+            let order = s
+                .order
+                .as_ref()
+                .ok_or_else(|| Stop::Fail("extend_flat_sheet: missing copied order".to_owned()))?;
+            let edges = record_picks("extend_flat_sheet", &p["edges"], "edge", order.edges.len())?;
+            let distance = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            match extend_flat_sheet(&s.body, order, &edges, distance) {
+                Ok(Some(b)) => made(Ok(b)),
+                Ok(None) => return Err(bad("a sheet of one flat face, two edges or more")),
+                Err(e) => made(Err(e)),
+            }
         }
         "split_faces" => {
             if ins.len() != 1 {
@@ -3993,6 +4016,7 @@ fn a_pre_edit_copy_failure_cannot_count_as_the_edits_refusal() {
         "stitch",
         "merge_faces",
         "extend_sheet",
+        "extend_flat_sheet",
         "fillet_variable",
         "blend_setback",
         "draft",

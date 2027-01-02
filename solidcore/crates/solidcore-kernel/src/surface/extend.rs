@@ -227,6 +227,10 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::shrink`]). Names the longest distance that builds,
     /// where one does.
     CrossesItself,
+    /// Of several trimmed edges moved together, one has nothing left between the edges moved
+    /// beside it, which run along it to its other end. A shorter distance may leave some of it.
+    /// Names no distance.
+    EdgeGone,
 }
 
 /// An extended surface and its certified bounds.
