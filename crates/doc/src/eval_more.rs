@@ -2766,6 +2766,49 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
     }
 }
 
+/// A free edge an edge flange is on, as [`flange_edge_pick`] finds it.
+struct FlangePick {
+    edge: crate::sheet_surface_features::FreeEdge,
+    /// How far inside the edge its set-backs are measured from its start and its end lie.
+    gaps: (f64, f64),
+}
+
+/// The free edge of sheet `sk` an edge flange's pick finds, as [`surface_edge_pick`] does, where an
+/// earlier flange may stand on part of the same edge (#46502): then the free part the pick is on.
+/// A flange saved before that (`from` is [`crate::SetbackFrom::AsSaved`]) keeps the edge it was
+/// built on, even one that runs into the other flange. Where it found none, it had no result to
+/// keep: it takes the free part too, and its set-backs are measured from that part's ends, as they
+/// were wherever such a flange did build beside another.
+fn flange_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3, from: [crate::SetbackFrom; 2]) -> Result<FlangePick> {
+    let parted = sk.parted_beside_flanges();
+    let read = |sheet: &crate::SurfaceSheet| surface_edge_pick(st, sheet, name, p);
+    let edge = match &parted {
+        None => read(sk)?,
+        Some(parted) if from == [crate::SetbackFrom::AsSaved; 2] => read(sk).or_else(|why| read(parted).map_err(|_| why))?,
+        Some(parted) => read(parted)?,
+    };
+    let mut gaps = (0.0, 0.0);
+    if from.contains(&crate::SetbackFrom::WholeEdge) {
+        let whole = sk.inside_whole_edge(&edge);
+        let gap = |from, whole| if from == crate::SetbackFrom::WholeEdge { whole } else { 0.0 };
+        gaps = (gap(from[0], whole.0), gap(from[1], whole.1));
+    }
+    Ok(FlangePick { edge, gaps })
+}
+
+/// What a new edge flange on the edge at `p`, named `name`, of a sheet in `st` saves of where its
+/// set-backs are measured from: as they were before that was saved (#46502). That is the whole
+/// edge's end where the edge was read on past the end of its free part, under an earlier flange,
+/// else the free part's.
+pub fn new_setback_from(st: &ModelState, name: Option<&String>, p: Vec3) -> [crate::SetbackFrom; 2] {
+    let read = |sheet: &crate::SurfaceSheet| surface_edge_pick(st, sheet, name, p).ok();
+    let past = st.surface_sheets.iter().find_map(|sk| {
+        let (part, was) = (read(&sk.parted_beside_flanges()?)?, read(sk)?);
+        Some([(part.b, was.b), (part.a, was.a)].map(|(part, was)| part.dist(was) > 1e-6))
+    });
+    past.unwrap_or_default().map(|past| if past { crate::SetbackFrom::WholeEdge } else { crate::SetbackFrom::FreePart })
+}
+
 /// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
     sk.closes_corner_at(p).then(|| crate::sheet_surface_features::no_room_in_corner(p))
@@ -3129,6 +3172,20 @@ fn edge_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, ow
     near
 }
 
+/// [`edge_fits`] for an edge flange: where no sheet has an edge at the pick, those on which an
+/// earlier flange on part of an edge leaves one there (#46502).
+fn flange_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, owner: u64) -> Vec<SheetFit> {
+    let on = edge_fits(doc, st, name, p, owner);
+    if !on.is_empty() {
+        return on;
+    }
+    fits(doc, st, owner, 1, |s| {
+        let parted = s.parted_beside_flanges()?;
+        surface_edge_pick(st, &parted, name, p).ok()?;
+        parted.edge_off(p).or(Some(0.0))
+    })
+}
+
 /// The sheets that feature `kind`, made in component `owner`, may work on where it names no body:
 /// those its pick lies on. That is an edge for a flange (its first; `names` are its edges' saved
 /// names), a hem and a path flange, a line on a flat face for a fold and a jog, the outline for a
@@ -3142,7 +3199,7 @@ fn sheet_fits(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[Stri
     match kind {
         FeatureKind::SheetFlange { edges, .. } => {
             let Some(first) = edges.first() else { return Vec::new() };
-            let on = edge_fits(doc, st, names.first(), first.point.0, owner);
+            let on = flange_fits(doc, st, names.first(), first.point.0, owner);
             if on.is_empty() && !first.segments.is_empty() {
                 // Split into segments, a curved edge is refused for what it is.
                 return fits(doc, st, owner, 1, |s| s.curved_edge_at(first.point.0).then_some(0.0));
@@ -3280,11 +3337,11 @@ fn feature_sheet(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<
 }
 
 /// The sheet a feature on the edge at `p` works on: the named `body`'s, else the one sheet the
-/// pick is on (see [`edge_fits`] and [`one_sheet`]). `None` where that is none, or not one.
+/// pick is on (see [`flange_fits`] and [`one_sheet`]). `None` where that is none, or not one.
 pub(crate) fn edge_sheet(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, p: Vec3, owner: u64) -> Option<usize> {
     match body {
         Some(n) => st.surface_sheets.iter().position(|s| &s.body == n),
-        None => one_sheet(st, None, &edge_fits(doc, st, None, p, owner)).ok().flatten(),
+        None => one_sheet(st, None, &flange_fits(doc, st, None, p, owner)).ok().flatten(),
     }
 }
 
@@ -3763,21 +3820,30 @@ struct FlangeSourceEnd {
 /// Where edge flange `src` found its edges on `before`, the model as it was before it: on the
 /// sheet's own straight edges, wherever an earlier edit has moved them since they were picked.
 pub(super) fn flange_source(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, src: &Feature) -> Result<FlangeSource> {
-    let FeatureKind::SheetFlange { edges, start_setback, end_setback, start_extension, end_extension, .. } = &src.kind else {
+    let FeatureKind::SheetFlange { edges, start_setback, end_setback, start_extension, end_extension, setback_from, .. } = &src.kind else {
         return Err(DocError::Invalid(format!("{} is not an edge flange", src.name)));
     };
     let sheet = feature_sheet(doc, before, src)?
         .and_then(|i| before.surface_sheets.get(i))
         .ok_or_else(|| DocError::Invalid(format!("{} has no sheet to copy a flange on", src.name)))?;
     let ends = flange_ends(vals, [start_setback, end_setback], [start_extension, end_extension])?;
-    let picked =
-        edges.iter().enumerate().map(|(k, e)| surface_edge_pick(before, sheet, src.edge_names.get(k), e.point.0)).collect::<Result<Vec<_>>>()?;
+    let (picked, gaps): (Vec<_>, Vec<_>) = edges
+        .iter()
+        .enumerate()
+        .map(|(k, e)| {
+            let from = setback_from.get(k).copied().unwrap_or_default();
+            flange_edge_pick(before, sheet, src.edge_names.get(k), e.point.0, from).map(|pick| (pick.edge, pick.gaps))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
     let found = edges
         .iter()
         .zip(&picked)
-        .map(|(e, edge)| {
+        .zip(gaps)
+        .map(|((e, edge), gaps)| {
             let (pick, way) = sheet.free_edge_run(edge, e.point.0)?;
-            let own = ends.at(edge, &picked);
+            let own = ends.at(edge, &picked).measured_from_outside(gaps);
             let [start, end] = sheet.free_edge_ends(edge)?;
             let end_of =
                 |(at, bent_back): (Vec3, f64), setback: f64, extension: f64| FlangeSourceEnd { at, setback, extension, inside: setback + bent_back };
@@ -3801,6 +3867,14 @@ fn flange_ends(
     let [start, end] = setbacks;
     let [start_on, end_on] = extensions;
     Ok(crate::sheet_surface_features::FlangeEnds { setback: (length(start)?, length(end)?), extension: (length(start_on)?, length(end_on)?) })
+}
+
+/// Where the set-backs of edge `k` of the edge flange `f` are measured from.
+fn setback_from(f: &Feature, k: usize) -> [crate::SetbackFrom; 2] {
+    match &f.kind {
+        FeatureKind::SheetFlange { setback_from, .. } => setback_from.get(k).copied().unwrap_or_default(),
+        _ => Default::default(),
+    }
 }
 
 /// The set-back of a flange that ends square at the very end of its edge: more than none, which
@@ -3835,8 +3909,8 @@ fn copied_ends(
         sheet.take_cuts_into_panel_at(edge.point.0);
     }
     let mut out = Vec::with_capacity(edges.len());
-    for ((edge, from), turned) in edges.iter_mut().zip(&source.edges).zip(turned) {
-        let free = surface_edge_pick(st, &sheet, None, edge.point.0)?;
+    for (k, ((edge, from), turned)) in edges.iter_mut().zip(&source.edges).zip(turned).enumerate() {
+        let free = flange_edge_pick(st, &sheet, None, edge.point.0, setback_from(src, k))?.edge;
         let [(start, start_back), (end, end_back)] = sheet.free_edge_ends(&free)?;
         let length = start.dist(end);
         let along = |p: Vec3| distance_along(start.into(), (end - start).into(), apply_point(m, p).into()) / length;
@@ -3952,10 +4026,10 @@ pub(super) fn replay_sheet_flange(
         let target = st.body(&sheet.body).map_or(own, |b| doc.model_body_component(b));
         let m = crate::mat_mul(&relative_transform(doc, own, target).unwrap_or(crate::IDENTITY), &moved);
         let mut turned = Vec::with_capacity(source.edges.len());
-        for edge in &source.edges {
+        for (k, edge) in source.edges.iter().enumerate() {
             // A pick on a bend's line is refused there: no free edge either.
             let pick = apply_point(&m, edge.pick);
-            let Ok(Some(free)) = sheet.free_edge_at(pick) else { return Ok(None) };
+            let Ok(FlangePick { edge: free, .. }) = flange_edge_pick(st, sheet, None, pick, setback_from(src, k)) else { return Ok(None) };
             let (_, way) = sheet.free_edge_run(&free, pick)?;
             turned.push(affine::distance_along([0.0; 3], crate::apply_vector(&m, edge.way).into(), way.into()) < 0.0);
         }
@@ -4659,6 +4733,7 @@ fn sheet_eval_ending(
             k_factor,
             bend_allowance,
             open_picks,
+            setback_from,
         } => {
             let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_flange_edge(doc, st, body, f, edges, open_picks))?;
             if corners.len() > 2000 {
@@ -4757,9 +4832,15 @@ fn sheet_eval_ending(
             // Each pick's place in `edges`, which a refusal names: an edge picked again with the
             // same values is read once.
             let mut place: Vec<usize> = Vec::with_capacity(edges.len());
+            let mut gaps: Vec<(f64, f64)> = Vec::with_capacity(edges.len());
+            let mut parted_at: Vec<(usize, Vec<Vec2>)> = Vec::new();
             let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
-                let found = surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0);
+                let from = setback_from.get(k).copied().unwrap_or_default();
+                let (found, outside) = match flange_edge_pick(st, &before, f.edge_names.get(k), e.point.0, from) {
+                    Ok(FlangePick { edge, gaps }) => (Ok(edge), gaps),
+                    Err(why) => (Err(why), (0.0, 0.0)),
+                };
                 // A new pick's edge a closed corner holds says so, in place of another edge found
                 // beside it or of none found.
                 if open_picks.get(k) == Some(&true) {
@@ -4796,8 +4877,12 @@ fn sheet_eval_ending(
                         )
                     });
                 }
+                // What an earlier flange leaves of its edge is an edge of the outline while this
+                // one is laid on it.
+                parted_at.extend(sk.part_edge(&edge).map(|points| (edge.panel, points)));
                 picks.push((edge, runs));
                 place.push(k);
+                gaps.push(outside);
             }
             // A named edge of the joined body can span both halves of a doubled sheet, while the
             // sheet's free edges are each half's own: bending there bends only the half picked.
@@ -4864,7 +4949,7 @@ fn sheet_eval_ending(
             let picked: Vec<crate::sheet_surface_features::FreeEdge> = picks.iter().map(|(edge, _)| *edge).collect();
             let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = match copied {
                 Some(copied) => place.iter().map(|&k| copied.get(k).copied().unwrap_or(ends)).collect(),
-                None => picked.iter().map(|edge| ends.at(edge, &picked)).collect(),
+                None => picked.iter().zip(&gaps).map(|(edge, gaps)| ends.at(edge, &picked).measured_from_outside(*gaps)).collect(),
             };
             // Where two of the edges meet at an inside corner (a hole's, or one the outline turns
             // in at), their flanges laid flat would run into each other: a slit along the corner's
@@ -5000,6 +5085,9 @@ fn sheet_eval_ending(
                 return Err(DocError::Invalid(
                     "the junction cuts part the blank: a tear reaches an edge that another junction's cut already reaches; reduce a depth".into(),
                 ));
+            }
+            for (panel, points) in &parted_at {
+                sk.join_edge(*panel, points)?;
             }
             tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's

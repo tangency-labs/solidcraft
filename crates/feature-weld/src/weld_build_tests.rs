@@ -19748,6 +19748,70 @@ fn shaped(name: &str) -> (Vec<(&'static str, f64)>, impl Fn(&mut WeldSettings) +
     (size, edit)
 }
 
+/// A square tube `wide` across with walls `wall` thick that leans `degrees` about Y, its foot cut off at the plate's top (z 0): plate, tube.
+fn leaning_box(degrees: f64, wide: f64, wall: f64) -> [Body; 2] {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let (half, hollow) = (0.5 * wide, 0.5 * wide - wall);
+    let tube = cut(&block([-half, -half, -150.0], [half, half, 220.0]), &block([-hollow, -hollow, -151.0], [hollow, hollow, 221.0]));
+    let tube = solidcraft_kernel::transform(&tube, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), degrees.to_radians()).unwrap();
+    [block([-180.0, -180.0, -8.0], [180.0, 180.0, 0.0]), cut(&tube, &block([-400.0, -400.0, -400.0], [400.0, 400.0, 0.0]))]
+}
+
+/// W243: a fillet all around inside a square tube that leans lies inside alone, whichever wall is picked. The outer side of the wall picked
+/// got a bead too, which nobody asked for: where the ring does not build as one, its sides are laid one by one, and the other side of the
+/// wall with them, as round a web. Picked outside it lies outside alone.
+#[test]
+fn a_fillet_inside_a_leaning_square_tube_stays_inside_w243() {
+    for (degrees, wide, wall) in [(0.0, 60.0, 4.0), (1.0, 60.0, 4.0), (20.0, 60.0, 4.0), (45.0, 60.0, 4.0), (20.0, 90.0, 8.0)] {
+        let [plate, tube] = leaning_box(degrees, wide, wall);
+        let parts = [("plate", &plate), ("tube", &tube)];
+        let (half, hollow) = (0.5 * wide, 0.5 * wide - wall);
+        let along = degrees.to_radians().det_cos();
+        let laid = |at: [f64; 3]| {
+            let edge = tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0;
+            let s =
+                saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| (s.face, s.all_around) = ("flat".into(), true));
+            build_weld(&s, &parts).unwrap_or_else(|e| panic!("{degrees} degrees, {wide} x {wall}, {at:?}: {e}")).bodies
+        };
+        let inside: Vec<f64> = [[0.0, -hollow, 0.0], [0.0, hollow, 0.0], [-hollow / along, 0.0, 0.0], [hollow / along, 0.0, 0.0]]
+            .map(|at| {
+                let beads = laid(at);
+                for b in &beads {
+                    let b = b.exact_bounds().unwrap();
+                    let out = b.min.y.abs().max(b.max.y.abs());
+                    assert!(out < hollow + 0.01, "{degrees} degrees, {wide} x {wall}, {at:?}: a bead reaches {out} off the middle");
+                }
+                volume_of(&beads)
+            })
+            .into();
+        assert!(inside.iter().all(|v| (v - inside[0]).abs() < 1e-3 * inside[0]), "{degrees} degrees, {wide} x {wall}: {inside:?}");
+        let outside = laid([0.0, -half, 0.0]);
+        assert!(volume_of(&outside) > inside[0] && outside.iter().all(|b| b.exact_bounds().unwrap().max.y > half), "{degrees} degrees, outside");
+    }
+}
+
+/// W243: a web under a roof that covers its one side alone keeps the bead behind it, in lengths too. The room beside it is shut in by the part
+/// it stands on, not by a hollow of its own. Three lengths of 30 with legs of 2.5 √2 on each side: 2 x 3 x 30 x 6.25 = 1125.
+#[test]
+fn a_web_under_a_roof_keeps_the_bead_behind_it_w243() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    // a floor, a wall at y -50 and a roof from it to y -8
+    let hall = cut(&block([-100.0, -50.0, 0.0], [100.0, 50.0, 100.0]), &block([-110.0, -45.0, 5.0], [110.0, 60.0, 95.0]));
+    let hall = cut(&hall, &block([-110.0, -8.0, 5.0], [110.0, 60.0, 110.0]));
+    let web = block([-100.0, -4.0, 5.0], [100.0, 4.0, 65.0]);
+    for y in [-4.0, 4.0] {
+        let edge = web.nearest_edge([0.0, y, 5.0].into(), 1e-3).unwrap().unwrap().0;
+        let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("web", edge, [0.0, y, 5.0])])], |s| {
+            (s.face, s.all_around) = ("flat".into(), true);
+            s.spans = Some(WeldSpans { count: 3, length_mm: 30.0, pitch_mm: 60.0 });
+        });
+        let beads = build_weld(&s, &[("hall", &hall), ("web", &web)]).unwrap().bodies;
+        let near = |b: &Body| b.exact_bounds().unwrap().max.y < 0.0;
+        assert_eq!((beads.len(), beads.iter().filter(|b| near(b)).count()), (2, 1), "picked at {y}: one weld body on each side");
+        assert!((volume_of(&beads) - 1125.0).abs() < 1e-3, "picked at {y}: {}", volume_of(&beads));
+    }
+}
+
 /// W143 (AlexanderMech, 21 Dec: "needs corners obviously"), FT09: a brace on a flat square tube, leaning
 /// 45 degrees and upright, all around from any one foot edge: one closed bead with every side and
 /// corner in it. The leaning one's volume is its four wedges and four corner cones, by hand.

@@ -668,6 +668,9 @@ struct DirtyAnswer {
     differs: bool,
 }
 
+/// The most changes of only what is written on the model remembered ([`Session::callout_edits`]).
+const MAX_CALLOUT_EDITS: usize = 64;
+
 /// A body rename between two designs (see `Session::body_renames`).
 #[derive(Clone)]
 struct BodyRename {
@@ -2462,6 +2465,10 @@ pub struct Session {
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
+    /// The last edits that changed only what is written on the model
+    /// ([`Document::differs_only_in_callouts`]): the design before and after each, held weakly, so
+    /// that no other design takes its address ([`Session::only_callouts_changed_since`]).
+    callout_edits: std::collections::VecDeque<(std::sync::Weak<Document>, std::sync::Weak<Document>)>,
     body_name_change: Option<BodyNameChange>,
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
@@ -3890,6 +3897,7 @@ impl Session {
             mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
+            callout_edits: Default::default(),
             body_name_change: None,
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
@@ -7028,8 +7036,8 @@ impl Session {
         }
     }
 
-    /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
-    /// sketches' own colours or cable routes changed. Never evaluate or clear a stale model here.
+    /// Only persistent render intent, part properties, appearances, the browser's groups, drawings,
+    /// sketches' own colours, the notes and annotations or cable routes changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -7043,6 +7051,7 @@ impl Session {
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.doc.differs_only_in_callouts(&before.doc)
                 || self.sections_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
     }
@@ -7087,6 +7096,28 @@ impl Session {
         {
             cache.doc = self.doc.clone();
         }
+        if self.doc.differs_only_in_callouts(previous) {
+            if self.callout_edits.len() >= MAX_CALLOUT_EDITS {
+                self.callout_edits.pop_front();
+            }
+            self.callout_edits.push_back((Arc::downgrade(previous), Arc::downgrade(&self.doc)));
+        }
+    }
+
+    /// Whether the design is `was`, or differs from it only in what is written on the model (its
+    /// notes and annotations): what a view made of the bodies of `was` still holds. No after more
+    /// than [`MAX_CALLOUT_EDITS`] such edits, or any other.
+    pub fn only_callouts_changed_since(&self, was: &std::sync::Weak<Document>) -> bool {
+        let mut at = Arc::downgrade(&self.doc);
+        for (before, after) in self.callout_edits.iter().rev() {
+            if at.ptr_eq(was) {
+                return true;
+            }
+            if after.ptr_eq(&at) {
+                at = before.clone();
+            }
+        }
+        at.ptr_eq(was)
     }
 
     /// Only what is shown changed (hidden or shown items, a section or analysis, the selection):
@@ -8163,10 +8194,13 @@ impl Session {
         // A successful Save As Mesh already published the file. Keep its reply if Cancel came
         // in during that write.
         let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        // Check Body answers with what it found until then and says that it was cancelled.
+        let found_so_far = spec.id == "inspect.check_body" && r.is_ok();
         // Export Each Part keeps its reply too, and an error that names the files written before the
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written {
+        let kept = mesh_written || found_so_far || parts_written;
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !kept {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -9248,6 +9282,7 @@ impl Session {
             mesh_checks: self.mesh_checks.clone(),
             measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
+            callout_edits: self.callout_edits.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             contact_clear: self.contact_clear.clone(),
@@ -9573,6 +9608,7 @@ impl Session {
             mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
+            callout_edits: Default::default(),
             body_name_change: None,
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
@@ -10562,6 +10598,7 @@ impl Session {
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
         merge_hidden(&mut self.visibility.hidden_joint_origins, &start.hidden_joint_origins, &computed.visibility.hidden_joint_origins);
         self.body_renames = computed.body_renames;
+        self.callout_edits = computed.callout_edits;
         self.body_name_change = computed.body_name_change;
         // Only committed source reads cross back from the worker. A no-op read must not
         // replace a disk observation made since this evaluation began; changed source bytes
