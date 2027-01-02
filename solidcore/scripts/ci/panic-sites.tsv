@@ -464,6 +464,7 @@ crates/solidcore-kernel/src/blend/hcr.rs	-	int-div	1	proven	usize::MAX / 2	const
 crates/solidcore-blend/src/blend/law_corners.rs	LawCornerPieces::classify	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/law_corners.rs	sphere_zone	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
 crates/solidcore-blend/src/blend/law_corners.rs	sphere_zone	with_capacity	2	proven	Vec::with_capacity(9)	constant capacity
+crates/solidcore-blend/src/blend/round_into_wall.rs	contact	f64::clamp	1	proven	clamp(1.0, REACH)	constant bounds 1.0 <= REACH (3.0)
 crates/solidcore-kernel/src/boolean/merge/p2.rs	MergeState::merge_added_body	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
 crates/solidcore-kernel/src/boolean/merge/p2.rs	copy_uv_trim_curves_of_other_face	with_capacity	1	proven	Vec::with_capacity(other_uses.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/boolean/merge/p2.rs	precompute_other_faces	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory

@@ -3149,6 +3149,67 @@ fn a_chamfer_before_a_slot_stops_at_the_slot() {
     assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
 }
 
+/// #46298: a step 3 mm high across a plate, and a bracket in front of it whose arm ends on the
+/// step's side, level with its top, so the step's top edge is two edges, 16 and 18 mm long. One of
+/// them blended by more than the step is high took the other one too, with no message: 278.75 mm³
+/// for the 4 mm chamfer of either, 117.61 for the 4 mm round.
+///
+/// By hand, the chamfer's triangle along the picked edge; a solid rib in the bracket's place always
+/// gave that. A round takes at most `(1 - pi / 4) 4^2` along it, less where it stops on the plate,
+/// and so does a chamfer with Keep edges on, which may end on the step's foot: those are held
+/// between that and 0.7 of it.
+#[test]
+fn a_blend_wider_than_its_step_leaves_the_edge_beyond_a_bracket() {
+    let (chamfer, fillet) = ("solid.chamfer", "solid.fillet");
+    let round = (1.0 - PI / 4.0) * 16.0;
+    let mut wrong = Vec::new();
+    // (a rib or the bracket, where the edge is picked, the blend, its section, whether held exactly)
+    for (rib, x, command, sizes, section, held) in [
+        (false, 30.0, chamfer, json!({"distance": 2.9}), 2.9 * 2.9 / 2.0, true),
+        (false, 30.0, chamfer, json!({"distance": 3.1}), 3.1 * 3.1 / 2.0, true),
+        (false, 30.0, chamfer, json!({"distance": 4}), 8.0, true),
+        (false, 8.0, chamfer, json!({"distance": 4}), 8.0, true),
+        (true, 30.0, chamfer, json!({"distance": 4}), 8.0, true),
+        (true, 8.0, chamfer, json!({"distance": 4}), 8.0, true),
+        (false, 30.0, chamfer, json!({"distance": 4, "distance2": 2}), 4.0, true),
+        (false, 30.0, chamfer, json!({"distance": 3.1, "overflow": "keep_edges"}), 3.1 * 3.1 / 2.0, false),
+        (false, 30.0, chamfer, json!({"distance": 4, "overflow": "keep_edges"}), 8.0, false),
+        (false, 30.0, fillet, json!({"radius": 4}), round, false),
+        (false, 8.0, fillet, json!({"radius": 4}), round, false),
+        (false, 30.0, fillet, json!({"radius": 4, "overflow": "roll_past"}), round, false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        let mut joined = vec![([0.0, 10.0, 10.0], [40.0, 10.0, 3.0])];
+        if rib {
+            joined.push(([16.0, 2.0, 10.0], [6.0, 8.0, 3.0]));
+        } else {
+            joined.extend([([16.0, 2.0, 10.0], [6.0, 2.0, 3.0]), ([16.0, 4.0, 10.5], [6.0, 6.0, 2.5])]);
+        }
+        for (corner, [length, width, height]) in joined {
+            let more = json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "join", "targets": ["Plate"]});
+            run(&mut s, "solid.box", more);
+        }
+        let before = volume(&mut s);
+        let mut asked = sizes;
+        asked["edges"] = json!([[x, 10, 13]]);
+        let made = run(&mut s, command, asked.clone());
+        let off = before - volume(&mut s);
+        let (long, other) = if x > 16.0 { (18.0, 8.0) } else { (16.0, 30.0) };
+        let most = section * long;
+        let sound = if held { (off - most).abs() < 1e-6 } else { off > 0.7 * most && off < most + 1e-4 };
+        // under the arm, and on the edge that was not picked
+        let points = json!([[19, 10.1, 12.9], [other, 10.1, 12.9], [x, 10.1, 12.9]]);
+        let at = run(&mut s, "inspect.classify_points", json!({"body": "Plate", "points": points}));
+        let class = |i: usize| at["results"][i]["class"].as_str().map(str::to_owned);
+        let left = [class(0), class(1), class(2)];
+        if !sound || left != ["inside", "inside", "outside"].map(|c| Some(c.to_owned())) {
+            wrong.push(format!("rib {rib}, {command} {asked}: {off} off, by hand {most}; {left:?}: {made}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `fillet-pin-on-low-step-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36291): a step 10 x 10 and
 /// 0.2 high on a 20 x 10 x 20 block, a pin 0.4 x 0.4 x 3 on it 0.5 to 0.9 from its top edge, and
 /// that edge rounded 1. The round rolls past the step's foot and took all the material under the

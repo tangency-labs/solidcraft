@@ -1,0 +1,1 @@
+blend: a chamfer or fillet larger than the step its edge runs along ends at an arm level with the top of the step, where it also cut the edge beyond the arm, which was not picked, and ran on under the arm (#46298)
