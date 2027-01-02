@@ -66,6 +66,10 @@ resource fails clearly. A complete design carries both.
 | CPU raytrace | `resource`, `rotation_rad`, `intensity`, `samples` | Rotation magnitude ≤1,000,000 radians; intensity 0..64; samples 1/4/16/64; source must declare exact sRGB/D65 primaries |
 | GPU path | `resource`, `rotation_rad`, `intensity`, `assume_linear_srgb` | Rotation magnitude ≤1,000,000 radians; intensity 0..100; declared primaries must match the existing GPU sRGB/D65 tolerance; an undeclared source requires explicit `true` |
 
+Either may also carry `mirrored`. `false` reads the picture's columns clockwise
+seen from above, from +X; a capture saves that. Left out, it is `true`, the
+left-for-right reading of earlier releases, which the built-in maps are authored for.
+
 Capture defaults to rotation 0, intensity 1, CPU samples 16 and GPU assumption
 false. The CPU command rejects the GPU-only assumption key, including false/null;
 GPU rejects the CPU-only samples key, including null. The saved HDR DTO requires

@@ -429,7 +429,7 @@ mod tests {
                     transparent_background: false,
                     options: Box::new(CpuJob {
                         lights: Some(Vec::new()),
-                        hdr: Some(CpuHdrEnvironment { resource: id, rotation_rad: 0.75, intensity: 2.0, samples: 64 }),
+                        hdr: Some(CpuHdrEnvironment { resource: id, rotation_rad: 0.75, intensity: 2.0, samples: 64, mirrored: true }),
                         ..Default::default()
                     }),
                 }),
@@ -444,7 +444,7 @@ mod tests {
                     transparent_background: true,
                     options: Box::new(GpuJob {
                         samples: 37,
-                        hdr: Some(GpuHdrEnvironment { resource: id, rotation_rad: -0.5, intensity: 3.0, assume_linear_srgb: false }),
+                        hdr: Some(GpuHdrEnvironment { resource: id, rotation_rad: -0.5, intensity: 3.0, assume_linear_srgb: false, mirrored: true }),
                         ..Default::default()
                     }),
                 }),
@@ -563,6 +563,25 @@ mod tests {
         assert!(Document::from_json("{\"render\":null}").is_err());
     }
 
+    /// A setup saved before #46404 has no `mirrored`: it keeps the reading it was saved with.
+    #[test]
+    fn a_saved_hdr_without_mirrored_keeps_the_earlier_reading() {
+        use crate::render_resources::{CpuHdrEnvironment, GpuHdrEnvironment};
+        let id = crate::render_resources::HdrId::of(b"picture");
+        let cpu = serde_json::json!({"resource":id,"rotation_rad":0.5,"intensity":1.0,"samples":16});
+        let gpu = serde_json::json!({"resource":id,"rotation_rad":0.5,"intensity":1.0,"assume_linear_srgb":false});
+        let old_cpu: CpuHdrEnvironment = serde_json::from_value(cpu.clone()).unwrap();
+        let old_gpu: GpuHdrEnvironment = serde_json::from_value(gpu.clone()).unwrap();
+        assert!(old_cpu.mirrored && old_gpu.mirrored);
+        assert_eq!(serde_json::to_value(old_cpu).unwrap(), cpu);
+        assert_eq!(serde_json::to_value(old_gpu).unwrap(), gpu);
+        let new_cpu = CpuHdrEnvironment { mirrored: false, ..old_cpu };
+        let new_gpu = GpuHdrEnvironment { mirrored: false, ..old_gpu };
+        assert_eq!(serde_json::to_value(new_cpu).unwrap()["mirrored"], false);
+        assert_eq!(serde_json::from_value::<CpuHdrEnvironment>(serde_json::to_value(new_cpu).unwrap()).unwrap(), new_cpu);
+        assert_eq!(serde_json::from_value::<GpuHdrEnvironment>(serde_json::to_value(new_gpu).unwrap()).unwrap(), new_gpu);
+    }
+
     #[test]
     fn embedded_hdr_references_enforce_method_color_and_environment_controls() {
         use crate::render_resources::{CpuHdrEnvironment, GpuHdrEnvironment, HdrResource, HdrResources};
@@ -571,9 +590,9 @@ mod tests {
         undeclared.extend_from_slice(&declared[declared.len() - 32..]);
         let mut resources = HdrResources::default();
         let id = resources.insert(HdrResource::new(undeclared).unwrap()).unwrap();
-        let mut cpu = CpuHdrEnvironment { resource: id, rotation_rad: 0.0, intensity: 1.0, samples: 16 };
+        let mut cpu = CpuHdrEnvironment { resource: id, rotation_rad: 0.0, intensity: 1.0, samples: 16, mirrored: true };
         assert!(cpu.validate_resource(&resources).unwrap_err().to_string().contains("primaries"));
-        let mut gpu = GpuHdrEnvironment { resource: id, rotation_rad: 0.0, intensity: 1.0, assume_linear_srgb: false };
+        let mut gpu = GpuHdrEnvironment { resource: id, rotation_rad: 0.0, intensity: 1.0, assume_linear_srgb: false, mirrored: true };
         assert!(gpu.validate_resource(&resources).is_err());
         gpu.assume_linear_srgb = true;
         gpu.validate_resource(&resources).unwrap();

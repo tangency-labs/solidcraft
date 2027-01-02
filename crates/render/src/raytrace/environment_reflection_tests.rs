@@ -9,7 +9,7 @@ fn environment(bright: bool, rotation: f64) -> EnvironmentInput {
     for i in 0..8 {
         bytes.extend_from_slice(&if bright { if i == 0 { [128, 64, 16, 133] } else { [0; 4] } } else { [128, 64, 32, 129] });
     }
-    EnvironmentInput::new(HdrSource::new(bytes).unwrap(), rotation, 1.0, 64).unwrap()
+    EnvironmentInput::new(HdrSource::new(bytes).unwrap(), rotation, 1.0, 64).unwrap().mirrored(true) // the references put column 0 to 1 at +X to +Y
 }
 fn scene(normal: Vec3) -> ProductScene {
     let normal = normal / normal.len();

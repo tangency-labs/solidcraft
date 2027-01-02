@@ -27,6 +27,7 @@ use super::{HdrError, HdrErrorCode, HdrSource, Result};
 pub struct EnvironmentInput {
     source: HdrSource,
     info: EnvironmentInfo,
+    mirrored: bool,
 }
 impl EnvironmentInput {
     pub fn new(source: HdrSource, rotation: f64, intensity: f64, samples: u32) -> Result<Self> {
@@ -44,7 +45,12 @@ impl EnvironmentInput {
             samples,
             color_policy: EnvironmentColorPolicy::ExplicitLinearSrgbD65,
         };
-        Ok(Self { source, info })
+        Ok(Self { source, info, mirrored: false })
+    }
+    /// As [`super::environment::EnvironmentSource::mirrored`].
+    pub fn mirrored(mut self, mirrored: bool) -> Self {
+        self.mirrored = mirrored;
+        self
     }
     pub fn metadata(&self) -> EnvironmentInfo {
         self.info.clone()
@@ -81,7 +87,7 @@ impl EnvironmentInput {
         if decoder.capacity() != 1 {
             return Err(HdrError::new(HdrErrorCode::LimitExceeded, "HDR decoder state capacity exceeds admission"));
         }
-        decoder.push(HdrDecodeTask::new(self.source)?);
+        decoder.push(HdrDecodeTask::new(self.source)?.reversed_rows(!self.mirrored));
         Ok(EnvironmentState {
             decoder,
             decoded: None,

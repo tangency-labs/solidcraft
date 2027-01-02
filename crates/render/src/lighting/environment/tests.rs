@@ -198,3 +198,50 @@ fn subnormal_positive_alias_probabilities_keep_gpu_bytes_and_use_cpu_uniform_sup
     assert_eq!(rgb, [1e-39; 3]);
     assert_eq!(pdf, (1.0 / (4.0 * PI)) as f32);
 }
+
+/// A 2:1 picture, black but for a bright patch a quarter of the width from its left edge, at
+/// half height: seen from inside, that is to the right of +X, so at -Y (#46404).
+fn quarter_patch() -> Vec<u8> {
+    let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 32 +X 64\n".to_vec();
+    for row in 0..32 {
+        for column in 0..64 {
+            let lit = (14..18).contains(&row) && (14..18).contains(&column);
+            bytes.extend_from_slice(if lit { &[128, 128, 128, 135] } else { &[0, 0, 0, 0] });
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_pictures_columns_go_clockwise_seen_from_above_unless_mirrored() {
+    for (mirrored, lit) in [(false, -Vec3::Y), (true, Vec3::Y)] {
+        let source = EnvironmentSource::hdr(quarter_patch(), 0.0, 1.0, false).unwrap().mirrored(mirrored);
+        assert_eq!(source.info().mirrored, mirrored);
+        let prepared = source.prepare(&CancelToken::default()).unwrap();
+        assert_eq!(prepared.evaluate(lit).unwrap().0, [64.0; 3], "mirrored {mirrored}");
+        assert_eq!(prepared.evaluate(-lit).unwrap().0, [0.0; 3], "mirrored {mirrored}");
+    }
+}
+
+#[cfg(feature = "raytrace-cpu")]
+#[test]
+fn the_cpu_ray_tracer_reads_a_picture_the_same_way_round() {
+    use crate::lighting::environment_input::EnvironmentInput;
+    use solidcraft_geom::prelude::*;
+    for (mirrored, lit) in [(false, -Vec3::Y), (true, Vec3::Y)] {
+        for importance in [false, true] {
+            let input = EnvironmentInput::new(HdrSource::new(quarter_patch()).unwrap(), 0.0, 1.0, 1).unwrap().mirrored(mirrored);
+            let mut state = input.begin(importance, false).unwrap();
+            while !state.ready() {
+                state.prepare_one(|| false).unwrap();
+            }
+            let view = state.view().unwrap();
+            assert_eq!(view.radiance_linear_srgb(lit).unwrap(), Vec3::new(64.0, 64.0, 64.0), "mirrored {mirrored}");
+            assert_eq!(view.radiance_linear_srgb(-lit).unwrap(), Vec3::ZERO, "mirrored {mirrored}");
+            if importance {
+                let sample = view.sample([0.5, 0.5]).unwrap();
+                assert!(sample.direction.dot(lit) > 0.9, "mirrored {mirrored}: {:?}", sample.direction);
+            }
+        }
+    }
+}

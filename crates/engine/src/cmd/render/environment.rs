@@ -89,6 +89,8 @@ pub(super) enum Input {
         intensity: f64,
         #[serde(default)]
         assume_linear_srgb: bool,
+        #[serde(default)]
+        mirrored: bool,
     },
     EmbeddedHdr {
         resource: HdrId,
@@ -98,6 +100,8 @@ pub(super) enum Input {
         intensity: f64,
         #[serde(default)]
         assume_linear_srgb: bool,
+        #[serde(default)]
+        mirrored: bool,
     },
     Sky {
         #[serde(default)]
@@ -114,8 +118,10 @@ impl Input {
             Self::BuiltinHdr { id, rotation_rad, intensity } => {
                 let resource = super::library::hdr_resource(id, command)?;
                 EnvironmentSource::from_hdr(resource.source(), super::library::hdr_rotation(*rotation_rad, command)?, *intensity, false)
+                    // The built-in maps are authored with their columns towards +Y.
+                    .map(|source| source.mirrored(true))
             }
-            Self::Hdr { path, expected_sha256, rotation_rad, intensity, assume_linear_srgb } => {
+            Self::Hdr { path, expected_sha256, rotation_rad, intensity, assume_linear_srgb, mirrored } => {
                 if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
                     return Err(bad(command, "bounded HDR path required"));
                 }
@@ -123,11 +129,11 @@ impl Input {
                 if expected_sha256.is_some_and(|id| id != HdrId::of(&bytes)) {
                     return Err(bad(command, "HDR file changed since selection; inspect and select it again"));
                 }
-                EnvironmentSource::hdr(bytes, *rotation_rad, *intensity, *assume_linear_srgb)
+                EnvironmentSource::hdr(bytes, *rotation_rad, *intensity, *assume_linear_srgb).map(|source| source.mirrored(*mirrored))
             }
-            Self::EmbeddedHdr { resource, rotation_rad, intensity, assume_linear_srgb } => {
+            Self::EmbeddedHdr { resource, rotation_rad, intensity, assume_linear_srgb, mirrored } => {
                 let source = resources.required(resource).map_err(|e| bad(command, e.to_string()))?;
-                EnvironmentSource::from_hdr(source.source(), *rotation_rad, *intensity, *assume_linear_srgb)
+                EnvironmentSource::from_hdr(source.source(), *rotation_rad, *intensity, *assume_linear_srgb).map(|source| source.mirrored(*mirrored))
             }
             Self::Sky { gradient, rotation_rad, intensity } => EnvironmentSource::sky(*gradient, *rotation_rad, *intensity),
         }

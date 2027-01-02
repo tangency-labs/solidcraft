@@ -48,7 +48,10 @@ is set. No HDR values are tone mapped before lighting. Intensity is 0..100 and
 rotation is a finite bounded angle in radians about Z.
 
 Equirectangular +Z is the north pole, -Z the south pole. Column zero begins at +X;
-columns run toward +Y. Positive rotation turns the image about +Z. Horizontal
+columns run clockwise seen from above (toward -Y first), as for someone standing
+inside the picture. `"mirrored": true` runs them toward +Y, as earlier releases
+did: setups saved without the field keep that, and the built-in maps are authored
+for it. Positive rotation turns the image about +Z. Horizontal
 coordinates wrap; polar rows do not repeat. Map radiance replaces the constant
 `lighting.environment` when a map is supplied. Rectangle and sun emitters remain
 additive. The camera backplate remains the request's background; environment

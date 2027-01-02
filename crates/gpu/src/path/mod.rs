@@ -358,11 +358,12 @@ struct EnvironmentKey {
     kind: &'static str,
     width: u32,
     height: u32,
+    mirrored: bool,
 }
 impl EnvironmentKey {
     fn of(source: &solidcraft_render::lighting::environment::EnvironmentSource) -> Self {
         let info = source.info();
-        Self { source_sha256: info.source_sha256.clone(), kind: info.kind, width: info.width, height: info.height }
+        Self { source_sha256: info.source_sha256.clone(), kind: info.kind, width: info.width, height: info.height, mirrored: info.mirrored }
     }
 }
 

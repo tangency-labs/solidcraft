@@ -57,6 +57,8 @@ pub struct EnvironmentInfo {
     pub color_policy: &'static str,
     pub rotation_rad: f64,
     pub intensity: f64,
+    /// See [`EnvironmentSource::mirrored`].
+    pub mirrored: bool,
 }
 #[derive(Clone)]
 enum Source {
@@ -103,6 +105,7 @@ impl EnvironmentSource {
             color_policy,
             rotation_rad,
             intensity,
+            mirrored: false,
         };
         let value = Self { source: Source::Hdr(source), info, retained_bytes, prepared: Arc::new(OnceLock::new()) };
         value.validate()?;
@@ -128,10 +131,22 @@ impl EnvironmentSource {
                 color_policy: "authored_linear_srgb_d65",
                 rotation_rad,
                 intensity,
+                mirrored: false,
             },
         };
         value.validate()?;
         Ok(value)
+    }
+    /// How an HDR picture's columns go round. By default they go clockwise seen from above,
+    /// from +X, as for someone standing inside the picture. `true` is the reading of earlier
+    /// releases, towards +Y, which shows the picture left for right: saved setups keep it, and
+    /// the built-in maps are authored for it. A sky has no columns and is not changed.
+    pub fn mirrored(mut self, mirrored: bool) -> Self {
+        if self.info.mirrored != mirrored && matches!(self.source, Source::Hdr(_)) {
+            self.info.mirrored = mirrored;
+            self.prepared = Arc::new(OnceLock::new());
+        }
+        self
     }
     pub fn info(&self) -> &EnvironmentInfo {
         &self.info
@@ -168,7 +183,7 @@ impl EnvironmentSource {
         }
         let pixels = match &self.source {
             Source::Hdr(source) => {
-                let mut task = HdrDecodeTask::new(source.clone()).map_err(|e| invalid(e.to_string()))?;
+                let mut task = HdrDecodeTask::new(source.clone()).map_err(|e| invalid(e.to_string()))?.reversed_rows(!self.info.mirrored);
                 let decoded = loop {
                     cancel.check()?;
                     match task.step(16384, || cancel.is_cancelled()).map_err(|e| {
@@ -516,11 +531,12 @@ struct PreparedEnvKey {
     width: u32,
     height: u32,
     source_sha256: String,
+    mirrored: bool,
 }
 
 impl PreparedEnvKey {
     fn from_info(info: &EnvironmentInfo) -> Self {
-        Self { kind: info.kind, width: info.width, height: info.height, source_sha256: info.source_sha256.clone() }
+        Self { kind: info.kind, width: info.width, height: info.height, source_sha256: info.source_sha256.clone(), mirrored: info.mirrored }
     }
 }
 
@@ -637,13 +653,13 @@ mod cache_tests {
         let mut cache = PreparedEnvCache::default();
         let dummy = PreparedEnvironment::new(4, 2, vec![[1.0; 3]; 8], &CancelToken::default()).unwrap();
         for idx in 0..8u32 {
-            let key = PreparedEnvKey { kind: "radiance_hdr", width: 4, height: 2, source_sha256: format!("{idx:064x}") };
+            let key = PreparedEnvKey { kind: "radiance_hdr", width: 4, height: 2, source_sha256: format!("{idx:064x}"), mirrored: false };
             cache.insert(key, 1024, dummy.clone());
         }
         assert_eq!(cache.entries.len(), MAX_PREPARED_ENV_ENTRIES);
         assert_eq!(cache.total_bytes, MAX_PREPARED_ENV_ENTRIES * 1024);
 
-        let oversized_key = PreparedEnvKey { kind: "radiance_hdr", width: 4, height: 2, source_sha256: "f".repeat(64) };
+        let oversized_key = PreparedEnvKey { kind: "radiance_hdr", width: 4, height: 2, source_sha256: "f".repeat(64), mirrored: false };
         cache.insert(oversized_key.clone(), MAX_CACHED_ENV_ENTRY_BYTES + 1, dummy);
         assert!(cache.get(&oversized_key).is_none());
     }

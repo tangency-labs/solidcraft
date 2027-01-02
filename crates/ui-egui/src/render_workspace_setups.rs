@@ -150,6 +150,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                             rotation_rad: view.cpu.rotation_rad,
                             intensity: view.cpu.intensity,
                             samples: view.cpu.samples,
+                            mirrored: view.cpu.hdr.mirrored(),
                         })
                     } else {
                         None
@@ -205,6 +206,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                             rotation_rad: studio.rotation_rad,
                             intensity: studio.intensity,
                             assume_linear_srgb: studio.assume_linear_srgb,
+                            mirrored: studio.hdr.mirrored(),
                         })
                     } else {
                         None
@@ -398,7 +400,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             }
             if let Some(environment) = options.hdr {
                 view.cpu.environment = cpu::Environment::Hdr;
-                view.cpu.hdr = hdr::Input::EmbeddedResource { resource: environment.resource };
+                view.cpu.hdr = hdr::Input::saved(environment.resource, environment.mirrored);
                 view.cpu.rotation_rad = environment.rotation_rad;
                 view.cpu.intensity = environment.intensity;
                 view.cpu.samples = environment.samples;
@@ -451,7 +453,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             }
             if let Some(environment) = options.hdr {
                 view.studio.environment = studio::Environment::Hdr;
-                view.studio.hdr = hdr::Input::EmbeddedResource { resource: environment.resource };
+                view.studio.hdr = hdr::Input::saved(environment.resource, environment.mirrored);
                 view.studio.rotation_rad = environment.rotation_rad;
                 view.studio.intensity = environment.intensity;
                 view.studio.assume_linear_srgb = environment.assume_linear_srgb;

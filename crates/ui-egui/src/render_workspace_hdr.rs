@@ -35,25 +35,38 @@ pub(super) enum Input {
     EmbeddedResource {
         resource: HdrId,
     },
+    /// An embedded resource whose setup keeps the left-for-right reading of earlier releases.
+    MirroredResource {
+        resource: HdrId,
+    },
 }
 
 impl Input {
     pub fn resource(&self) -> Option<HdrId> {
         match self {
             Self::FileCaptured { metadata, .. } => Some(metadata.sha256),
-            Self::EmbeddedResource { resource } => Some(*resource),
+            Self::EmbeddedResource { resource } | Self::MirroredResource { resource } => Some(*resource),
             Self::Empty | Self::FilePending { .. } => None,
         }
     }
 
     pub fn embedded(&self) -> bool {
-        matches!(self, Self::EmbeddedResource { .. })
+        matches!(self, Self::EmbeddedResource { .. } | Self::MirroredResource { .. })
+    }
+
+    /// An embedded resource as a saved setup reads it.
+    pub fn saved(resource: HdrId, mirrored: bool) -> Self {
+        if mirrored { Self::MirroredResource { resource } } else { Self::EmbeddedResource { resource } }
+    }
+
+    pub fn mirrored(&self) -> bool {
+        matches!(self, Self::MirroredResource { .. })
     }
 
     fn path(&self) -> &str {
         match self {
             Self::FilePending { path } | Self::FileCaptured { path, .. } => path,
-            Self::Empty | Self::EmbeddedResource { .. } => "",
+            Self::Empty | Self::EmbeddedResource { .. } | Self::MirroredResource { .. } => "",
         }
     }
 }
@@ -139,13 +152,16 @@ pub(super) fn request(app: &SolveApp, target: Target) -> Result<Value, String> {
             }
             Ok(value)
         }
-        Input::EmbeddedResource { resource } => {
+        Input::EmbeddedResource { resource } | Input::MirroredResource { resource } => {
             if app.session.doc.render.resources.get(resource).is_none() {
                 return Err(tr!(app, "render.hdr_resource_missing").to_string());
             }
             let mut value = json!({"resource":resource});
             if target == Target::Gpu {
                 value["kind"] = json!("embedded_hdr");
+            }
+            if input(app, target).mirrored() {
+                value["mirrored"] = json!(true);
             }
             Ok(value)
         }
@@ -156,7 +172,7 @@ pub(super) fn request(app: &SolveApp, target: Target) -> Result<Value, String> {
 pub(super) fn metadata(app: &SolveApp, target: Target) -> Option<Metadata> {
     match input(app, target) {
         Input::FileCaptured { metadata, .. } => Some(*metadata),
-        Input::EmbeddedResource { resource } => {
+        Input::EmbeddedResource { resource } | Input::MirroredResource { resource } => {
             let entry = app.session.doc.render.resources.get(resource)?;
             let info = entry.info();
             Some(Metadata { sha256: *resource, width: info.width, height: info.height, encoded_bytes: info.encoded_bytes, primaries: info.primaries })
