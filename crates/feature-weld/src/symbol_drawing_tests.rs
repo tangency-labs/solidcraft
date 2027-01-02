@@ -13,6 +13,7 @@ fn fillet(size: f64) -> WeldSide {
         gap_mm: None,
         angle_deg: None,
         fillet: None,
+        groove_depth_mm: None,
     }
 }
 
@@ -98,6 +99,98 @@ fn a_groove_sign_carries_its_root_gap_and_included_angles() {
     f.mark_groove(Some(2.0), [Some(50.0), None]);
     assert_eq!(f.arrow_side, Some(fillet(5.0)), "a fillet has no groove");
     assert!(WeldSide { gap_mm: Some(2.0), ..fillet(5.0) }.validate().is_err());
+}
+
+/// A groove's depth stands left of its weld size under AWS: the two examples of Modern Welding
+/// (12th ed.) Fig. 3-30, 13 deep welded 13 deep, and 10 deep on both sides of a 25 plate welded
+/// 16 deep. A weld may also reach less deep than its groove. ISO writes the weld's depth alone, its
+/// drawing the same with a groove depth as without.
+#[test]
+fn a_groove_s_depth_stands_left_of_its_weld_size_under_aws_only() {
+    let side = |kind: &str, groove: Option<f64>, weld: f64| -> WeldSide {
+        let mut v = serde_json::json!({"kind": kind, "size": {"kind": "butt_penetration", "mm": weld}, "length_mm": null, "intermittent": null, "contour": null});
+        if let Some(groove) = groove {
+            v["groove_depth_mm"] = groove.into();
+        }
+        serde_json::from_value(v).unwrap()
+    };
+    let weld =
+        |arrow: WeldSide, other: Option<WeldSide>| Weld { arrow_side: Some(arrow), other_side: other, all_round: false, field: false, tail: None };
+    let iso = [a(IdentificationLine::Below), a(IdentificationLine::Above), Convention::Iso2553_2019B];
+    for kind in ["single_v_butt", "single_bevel_butt", "v_broad_root_butt", "bevel_broad_root_butt", "single_u_butt", "single_j_butt"] {
+        let one = weld(side(kind, Some(13.0), 13.0), None);
+        assert_eq!(label(&draw(&one, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "13(13)", "{kind}");
+        for c in iso {
+            assert_eq!(draw(&one, c), draw(&weld(side(kind, None, 13.0), None), c), "{kind}");
+        }
+    }
+    let v = |groove, weld| side("single_v_butt", groove, weld);
+    let both = draw(&weld(v(Some(10.0), 16.0), Some(v(Some(10.0), 16.0))), Convention::AwsA2_4_2020);
+    for side in [Side::Arrow, Side::Other] {
+        assert_eq!(label(&both, TextRole::Size(side)).text, "10(16)");
+    }
+    // a deeper groove than its weld on one side, none given on the other
+    let mixed = weld(v(Some(10.0), 7.5), Some(v(None, 7.5)));
+    let d = draw(&mixed, Convention::AwsA2_4_2020);
+    assert_eq!((label(&d, TextRole::Size(Side::Arrow)).text.as_str(), label(&d, TextRole::Size(Side::Other)).text.as_str()), ("10(7.5)", "(7.5)"));
+    // ISO A draws two sides alike with no dashed line, whatever their grooves' depths
+    for c in iso {
+        assert_eq!(draw(&mixed, c), draw(&weld(v(None, 7.5), Some(v(None, 7.5))), c));
+    }
+    // the profile's number format writes both
+    let comma = |n: f64| Ok((format!("{n:.1}").replace('.', ","), (n * 10.0).round() / 10.0));
+    let d = mixed.draw(Convention::AwsA2_4_2020, Style::default(), comma, metric).unwrap();
+    assert_eq!(label(&d, TextRole::Size(Side::Arrow)).text, "10,0(7,5)");
+    assert!(mixed.text().unwrap().starts_with("arrow: single-V butt, butt penetration=7.5 mm, groove depth=10 mm; other: single-V butt"));
+    // none given saves nothing, so an older record reads and saves as it did
+    let saved = |s: &WeldSide| serde_json::to_value(s).unwrap();
+    assert!(saved(&v(None, 7.5)).get("groove_depth_mm").is_none());
+    assert_eq!(saved(&v(Some(10.0), 7.5))["groove_depth_mm"], 10.0);
+}
+
+/// A weld edited apart from its groove keeps the depth given with its symbol: the symbol built again
+/// takes it on the side and for the groove it was given for, while that side has a weld size.
+#[test]
+fn a_symbol_built_again_keeps_the_groove_depths_given() {
+    let v = |size, depth| WeldSide { kind: Kind::SingleVButt, size, length_mm: None, groove_depth_mm: depth, ..fillet(5.0) };
+    let weld = |arrow, other| Weld { arrow_side: Some(arrow), other_side: other, all_round: false, field: false, tail: None };
+    let size = |mm| Some(Size::ButtPenetration(mm));
+    let given = weld(v(size(16.0), Some(10.0)), Some(v(size(7.0), None))).groove_depths();
+    let kept = |mut built: Weld| {
+        built.keep_groove_depths(given);
+        built.validate().unwrap();
+        [built.arrow_side, built.other_side].map(|side| side.and_then(|s| s.groove_depth_mm))
+    };
+    assert_eq!(kept(weld(v(size(14.0), None), Some(v(size(7.0), None)))), [Some(10.0), None]);
+    let both = weld(v(size(16.0), Some(10.0)), Some(v(size(7.0), Some(6.0)))).groove_depths();
+    let mut built = weld(v(size(14.0), None), Some(v(size(8.0), None)));
+    built.keep_groove_depths(both);
+    assert_eq!(built.groove_depths(), [Some((Kind::SingleVButt, 10.0)), Some((Kind::SingleVButt, 6.0))]);
+    assert_eq!(kept(weld(v(None, None), None)), [None, None], "welded through: no size to stand beside");
+    assert_eq!(kept(weld(WeldSide { kind: Kind::SingleJButt, ..v(size(16.0), None) }, None)), [None, None], "another groove");
+    assert_eq!(kept(weld(fillet(5.0), None)), [None, None]);
+}
+
+/// A groove depth is a cut groove's, beside its weld size, and a dimension like any other.
+#[test]
+fn a_groove_depth_needs_a_prepared_groove_and_its_weld_size() {
+    for kind in EVERY_KIND {
+        let side = WeldSide { kind, size: Some(Size::ButtPenetration(5.0)), length_mm: None, groove_depth_mm: Some(4.0), ..fillet(5.0) };
+        let prepared = kind.is_butt() && !matches!(kind, Kind::SquareButt | Kind::FlareVButt | Kind::FlareBevelButt);
+        assert_eq!(side.validate().is_ok(), prepared, "{kind:?}");
+    }
+    let v = WeldSide { kind: Kind::SingleVButt, size: None, length_mm: None, groove_depth_mm: Some(4.0), ..fillet(5.0) };
+    assert!(v.validate().is_err(), "no weld size beside it");
+    let v = WeldSide { size: Some(Size::ButtPenetration(5.0)), ..v };
+    for wrong in [0.0, -4.0, f64::NAN, f64::INFINITY, 100_001.0] {
+        assert!(WeldSide { groove_depth_mm: Some(wrong), ..v.clone() }.validate().is_err(), "{wrong}");
+    }
+    // one that rounds to nothing on the drawing is refused there, as every dimension is
+    let small =
+        Weld { arrow_side: Some(WeldSide { groove_depth_mm: Some(0.01), ..v }), other_side: None, all_round: false, field: false, tail: None };
+    let whole = |value: f64| Ok((format!("{value:.0}"), value.round()));
+    assert!(small.draw(Convention::AwsA2_4_2020, Style::default(), whole, metric).is_err());
+    assert!(small.draw(Convention::Iso2553_2019B, Style::default(), whole, metric).is_ok());
 }
 
 fn note() -> Weld {
@@ -549,6 +642,62 @@ fn a_tail_item_with_a_slash_of_its_own_stays_whole_w550() {
     let items = ["135", "AWS A5.18/A5.18M ER70S-6", "WPS 12/3", "grind 1/4 flush", "in 3 lengths"];
     assert_eq!(s.tail_items(&items.join("/")), items);
     assert_eq!(s.tail_items("1350 / see note//WPS 12/3 /PA/"), ["1350", "see note", "WPS 12/3", "PA"]);
+}
+
+/// W220: the tail writes `WPS` before a procedure's name once: not where the name starts with that word itself, or with the
+/// `pWPS` of a preliminary procedure, in capitals or not. Another word that only starts so is a name like any other.
+#[test]
+fn a_procedure_with_wps_in_its_name_is_named_once_in_the_tail_w220() {
+    for (name, shown) in [
+        ("017", "WPS 017"),
+        ("WPS-017", "WPS-017"),
+        (" WPS 12/3 ", "WPS 12/3"),
+        ("wps017", "wps017"),
+        ("pWPS-017", "pWPS-017"),
+        ("PWPS 4", "PWPS 4"),
+        ("WPS", "WPS"),
+        ("WPSX-3", "WPS WPSX-3"),
+        ("Shop WPS 7", "WPS Shop WPS 7"),
+    ] {
+        let s = crate::weld::WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            process: Some("135".into()),
+            wps: Some(name.into()),
+            tail_text: Some("grind".into()),
+            ..Default::default()
+        };
+        let tail = s.symbol().unwrap().tail.unwrap();
+        assert_eq!(tail, format!("135/{shown}/grind"), "{name}");
+        assert_eq!(s.tail_items(&tail), ["135", shown, "grind"], "{name}");
+        // A weld saved before this has the name after a second `WPS` in its symbol: one item too.
+        let saved = format!("WPS {}", name.trim());
+        assert_eq!(s.tail_items(&format!("135/{saved}/grind")), ["135", &saved, "grind"], "{name}");
+    }
+    // a filler named as the procedure starts keeps its own item, also in a symbol saved before this
+    for (wps, saved) in [("WPS/WPS", "WPS WPS/WPS"), ("WPS/017", "WPS WPS/017"), ("WPS", "WPS WPS")] {
+        let s = crate::weld::WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            process: Some("135".into()),
+            filler: Some("WPS".into()),
+            wps: Some(wps.into()),
+            tail_text: Some("grind".into()),
+            ..Default::default()
+        };
+        let tail = s.symbol().unwrap().tail.unwrap();
+        assert_eq!(tail, format!("135/WPS/{wps}/grind"));
+        assert_eq!(s.tail_items(&tail), ["135", "WPS", wps, "grind"]);
+        assert_eq!(s.tail_items(&format!("135/WPS/{saved}/grind")), ["135", "WPS", saved, "grind"]);
+    }
+    let unnamed = crate::weld::WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("a".to_owned(), 3.0)].into(),
+        process: Some("135".into()),
+        wps: Some("  ".into()),
+        ..Default::default()
+    };
+    assert_eq!(unnamed.symbol().unwrap().tail.as_deref(), Some("135"));
 }
 
 /// W207: a weld nut's symbol has the resistance spot's sign without a size, and names the nut after the process; its
@@ -1512,6 +1661,7 @@ fn spots_in_series_are_written_n_e() {
             gap_mm: None,
             angle_deg: None,
             fillet: None,
+            groove_depth_mm: None,
         };
         let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
         let d = draw(&n, a(IdentificationLine::Below));

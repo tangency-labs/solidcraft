@@ -773,6 +773,60 @@ fn a_weighted_profile_tapers_to_its_volume() {
     }
 }
 
+/// #23836 with #34064: two weighted quarters of a circle of radius 5 about (5, 0), the second
+/// starting 5e-6 mm beside the first one's end, which the sketch takes for one corner and the
+/// kernel's draft does not. Closed by the lines y = -5, x = 0 and y = 5 they taper on every route:
+/// one side, two with opposite tapers, two with one of them straight, and as a cut.
+///
+/// By hand: `d` inside the profile lies the rectangle 5 - d by 2 (5 - d) and half a circle of radius
+/// 5 - d, so its area is `(2 + π/2) (5 - d)²`, also for `d` below 0, where the corners at x = 0 are
+/// closed by the lines run on. With d = 0 to ∓1 over the height 10 the volume is that factor times
+/// 10 (5³ - 4³) / 3 or 10 (6³ - 5³) / 3, and times 250 without a taper: 726.062, 1083.142 and
+/// 892.699. The chords stay within 0.0071 mm (a thousandth of a quarter's size) of 5π mm of curve
+/// over each 10 mm of height, 1.12 mm³ a side.
+#[test]
+fn weighted_splines_a_hair_apart_taper_on_every_route() {
+    let lean = (0.1f64).det_atan().to_degrees();
+    let (shrunk, grown, straight) = (726.062, 1083.142, 892.699);
+    let k = std::f64::consts::SQRT_2;
+    let (side, w) = (5.0 * k / (1.0 + k), (1.0 + k) / 3.0);
+    let gap = 5e-6;
+    let lower = [[5.0, -5.0], [5.0 + side, -5.0], [10.0, -side], [10.0, 0.0]];
+    let upper = [[10.0 + gap, 0.0], [10.0, side], [5.0 + side, 5.0], [5.0, 5.0]];
+    let cases = [
+        (json!({"distance": 10, "taper": -lean}), shrunk, 1.12),
+        (json!({"distance": 10, "taper": lean}), grown, 1.12),
+        (json!({"distance": 10, "distance2": 10, "taper": -lean, "taper2": lean}), shrunk + grown, 2.24),
+        (json!({"distance": 10, "distance2": 10, "taper": -lean, "taper2": 0}), shrunk + straight, 2.24),
+        (json!({"distance": 10, "distance2": 10, "taper": 0, "taper2": lean}), grown + straight, 2.24),
+    ];
+    for (params, want, near) in cases {
+        for cut in [false, true] {
+            let mut s = crate::session();
+            if cut {
+                run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "center": [0, 0, 0], "body_name": "T"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}));
+            for points in [lower, upper] {
+                run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1.0, w, w, 1.0]}));
+            }
+            run(&mut s, "sketch.line", json!({"points": [[5, 5], [0, 5], [0, -5], [5, -5]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = params.clone();
+            params["sketch"] = json!("Prof");
+            if cut {
+                params["operation"] = json!("cut");
+            } else {
+                params["body_name"] = json!("T");
+            }
+            run(&mut s, "solid.extrude", params.clone());
+            let got = volume_of(&mut s, "T");
+            let want = if cut { 64000.0 - want } else { want };
+            assert!((got - want).abs() < near, "{params}: {got} for {want}");
+        }
+    }
+}
+
 /// A taper that closes most of a weighted profile (5 mm in over 10 mm, past its tightest bend of
 /// 4.13 mm) still builds, as it does in 0.75.0's chords (204.55; the exact walls give 205.68).
 #[test]

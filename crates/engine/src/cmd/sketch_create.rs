@@ -396,12 +396,12 @@ pub const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number
 /// One number of a text, from a command's parameter `key`. A number is that number (mm, or
 /// degrees for the angle). A string is an expression over the design's parameters: a bare number
 /// in it is in the design's units (degrees for the angle), and it is kept as an expression when
-/// it names a parameter, so that the text follows it; one that names none is the number it comes
+/// it names a parameter or defines one, so that the text follows it; any other is the number it comes
 /// to. Returns the value (mm or radians) and the expression kept. Anything else is refused with
 /// `must`.
 pub(super) fn text_number(doc: &solidcraft_doc::Document, v: &Value, cmd: &str, key: &str, must: &str, angle: bool) -> Result<(f64, Option<String>)> {
     use solidcraft_doc::expr::Kind;
-    text_number_in(doc, v, cmd, key, must, if angle { Kind::Angle } else { Kind::Length }, false)
+    text_value(doc, v, cmd, key, must, if angle { Kind::Angle } else { Kind::Length })
 }
 
 /// Shared numeric parsing with explicit paper defaults. The source parameter

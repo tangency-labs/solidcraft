@@ -39,16 +39,6 @@ fn oriented(r: &Region2) -> Result<NumberedRegion> {
     numbered_region(r).map(|n| n.oriented())
 }
 
-/// The region a tapered extrusion takes: oriented, each weighted spline piece in `chords`
-/// ([`NumberedLoop::in_chords`]) numbered as the piece, collinear lines merged.
-///
-/// SMLib drafts a line exactly, whatever the corner. A free curve's wall it does not: beside a
-/// corner that is cut back the wall strays from the true one, and past the curve's bend it is
-/// refused. The chords lean as the curve does to within their bound, and build in both cases.
-fn drafted_region(r: &Region2, chords: Chords) -> Result<NumberedRegion> {
-    Ok(oriented(r)?.map_loops(|l| l.in_chords(chords).merged_lines(continues_straight)))
-}
-
 /// `build` with a profile's weighted pieces in chords that keep to their bound, and where that is
 /// refused and there is such a piece (`weighted`) in the coarser ones a sketch curve is drawn in:
 /// many short sides closing at once can stop a wall that fewer of them build. Stopped work is passed
@@ -65,10 +55,38 @@ fn weighted(lp: &Loop2) -> bool {
     lp.segs.iter().any(|s| matches!(s, Seg2::Rational { .. }))
 }
 
-/// The outer loop a tapered extrusion takes ([`drafted_region`]).
+/// The outer loop a tapered extrusion takes ([`oriented_to_taper`]).
 pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
-    Ok(drafted_region(r, chord_points)?.outer.lp)
+    Ok(oriented_to_taper(r, chord_points)?.outer.lp)
 }
+
+/// [`oriented`] for a tapered extrusion: its curves end to end, each weighted spline piece in
+/// `chords` ([`NumberedLoop::in_chords`]) numbered as the piece, collinear lines merged.
+///
+/// SMLib drafts a line exactly, whatever the corner. A free curve's wall it does not: beside a
+/// corner that is cut back the wall strays from the true one, and past the curve's bend it is
+/// refused. The chords lean as the curve does to within their bound, and build in both cases.
+///
+/// The ends are put together before the chords are taken. The piece's end control point moves, so
+/// no point of it moves further than that end, and the chords are those of the curve that meets its
+/// neighbours. Of chords already taken only the one at the gap would move, turned by the gap over
+/// its own short length.
+pub(crate) fn oriented_to_taper(r: &Region2, chords: Chords) -> Result<NumberedRegion> {
+    Ok(oriented(r)?.map_loops(|l| l.end_to_end(TAPER_GAP, JOINT_MOVE).in_chords(chords).merged_lines(continues_straight)))
+}
+
+/// How far apart (mm) the ends of a tapered extrusion's curves are left: a little under the 1e-6
+/// the kernel's draft takes for one closed loop, for the rounding of the ends.
+const TAPER_GAP: f64 = 0.9e-6;
+
+/// How far apart the ends of a straight extrusion's curves are left, as a part of the kernel's
+/// zone tolerance, within which it takes two ends for one vertex: a little under it, likewise.
+const STRAIGHT_GAP: f64 = 0.9;
+
+/// How far (mm) a point of a profile's curve may move to put its end on the next one's: as far as
+/// a path's ([`solidcraft_kernel_api::PATH_JOIN`]). The sketch joins ends up to 1e-4 apart, or
+/// 2.5e-4 where two curves touch.
+const JOINT_MOVE: f64 = solidcraft_kernel_api::PATH_JOIN;
 
 /// A profile the kernel can build on: an area above the square of the kernel's zone tolerance (a
 /// square no wider than the tolerance has none it can tell from a point), and finite numbers.
@@ -216,16 +234,19 @@ pub(crate) fn extrusion_plans<'a, T>(
     mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
 ) -> Result<Vec<T>> {
     let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
+    let zone = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("extrude: zone tolerance: {e}")))?;
+    let open = STRAIGHT_GAP * zone;
     regions
         .iter()
         .map(|r| {
             region_ok(r)?;
-            let pieces = oriented(r)?;
+            let drawn = oriented(r)?;
+            let pieces = drawn.map_loops(|l| l.end_to_end(open, JOINT_MOVE));
             let plan = |pieces| ExtrusionPlan { pieces, region: r, from: lo, distance: hi - lo };
             let Some(one_curve) = one_curve else {
-                return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &pieces)));
+                return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &drawn)));
             };
-            each(plan(whole_side_pieces(&pieces, one_curve)))
+            each(plan(whole_side_pieces(&pieces, &drawn, one_curve)))
         })
         .collect()
 }
@@ -234,11 +255,11 @@ pub(crate) fn extrusion_plans<'a, T>(
 /// lines that carry on one another in a straight line one piece, and each run of free-form
 /// segments of one degree that `one_curve` says are pieces of one curve marked to go in as one
 /// curve ([`crate::smlib_sweeps::Piece::joins_previous`]). Each loop starts where such a run
-/// starts, so no run wraps round its end.
-fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
+/// starts, so no run wraps round its end. `drawn` is the region before its ends were put together.
+fn whole_side_pieces(pieces: &NumberedRegion, drawn: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
     let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
     let numbered = pieces.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
-    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, pieces);
+    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, drawn);
     let mut k = 0;
     for l in numbered.loops() {
         for i in 1..l.lp.segs.len() {
@@ -1260,13 +1281,13 @@ pub fn extrude_tapered_between(
     }
     region_ok(region)?;
     in_either_chords(region.loops().any(weighted), |chords| {
-        smlib_tapered(plane, region, &drafted_region(region, chords)?, from, to, foot, dir_sign.signum(), taper, corner)
+        smlib_tapered(plane, region, &oriented_to_taper(region, chords)?, from, to, foot, dir_sign.signum(), taper, corner)
     })
 }
 
 /// [`extrude_tapered_between`] through SMLib's draft extrusion, its section at `from` the
 /// profile offset by the taper, after any straight foot. `joined` is `region` as it is drafted
-/// ([`drafted_region`]). SMLib's draft extrusion takes one loop:
+/// ([`oriented_to_taper`]). SMLib's draft extrusion takes one loop:
 /// a region with holes is its outer loop drafted, less each hole drafted the other way (every
 /// wall leaning by the taper on the material's side). A hole that meets the outer wall, meets
 /// another hole, or pinches shut partway up is still cut away: the solid is whatever remains
@@ -2182,7 +2203,7 @@ fn smlib_sweep(
     let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     let pieces = oriented(region)?;
     let pieces = match one_curve {
-        Some(one_curve) => whole_side_pieces(&pieces, one_curve),
+        Some(one_curve) => whole_side_pieces(&pieces, &pieces, one_curve),
         None => crate::smlib_sweeps::pieces(pieces.loops()),
     };
     crate::smlib_sweeps::sweep(plane, &pieces, path, translate)
