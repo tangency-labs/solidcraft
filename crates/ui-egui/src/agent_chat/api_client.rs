@@ -3025,8 +3025,8 @@ fn tool_names(list: &Value) -> Vec<String> {
 }
 
 /// A tool's name as the model APIs take it (letters, digits, `_` and `-`, at most 64): a plugin
-/// tool's `<plugin>.<entry>` is offered as `<plugin>__<entry>` (plugin and entry ids never hold
-/// `_`). A name that still does not fit is not offered.
+/// tool is listed as `<plugin>__<entry>`, and the `<plugin>.<entry>` an older listing gives is
+/// offered the same way (plugin and entry ids never hold `_`). A name that still does not fit is not offered.
 fn api_tool_name(name: &str) -> Option<String> {
     let api = name.replacen('.', "__", 1);
     (!api.is_empty() && api.len() <= 64 && api.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')).then_some(api)
@@ -5067,10 +5067,11 @@ mod tests {
     fn plugin_tools_reach_the_model_under_api_names_and_go_back_under_their_own() {
         let list = json!({"tools": [
             {"name": "measure"},
-            {"name": "gears.make", "description": "Plugin tool", "inputSchema": {"type": "object"}, "plugin": {"id": "gears"}},
+            {"name": "gears__make", "description": "Plugin tool", "inputSchema": {"type": "object"}, "plugin": {"id": "gears"}},
+            {"name": "gears.cut"},
             {"name": "bad name"},
         ]});
-        assert_eq!(tool_names(&list), ["measure", "gears__make"]);
+        assert_eq!(tool_names(&list), ["measure", "gears__make", "gears__cut"]);
         assert_eq!(anthropic_tools(&list)[1]["name"], "gears__make");
         assert_eq!(openai_tools(&list)[1]["function"]["name"], "gears__make");
         assert_eq!(mcp_tool_name("gears__make"), "gears.make");

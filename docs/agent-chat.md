@@ -657,7 +657,7 @@ An installed agent's pictures never ask, in any of the three.
 **Always allow** remembers that command for that agent. The page lists what you allowed this way,
 per agent, with **Reset**.
 
-Installed plugins are tools too (`<plugin>.<entry>`, see [Plugins as tools for
+Installed plugins are tools too (`<plugin>__<entry>`, see [Plugins as tools for
 agents](plugins.md#plugins-as-tools-for-agents)). When a model used through an API calls one, the
 call always waits for **Allow** or **Deny**, in every mode and after **Always allow**: running a
 plugin's code needs your go each time. So does opening a file with an importer plugin

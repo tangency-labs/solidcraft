@@ -1,7 +1,9 @@
 //! Installed plugins as tools (RFC 0002 section 6c). Every installed, enabled plugin's entries are
-//! listed beside the built-in tools as `<plugin>.<entry>`, read afresh from `plugin.tools` at each
+//! listed beside the built-in tools as `<plugin>__<entry>`, read afresh from `plugin.tools` at each
 //! `tools/list` and each call, so a plugin turned off or removed is gone from the next listing and
-//! can no longer be called. A command entry runs as its `<plugin>.<entry>` command (no dialog, one
+//! can no longer be called. The name has no dot because some clients take only letters, digits, `_`
+//! and `-` in a tool name and drop any other tool without a word; a call by the command id,
+//! `<plugin>.<entry>`, runs the same tool. A command entry runs as its `<plugin>.<entry>` command (no dialog, one
 //! undo step, the plugin's existing grants); an importer entry opens its file with `file.import`,
 //! and an exporter entry writes the open design with `file.export`.
 //! Each definition carries a `plugin` field, and the plugin's own text reaches the agent marked
@@ -18,9 +20,17 @@ const CLOSE: &str = "</plugin-text>";
 /// The most characters of a plugin's description an agent is shown.
 const MAX_DESCRIPTION: usize = 1000;
 
-/// Whether `name` is a plugin tool's: `<plugin>.<entry>`. No built-in tool has a dot.
+/// The command id (`<plugin>.<entry>`) of the plugin tool called `name`: its listed name
+/// `<plugin>__<entry>`, or the command id itself. `None` for any other tool. Plugin and entry ids
+/// never hold `_` or a dot and no built-in tool has either separator, so a name means one tool.
+fn command_id(name: &str) -> Option<String> {
+    let (plugin, entry) = name.split_once("__").or_else(|| name.split_once('.'))?;
+    (solidcraft_engine::plugin::valid_id(plugin) && solidcraft_engine::plugin::valid_id(entry)).then(|| format!("{plugin}.{entry}"))
+}
+
+/// Whether `name` is a plugin tool's, as listed (`<plugin>__<entry>`) or as its command id.
 pub fn is_plugin_tool(name: &str) -> bool {
-    name.split_once('.').is_some_and(|(plugin, entry)| solidcraft_engine::plugin::valid_id(plugin) && solidcraft_engine::plugin::valid_id(entry))
+    command_id(name).is_some()
 }
 
 /// The installed, enabled plugins' tools as `plugin.tools` lists them; none when the app or
@@ -50,7 +60,7 @@ fn str_field<'a>(t: &'a Value, key: &str) -> &'a str {
 
 /// One listed plugin tool as an MCP tool definition.
 fn definition(t: &Value) -> Option<Value> {
-    let name = t.get("name")?.as_str().filter(|n| is_plugin_tool(n))?;
+    let name = command_id(t.get("name")?.as_str()?)?;
     let (plugin, entry) = (str_field(t, "plugin"), str_field(t, "entry"));
     let plugin_name = plugin_text(str_field(t, "plugin_name"));
     let version = plugin_text(str_field(t, "plugin_version"));
@@ -100,7 +110,7 @@ fn definition(t: &Value) -> Option<Value> {
         plugin_text(str_field(t, "description"))
     );
     let schema = t.get("input_schema").filter(|s| s.is_object()).cloned().unwrap_or_else(|| json!({"type": "object"}));
-    let mut d = tool(name, &title, &description, schema, annotation);
+    let mut d = tool(&name.replacen('.', "__", 1), &title, &description, schema, annotation);
     d["plugin"] = json!({"id": plugin, "name": plugin_name, "version": version, "entry": entry, "kind": kind, "effect": effect});
     Some(d)
 }
@@ -110,16 +120,21 @@ pub fn definitions(b: &mut dyn Backend) -> Vec<Value> {
     listed(b, None).unwrap_or_default().iter().filter_map(definition).collect()
 }
 
-/// A plugin tool's current definition, without listing unrelated tools.
+/// A plugin tool's current definition, without listing unrelated tools. It carries the name it was
+/// asked for, so the caller finds it by either spelling.
 pub fn definition_for(b: &mut dyn Backend, name: &str) -> Option<Value> {
-    listed(b, Some(name)).ok()?.iter().find(|t| t["name"].as_str() == Some(name)).and_then(definition)
+    let id = command_id(name)?;
+    let mut d = listed(b, Some(&id)).ok()?.iter().find(|t| t["name"].as_str() == Some(&id)).and_then(definition)?;
+    d["name"] = json!(name);
+    Some(d)
 }
 
-/// Run plugin tool `name`: its arguments checked against the entry's declared schema, then the
+/// Run plugin tool `name`, in either spelling: its arguments checked against the entry's declared schema, then the
 /// command entry by name, the importer through `file.import`, or the exporter through `file.export`.
 pub fn call(b: &mut dyn Backend, name: &str, args: &Map<String, Value>) -> Result<Value, String> {
-    let tools = listed(b, Some(name))?;
-    let Some(t) = tools.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(name)) else {
+    let id = command_id(name).unwrap_or_else(|| name.to_string());
+    let tools = listed(b, Some(&id))?;
+    let Some(t) = tools.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(id.as_str())) else {
         return Err(format!(
             "unknown tool `{name}`: no installed, enabled plugin has this entry (it may have been turned off or removed); tools/list shows the plugin tools there are"
         ));
@@ -132,7 +147,7 @@ pub fn call(b: &mut dyn Backend, name: &str, args: &Map<String, Value>) -> Resul
     match str_field(t, "kind") {
         "exporter" => {
             let options = args.get("options").cloned().unwrap_or_else(|| json!({}));
-            let mut params = json!({"path": args.get("path"), "format": name, "options": options});
+            let mut params = json!({"path": args.get("path"), "format": id, "options": options});
             if let Some(overwrite) = args.get("overwrite") {
                 params["overwrite"] = overwrite.clone();
             }
@@ -140,11 +155,11 @@ pub fn call(b: &mut dyn Backend, name: &str, args: &Map<String, Value>) -> Resul
         }
         "importer" => {
             let options = args.get("options").cloned().unwrap_or_else(|| json!({}));
-            exec(b, "file.import", json!({"path": args.get("path"), "format": name, "options": options, "named": true}))
+            exec(b, "file.import", json!({"path": args.get("path"), "format": id, "options": options, "named": true}))
         }
         _ => {
             let approval = t.get("approval").and_then(Value::as_str).ok_or_else(|| format!("`{name}` has no approval hash to run with"))?;
-            exec(b, name, json!({"approval": approval, "params": args}))
+            exec(b, &id, json!({"approval": approval, "params": args}))
         }
     }
 }

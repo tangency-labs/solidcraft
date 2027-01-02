@@ -1052,7 +1052,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              where it has one (as SolidCraft's own OpenUSD exports carry) as B-rep bodies of an Import feature instead. \
              When the desktop app reuses an open tab, the reply includes `already_open: true`, `reloaded: false` and `dirty` (unsaved changes). \
              The counts describe the tab, which can differ from the file on disk even when clean. \
-             A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
+             A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>__<entry>` tools \
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
