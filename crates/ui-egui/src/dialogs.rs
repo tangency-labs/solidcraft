@@ -8170,6 +8170,7 @@ fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
         || command_disabled(app, d, error)
         || crate::dialogs_frame::refused_pick(error)
         || feature_pick_refusal(error)
+        || matches!(d.kind, Kind::Move { .. }) && crate::dialogs_move::locked_refusal(app, d).as_deref() == Some(error)
         || crate::op_auto::no_shown_body(error)
         || (matches!(d.kind, Kind::Generator(_)) && crate::dialogs_generator::none_installed(app, error))
 }
@@ -8343,6 +8344,12 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         && d.previews()
         && let Err(error) = apply_commands(app, d)
         && error.starts_with("another feature is called")
+    {
+        d.refuse(app, error);
+    }
+    // A locked body picked for Move turns OK off before any preview runs, so it is said here.
+    if matches!(d.kind, Kind::Move { .. })
+        && let Some(error) = crate::dialogs_move::locked_refusal(app, d)
     {
         d.refuse(app, error);
     }
