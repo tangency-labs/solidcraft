@@ -3,7 +3,7 @@
 
 use solidcore_ops::axial_section as ops;
 use solidcore_record::brep::Surface;
-use solidcore_record::{Plane, Vec3};
+use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel_api::FaceExact;
 use solidcraft_kernel_api::axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
@@ -35,6 +35,10 @@ fn pieces(found: Result<Option<Vec<ops::AxialPiece>>>) -> Result<Option<Vec<Axia
 }
 
 impl SurfaceAxes for Solidcore {
+    fn spun_profile(&self, body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
+        body.spun_profile(origin, direction, plane, intervals)
+    }
+
     fn axial_face_section(&self, body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>> {
         pieces(sk::axial_face_section(body, face, plane))
     }

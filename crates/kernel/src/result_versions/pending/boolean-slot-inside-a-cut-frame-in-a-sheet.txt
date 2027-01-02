@@ -1,1 +1,0 @@
-boolean: a cut that takes a frame and what lies inside it from sheet metal at once takes both; a slot inside the frame was lost (#42939)

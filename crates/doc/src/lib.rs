@@ -11,6 +11,8 @@ pub mod appearance_pack;
 mod assembly;
 pub mod bend_notes;
 pub mod blob;
+mod body_origin;
+pub use body_origin::BodyOrigin;
 mod body_transfer;
 mod body_transfer_sheet;
 pub mod bom;
@@ -74,6 +76,7 @@ pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
 pub use face_anchor::feature_face_anchor_bodies;
 pub use face_anchor::feature_face_anchor_targets;
+mod fill_cells;
 pub mod format;
 mod format_offsets;
 pub mod forms;
@@ -93,6 +96,7 @@ pub mod hole_reference;
 pub mod ids;
 pub mod import_defects;
 mod inline_params;
+pub use fill_cells::{FillCell, fill_cells};
 pub use format_offsets::linked_faces_selection_from_value;
 pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
@@ -101,6 +105,8 @@ pub use frame_source::FrameSource;
 pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
 pub use inline_params::Defined;
 pub mod joint_plate;
+pub mod joint_rule_file;
+pub mod joint_rules;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
@@ -188,9 +194,12 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
+pub mod scan_mesh;
 mod scan_points;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
+pub mod shared_list;
+pub mod shared_map;
 pub mod sheet;
 mod sheet_bend_hold;
 mod sheet_hardware;
@@ -217,6 +226,7 @@ mod size_places;
 pub mod sketch_equation;
 pub mod sketch_pmi;
 mod sketch_point_users;
+mod split_since;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface::LIES_OVER_ITSELF;
@@ -232,6 +242,7 @@ pub use sheet_surface_convert::SurfaceBendLine;
 pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
+pub use sheet_surface_convert::flat_and_thick;
 pub use sheet_surface_convert::measure_sheet_body;
 pub use sheet_surface_convert::measure_sheet_to_recognize;
 pub use sheet_surface_convert::recognized_gap;
@@ -242,8 +253,12 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use sheet_surface_through::RUNS_THROUGH;
+pub use split_since::blend_edge_split_since;
 pub use surface_sheets::SurfaceSheets;
+mod step_material;
 pub mod stitch_text;
+pub use step_material::FeatureMaterial;
+pub use step_material::MaterialSource;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
 mod tangent_draft;
@@ -255,13 +270,16 @@ pub mod weld_beads;
 pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::weld_limits;
 pub use solidcraft_feature_weld::{
-    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
-    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
-    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
+    weld, weld_build, weld_contact, weld_cover, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove,
+    weld_groove_bent, weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_procedure, weld_process, weld_projected, weld_projection,
+    weld_seam, weld_spot, weld_stake, weld_standard_unknown, weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+    weld_touch,
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_on;
 pub mod weld_path;
 
 pub use assembly::BomType;
@@ -318,7 +336,6 @@ pub use eval::MAX_PATTERN_INSTANCES;
 pub use eval::MissingBody;
 pub use eval::MissingReference;
 pub use eval::Model;
-pub use eval::ModelBody;
 pub use eval::ModelState;
 pub use eval::ObjectEnd;
 pub use eval::PatternBodyLayout;
@@ -441,9 +458,11 @@ pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
+pub use eval::{BodyList, BodySlice, ModelBody};
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{LooseLettersText, loose_letters_parts};
+pub use eval::{ObjectPick, object_point_bodies};
 pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_within};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
@@ -460,7 +479,7 @@ pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use features::Features;
-pub use lineage::{SplitBody, forget_split_pick, split_pick_unrecorded};
+pub use lineage::{SplitBody, forget_split_pick, forget_split_sides, split_side_unrecorded};
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;

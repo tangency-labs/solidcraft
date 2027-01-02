@@ -603,76 +603,6 @@ fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, tol: f64, intersections
     contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite() && *volume >= 0.0)
 }
 
-/// The fixed skew direction of [`inside`]'s ray.
-// Fixed ray coordinates, not an approximation used to compute Euler's constant.
-#[allow(clippy::approx_constant)]
-const RAY: Vec3 = Vec3::new(0.577_215_664_9, 0.327_118_441_9, 0.751_891_438_7);
-
-/// Ray parity along a skew direction (no axis-aligned edge hits).
-fn inside(p: Vec3, tris: &[[Vec3; 3]]) -> bool {
-    tris.iter().filter(|t| ray_crosses(p, t)).count() % 2 == 1
-}
-
-/// Whether the ray from `p` along [`RAY`] crosses triangle `t` (one that lies all but along
-/// the ray never does).
-fn ray_crosses(p: Vec3, t: &[Vec3; 3]) -> bool {
-    let [a, b, c] = t;
-    let (e1, e2) = (*b - *a, *c - *a);
-    let h = RAY.cross(e2);
-    let det = e1.dot(h);
-    if det.abs() < 1e-14 {
-        return false;
-    }
-    let f = 1.0 / det;
-    let sv = p - *a;
-    let u = f * sv.dot(h);
-    if !(0.0..=1.0).contains(&u) {
-        return false;
-    }
-    let q = sv.cross(e1);
-    let v = f * RAY.dot(q);
-    if v < 0.0 || u + v > 1.0 {
-        return false;
-    }
-    f * e2.dot(q) > 0.0
-}
-
-/// The point of triangle abc nearest p.
-fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
-}
-
 /// Whether joint `id` keeps its value when a study or a drive asks for another: it is suppressed,
 /// so it places nothing, and a value stored now would turn its part when it is unsuppressed
 /// (#9742). A suppressed joint in a motion link still carries its value to the joints it drives.
@@ -1740,6 +1670,48 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
     m.keys.iter().map(|k| (k.joint, k.index)).collect()
 }
 
+/// Whether driving joint `id` (DOF `index`) away from `from` (radians for an angle DOF, mm for
+/// a linear DOF) by a fraction of `step` moves any occurrence. Used when a drive to a sample
+/// value moves nothing and gives no `reason` (e.g. a motion link on ungrounded chains vs a
+/// full-turn wrap-around): if probing further moves a part, the position is real and counts as
+/// reached; otherwise the joint moves nothing.
+pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: f64, step: f64, free: bool) -> bool {
+    let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
+    let dofs = joint.kind.dofs().len();
+    let angle = joint.kind.is_angle(index);
+    let min_probe = if angle { 1.0_f64.to_radians() } else { 1e-3 };
+    let base = if step.is_finite() && step.abs() > 1e-9 {
+        (step.abs() / 3.0).max(min_probe)
+    } else if angle {
+        5.0_f64.to_radians()
+    } else {
+        1.0
+    };
+    let given = BTreeSet::from([(id, index)]);
+    let probes: &[f64] = if angle { &[base, -base, base * (3.0 / 7.0), -base * (3.0 / 7.0)] } else { &[base, -base] };
+    for &delta in probes {
+        let mut t = s.scratch();
+        t.clear_pending_moves();
+        t.doc_mut().assembly.contact_enabled = false;
+        if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
+            *limit = None;
+        }
+        let before = positions(&t);
+        let mut q = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
+        q.resize(q.len().max(dofs), 0.0);
+        if let Some(x) = q.get_mut(index) {
+            *x = from + delta;
+        }
+        if drive_with_contact(&mut t, &[(id, q)], &given).is_ok() {
+            let after = positions(&t);
+            if moved(&before, &after).next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
 /// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
 #[derive(Default)]
@@ -1857,11 +1829,13 @@ pub(crate) struct StudyModelApplier {
     base_model: solidcraft_doc::Model,
     last: (Option<String>, Vec<(String, String)>),
     sample_seen: bool,
+    /// The weld beads and ties of the samples ([`Session::on_own_beads`]).
+    own: Option<Box<Session>>,
 }
 
 impl StudyModelApplier {
     pub(crate) fn new(s: &Session) -> Self {
-        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false }
+        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false, own: None }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -1887,7 +1861,9 @@ impl StudyModelApplier {
         t.doc = self.base_doc.clone();
         t.model = self.base_model.clone();
         t.clear_pending_moves();
+        t.on_own_beads(&mut self.own);
         apply_study_model_step(t, study, step, cmd)?;
+        t.tie_welds_to_step();
         if !prev_joints.is_empty() {
             let restore_want: Vec<(u64, Vec<f64>)> = prev_joints
                 .into_iter()
@@ -1995,6 +1971,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let run_play = (|| -> Result<(MotionStudy, Value, joints::Solution)> {
         if model_keyed {
             apply_study_model_step(s, &raw, clamped, cmd)?;
+            s.tie_welds_to_step();
         }
         let m = resolve_study(s, &raw, cmd)?;
         let want = values_at(s, &m, clamped, cmd)?;

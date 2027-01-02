@@ -52,6 +52,26 @@ fn dot(a: Vec3, b: Vec3) -> f64 {
 }
 
 #[test]
+fn a_sheet_with_long_knot_intervals_meshes_to_its_signed_area() {
+    let long = 67_108_864.0;
+    for v in [1.0, long] {
+        let surface = solidcore_record::brep::Surface::Spline {
+            u_knots: vec![0.0, 0.0, long, long],
+            v_knots: vec![0.0, 0.0, v, v],
+            points: vec![
+                vec![[0.0; 3], [0.0, 7.0, 0.0]],
+                vec![[4.0, 0.0, 0.0], [4.0, 7.0, 0.0]],
+            ],
+        };
+        let (r, _) = solidcore_ops::net_sheet::sheet_from_surface(&surface).unwrap();
+        let m = mesh(&r);
+        let twice_area: f64 = m.triangles.iter().map(|&t| wound(&m, t).z).sum();
+        assert!((twice_area - 56.0).abs() < 1e-8);
+        assert!(m.normals.iter().all(|n| (n.z - 1.0).abs() < 1e-9));
+    }
+}
+
+#[test]
 fn a_turned_sheet_meshes_with_its_normals_negated() {
     let before = sheet();
     let (body, order) = Body::from_record(&before, true).unwrap();

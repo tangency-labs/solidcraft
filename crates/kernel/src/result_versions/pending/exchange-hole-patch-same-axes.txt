@@ -1,1 +1,0 @@
-exchange: the patch that Repair puts over a hole is fitted on axes that rounding no longer chooses, so on a plane at 45° some of its measurements change by about 1e-10 of their size (#44258)
