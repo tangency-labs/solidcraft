@@ -330,6 +330,42 @@ fn a_connector_holds_along_a_guide_rail_with_an_end_above_g0() {
     assert!(why.contains("guide rails") && why.contains("above g0"), "{why}");
 }
 
+/// Two rails that turn the sections, one of them from the side of the lower square onto the next
+/// side of the upper: at 0.8 of the height it passes the corner between. The loft is made there,
+/// with both ends g0 and a connector, and with an end at g1 and none; the two together are
+/// refused. The volume by hand is the rails' stretch integrated over the height, 1,600,022.68
+/// (`stretch_rails_that_turn_the_loft_gently_keep_its_stations` in the kernel adapter has it).
+#[test]
+fn a_connector_with_an_end_above_g0_is_refused_where_a_rail_passes_a_corner() {
+    let mut s = Session::default();
+    for (name, z, low, high) in [("A", 0.0, [-50.0, -50.0], [50.0, 50.0]), ("B", 200.0, [-35.0, -40.0], [45.0, 40.0])] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [low, [high[0], low[1]], high, [low[0], high[1]]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, points) in [("R", [[-30, -50, 0], [-15, -40, 200]]), ("S", [[50, -30, 0], [41, -40, 200]])] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.line3d", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "A"}, {"sketch": "B"}]);
+    let rails = json!([{"sketch": "R", "curves": ["w1"]}, {"sketch": "S", "curves": ["w1"]}]);
+    let joined = json!([[{"curve": "l1", "at": 0}, {"curve": "l1", "at": 0}]]);
+    for more in [json!({"connectors": joined}), json!({"continuity": ["g1", "g0"]})] {
+        let mut s = s.scratch();
+        let mut p = json!({"rails": rails, "rail_fit": "stretch"});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        loft(&mut s, "solid.loft", sections.clone(), p).unwrap();
+        let volume = measured(&mut s, "volume_mm3");
+        assert!((volume - 1_600_022.68).abs() < 1_000.0, "{more}: {volume}");
+    }
+    let before = s.doc.features.len();
+    let both = json!({"rails": rails, "rail_fit": "stretch", "continuity": ["g1", "g0"], "connectors": joined});
+    let why = loft(&mut s, "solid.loft", sections, both).unwrap_err();
+    assert!(why.contains("not supported yet: loft connectors") && why.contains("passes a corner"), "{why}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// What still takes no connectors above g0 says so, and nothing is built without them: ends
 /// sampled as older designs have them, and a section that is one straight line.
 #[test]

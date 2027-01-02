@@ -1151,7 +1151,7 @@ fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
         "additionalProperties": false
     });
     json_schema!({
-        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, whatever the ends' continuity (a surface loft's above g0 without rails); a surface loft without rails, both ends g0, also takes them on sections drawn in 3D sketches, open or closed (not yet on a body's edges).",
+        "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, whatever the ends' continuity (a surface loft's above g0 without rails, and not where a section is one straight line); a surface loft without rails, both ends g0, also takes them on sections drawn in 3D sketches, open or closed (not yet on a body's edges).",
         "type": ["array", "null"],
         "maxItems": crate::cmd::MAX_LOFT_CONNECTORS,
         "items": {"type": "array", "items": point, "minItems": 2, "maxItems": 50}

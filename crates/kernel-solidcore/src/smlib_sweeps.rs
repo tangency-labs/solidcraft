@@ -4352,7 +4352,7 @@ mod imp {
             // would be lost there without a word.
             if connected && ends != PLAIN_ENDS.1 {
                 return Err(KernelError::Invalid(
-                    "not supported yet: loft connectors on a loft whose ends are above g0, along guide rails that meet between its sections: remove the connectors, or set both ends to g0"
+                    "not supported yet: loft connectors on a loft whose ends are above g0, along two guide rails of which one passes a corner of the sections between them: remove the connectors, or set both ends to g0"
                         .into(),
                 ));
             }
