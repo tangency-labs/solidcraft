@@ -334,11 +334,8 @@ impl Checks {
         // two nested: a token made between them would go with this scope, and with it the link.
         self.on.then(|| {
             self.cancel.pass().within(|| {
-                let prior = super::ShapeIndex::new(&before.bodies);
-                after
-                    .bodies
-                    .iter()
-                    .filter(|b| !prior.contains(&b.body))
+                super::shapes_not_in(&after.bodies, &before.bodies)
+                    .into_iter()
                     .filter(|b| {
                         let reused = super::checked_thread_output(&b.body);
                         #[cfg(test)]
@@ -795,6 +792,64 @@ mod tests {
             waiting: None,
             cancel: Arc::new(CheckCancel::new()),
             threads: Threads::new(4),
+        }
+    }
+
+    #[test]
+    fn detached_inputs_match_full_shape_and_name_search_in_original_order() {
+        let make = |name: &str, width| {
+            ModelBody::new(name.into(), kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(width, 2.0, 3.0)).unwrap(), 1)
+        };
+        let before = ModelState { bodies: vec![make("A", 1.0), make("B", 2.0), make("C", 3.0)].into(), ..ModelState::default() };
+        let a = &before.bodies[0];
+        let b = &before.bodies[1];
+        let c = &before.bodies[2];
+        let mut painted = a.clone();
+        painted.body = a.body.clone().with_color(Some([0.3, 0.6, 0.9]));
+        assert!(!painted.body.same(&a.body) && painted.body.same_shape(&a.body));
+        let mut alias = a.clone();
+        alias.name = "D".into();
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        let compare = |before: &ModelState, after: &ModelState| {
+            let detached = checks().detach(before, after).unwrap();
+            let inputs = super::super::replaced(before, after);
+            let expected: Vec<_> = before
+                .bodies
+                .iter()
+                .filter(|old| !after.bodies.iter().any(|b| b.body.same_shape(&old.body)))
+                .map(|old| (old, after.bodies.iter().all(|b| b.name != old.name)))
+                .collect();
+            assert_eq!(inputs.len(), expected.len());
+            for ((input, consumed), (old, gone)) in inputs.iter().zip(expected) {
+                assert!(input.body.same(&old.body));
+                assert_eq!(input.name, old.name);
+                assert_eq!(*consumed, gone);
+            }
+            let added: Vec<_> =
+                after.bodies.iter().filter(|b| !before.bodies.iter().any(|old| old.body.same_shape(&b.body))).map(|b| &b.name).collect();
+            assert_eq!(detached.iter().map(|(name, _)| name).collect::<Vec<_>>(), added);
+        };
+        // The insertion shares the prefix and shifts a shared suffix. Also test the
+        // reverse direction and the removal of one of two copies of the same shape.
+        let mut inserted = before.clone();
+        inserted.bodies.insert(1, make("X", 7.0));
+        compare(&before, &inserted);
+        compare(&inserted, &before);
+        let mut duplicate = before.clone();
+        duplicate.bodies.insert(1, alias.clone());
+        compare(&duplicate, &before);
+        for bodies in [
+            vec![painted, b.clone(), c.clone()],
+            vec![a.clone(), b.clone(), c.clone(), make("D", 4.0)],
+            vec![a.clone(), make("B", 5.0), c.clone()],
+            vec![a.clone(), alias.clone(), c.clone()],
+            vec![a.clone(), b.clone()],
+            vec![c.clone(), alias.clone(), b.clone()],
+            vec![make("B", 6.0), alias],
+            vec![make("X", 7.0), b.clone(), c.clone(), make("Y", 8.0)],
+            vec![],
+        ] {
+            compare(&before, &ModelState { bodies: bodies.into(), ..ModelState::default() });
         }
     }
 

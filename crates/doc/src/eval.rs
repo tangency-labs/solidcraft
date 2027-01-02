@@ -9705,8 +9705,7 @@ fn check_every_side(before: &ModelState, after: &ModelState) -> Result<()> {
         }
         kernel::Validation::EachStep => return Ok(()),
     }
-    let prior = ShapeIndex::new(&before.bodies);
-    for b in after.bodies.iter().filter(|b| !prior.contains(&b.body)) {
+    for b in shapes_not_in(&after.bodies, &before.bodies) {
         match check_feature_body(&b.body) {
             Ok(()) => remember_checked_thread_output(&b.name, &b.body),
             Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),

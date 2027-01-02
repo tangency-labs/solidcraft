@@ -11440,6 +11440,36 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
     assert_eq!(mm.literal_reads, 0);
 }
 
+#[test]
+fn shapes_not_in_preserves_order_and_checks_other_slots_before_charging() {
+    let make = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+    let before = ModelState { bodies: vec![make("A", 1.0), make("B", 2.0), make("C", 3.0)].into(), ..ModelState::default() };
+    let a = &before.bodies[0];
+    let b = &before.bodies[1];
+    let c = &before.bodies[2];
+    let x = make("X", 4.0);
+    let y = make("Y", 5.0);
+    let mut shared = before.bodies.clone();
+    shared.insert(1, x.clone());
+    for bodies in [
+        shared,
+        vec![a.clone(), b.clone(), c.clone()].into(),
+        vec![a.clone(), b.clone(), c.clone(), x.clone()].into(),
+        vec![a.clone(), b.clone(), a.clone()].into(),
+        vec![c.clone(), x.clone(), b.clone(), y.clone(), a.clone(), x.clone()].into(),
+        vec![x.clone(), a.clone(), y.clone()].into(),
+        // More than eight mismatches also exercise the indexed search.
+        vec![c.clone(), x.clone(), b.clone(), y.clone(), a.clone(), x.clone(), c.clone(), x.clone(), y.clone()].into(),
+        vec![].into(),
+    ] {
+        let after = ModelState { bodies, ..ModelState::default() };
+        let expected: Vec<_> = after.bodies.iter().filter(|b| !before.bodies.iter().any(|old| old.body.same_shape(&b.body))).collect();
+        let actual = super::shapes_not_in(&after.bodies, &before.bodies);
+        assert_eq!(actual.iter().map(|b| &b.name).collect::<Vec<_>>(), expected.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert_eq!(after.added_bytes(&before), expected.iter().map(|b| b.body.retained_bytes()).sum::<usize>());
+    }
+}
+
 /// `ShapeIndex` (used by `check_kept`, `Checks::detach`, `replaced`, and `added_bytes`) matches
 /// every body pair accepted by `Body::same_shape` — including two distinct lazily moved wrappers
 /// sharing a source and rigid motion (without materializing either), and a materialized lazy move
