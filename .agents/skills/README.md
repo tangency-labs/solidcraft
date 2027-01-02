@@ -24,6 +24,7 @@ These are not built into the app. The skills for agents that model through Solid
 | [`solidcraft-file-formats`](solidcraft-file-formats/SKILL.md) | changes what a design saves, or touches import and export |
 | [`solidcraft-preferences`](solidcraft-preferences/SKILL.md) | adds a setting or changes a default |
 | [`solidcraft-kernel-rules`](solidcraft-kernel-rules/SKILL.md) | changes geometry, solidcore or a test expectation: one implementation, no fix flags, no new refusals of valid input, test changes with a derivation |
+| [`solidcraft-surfaces`](solidcraft-surfaces/SKILL.md) | adds or changes a surface command or the code behind it: what builds keeps building, nothing lost without a word, shared jobs and names |
 | [`solidcraft-repro-first`](solidcraft-repro-first/SKILL.md) | fixes a bug seen only on some machines (an OS, graphics driver, display scaling, the updater): evidence from a released build, a fix scoped to that condition |
 | [`solidcraft-tests`](solidcraft-tests/SKILL.md) | places or runs tests |
 | [`solidcraft-performance`](solidcraft-performance/SKILL.md) | works on slow code, the window thread or the wasm build |
