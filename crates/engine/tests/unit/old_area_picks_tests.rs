@@ -353,6 +353,28 @@ fn the_last_area_of_several_picked_by_number_stays_picked_where_more_are_found()
     assert_eq!(one_of_two, json!([9, 5]), "the same beside another: {opened}");
 }
 
+/// Where the list is the same as ever no number changes, not even one past the areas of the sketch as it is
+/// stored: solved again it can have more. Here the plate's corner arc is drawn once.
+#[test]
+fn a_number_past_the_stored_areas_stays_where_the_list_is_the_same() {
+    let mut design: Value = serde_json::from_str(&std::fs::read_to_string(fixture("doubled-arc-0.80.0.sc")).unwrap()).unwrap();
+    let features = design["features"].as_array_mut().unwrap();
+    // Without its second drawing, the last of the two arcs.
+    let curves = features[0]["sketch"]["curves"].as_array_mut().unwrap();
+    let second = curves.iter().rposition(|c| c["type"] == "arc").unwrap();
+    curves.remove(second);
+    for (step, picks) in [("Pick 5", json!([8])), ("Pick 6", json!([1, 8]))] {
+        features.iter_mut().find(|f| f["name"] == step).unwrap()["profiles"]["indices"] = picks;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("once.sc");
+    std::fs::write(&path, design.to_string()).unwrap();
+    let was = numbers(&design.to_string());
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(numbers(&s.doc.to_json_checked().unwrap()), was, "{opened}");
+}
+
 /// The areas of a few sketches, in the order they are listed: size and centre of each. A design can pick an
 /// area by its place in this list, so a change that lists them otherwise takes other areas in every design
 /// saved before (#16276, #46902, #44941). The table is what 0.80.0 listed, and the plate's left part, which

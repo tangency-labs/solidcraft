@@ -2382,6 +2382,13 @@ pub struct ProfileNumbers {
     pub gone: usize,
 }
 
+impl ProfileNumbers {
+    /// Whether the older list and today's are the same.
+    pub fn same(&self) -> bool {
+        self.now.len() == self.gone && self.now.iter().enumerate().all(|(was, now)| was == *now)
+    }
+}
+
 /// The number each profile of the older list `listing` has in the list of [`find_profiles`].
 fn numbers_now(sk: &Sketch, listing: Listing) -> ProfileNumbers {
     let now = find_profiles(sk);
@@ -7719,6 +7726,7 @@ mod tests {
                 (true, false) => &[1, 2, 3, 4],
                 (false, _) => &[0, 1, 2, 3, 4],
             };
+            assert_eq!(profile_numbers_up_to_0_80(&sk).same(), !twice, "{case}");
             assert_eq!(profile_numbers_up_to_0_80(&sk).now, want, "{case}");
             assert_eq!(profile_numbers_up_to_0_79(&sk).now, want, "{case}: up to 0.79");
         }

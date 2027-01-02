@@ -1440,6 +1440,9 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
             crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, numbers_now(sketch))),
             _ => None,
         })
+        // Where the two lists agree every number stays. One past them can be right too: the sketch is counted
+        // as it is stored, and can have more areas once it is solved again.
+        .filter(|(_, numbers)| !numbers.same())
         .collect();
     for (sketch, pick) in d.features.iter_mut().flat_map(|f| picks(&mut f.kind)) {
         if let Some(now) = numbers.get(&sketch) {
