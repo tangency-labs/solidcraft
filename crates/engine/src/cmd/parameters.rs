@@ -840,9 +840,11 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if !solved {
             continue;
         }
+        // A rebuilt offset may hold other points: those are stored by evaluation.
+        let same_points = |now: &Sketch| stored.points.len() == now.points.len() && stored.points.iter().zip(&now.points).all(|(p, q)| p.id == q.id);
         // One jump can turn a corner over (a bevel beside the line, #41635): solved as an evaluation
         // does, which walks to the new value, with the same points held.
-        if turns_a_corner(&trial, &reference) {
+        if same_points(&trial) && turns_a_corner(&trial, &reference) {
             let mut walked = stored.clone();
             for &i in &hold.points {
                 if let Some(p) = walked.points.get_mut(i) {
@@ -853,11 +855,11 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
                 .doc
                 .solve_sketch_with_analysis(&vals, &mut walked, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
                 .is_ok_and(|report| report.keeps_orientation());
-            if keeps && !turns_a_corner(&walked, &reference) {
+            if keeps && same_points(&walked) && !turns_a_corner(&walked, &reference) {
                 trial = walked;
             }
         }
-        if stored.points.len() == trial.points.len() {
+        if same_points(&trial) {
             // Only the points move: the stored dimensions keep their own values, and the order of
             // the points of one this edit drives to zero, which keeps their sides (#15766).
             keep_sides_at_zero(&mut trial, &reference);
