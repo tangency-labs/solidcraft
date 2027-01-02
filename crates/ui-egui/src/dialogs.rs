@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, RibThicknessAt, ThinEnds, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth, RibThicknessAt, ThinEnds, ThinSide, WallCorners, WallEnds,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -247,9 +247,20 @@ const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 pub(crate) const RIB_THICKNESS_SIDES: [&str; 3] = ["center", "side1", "side2"];
 pub(crate) const RIB_THICKNESS_SIDE_LABELS: [&str; 3] = ["ui.center", "sheet.flange.side_1", "sheet.flange.side_2"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
+/// Thin Extrude's free ends, as `solid.extrude` names them, and their labels.
+const WALL_ENDS: [&str; 2] = ["square", "round"];
+const WALL_END_LABELS: [&str; 2] = ["ui.extrude_wall_ends.square", "ui.extrude_wall_ends.round"];
+/// Thin Extrude's corners, as `solid.extrude` names them, and their labels.
+const WALL_CORNERS: [&str; 2] = ["mitre", "round"];
+const WALL_CORNER_LABELS: [&str; 2] = ["ui.extrude_wall_corners.mitre", "ui.extrude_wall_corners.round"];
+/// Whether the Extrude window offers (and sends) the free ends of a thin wall along `picks`: not
+/// along the outlines of areas alone, which are closed.
+pub(crate) fn wall_ends_shown(picks: &[Sel]) -> bool {
+    picks.is_empty() || picks.iter().any(|pick| !matches!(pick, Sel::Profile { .. }))
+}
 /// Which ends of a thin wall are closed, as `solid.extrude` names them, and their labels' ids.
-const WALL_ENDS: [&str; 4] = ["none", "start", "end", "both"];
-const WALL_END_LABELS: [&str; 4] = ["ui.extrude_ends_none", "ui.extrude_ends_start", "ui.extrude_ends_far", "ui.extrude_ends_both"];
+const CLOSE_ENDS: [&str; 4] = ["none", "start", "end", "both"];
+const CLOSE_END_LABELS: [&str; 4] = ["ui.extrude_ends_none", "ui.extrude_ends_start", "ui.extrude_ends_far", "ui.extrude_ends_both"];
 /// What a section plane keeps: the side against its normal, the other side, or a slice about it.
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
@@ -435,8 +446,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 wall_side: usize,
                 /// The thickness outside, with Two Sides.
                 wall2: String,
-                /// The closed ends: an index into [`WALL_ENDS`].
+                /// The wall's free ends: an index into [`WALL_ENDS`].
                 wall_ends: usize,
+                /// The wall's corners: an index into [`WALL_CORNERS`].
+                wall_corners: usize,
+                /// The closed ends: an index into [`CLOSE_ENDS`].
+                close_ends: usize,
             },
             Revolve {
                 angle: String,
@@ -2020,6 +2035,8 @@ impl Dialog {
                     wall_side: 0,
                     wall2: length_default(s, "1"),
                     wall_ends: 0,
+                    wall_corners: 0,
+                    close_ends: 0,
                 },
                 vec![SelInput::new("Profiles", EXTRUDE_ACCEPT, true)],
             )
@@ -14019,6 +14036,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             wall_side,
             wall2,
             wall_ends,
+            wall_corners,
+            close_ends,
             ..
         } => {
             need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
@@ -14093,6 +14112,23 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 p
             };
+            // A thin wall's parameters: `path` and the wall's section, ends and corners.
+            let along = |mut path: Value| -> Value {
+                path["thin"] = json!(true);
+                path["thickness"] = json!(wall);
+                path["side"] = json!(WALL_SIDES.get(*wall_side).copied().unwrap_or("center"));
+                if *wall_side == 3 {
+                    path["thickness2"] = json!(wall2);
+                }
+                path["close_ends"] = json!(CLOSE_ENDS.get(*close_ends).copied().unwrap_or("none"));
+                if *wall_ends != 0 && wall_ends_shown(sels(d, 0)) {
+                    path["wall_ends"] = json!(WALL_ENDS.get(*wall_ends));
+                }
+                if *wall_corners != 0 {
+                    path["wall_corners"] = json!(WALL_CORNERS.get(*wall_corners));
+                }
+                with(path)
+            };
             // Areas of one sketch alone: the wall follows their outline, the pieces of the curves
             // that bound them, and the extrude keeps the areas as its pick (#29484).
             let areas = sels(d, 0).profiles();
@@ -14101,11 +14137,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
             if *thin && one_sketch_of_areas {
                 let (sketch, indices) = profiles();
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
-                if *wall_side == 3 {
-                    wall_params["thickness2"] = json!(wall2);
-                }
-                return Ok(vec![("solid.extrude".to_string(), with(wall_params))]);
+                return Ok(vec![("solid.extrude".to_string(), along(json!({"sketch": sketch, "profiles": indices})))]);
             }
             if *thin {
                 // The picked curves, and the outlines (outer and holes) of picked profiles.
@@ -14132,11 +14164,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     Some(id) if has_all(id) => id,
                     _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
                 };
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
-                if *wall_side == 3 {
-                    wall_params["thickness2"] = json!(wall2);
-                }
-                return Ok(vec![("solid.extrude".to_string(), with(wall_params))]);
+                return Ok(vec![("solid.extrude".to_string(), along(json!({"sketch": sketch, "curves": curves})))]);
             }
             let mut out = Vec::new();
             let (sketch, idx) = profiles();
@@ -18218,7 +18246,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 wall: thin.as_ref().map_or_else(|| length_default(s, "2"), |t| t.thickness.to_string()),
                 wall_side: thin.as_ref().map_or(0, |t| WALL_SIDES.iter().position(|w| ThinSide::parse(w) == Some(t.side)).unwrap_or(0)),
                 wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
-                wall_ends: thin.as_ref().map_or(0, |t| WALL_ENDS.iter().position(|e| ThinEnds::parse(e) == Some(t.close_ends)).unwrap_or(0)),
+                wall_ends: thin.as_ref().map_or(0, |t| WALL_ENDS.iter().position(|w| WallEnds::parse(w) == Some(t.ends)).unwrap_or(0)),
+                wall_corners: thin.as_ref().map_or(0, |t| WALL_CORNERS.iter().position(|w| WallCorners::parse(w) == Some(t.corners)).unwrap_or(0)),
+                close_ends: thin.as_ref().map_or(0, |t| CLOSE_ENDS.iter().position(|e| ThinEnds::parse(e) == Some(t.close_ends)).unwrap_or(0)),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {

@@ -1,0 +1,82 @@
+{
+  "en": {
+    "ui.extrude_wall_corners": "Wall Corners",
+    "ui.extrude_wall_corners.mitre": "Mitre",
+    "ui.extrude_wall_corners.round": "Round",
+    "ui.extrude_wall_corners_tip": "Shapes the outer side of the wall's corners: run on to a point, or rounded about the corner.",
+    "ui.extrude_wall_ends": "Wall Ends",
+    "ui.extrude_wall_ends.round": "Round",
+    "ui.extrude_wall_ends.square": "Square",
+    "ui.extrude_wall_ends_tip": "Shapes the wall's free ends: cut square, or a half circle past the end of the curve. A closed path has no free ends."
+  },
+  "de": {
+    "ui.extrude_wall_corners": "Wandecken",
+    "ui.extrude_wall_corners.mitre": "Spitz",
+    "ui.extrude_wall_corners.round": "Rund",
+    "ui.extrude_wall_corners_tip": "Legt die Außenseite der Wandecken fest: spitz zulaufend oder um die Ecke gerundet.",
+    "ui.extrude_wall_ends": "Wandenden",
+    "ui.extrude_wall_ends.round": "Halbrund",
+    "ui.extrude_wall_ends.square": "Gerade",
+    "ui.extrude_wall_ends_tip": "Legt die freien Enden der Wand fest: gerade abgeschnitten oder als Halbkreis über das Kurvenende hinaus. Ein geschlossener Pfad hat keine freien Enden."
+  },
+  "ar": {
+    "ui.extrude_wall_corners": "زوايا الجدار",
+    "ui.extrude_wall_corners.mitre": "حادة",
+    "ui.extrude_wall_corners.round": "مستديرة",
+    "ui.extrude_wall_corners_tip": "يحدد شكل الجانب الخارجي لزوايا الجدار: ممتد إلى نقطة أو مستدير حول الزاوية.",
+    "ui.extrude_wall_ends": "نهايات الجدار",
+    "ui.extrude_wall_ends.round": "نصف دائرية",
+    "ui.extrude_wall_ends.square": "مستقيمة",
+    "ui.extrude_wall_ends_tip": "يحدد شكل النهايات الحرة للجدار: قطع مستقيم أو نصف دائرة تتجاوز نهاية المنحنى. ليس للمسار المغلق نهايات حرة."
+  },
+  "he": {
+    "ui.extrude_wall_corners": "פינות הדופן",
+    "ui.extrude_wall_corners.mitre": "חדות",
+    "ui.extrude_wall_corners.round": "מעוגלות",
+    "ui.extrude_wall_corners_tip": "קובע את צורת הצד החיצוני של פינות הדופן: נמשך לנקודה או מעוגל סביב הפינה.",
+    "ui.extrude_wall_ends": "קצות הדופן",
+    "ui.extrude_wall_ends.round": "חצי עיגול",
+    "ui.extrude_wall_ends.square": "ישרים",
+    "ui.extrude_wall_ends_tip": "קובע את צורת הקצוות החופשיים של הדופן: חתך ישר או חצי עיגול מעבר לקצה העקומה. למסלול סגור אין קצוות חופשיים."
+  },
+  "ja": {
+    "ui.extrude_wall_corners": "壁の角",
+    "ui.extrude_wall_corners.mitre": "留め継ぎ",
+    "ui.extrude_wall_corners.round": "丸め",
+    "ui.extrude_wall_corners_tip": "壁の角の外側の形状を指定します。一点まで延長するか、角を中心に丸めます。",
+    "ui.extrude_wall_ends": "壁の端",
+    "ui.extrude_wall_ends.round": "半円",
+    "ui.extrude_wall_ends.square": "直角",
+    "ui.extrude_wall_ends_tip": "壁の自由端の形状を指定します。直角に切るか、曲線の終点から先を半円にします。閉じたパスには自由端がありません。"
+  },
+  "ko": {
+    "ui.extrude_wall_corners": "벽 모서리",
+    "ui.extrude_wall_corners.mitre": "뾰족하게",
+    "ui.extrude_wall_corners.round": "둥글게",
+    "ui.extrude_wall_corners_tip": "벽 모서리의 바깥쪽 모양을 지정합니다. 한 점까지 연장하거나 모서리를 중심으로 둥글게 만듭니다.",
+    "ui.extrude_wall_ends": "벽 끝",
+    "ui.extrude_wall_ends.round": "반원",
+    "ui.extrude_wall_ends.square": "직각",
+    "ui.extrude_wall_ends_tip": "벽의 열린 끝 모양을 지정합니다. 직각으로 자르거나 곡선 끝을 지나는 반원으로 만듭니다. 닫힌 경로에는 열린 끝이 없습니다."
+  },
+  "vi": {
+    "ui.extrude_wall_corners": "Góc thành",
+    "ui.extrude_wall_corners.mitre": "Nhọn",
+    "ui.extrude_wall_corners.round": "Bo tròn",
+    "ui.extrude_wall_corners_tip": "Xác định hình dạng phía ngoài của các góc thành: kéo dài đến một điểm hoặc bo tròn quanh góc.",
+    "ui.extrude_wall_ends": "Đầu thành",
+    "ui.extrude_wall_ends.round": "Nửa hình tròn",
+    "ui.extrude_wall_ends.square": "Vuông",
+    "ui.extrude_wall_ends_tip": "Xác định hình dạng các đầu tự do của thành: cắt vuông hoặc nửa hình tròn vượt quá đầu đường cong. Đường dẫn khép kín không có đầu tự do."
+  },
+  "zh": {
+    "ui.extrude_wall_corners": "壁拐角",
+    "ui.extrude_wall_corners.mitre": "尖角",
+    "ui.extrude_wall_corners.round": "圆角",
+    "ui.extrude_wall_corners_tip": "设置壁拐角外侧的形状：延伸至一点，或绕拐角倒圆。",
+    "ui.extrude_wall_ends": "壁端部",
+    "ui.extrude_wall_ends.round": "半圆",
+    "ui.extrude_wall_ends.square": "平直",
+    "ui.extrude_wall_ends_tip": "设置壁自由端的形状：平直切断，或在曲线端点之外以半圆收尾。闭合路径没有自由端。"
+  }
+}

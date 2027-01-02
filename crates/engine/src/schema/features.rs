@@ -22,7 +22,7 @@ use super::types::{
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
     ScaleSize, SketchRef, StringList, ThinEndsParam, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam,
-    feature_common, present,
+    WallCornersParam, WallEndsParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -329,6 +329,13 @@ pub struct ExtrudeParams {
     /// With `thin` and `side: two_sides`: the thickness outside.
     #[serde(default)]
     pub thickness2: Option<LengthExpr>,
+    /// With `thin`: how the wall ends where no other curve meets it. Default: square. A closed
+    /// path has no such end.
+    #[serde(default)]
+    pub wall_ends: Option<WallEndsParam>,
+    /// With `thin`: how the wall turns the outer side of its corners. Default: mitre.
+    #[serde(default)]
+    pub wall_corners: Option<WallCornersParam>,
     /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
     /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
     #[serde(default)]

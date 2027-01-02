@@ -28977,24 +28977,6 @@ pub fn turned_axis_line(doc: &Document, st: &ModelState, f: &Feature) -> Option<
     form_revolve_axis(&crate::forms::SourceModel::new(doc, f.component, &source, st), None, axis).ok()
 }
 
-/// How far a thin extrude's wall reaches either side of its curves: (inside, outside).
-fn thin_distances(vals: &BTreeMap<String, Value>, thin: &crate::ThinWall) -> Result<(f64, f64)> {
-    let t = val(vals, &thin.thickness, Kind::Length)?;
-    let (inside, outside) = match thin.side {
-        crate::ThinSide::Center => (t / 2.0, t / 2.0),
-        crate::ThinSide::Inside => (t, 0.0),
-        crate::ThinSide::Outside => (0.0, t),
-        crate::ThinSide::TwoSides => {
-            let e = thin.thickness2.as_deref().ok_or_else(|| DocError::Invalid("a two-sided thin wall needs `thickness2`".into()))?;
-            (t, val(vals, e, Kind::Length)?)
-        }
-    };
-    if !(inside >= 0.0 && outside >= 0.0 && inside + outside > 0.0) {
-        return Err(DocError::Invalid("the wall thickness must be positive".into()));
-    }
-    Ok((inside, outside))
-}
-
 /// Each curve of a thin wall as its exact segments, in the order the wall lists them.
 fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_values::Seg2>>> {
     thin.curves
@@ -29018,22 +29000,60 @@ pub fn thin_wall_paths(ss: &SolvedSketch, thin: &crate::ThinWall, profiles: &Pro
     Ok(regions.iter().flat_map(|r| r.loops().map(|l| l.segs.clone())).collect())
 }
 
-/// The regions a thin extrude's wall covers in its sketch, each with whether it is the wall of
-/// one closed chain of curves that no other curve meets
-/// (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer side and its
-/// one hole the chain's inner side.
-fn thin_regions_closed(
-    vals: &BTreeMap<String, Value>,
-    ss: &SolvedSketch,
-    thin: &crate::ThinWall,
-    profiles: &ProfileSel,
-) -> Result<Vec<(Region2, bool)>> {
+/// The profile of a thin wall in its sketch, for the feature that builds a body from it.
+struct ThinProfile {
+    regions: Vec<Region2>,
+    /// For each region, whether it is the wall of one closed chain of curves that no other curve
+    /// meets (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer
+    /// side and its one hole the chain's inner side.
+    closed: Vec<bool>,
+    /// What names the faces its sides make.
+    roles: crate::lineage::ThinWallRoles,
+}
+
+/// The profile of the wall `thin` in the sketch `ss`, along its curves or the outline of `profiles`.
+/// Nothing in it is Extrude's: a revolve or a sweep of a thin profile starts from the same one.
+fn thin_profile(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall, profiles: &ProfileSel) -> Result<ThinProfile> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
-    let (inside, outside) = thin_distances(vals, thin)?;
-    let curves = thin_wall_paths(ss, thin, profiles)?;
-    solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
+    let shape = thin.shape(|e| val(vals, e, Kind::Length))?;
+    let paths = thin_wall_paths(ss, thin, profiles)?;
+    let wall = solidcraft_sketch::thin_wall_profile(&paths, &shape).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))?;
+    let regions = || wall.regions.iter().map(|(region, _)| region);
+    // With whole curves, the offset pieces of one spline or ellipse on one side are one wall,
+    // named by the curve and the side.
+    let owners = if thin.whole_curves {
+        let curves = thin_curves(ss, thin)?;
+        regions()
+            .flat_map(|r| solidcraft_sketch::offset_owners(&curves, r, shape.inside, shape.outside))
+            .filter_map(|(seg, k)| k.map(|(k, left)| (seg, k, left)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rounds = if wall.rounds.is_empty() {
+        Vec::new()
+    } else {
+        let drawn = thin_curves(ss, thin)?;
+        regions()
+            .flat_map(|r| r.loops().flat_map(|l| &l.segs))
+            .filter_map(|seg| Some((*seg, thin_round_role(&thin.curves, &drawn, wall.round_of(seg)?)?)))
+            .collect()
+    };
+    let roles = crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [shape.inside, shape.outside], owners, rounds, moved: None };
+    let (regions, closed) = wall.regions.into_iter().unzip();
+    Ok(ThinProfile { regions, closed, roles })
+}
+
+/// The role of the face a round of a thin wall makes: a free end's is the one its square end has
+/// (`wall:<curve>:start` or `:end`), a corner's names the curve ends that meet there
+/// (`wall:<curve>:end+<curve>:start`). `None` where no curve ends, as at the corner of an area
+/// whose curves cross there.
+fn thin_round_role(ids: &[String], drawn: &[Vec<cad_values::Seg2>], round: &solidcraft_sketch::WallRound) -> Option<String> {
+    let name = |(k, end): (usize, bool)| Some(format!("{}:{}", ids.get(k)?, if end { "end" } else { "start" }));
+    let at: Vec<String> = round.curve_ends(drawn).into_iter().filter_map(name).collect();
+    (at.len() == 1 && round.end || at.len() > 1 && !round.end).then(|| format!("wall:{}", at.join("+")))
 }
 
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
@@ -29598,14 +29618,16 @@ fn feature_tools_with_constructor(
         FeatureKind::Form { operation, .. } => Ok(vec![form_tool(doc, vals, f, st, *operation == Operation::NewBody)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, target_features, thin } => {
             let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
-            // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
-            // without a thin wall.
+            // Which regions are a closed curve's thin wall (see `ThinProfile`), and what names a
+            // thin wall's sides, by the curves they run beside; none without a thin wall.
             let mut closed_walls: Vec<bool> = Vec::new();
+            let mut thin_roles: Option<crate::lineage::ThinWallRoles> = None;
             let regions = match thin {
                 Some(thin) => {
-                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin, profiles)?.into_iter().unzip();
-                    closed_walls = closed;
-                    regions
+                    let profile = thin_profile(vals, &ss, thin, profiles)?;
+                    closed_walls = profile.closed;
+                    thin_roles = Some(profile.roles);
+                    profile.regions
                 }
                 None if SLIVERS.with(|s| s.wanted.get()) == Slivers::TakenAlong => {
                     let picked = select_profiles(&ss, profiles)?;
@@ -29632,28 +29654,10 @@ fn feature_tools_with_constructor(
             };
             // Profile Offset: every side moved before anything is measured from the profile.
             let moved = offset_profile(vals, extent, &regions, thin.is_some(), warning)?;
-            let moved_roles = moved.as_ref().map(|m| crate::lineage::ThinWallRoles { moved: Some(m.drawn.clone()), ..Default::default() });
+            if thin.is_none() {
+                thin_roles = moved.as_ref().map(|m| crate::lineage::ThinWallRoles { moved: Some(m.drawn.clone()), ..Default::default() });
+            }
             let regions = moved.as_ref().map_or(regions, |m| m.regions.clone());
-            // A thin wall's sides are named by the curves they run beside.
-            let thin_roles = match thin {
-                Some(thin) => {
-                    let (inside, outside) = thin_distances(vals, thin)?;
-                    // With whole curves, the offset pieces of one spline or ellipse on one side
-                    // are one wall, named by the curve and the side.
-                    let owners = if thin.whole_curves {
-                        let curves = thin_curves(&ss, thin)?;
-                        regions
-                            .iter()
-                            .flat_map(|r| solidcraft_sketch::offset_owners(&curves, r, inside, outside))
-                            .filter_map(|(seg, k)| k.map(|(k, left)| (seg, k, left)))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners, moved: None })
-                }
-                None => moved_roles,
-            };
             // From / To Object: where the face or point lies along the normal, measured over the
             // middle of the profiles. The points are in this feature's component frame, so the
             // model is seen from there: a target in another, moved component where it is shown.
@@ -30558,7 +30562,7 @@ fn feature_tools_with_constructor(
                         (crate::Direction::Negative, None) => b > a,
                         _ => a > b,
                     };
-                    let (inside, outside) = thin_distances(vals, thin)?;
+                    let shape = thin.shape(|e| val(vals, e, Kind::Length))?;
                     let closed = if starts_high { [close_ends.end(), close_ends.start()] } else { [close_ends.start(), close_ends.end()] };
                     let span = (run_lo + off, run_hi + off);
                     let certified = (matches!(operation, Operation::NewBody | Operation::Join) && crate::config::untapered(extent)).then_some((
@@ -30566,7 +30570,17 @@ fn feature_tools_with_constructor(
                         sketch.0,
                         thin.curves.as_slice(),
                     ));
-                    tools = closed_thin_walls(&ss, &regions, span, inside + outside, closed, thin_roles.as_ref(), cap_roles, one_sided, certified)?;
+                    tools = closed_thin_walls(
+                        &ss,
+                        &regions,
+                        span,
+                        shape.inside + shape.outside,
+                        closed,
+                        thin_roles.as_ref(),
+                        cap_roles,
+                        one_sided,
+                        certified,
+                    )?;
                 } else {
                     for r in &regions {
                         tools.extend(centered_extrude(

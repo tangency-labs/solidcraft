@@ -803,6 +803,9 @@ pub(crate) struct ThinWallRoles {
     /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
     /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
     pub owners: Vec<(cad_values::Seg2, usize, bool)>,
+    /// The arcs of the wall's outline that round its ends and corners, with the role of the face
+    /// each makes. Empty for square ends and mitred corners.
+    pub rounds: Vec<(cad_values::Seg2, String)>,
     /// A profile moved by a Profile Offset (`solidcraft_sketch::offset_regions`): each piece of it
     /// with a piece of the drawn profile it was moved from, whose curve names its side. A piece
     /// not listed was added by the move and is unnamed. `None` for a profile left as drawn.
@@ -850,6 +853,11 @@ impl<'a> ProfileRoles<'a> {
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
             let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
+            // A round of a thin wall is no curve's side, even where a circle of the sketch happens to
+            // run along it. The space inside a wall with a closed end runs it the other way.
+            if let Some((_, role)) = self.thin.and_then(|thin| thin.rounds.iter().find(|(s, _)| s == *segment || s.reversed() == **segment)) {
+                return vec![role.clone()];
+            }
             let mut drawn: Vec<String> = Vec::new();
             // With no curve to match, what a side was moved from is not looked for.
             let pieces = if curves.is_empty() { Vec::new() } else { ThinWallRoles::drawn_of(self.thin, segment) };
