@@ -819,3 +819,79 @@ fn replies_are_unchanged_when_every_body_has_an_inertia() {
     let g = &r["groups"][o["group"].as_u64().unwrap_or(0) as usize];
     assert_eq!(keys(g), ["fixed", "frame", "frame_occurrence", "group", "mass", "occurrences"]);
 }
+
+fn steel_block_with_given_mass(s: &mut Session, name: &str, corner_x: f64, mass_kg: f64) {
+    run(
+        s,
+        "solid.box",
+        json!({"length": 40, "width": 20, "height": 10, "corner": [corner_x, 0, 0], "operation": "new", "body_name": name}),
+    );
+    run(s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
+    run(s, "body.mass", json!({"body": name, "mass": mass_kg}));
+}
+
+fn design_mass_kg(r: &Value) -> f64 {
+    occurrence(r, 0)["mass"]["mass_kg"].as_f64().unwrap_or(0.0)
+}
+
+/// Rule 2 (#44914): a pattern with `join` still weighs one given mass; commands and mass report say so.
+#[test]
+fn a_pattern_join_keeps_one_given_mass_and_warns() {
+    let mut s = Session::default();
+    steel_block_with_given_mass(&mut s, "B", 0.0, 2.0);
+    let reply = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["B"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "join": true}),
+    );
+    assert!(
+        reply["warning"].as_str().is_some_and(|w| w.contains("given mass")),
+        "pattern join reply: {}",
+        reply["warning"]
+    );
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let warns = r["warnings"].to_string();
+    assert!(warns.contains("B") && warns.contains("2"), "{warns}");
+    near(design_mass_kg(&r), 2.0, 1e-9);
+}
+
+/// Joining a 2 kg body into plain steel drops that override and warns; the total is from material only.
+#[test]
+fn a_combine_join_drops_the_tool_given_mass_and_warns() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "E2"}),
+    );
+    run(s, "material.assign", json!({"bodies": ["E2"], "material": "Steel"}));
+    steel_block_with_given_mass(&mut s, "E", 0.0, 2.0);
+    let reply = run(&mut s, "solid.combine", json!({"target": "E2", "tools": ["E"], "operation": "join"}));
+    assert!(
+        reply["warning"].as_str().is_some_and(|w| w.contains("dropped")),
+        "combine reply: {}",
+        reply["warning"]
+    );
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    assert!(r["warnings"].to_string().contains("E"));
+    near(design_mass_kg(&r), 0.0628 * 2.0, 0.02);
+}
+
+/// A split piece weighs by material; the named body keeps its given mass (#44914).
+#[test]
+fn a_split_keeps_given_mass_on_the_named_body_and_warns_for_pieces() {
+    let mut s = Session::default();
+    steel_block_with_given_mass(&mut s, "F", 0.0, 2.0);
+    let reply = run(
+        &mut s,
+        "solid.split_body",
+        json!({"body": "F", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}),
+    );
+    assert!(
+        reply["warning"].as_str().is_some_and(|w| w.contains("given mass")),
+        "split reply: {}",
+        reply["warning"]
+    );
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    near(design_mass_kg(&r), 2.0 + 0.0314, 0.02);
+}

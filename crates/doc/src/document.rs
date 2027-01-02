@@ -9651,6 +9651,9 @@ pub struct Document {
     /// mass; it keeps its material and its look. Every other body weighs what its material says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub body_masses: std::collections::BTreeMap<String, f64>,
+    /// Given masses that no longer describe every solid on a body name ([`crate::BodyMassCaveat`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_mass_caveats: Vec<crate::BodyMassCaveat>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -10456,6 +10459,7 @@ impl Document {
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
             body_masses: Default::default(),
+            body_mass_caveats: Default::default(),
             kept_faces: Default::default(),
             kept_pieces: Default::default(),
             print_faces: Default::default(),
@@ -10584,6 +10588,7 @@ impl Document {
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
         remap_body_set(&mut self.massless_bodies, pairs);
         remap_body_map(&mut self.body_masses, pairs);
+        crate::body_mass_caveats::remap_bodies(&mut self.body_mass_caveats, pairs);
         if !self.print_faces.is_empty() {
             let mut moved = Vec::new();
             for &(old, new) in pairs {
@@ -11047,6 +11052,7 @@ impl Document {
             triangle_edge_bodies,
             massless_bodies,
             body_masses,
+            body_mass_caveats,
             user_materials,
             material_contacts,
             appearances,
@@ -11159,6 +11165,7 @@ impl Document {
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
             && *body_masses == other.body_masses
+            && *body_mass_caveats == other.body_mass_caveats
             && *user_materials == other.user_materials
             && *material_contacts == other.material_contacts
             && *body_components == other.body_components
@@ -11429,6 +11436,18 @@ impl Document {
             Some(kg) => self.body_masses.insert(body.to_string(), kg),
             None => self.body_masses.remove(body),
         };
+        if choice.given.is_some() || choice.left_out {
+            self.body_mass_caveats.retain(|c| !crate::body_mass_caveats::mentions_body(c, body));
+        }
+    }
+
+    /// Replace the mass caveats recorded for feature `id`.
+    pub fn set_mass_caveats_for_feature(&mut self, id: u64, caveats: Vec<crate::BodyMassCaveat>) {
+        self.body_mass_caveats.retain(|c| c.feature != id);
+        for mut caveat in caveats {
+            caveat.feature = id;
+            self.body_mass_caveats.push(caveat);
+        }
     }
 
     /// [`Self::propagate_copy_appearances`] for the mass (`(body_name, previous_choice)`): a copy

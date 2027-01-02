@@ -603,6 +603,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         triangle_edge_bodies,
         massless_bodies,
         body_masses,
+        body_mass_caveats,
         user_materials,
         material_contacts,
         appearances,

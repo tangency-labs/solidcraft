@@ -13,6 +13,8 @@ pub mod bend_notes;
 pub mod blob;
 mod body_origin;
 pub use body_origin::BodyOrigin;
+mod body_mass_caveats;
+pub use body_mass_caveats::{BodyMassCaveat, BodyMassCaveatKind};
 mod body_transfer;
 mod body_transfer_sheet;
 pub mod bom;

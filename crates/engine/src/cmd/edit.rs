@@ -8852,6 +8852,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         doc.plastic.assigned = s.doc.plastic.assigned.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
         doc.body_masses = s.doc.body_masses.clone();
+        doc.body_mass_caveats = s.doc.body_mass_caveats.clone();
     } else {
         // Any other constructor sees the pieces it splits off as new there, and gives them their
         // body's settings: the bodies the design had keep their own (#41593). A feature that is not
