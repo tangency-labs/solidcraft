@@ -1213,7 +1213,14 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
     let mut moved = moved_faces(r, h, b, &[chosen]);
     let apart = solidcore_ops::boolean::kept_so_far();
-    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+    let onto = |plane: &solidcore_record::Plane| match along {
+        Some(along) => plane.offset(along),
+        None => {
+            let turned = cad_geom::path::plane_turned(plane, origin, axis, angle).unwrap_or(*plane);
+            solidcore_record::Plane { origin: turned.origin + translate, ..turned }
+        }
+    };
+    if let Some(settled) = crate::swept_face::settled_onto(NAME, b, &[chosen], along, onto, &moved)? {
         if let Some(along) = along.filter(|_| solidcore_ops::boolean::kept_so_far() != apart) {
             // (moved the same way, a face that lies on this one goes into its own solid where this goes out)
             crate::swept_face::one_meant(NAME, b, &[chosen], &[at], [along, -along], &settled)?;

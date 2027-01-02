@@ -1,0 +1,1 @@
+offset: Transform Face on a wall of a closed hollow is refused where it filled the whole hollow without a word

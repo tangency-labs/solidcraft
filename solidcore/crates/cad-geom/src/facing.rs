@@ -278,6 +278,32 @@ pub fn opposed(a: Vec3, b: Vec3) -> bool {
     a.dot(b) < 0.0
 }
 
+/// Whether none of `points` lies more than `tol` behind the plane through `at` with the unit normal
+/// `normal`.
+#[must_use]
+pub fn none_behind<'a>(
+    at: Vec3,
+    normal: Vec3,
+    points: impl IntoIterator<Item = &'a Vec3>,
+    tol: f64,
+) -> bool {
+    points.into_iter().all(|p| (*p - at).dot(normal) >= -tol)
+}
+
+/// How far a ring, all points within `tube` of a circle of radius `ring` about the unit `axis`,
+/// reaches from its centre along `way`, times the length of `way`. With a `ring` of 0 it is a ball;
+/// with one below 0 the lemon round the axis that the far halves of a tube wider than its ring make,
+/// which ends in a tip where they meet on the axis.
+#[must_use]
+pub fn ring_reach(way: Vec3, axis: Vec3, ring: f64, tube: f64) -> f64 {
+    let along = way.dot(axis);
+    let across = (way - axis * along).len();
+    if across * tube < -ring * way.len() {
+        return along.abs() * (tube * tube - ring * ring).max(0.0).sqrt();
+    }
+    across * ring + way.len() * tube
+}
+
 /// Whether all of `points` lie more than `tol` in front of `plane`, on the side its normal points
 /// to (`true`), or all more than `tol` behind it (`false`). `None` where they lie on both sides,
 /// where one is on the plane, and without points.
@@ -321,6 +347,32 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn a_point_behind_a_plane_by_more_than_the_tolerance_is_told() {
+        let (at, up) = (v(1.0, 2.0, 3.0), v(0.0, 0.0, 1.0));
+        let near = [v(9.0, 9.0, 3.0), v(0.0, 0.0, 8.0), v(5.0, 0.0, 2.9995)];
+        assert!(none_behind(at, up, &near, 1e-3));
+        assert!(!none_behind(at, up, &near, 1e-4));
+        assert!(none_behind(at, up, &[], 0.0));
+    }
+
+    #[test]
+    fn a_ring_reaches_its_tube_along_its_axis_and_all_its_width_across_it() {
+        let up = v(0.0, 0.0, 1.0);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(near(ring_reach(up, up, 5.0, 2.0), 2.0));
+        assert!(near(ring_reach(v(0.0, 3.0, 0.0), up, 5.0, 2.0), 21.0));
+        // along (0.6, 0, 0.8) the tube's middle reaches 0.6 x 5
+        assert!(near(ring_reach(v(0.6, 0.0, 0.8), up, 5.0, 2.0), 5.0));
+        assert!(near(ring_reach(v(0.6, 0.0, 0.8), up, 0.0, 2.0), 2.0));
+        // a lemon 2 wide, its tips 4 up and down: a tube of 5 about a circle of 3 across the axis
+        assert!(near(ring_reach(v(0.0, 1.0, 0.0), up, -3.0, 5.0), 2.0));
+        assert!(near(ring_reach(v(0.0, 0.0, -2.0), up, -3.0, 5.0), 8.0));
+        // along (0.8, 0, 0.6) its side is the farthest, 5 - 0.8 x 3, along (0.6, 0, 0.8) its tip just so
+        assert!(near(ring_reach(v(0.8, 0.0, 0.6), up, -3.0, 5.0), 2.6));
+        assert!(near(ring_reach(v(0.6, 0.0, 0.8), up, -3.0, 5.0), 3.2));
     }
 
     #[test]
