@@ -407,6 +407,59 @@ impl Piece {
             .unwrap_or(self.hom_err)
     }
 
+    /// Per-control-point homogeneous error along boundary edge `e` (`0..4`), or
+    /// `None` when the edge is bit-exact (`edge_hom_err(e) == [0.0; 4]`).
+    pub(crate) fn edge_c_err(&self, e: usize) -> Option<Vec<[f64; 4]>> {
+        if self.hom_err == [0.0; 4] {
+            return None;
+        }
+        let (du, dv) = (self.du, self.dv);
+        let count = if e < 2 { dv + 1 } else { du + 1 };
+        let mut out = Vec::with_capacity(count);
+        let mut any_nonzero = false;
+        for k in 0..count {
+            let (i, j) = match e {
+                0 => (0, k),
+                1 => (du, k),
+                2 => (k, 0),
+                _ => (k, dv),
+            };
+            let ce = self.ctrl_err(i * (dv + 1) + j);
+            if ce != [0.0; 4] {
+                any_nonzero = true;
+            }
+            out.push(ce);
+        }
+        any_nonzero.then_some(out)
+    }
+
+    /// Maximum componentwise homogeneous error along boundary edge `e` (`0..4`).
+    pub(crate) fn edge_hom_err(&self, e: usize) -> [f64; 4] {
+        if self.hom_err == [0.0; 4] {
+            return [0.0; 4];
+        }
+        let (du, dv) = (self.du, self.dv);
+        let count = if e < 2 { dv + 1 } else { du + 1 };
+        let mut max_e = [0.0_f64; 4];
+        for k in 0..count {
+            let (i, j) = match e {
+                0 => (0, k),
+                1 => (du, k),
+                2 => (k, 0),
+                _ => (k, dv),
+            };
+            let ce = self.ctrl_err(i * (dv + 1) + j);
+            for (slot, &v) in max_e.iter_mut().zip(&ce) {
+                *slot = if slot.is_finite() && v.is_finite() {
+                    slot.max(v)
+                } else {
+                    f64::INFINITY
+                };
+            }
+        }
+        max_e
+    }
+
     /// Whether every homogeneous control point of this piece was extracted bit-exactly
     /// with ZERO rounding from the authoritative input `Patch` (`hom_err == [0.0; 4]`).
     #[inline]
