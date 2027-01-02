@@ -4143,7 +4143,8 @@ fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
 }
 
 /// A bar cut in two after it was moved into the component (#46122): its transfer names one piece and
-/// takes the other along. Paste New, and a paste into another design, copy both where they are.
+/// takes the other along. Paste New, and a paste into another design, copy both, and both stand where
+/// the copy is placed.
 #[test]
 fn a_copied_component_has_the_piece_its_transfer_took_along() {
     let mut s = Session::default();
@@ -4172,12 +4173,15 @@ fn a_copied_component_has_the_piece_its_transfer_took_along() {
     assert_eq!(spans(&s, copied), [[20_000, 50_000, 0], [60_000, 80_000, 0]], "20 mm beside");
     assert_eq!(spans(&s, part), [[0, 30_000, 0], [40_000, 60_000, 0]]);
 
-    let copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
-    let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
-    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[20,0,0]}));
-    let placed = pasted["paths"][0][0].as_u64().unwrap();
-    let there = target.doc.occurrences.iter().find(|o| o.id == placed).unwrap().component;
-    assert_eq!(spans(&target, there), [[20_000, 50_000, 0], [60_000, 80_000, 0]], "{pasted}");
+    // Another design takes the component where it is in the world, or with its origin, 25 mm up, on the design's own.
+    for (placement, z) in [("world", 0), ("origin", -25_000)] {
+        let copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
+        let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
+        let pasted = run(&mut target, "component.paste_from_design", json!({"placement":placement}));
+        let placed = pasted["paths"][0][0].as_u64().unwrap();
+        let there = target.doc.occurrences.iter().find(|o| o.id == placed).unwrap().component;
+        assert_eq!(spans(&target, there), [[0, 30_000, z], [40_000, 60_000, z]], "{placement}: {pasted}");
+    }
 }
 
 /// A component made in another of a bar whose offcut was removed (#46122): in a copy of both, the list
