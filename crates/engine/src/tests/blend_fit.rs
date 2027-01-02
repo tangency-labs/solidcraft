@@ -3309,6 +3309,40 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
 }
 
+/// The areas of the two rounds of `curvature-rounds-uneven-sheet-0.69.0.sc` as saved are the same
+/// whatever the body was asked before (#45508). The kernel's points over the faces, which
+/// `model.faces` asks for to tell close faces apart, move the end of a trim onto its neighbour's at a
+/// corner, within the 0.0023 mm tolerance of the edge there: the smaller round measured 62.8971 mm2
+/// after them. By quadrature of the saved surfaces inside their own edges in space, written to STEP,
+/// the two are 62.90879 and 94.37938 mm2.
+#[cfg(feature = "solidcore")]
+#[test]
+fn the_area_of_a_saved_round_does_not_depend_on_what_was_asked_first() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-rounds-uneven-sheet-0.69.0.sc");
+    let areas = |listed: bool, sampled: bool| -> Vec<f64> {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let body = s.model.state().body("W").unwrap().body.clone();
+        if listed {
+            body.faces(0.1).unwrap();
+        }
+        if sampled {
+            let over = body.area_samples(body.size() / 64.0, 4096, solidcraft_kernel::api::AreaPart::ALL).unwrap();
+            assert!(over.points.len() > 100, "{}", over.points.len());
+        }
+        let curved = |f: &usize| solidcraft_kernel::face_surface(&body, *f).is_none();
+        let mut areas: Vec<f64> = (0..body.face_count()).filter(curved).map(|f| body.face_area(f).unwrap().unwrap()).collect();
+        areas.sort_by(f64::total_cmp);
+        areas
+    };
+    let alone = areas(false, false);
+    assert_eq!(alone.len(), 2, "{alone:?}");
+    assert!((alone[0] - 62.908_79).abs() < 1e-4 && (alone[1] - 94.379_38).abs() < 1e-4, "{alone:?}");
+    for (listed, sampled) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(areas(listed, sampled), alone, "faces listed first: {listed}, points over them asked first: {sampled}");
+    }
+}
+
 /// The volume a round along the top chain of [`stand_in`]'s plate takes off, by its radius: what
 /// the round removes as its radius grows from nothing, integrated along the path of the rolling
 /// ball's centre. Growing the radius by dr sinks the round's point at the angle a from the
