@@ -1,1 +1,0 @@
-| assets/locales/pending/24348-delete-canvas-sketch.json | SolidCraft contributors | Original wording of the delete question about images that follow a sketch, and its translations | MIT OR Apache-2.0 |

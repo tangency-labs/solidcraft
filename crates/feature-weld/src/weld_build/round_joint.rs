@@ -3,6 +3,7 @@
 //! right-angle legs whichever builder lays it (Q5, AlexanderMech, 9 Dec): the builders before it turn a
 //! throat into legs by the joint's angle, which gave 4.70 for 4.24 round a tube on a tube (B16-2).
 
+use cad_geom::about_line::lean;
 use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, face_surface};
 
 use super::contact::contact_edges;
@@ -57,8 +58,8 @@ fn two_sides(near: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curv
     Ok((built, start))
 }
 
-/// The other side of a joint on a ball, a cone or a ring (a nozzle on a head, a lug on an elbow) as the
-/// arrow side of the edges behind its standing part, as if those had been clicked: the curved builder
+/// The other side of a joint on a ball, a cone or a ring (a nozzle on a head, a lug on an elbow), or of a tube that leans on a
+/// flat face, as the arrow side of the edges behind its standing part, as if those had been clicked: the curved builder
 /// then lays it as it lays this side. The builders before it take only a ring square on such a part.
 /// `None` for every other weld, and where a joint picked has no corner behind it.
 pub(super) fn from_behind(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
@@ -72,10 +73,20 @@ pub(super) fn from_behind(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<W
     let round = |(part, face, _): &(usize, usize, [f64; 3])| {
         matches!(face_surface(parts[*part].1, *face), Some(FaceSurface::Sphere { .. } | FaceSurface::Cone { .. } | FaceSurface::Torus { .. }))
     };
+    let leans = |on: &[(usize, usize, [f64; 3]); 2]| {
+        let [a, b] = [0, 1].map(|i| face_surface(parts[on[i].0].1, on[i].1));
+        let ((Some(FaceSurface::Plane { normal, .. }), Some(FaceSurface::Cylinder { axis, .. }))
+        | (Some(FaceSurface::Cylinder { axis, .. }), Some(FaceSurface::Plane { normal, .. }))) = (a, b)
+        else {
+            return false;
+        };
+        (1e-6..1.0 - 1e-6).contains(&lean(axis.vec(), normal.vec()).abs())
+    };
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for pick in fillet_joints(&picked(s, "line", parts).ok()?, parts).0 {
         let far = far_pick(&pick, parts)?;
-        if !joint_faces(&far, parts)?.1.iter().any(round) {
+        let (_, on) = joint_faces(&far, parts)?;
+        if !on.iter().any(round) && !leans(&on) {
             return None;
         }
         for e in contact_edges(&joint_picks(&far, parts)?, parts, false, true)? {

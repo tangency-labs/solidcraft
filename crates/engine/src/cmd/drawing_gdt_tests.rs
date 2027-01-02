@@ -1925,6 +1925,334 @@ fn a_query_finds_a_distance_between_corners_of_a_face_projected_whole_by_the_fac
     }
 }
 
+/// An 80 × 40 × 60 box with a ⌀20 bore along Y through its middle, on a front plane: its size, H7, with
+/// a position to datum A, the bottom, and datum B, its axis, that a parallelism of the top names.
+fn bore_fixture() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 60, "body_name": "Box"}));
+    bore(&mut s, 10.0, 40, "Bore");
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [50, 0, 30], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 70], "tolerance": {"fit": "H7"}}));
+    for controls in [json!({"face": [60, 20, 0]}), json!({"dimension": "k1"})] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": controls, "at": [0, -10]}));
+    }
+    for (controls, characteristic, diameter, datum) in
+        [(json!({"dimension": "k1"}), "position", true, "A"), (json!({"face": [60, 20, 60]}), "parallelism", false, "B")]
+    {
+        let frame = json!({"plane": plane, "controls": controls, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1, "diameter": diameter, "datums": [{"letters": datum}]});
+        run(&mut s, "annotation.frame.add", frame);
+    }
+    (s, plane)
+}
+
+/// A cut through the box of [`bore_fixture`] along Y, at `x` and halfway up it.
+fn bore(s: &mut Session, radius: f64, x: i32, name: &str) {
+    let cut = json!({"radius": radius, "height": 42, "base": [x, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": name});
+    run(s, "solid.cylinder", cut);
+}
+
+/// The names that annotation `id` is on.
+fn on(s: &mut Session, id: &str) -> Vec<Value> {
+    let asked = run(s, "annotation.query", json!({"members": true}));
+    let item = asked["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap().clone();
+    item["targets"].as_array().unwrap().iter().map(|target| target["name"].clone()).collect()
+}
+
+/// #36556: a ⌀20 H7 bore replaced by a ⌀35 one. The preview has the size and the H7 limits before and
+/// after (ISO 286-1: IT7 is 21 µm over 18 to 30 mm and 25 µm over 30 to 50 mm), the axis, and all that
+/// uses the size, and the design stays as it was.
+#[test]
+fn a_rebind_shows_a_bores_new_size_and_fit_and_what_uses_it_and_changes_nothing() {
+    let (mut s, plane) = bore_fixture();
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size)[0].clone();
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    bore(&mut s, 17.5, 40, "Wider");
+    let (doc, steps, saved) = (s.doc.clone(), s.undo.len(), serde_json::to_string(&*s.doc).unwrap());
+
+    let asked = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "dry_run": true}));
+    assert!(asked.get("to").is_none() && asked.get("after").is_none(), "one face could take it, and it isn't chosen: {asked}");
+    let candidates = asked["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{asked}");
+    assert_eq!(json!([candidates[0]["kind"], candidates[0]["reason"], candidates[0]["nominal"]]), json!(["face", "same_place", 35.0]), "{asked}");
+
+    let wall = json!({"name": candidates[0]["name"], "body": "Box"});
+    let rim = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": wall, "dry_run": true}))["to"]["edge"]["name"].clone();
+    assert!(rim.as_str().unwrap().contains("F1:-y"), "of the wall's two rims, the one on the side the old one was on: {rim}");
+    for to in [wall, json!({"face": [57.5, 20, 30]}), json!({"edge": [57.5, 0, 30]}), json!({"edge": [57.5, 40, 30]})] {
+        let shown = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": to, "dry_run": true}));
+        let numbers = |side: &str| {
+            let read = &shown[side];
+            json!([read["text"], read["status"], read["measures"], read["nominal"], read["lower"], read["upper"], read["unit"], read["fit"]])
+        };
+        assert_eq!(numbers("before"), json!(["⌀20 H7", "lost", "diameter", 20.0, 20.0, 20.021, "mm", "H7"]), "{shown}");
+        assert_eq!(numbers("after"), json!(["⌀35 H7", "ok", "diameter", 35.0, 35.0, 35.025, "mm", "H7"]), "{shown}");
+        assert_eq!((&shown["was"]["name"], &shown["was"]["status"]), (&was, &json!("lost")), "{shown}");
+        assert_eq!(shown["before"]["derived"], json!({"feature": "axis"}), "{shown}");
+        let axis = &shown["after"]["derived"];
+        assert_eq!(axis["feature"], "axis", "{shown}");
+        let direction: Vec<f64> = axis["direction"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap().abs()).collect();
+        assert!(direction[0] < 1e-9 && (direction[1] - 1.0).abs() < 1e-9 && direction[2] < 1e-9, "{shown}");
+        assert!(shown.get("findings").is_none(), "all that is on it still fits: {shown}");
+        let uses: Vec<_> = shown["uses"].as_array().unwrap().iter().map(|used| (used["id"].clone(), used["through"].clone())).collect();
+        let id = |kind: &str, after: u64| json!(format!("{kind}/{}", plane + after));
+        assert_eq!(uses, [(id("datum", 2), Value::Null), (id("frame", 3), Value::Null), (id("frame", 4), json!([id("datum", 2)]))], "{shown}");
+        assert_eq!(shown["views"], json!([{"plane": plane, "name": "Front", "component": 0}]), "{shown}");
+    }
+    assert_eq!((&s.doc, s.undo.len()), (&doc, steps), "a preview changes nothing");
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), saved);
+}
+
+/// #36556: a datum on the size goes with it. The bore's size is datum B, and a parallelism on that size
+/// that names B names its own feature: on the new bore as on the old one.
+#[test]
+fn a_rebind_judges_a_datum_on_the_size_where_the_end_goes() {
+    let (mut s, plane) = bore_fixture();
+    let own = json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [90, 30], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "B"}]});
+    let frame = format!("frame/{}", run(&mut s, "annotation.frame.add", own)["id"]);
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "self_datum", "count": 1}]), "{checked}");
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size)[0].clone();
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    bore(&mut s, 17.5, 40, "Wider");
+    let shown = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": {"face": [57.5, 20, 30]}, "dry_run": true}));
+    let found: Vec<_> = shown["findings"].as_array().unwrap().iter().map(|f| (f["id"].clone(), f["kind"].clone())).collect();
+    assert_eq!(found, [(json!(frame), json!("self_datum"))], "{shown}");
+}
+
+/// #36556: a slot cuts the face a height is measured to in two. Both pieces are listed first, the slot's
+/// floor after them, and none is chosen; nor is one of two that a name finds.
+#[test]
+fn a_rebind_lists_both_pieces_of_a_split_face_and_chooses_none() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let ends = json!([{"edge": [40, 0, 0], "body": "Box"}, {"edge": [40, 0, 30], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [-20, 15], "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size);
+    let slot = json!({"corner": [30, -1, 20], "length": 20, "width": 42, "height": 11, "operation": "cut", "targets": ["Box"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    let gone = run(&mut s, "annotation.query", json!({"status": "lost"}))["items"][0]["targets"][0]["name"].clone();
+    assert!(was.contains(&gone), "{gone} of {was:?}");
+
+    let asked = run(&mut s, "annotation.rebind", json!({"id": size, "was": gone, "dry_run": true}));
+    let candidates = asked["candidates"].as_array().unwrap();
+    let listed: Vec<Value> = candidates.iter().map(|c| json!([c["kind"], c["reason"], c["nominal"]])).collect();
+    assert_eq!(listed, [json!(["face", "same_face", 30.0]), json!(["face", "same_face", 30.0]), json!(["face", "same_kind", 20.0])], "{asked}");
+    assert_ne!(candidates[0]["name"], candidates[1]["name"], "{asked}");
+    assert!(asked.get("to").is_none() && asked.get("after").is_none(), "{asked}");
+    let whole = candidates[0]["name"].as_str().unwrap().split('#').next().unwrap();
+    let several = refused(&mut s, "annotation.rebind", json!({"id": size, "was": gone, "to": {"name": whole}, "dry_run": true}));
+    assert!(several.contains("finds 2") && several.contains("none is chosen"), "{several}");
+
+    let picked = |s: &mut Session, to: Value| run(s, "annotation.rebind", json!({"id": size, "was": gone, "to": to, "dry_run": true}));
+    let mut names = Vec::new();
+    for at in [[10, 20, 30], [70, 20, 30]] {
+        let shown = picked(&mut s, json!({"face": at}));
+        let after = &shown["after"];
+        assert_eq!(json!([after["status"], after["nominal"], after["lower"], after["upper"]]), json!(["ok", 30.0, 29.9, 30.1]), "{shown}");
+        assert_eq!(after["derived"]["feature"], "median_plane", "{shown}");
+        assert_eq!(shown["to"]["edge"]["kind"], "edge", "what it would be saved on: {shown}");
+        names.push(shown["to"]["name"].clone());
+    }
+    assert!(names.iter().all(|name| candidates[..2].iter().any(|c| c["name"] == *name)) && names[0] != names[1], "{names:?}");
+    assert_eq!(picked(&mut s, json!({"face": [40, 20, 20]}))["after"]["nominal"], 20.0, "the slot's floor, as it was asked for");
+    for (to, why) in [
+        (json!({"face": [0, 20, 15]}), "isn't square to the way the dimension runs"),
+        (json!({"edge": [0, 0, 15]}), "runs another way"),
+        (json!({"face": [40, 20, 0]}), "in the same place"),
+    ] {
+        let no = refused(&mut s, "annotation.rebind", json!({"id": size, "was": gone, "to": to, "dry_run": true}));
+        assert!(no.contains(why), "{to}: {no}");
+    }
+}
+
+/// #36556: what can't take the place of a bore, a `was` that isn't what is saved, and a call that would
+/// save are refused, each with its reason.
+#[test]
+fn a_rebind_refuses_a_plane_for_a_bore_another_direction_a_boss_and_a_stale_reference() {
+    let (mut s, plane) = bore_fixture();
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size)[0].clone();
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    bore(&mut s, 17.5, 40, "Wider");
+    let upright = json!({"radius": 3, "height": 62, "base": [10, 20, -1], "axis": "Z", "operation": "cut", "targets": ["Box"], "name": "Upright"});
+    run(&mut s, "solid.cylinder", upright);
+    let boss = json!({"radius": 5, "height": 10, "base": [70, -10, 10], "axis": "Y", "operation": "join", "targets": ["Box"], "name": "Boss"});
+    run(&mut s, "solid.cylinder", boss);
+    run(&mut s, "component.create", json!({"name": "Other"}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 40, "height": 60, "body_name": "Plate"}));
+    let there = json!({"radius": 10, "height": 42, "base": [120, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.cylinder", there);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (doc, steps) = (s.doc.clone(), s.undo.len());
+    for (to, why) in [
+        (json!({"face": [5, 0, 5]}), "on something round, and this is a flat face"),
+        (json!({"edge": [5, 0, 0]}), "on something round, and this is a straight edge"),
+        (json!({"face": [13, 20, 30]}), "its axis isn't square to the plane"),
+        (json!({"face": [75, -5, 10]}), "H7 is a fit for a hole"),
+        (json!({"face": [130, 20, 30]}), "on a part of component"),
+        (json!({"name": "F99:side"}), "no face or edge of the model is called"),
+        (json!({}), "takes one of `face`, `edge` and `name`"),
+    ] {
+        let no = refused(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": to, "dry_run": true}));
+        assert!(no.contains(why), "{to}: {no}");
+    }
+    let shown = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "dry_run": true}));
+    assert_eq!(shown["candidates"].as_array().unwrap().len(), 1, "and none of them is listed: {shown}");
+
+    let to = json!({"face": [57.5, 20, 30]});
+    for (params, why) in [
+        (json!({"id": size, "was": "F99:side|F1:-y", "to": to, "dry_run": true}), "changed since it was read"),
+        (json!({"id": size, "was": was, "was_body": "Plate", "to": to, "dry_run": true}), "changed since it was read"),
+        (json!({"id": size, "was": was, "to": to}), "not supported yet"),
+        (json!({"id": size, "was": was, "to": to, "dry_run": false}), "not supported yet"),
+        (json!({"id": format!("dimension/{plane}/k9"), "was": was, "dry_run": true}), "has no dimension `k9`"),
+        (json!({"id": "dimension/999/k1", "was": was, "dry_run": true}), "no annotation plane 999"),
+        (json!({"id": format!("frame/{}", plane + 3), "was": was, "dry_run": true}), "annotation.frame.edit"),
+        (json!({"id": format!("datum/{}", plane + 1), "was": was, "dry_run": true}), "annotation.datum.edit"),
+        (json!({"id": "k1", "was": was, "dry_run": true}), "such as dimension/4/k1"),
+    ] {
+        let no = refused(&mut s, "annotation.rebind", params.clone());
+        assert!(no.contains(why), "{params}: {no}");
+    }
+    // Looked up by, this name would be read 20,000 times over.
+    let long = "F1:side|".repeat(20_000);
+    let no = refused(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": {"name": long}, "dry_run": true}));
+    assert!(no.contains("too long to be looked up"), "{no}");
+    for params in [
+        json!({"id": format!("dimension/{}/k1", "9".repeat(40)), "was": was, "dry_run": true}),
+        json!({"id": size, "was": long, "dry_run": true}),
+        json!({"id": size, "was": was, "to": {"face": [1e308, -1e308, 1e308]}, "dry_run": true}),
+        json!({"id": size, "was": was, "to": {"name": was, "path": vec![u64::MAX; 1000]}, "dry_run": true}),
+    ] {
+        assert!(!matches!(s.execute("annotation.rebind", &params), Ok(_) | Err(EngineError::Internal(..))), "a hostile value is refused");
+    }
+    assert_eq!((&s.doc, s.undo.len()), (&doc, steps), "a refusal changes nothing");
+}
+
+/// #36556: a size whose hole is suppressed has nothing to repair. The reply says which step to bring
+/// back, and with it the size reads as before.
+#[test]
+fn a_rebind_of_a_suppressed_holes_size_says_to_bring_the_step_back() {
+    let (mut s, plane) = bore_fixture();
+    let size = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &size)[0].clone();
+    run(&mut s, "timeline.suppress", json!({"feature": "Bore", "suppressed": true}));
+    let no = refused(&mut s, "annotation.rebind", json!({"id": size, "was": was, "dry_run": true}));
+    assert!(no.contains("nothing to repair") && no.contains("timeline.suppress {\"feature\": 2, \"suppressed\": false} (`Bore`)"), "{no}");
+    run(&mut s, "timeline.suppress", json!({"feature": 2, "suppressed": false}));
+    let back = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "dry_run": true}));
+    assert_eq!((&back["before"]["text"], &back["before"]["status"]), (&json!("⌀20 H7"), &json!("ok")), "{back}");
+    assert_eq!(back["candidates"], json!([]), "the wall it is on is no other one: {back}");
+}
+
+/// #36556: a distance to a hole's centre goes on the new hole's centre, at its new place. It is a
+/// location, so it has no derived feature. Its other end stays on the box's side.
+#[test]
+fn a_rebind_moves_a_distance_to_the_new_holes_centre() {
+    let (mut s, plane) = bore_fixture();
+    let projected = json!({"sketch": plane, "refs": [{"edge": [50, 0, 30], "body": "Box"}, {"edge": [0, 0, 30], "body": "Box"}]});
+    run(&mut s, "sketch.project", projected);
+    let sketch = &s.doc.annotations.planes[0].sketch;
+    let last = |circle: bool| {
+        let of = |c: &&solidcraft_sketch::Curve| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. }) == circle;
+        sketch.curves.iter().rfind(of).unwrap().id.clone()
+    };
+    let entities = json!([format!("{}.center", last(true)), last(false)]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "text_at": [20, -10]}));
+    let place = format!("dimension/{plane}/k2");
+    let names = on(&mut s, &place);
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    bore(&mut s, 6.0, 50, "Moved");
+    let gone = run(&mut s, "annotation.query", json!({"kind": "dimension"}))["items"][1]["targets"][0]["name"].clone();
+    assert!(names.contains(&gone), "{gone} of {names:?}");
+    let shown = run(&mut s, "annotation.rebind", json!({"id": place, "was": gone, "to": {"face": [56, 20, 30]}, "dry_run": true}));
+    assert_eq!(json!([shown["after"]["measures"], shown["after"]["nominal"], shown["after"]["status"]]), json!(["distance", 50.0, "ok"]), "{shown}");
+    assert!(shown["after"].get("derived").is_none(), "{shown}");
+    let listed = &shown["candidates"];
+    assert_eq!(json!([listed[0]["reason"], listed[0]["nominal"], listed.as_array().unwrap().len()]), json!(["same_kind", 50.0, 1]), "{shown}");
+}
+
+/// #36556: on a part placed twice the end stays on the placement it was on, the copy's or, saved without
+/// one, the first. So it does when the block was made anew under another name, and which part the end was
+/// on can't be told any more.
+#[test]
+fn a_rebind_keeps_to_the_placement_the_dimension_is_on() {
+    for (on_the_copy, anew) in [(true, false), (true, true), (false, false), (false, true)] {
+        let row = format!("on the copy: {on_the_copy}, block made anew: {anew}");
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 60, "body_name": "Box", "name": "Raw"}));
+        bore(&mut s, 10.0, 40, "Bore");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let first = part["occurrence"].clone();
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].clone();
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let rim = match on_the_copy {
+            true => json!([{"edge": [250, 0, 30], "body": "Box", "path": [second]}]),
+            false => json!([{"edge": [50, 0, 30], "body": "Box"}]),
+        };
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [190, 6]}));
+        let size = format!("dimension/{plane}/k1");
+        let was = on(&mut s, &size)[0].clone();
+        run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+        run(&mut s, "component.activate", json!({"component": part["component"]}));
+        let mut body = "Box";
+        if anew {
+            body = "Other";
+            run(&mut s, "timeline.delete", json!({"feature": "Raw"}));
+            run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 60, "body_name": body}));
+        }
+        let wider = json!({"radius": 17.5, "height": 42, "base": [40, -1, 30], "axis": "Y", "operation": "cut", "targets": [body], "name": "Wider"});
+        run(&mut s, "solid.cylinder", wider);
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        let on_first = json!({"face": [57.5, 20, 30]});
+        let on_second = json!({"face": {"point": [257.5, 20, 30], "path": [second]}});
+        let (same, other) = if on_the_copy { (on_second, on_first) } else { (on_first, on_second) };
+        let asked = |to: &Value| json!({"id": size, "was": was, "to": to, "dry_run": true});
+        let no = refused(&mut s, "annotation.rebind", asked(&other));
+        assert!(no.contains("another placement"), "{row}: {no}");
+        let shown = run(&mut s, "annotation.rebind", asked(&same));
+        let place = if on_the_copy { json!([second]) } else { json!([]) };
+        let path = |of: &Value| of.get("path").cloned().unwrap_or(json!([]));
+        assert_eq!(
+            (&shown["after"]["nominal"], &shown["after"]["status"], path(&shown["to"])),
+            (&json!(35.0), &json!("ok"), place),
+            "{row}: {shown}"
+        );
+        let untold = shown.get("notes").is_some_and(|notes| notes.to_string().contains("can't be told"));
+        assert_eq!(untold, anew, "{row}: {shown}");
+        // The faces listed are those of the part the end was on, by the placement the dimension names.
+        let place = json!([if on_the_copy { &second } else { &first }]);
+        let listed: Vec<_> = shown["candidates"].as_array().unwrap().iter().map(|c| (c["reason"].clone(), path(c))).collect();
+        let wanted = if anew { vec![] } else { vec![(json!("same_place"), place)] };
+        assert_eq!(listed, wanted, "{row}: {shown}");
+    }
+}
+
+/// #36556: what a drawing has on the same rim is named, as it keeps its own reference.
+#[test]
+fn a_rebind_names_what_a_drawing_has_on_the_same_rim() {
+    let (mut s, view, _, hole) = fixture();
+    let size =
+        run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}, "diameter": true}}}));
+    run(&mut s, "drawing.close", json!({}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [46, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 30]}));
+    let id = format!("dimension/{plane}/k1");
+    let was = on(&mut s, &id)[0].clone();
+    let shown = run(&mut s, "annotation.rebind", json!({"id": id, "was": was, "dry_run": true}));
+    let drawings = shown["drawings"].as_array().unwrap();
+    assert_eq!(drawings.len(), 1, "{shown}");
+    assert_eq!(json!([drawings[0]["kind"], drawings[0]["view"], drawings[0]["id"]]), json!(["dimension", view, size["dimension"]]), "{shown}");
+}
+
 /// A cube `B0` of 10, then `Cleat` (step 401), 50 × 20 × 20 from (0, 100, 0), which 400 more steps move
 /// to and fro along X, back to where it was made: a history of its own so long that its faces are named
 /// only by their place on it (`Cleat:face:0`).
@@ -3685,6 +4013,15 @@ fn a_datum_not_found_leaves_self_datum_unchecked_and_choices_bring_the_model_up_
     let unchecked = checked["unchecked"].as_array().unwrap();
     assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("self_datum"), &frame), "{checked}");
     assert!(unchecked[0]["why"].as_str().unwrap().contains("datum B"), "{checked}");
+    // Without datum A the frame names a letter that is missing, which is a finding and nothing unchecked.
+    // What can't be told of B still is.
+    let [a, b] = ["A", "B"].map(|l| s.doc.annotations.planes[0].datums.iter().find(|d| d.letters == l).unwrap().id);
+    for (gone, untold) in [(a, checked["unchecked"].clone()), (b, Value::Null)] {
+        run(&mut s, "annotation.datum.delete", json!({"datum": gone}));
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert!(checked["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "missing_datum"), "{checked}");
+        assert_eq!(checked["unchecked"], untold, "{checked}");
+    }
 
     run(&mut s, "sketch.edit", json!({"sketch": sketch}));
     run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 100], "to": [45, 103], "live": true}));
@@ -3720,6 +4057,47 @@ fn a_diameter_on_a_deleted_placement_is_lost_and_gives_no_datum_axis() {
     assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("no_datum_axis"), &frame), "{checked}");
     let listed = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
     assert_eq!(listed["items"][0]["status"], "lost", "{listed}");
+}
+
+/// #36555: what was picked on a placement that is deleted doesn't come back with the hole's step, so it is
+/// lost, also while that step is suppressed: a size, a wall and a rim. Before the placement went they
+/// waited for the step, as the same on the other placement still do.
+#[test]
+fn what_is_on_a_deleted_placement_is_lost_while_its_step_is_suppressed() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+    let hole = json!({"base": [40, 25, -1], "axis": "Z", "radius": 8, "height": 14, "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let first = part["occurrence"].clone();
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].clone();
+    let mut of = Vec::new();
+    for (x, place) in [(48, &first), (248, &copy)] {
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        let rim = json!({"edge": [x, 25, 12], "body": "Plate", "path": [place]});
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [rim], "type": "diameter", "text_at": [300, 60]}));
+        let mut own = vec![format!("dimension/{plane}/k1")];
+        let wall = json!({"face": {"point": [x, 25, 6], "path": [place]}});
+        let edge = json!({"edge": {"edge": {"point": [x, 25, 12], "path": [place]}}});
+        for controls in [wall, edge] {
+            let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": controls, "at": [0, -10]}));
+            own.push(format!("datum/{}", datum["id"]));
+        }
+        of.push(own);
+    }
+    let stand = |s: &mut Session, wanted: [&[String]; 2], when: &str| {
+        for (word, wanted) in ["suppressed", "lost"].into_iter().zip(wanted) {
+            let found = run(s, "annotation.query", json!({"status": word}));
+            assert_eq!(ids(&found), wanted, "{when}, {word}: {found}");
+        }
+    };
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": true}));
+    stand(&mut s, [&of.concat(), &[]], "with the copy");
+    run(&mut s, "selection.delete", json!({"occurrences": [copy]}));
+    stand(&mut s, [&of[0], &of[1]], "without the copy");
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": false}));
+    stand(&mut s, [&[], &of[1]], "with the step again");
 }
 
 /// #36558: a frozen link isn't found again on the model: its circle stays, and the diameter on it is
@@ -8317,4 +8695,56 @@ fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
     assert_eq!(literal["owner"], 201);
     assert_eq!(literal["record"], 202);
     assert_eq!(literal["text"], "10");
+}
+
+/// An edit of only what is written on the model evaluates nothing and leaves the placed world as it is, and
+/// a view can tell it from an edit of the design by `only_callouts_changed_since` (#36651).
+#[test]
+fn an_edit_of_what_is_written_on_the_model_keeps_the_model_and_says_so() {
+    use std::sync::Arc;
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"plane": "XZ"}, "name": "Front"}))["plane"].as_u64().unwrap();
+    let start = Arc::downgrade(&s.doc);
+    let world = s.world_state().unwrap();
+    let (evaluations, recomputed) = (s.evaluations, s.model.recomputed);
+    let edits = [
+        ("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})),
+        (
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [50, 20], "characteristic": "surface_profile", "tolerance_mm": 0.1,
+                   "datums": [{"letters": "A"}]}),
+        ),
+        ("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})),
+        ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
+        ("note.add", json!({"anchor": [0, 0, 30], "text": "Deburr"})),
+    ];
+    for (command, params) in edits {
+        run(&mut s, command, params);
+        assert!(s.only_callouts_changed_since(&start), "{command}");
+        assert_eq!((s.evaluations, s.model.recomputed), (evaluations, recomputed), "{command} evaluated the design");
+        assert!(Arc::ptr_eq(&s.world_state().unwrap(), &world), "{command} placed the bodies again");
+    }
+    // The same edit computed on a copy and taken over, as the window does with a long one, says so too.
+    let before = Arc::downgrade(&s.doc);
+    let edit = ("annotation.plane.edit".to_owned(), json!({"plane": plane, "set": {"hidden": false}}));
+    let computed = s.scratch().compute_commands(&[edit], None).unwrap();
+    s.accept_commands(computed).unwrap();
+    assert!(!s.doc.annotations.planes[0].hidden && !before.ptr_eq(&Arc::downgrade(&s.doc)));
+    assert!(s.only_callouts_changed_since(&before) && s.only_callouts_changed_since(&start), "computed on a copy");
+    assert_eq!(s.model.recomputed, recomputed, "the copy evaluated the design");
+    assert!(Arc::ptr_eq(&s.world_state().unwrap(), &world), "the copy placed the bodies again");
+    // Another design is not one of these edits away, and neither is this one once its shape or a colour changed.
+    assert!(!s.only_callouts_changed_since(&Arc::downgrade(&model_fixture().doc)));
+    let before = Arc::downgrade(&s.doc);
+    run(&mut s, "appearance.assign", json!({"bodies": ["Box"], "color": "#20a080"}));
+    assert!(!s.only_callouts_changed_since(&before) && !s.only_callouts_changed_since(&start), "a colour is drawn");
+    let before = Arc::downgrade(&s.doc);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 60, 0]}));
+    assert!(!s.only_callouts_changed_since(&before), "a new body");
+    // Nor when a dimension on the plane changed: its sketch is projected from the model.
+    let before = s.doc.clone();
+    let mut after = (*before).clone();
+    after.annotations.planes[0].sketch.add_point(Vec2::new(1.0, 2.0), None).unwrap();
+    assert!(!after.differs_only_in_callouts(&before));
 }

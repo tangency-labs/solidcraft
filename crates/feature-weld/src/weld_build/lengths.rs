@@ -2287,8 +2287,11 @@ fn across(bodies: &[Body], at: [f64; 3], out: [f64; 3]) -> Result<Option<(Plane,
     Ok((!found.is_empty()).then_some((plane, found)))
 }
 
-/// A cut across the beads: its plane, facing out of the length, and the bead's sections it takes.
+/// A cut across the beads: the course it is on, whether it is a length's `end` or its start, its plane, facing out of the
+/// length, and the bead's sections it takes.
 struct Cut {
+    on: usize,
+    end: bool,
     plane: Plane,
     out: [f64; 3],
     across: Vec<Across>,
@@ -2339,24 +2342,97 @@ fn cut_at(bodies: &[Body], paths: &[Path], on: usize, s: f64, end: bool) -> Resu
         nearest.is_some_and(|(k, (_, t))| k == on && path.apart(t, place) <= 1.5 * wide + 1.0)
     };
     sections.retain(|a| a.off <= least + 1e-6 || beside(a));
-    Ok((place, Some(Cut { plane, out, across: sections })))
+    Ok((place, Some(Cut { on, end, plane, out, across: sections })))
+}
+
+/// The knife of `cut` over the section `a` of a bead, moved `by` along the way out.
+fn knife(cut: &Cut, a: &Across, by: f64) -> Result<Body> {
+    let [[x0, x1], [y0, y1]] = a.size;
+    let [lo, hi] = [Vec2::new(x0 - PAST, y0 - PAST), Vec2::new(x1 + PAST, y1 + PAST)];
+    let rim = Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]);
+    let rim = Region2 { outer: rim, holes: Vec::new() };
+    Ok(extrude_planar_regions(&cut.plane, std::slice::from_ref(&rim), by, by + KERF)?)
+}
+
+/// The pieces of `bead`, a ring, cut with all the knives of `across`, those that come near no other taken together: first as many
+/// as that holds for, then as many of the rest. One after the other, each cut is made on what the one before left, which is
+/// measured and checked anew every time (8 cuts on a leaning tube took 0.8 s).
+///
+/// They come in the order those cuts one by one give, because the beads are numbered by it: the first cut opens the ring, and
+/// each one after it divides the last piece. So it is the order of the cut each piece follows on.
+///
+/// `None` where the kernel refuses a round, where no two knives are apart, and for a bead that is no ring (a cut more or less than
+/// pieces): the cuts are then made one by one, from the whole bead.
+fn cut_together(bead: &Body, across: &[(&Cut, &Across)]) -> Option<Vec<Body>> {
+    let mut waiting = across.iter().map(|(cut, a)| knife(cut, a, 0.0).ok()).collect::<Option<Vec<Body>>>()?;
+    let mut left = bead.clone();
+    while !waiting.is_empty() {
+        let (mut knives, mut boxes, mut later) = (Vec::new(), Vec::new(), Vec::new());
+        for knife in waiting {
+            let room = knife.exact_bounds().ok()?;
+            if boxes.iter().all(|other| room.distance_to_box(other) > TOUCH) {
+                boxes.push(room);
+                knives.push(knife);
+            } else {
+                later.push(knife);
+            }
+        }
+        // (no two apart in the first round: nothing is won)
+        if knives.len() < 2 && knives.len() + later.len() == across.len() {
+            return None;
+        }
+        let knives = solidcraft_kernel::ops::join_pieces(knives).ok()??;
+        left = solidcraft_kernel::boolean(&left, &knives, BoolOp::Cut).ok()??;
+        waiting = later;
+    }
+    let mut pieces = left.lumps().ok()?;
+    if pieces.len() != across.len() {
+        return None;
+    }
+    let mut placed = Vec::with_capacity(pieces.len());
+    for (cut, a) in across {
+        let next = pieces.iter().position(|piece| follows(piece, cut, a))?;
+        placed.push(pieces.swap_remove(next));
+    }
+    Some(placed)
+}
+
+/// Whether `piece` begins at `cut` over the section `a`: has an edge on the side of the knife the course goes on from, which is the
+/// length's at its start and the other one at its end.
+fn follows(piece: &Body, cut: &Cut, a: &Across) -> bool {
+    let side = if cut.end { KERF } else { 0.0 };
+    let on = |p: Vec3| {
+        let at = cut.plane.to_local(p);
+        let within = |[lo, hi]: [f64; 2], v: f64| v >= lo - PAST && v <= hi + PAST;
+        (cut.plane.height(p) - side).abs() <= 0.1 * KERF && within(a.size[0], at.x) && within(a.size[1], at.y)
+    };
+    (0..piece.edge_count()).any(|e| {
+        piece.edge_curve(e).is_some_and(|curve| {
+            let [from, to] = curve.interval();
+            [0.0, 0.25, 0.5, 0.75, 1.0].iter().all(|t| curve.point(from + (to - from) * t).is_some_and(on))
+        })
+    })
 }
 
 /// `beads` cut at `cuts` into the pieces between them.
 fn pieces(beads: &[Body], cuts: &[Cut]) -> Result<Vec<Body>> {
     let mut out = Vec::new();
     for (k, bead) in beads.iter().enumerate() {
+        let across: Vec<_> = cuts.iter().flat_map(|cut| cut.across.iter().filter(|a| a.body == k).map(move |a| (cut, a))).collect();
+        // (a bead that not every cut of its course crosses is no ring)
+        let ring = across.first().is_some_and(|(cut, _)| cuts.iter().filter(|other| other.on == cut.on).count() == across.len());
+        if let Some(pieces) = ring.then(|| cut_together(bead, &across)).flatten() {
+            super::keep_of_bead(bead, &pieces);
+            out.extend(pieces);
+            continue;
+        }
         let mut left = Some(bead.clone());
-        for (cut, a) in cuts.iter().flat_map(|cut| cut.across.iter().filter(|a| a.body == k).map(move |a| (cut, a))) {
+        for (cut, a) in across {
             let Some(whole) = left.take() else { break };
-            let [[x0, x1], [y0, y1]] = a.size;
-            let [lo, hi] = [Vec2::new(x0 - PAST, y0 - PAST), Vec2::new(x1 + PAST, y1 + PAST)];
-            let rim = Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]);
-            let rim = Region2 { outer: rim, holes: Vec::new() };
             // (a bead with a seam just there: the cut a hundredth on, then a hundredth in)
             let (mut done, mut failed) = (None, None);
             for by in [0.0, 0.01, -0.01] {
-                let knife = extrude_planar_regions(&cut.plane, std::slice::from_ref(&rim), by, by + KERF)?;
+                let knife = knife(cut, a, by)?;
                 match solidcraft_kernel::boolean(&whole, &knife, BoolOp::Cut) {
                     Ok(rest) => {
                         done = Some(rest);

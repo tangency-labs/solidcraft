@@ -797,6 +797,25 @@ mod tests {
         assert!(refused(&crate::curvature_comb::edge_middle(&read, 0)));
     }
 
+    /// No check of a body answers from the empty record that stands in for one that cannot be
+    /// made: nothing narrow, loose or crossing is on that, and it is not valid either.
+    #[test]
+    fn a_check_of_a_body_whose_record_cannot_be_made_is_refused_with_why() {
+        use crate::validity::{crosses_between, crossing, loose_edges, narrow_faces, validity};
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        fn refused<T: std::fmt::Debug>(r: std::result::Result<T, String>) {
+            assert!(r.as_ref().is_err_and(|e| e.contains("no record here")), "{r:?}");
+        }
+        // Each on a body whose record was never made: the check's own read makes it, and fails.
+        let held = || crate::Body::held(std::sync::Arc::new(Unexported(boxed.record().clone())));
+        refused(validity(&held()).record);
+        refused(crossing(&held()));
+        refused(narrow_faces(&held(), 0.05));
+        refused(loose_edges(&held(), 0.01));
+        let ends = [0.0, 30.0].map(|z| solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y });
+        refused(crosses_between(&held(), &ends, 3));
+    }
+
     #[test]
     fn a_held_topology_that_does_not_hold_together_is_refused() {
         let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();

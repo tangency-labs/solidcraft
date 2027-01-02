@@ -157,6 +157,68 @@ fn a_command_error_is_catchable_and_uncaught_names_the_line() {
 }
 
 #[test]
+fn async_functions_and_then_callbacks_run_and_their_failures_fail_the_run() {
+    let (r, calls) = cad();
+    value(&r, "async function main() { await 1; solid.box({ length: 2 }); }\nmain();");
+    value(&r, "Promise.resolve().then(() => { solid.box({ length: 2 }); }); 1");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // A promise as the last expression is what it resolves to.
+    assert_eq!(value(&r, "async function main() { await 1; return 7; }\nmain()"), json!(7));
+    // A rejection the script handles is its own business.
+    assert_eq!(value(&r, "async function f() { throw new Error('no'); }\nf().catch(() => 1)"), json!(1));
+    assert_eq!(value(&r, "const p = Promise.reject(new Error('no'));\np.catch(() => {});\n2"), json!(2));
+    // One nobody handles fails the run, at its line, whether or not the script's value is that promise.
+    for src in
+        ["async function f() {\n  throw new Error('boom');\n}\nf();\n'done'", "1;\nPromise.resolve().then(() => { throw new Error('boom'); });"]
+    {
+        match error(&r, src) {
+            ScriptError::Runtime { line, message, .. } => {
+                assert_eq!(line, Some(2), "{src}");
+                assert!(message.contains("boom"), "{message}");
+            }
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    match error(&r, "const main = async () => {\n  await null;\n  solid.box({});\n};\nmain();") {
+        ScriptError::Command { line, command, .. } => assert_eq!((line, command.as_str()), (Some(3), "solid.box")),
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "Promise.reject(null); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // `reject` under another name.
+    match error(&r, "new Promise((ok, fail) => fail(null)); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // One more than are kept, and the kept ones handled afterwards: the extra one still fails.
+    let many = "const all = [];\nfor (let i = 0; i <= 10000; i++) all.push(Promise.reject(new Error('x')));\n\
+                all.slice(0, 10000).reverse().forEach((p) => p.catch(() => {}));\n1";
+    match error(&r, many) {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("10000 rejected"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // A rejection still kept when something else ends the run goes with the run.
+    match error(&r, "Promise.reject(new Error('first'));\nthrow new Error('second');") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("second"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "new Promise(() => {})") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("never settles"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn promise_jobs_stay_within_the_limits() {
+    let (r, _) = cad();
+    assert_eq!(limit_of(error(&r, "function again() { Promise.resolve().then(again); }\nagain()")), Limit::Operations);
+    assert_eq!(limit_of(error(&r, "async function f() { await 1; for (;;) {} }\nf()")), Limit::Operations);
+    assert!(matches!(error(&r, "async function f() { await 1; refuse(); }\nf().catch(() => 1)"), ScriptError::Refused { .. }));
+}
+
+#[test]
 fn a_refusal_ends_the_run_whatever_the_script_catches() {
     let (r, _) = cad();
     let e = error(&r, "let n = 0; try { refuse() } catch (e) { n = 1 } finally { n = 2 } n");
@@ -246,6 +308,30 @@ fn stop_and_the_wall_time_cancel() {
 
 /// What a run printed before it was ended (the wall time, Stop, the output limit, its own throw)
 /// is left where the host asked for it, never more than the output limit.
+/// JSON writes an error as `{}`, NaN as `null` and a function as nothing, and refuses a BigInt:
+/// none of that tells a script's author what they printed.
+#[test]
+fn printing_says_what_json_would_hide() {
+    let (r, _) = cad();
+    let out = |src: &str| match r.run(src, &Run::new()) {
+        Ok(o) => o.output,
+        Err(e) => panic!("{src}\nfailed: {e}"),
+    };
+    assert_eq!(
+        out("console.log(new Error('boom'), [new RangeError('far')], { why: new TypeError('no') })"),
+        "Error: boom [\"RangeError: far\"] {\"why\":\"TypeError: no\"}\n"
+    );
+    let caught = out("try { solid.box({}) } catch (e) { console.log(e) }");
+    assert!(caught.starts_with("CommandError: solid.box") && caught.contains("positive length"), "{caught}");
+    assert_eq!(out("console.log(NaN, -Infinity, [1 / 0], 10n, { big: 2n })"), "NaN -Infinity [\"Infinity\"] 10 {\"big\":\"2\"}\n");
+    assert_eq!(out("console.log(() => 1, Symbol('s'), undefined, null, { a: 1 })"), "[function] Symbol(s) undefined null {\"a\":1}\n");
+    // What printed before still prints: a proxy that refuses to say its prototype, and a `toJSON`
+    // that gives nothing on an object with no words of its own.
+    let odd = "const p = new Proxy({ a: 1 }, { getPrototypeOf() { throw new Error('no'); } });\n\
+               const bare = Object.create(null);\nbare.toJSON = () => undefined;\nconsole.log(p, bare)";
+    assert_eq!(out(odd), "{\"a\":1} undefined\n");
+}
+
 #[test]
 fn a_run_that_is_ended_leaves_what_it_printed() {
     let r = rt(TsProfile::new(TsLimits { wall_ms: 50, output_bytes: 64, ..limits() }));
