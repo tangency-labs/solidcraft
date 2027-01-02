@@ -1,0 +1,1 @@
+offset: a shell whose end wall holds the last piece of a variable round builds again where the middle of that piece reaches a hair past the end (#41522)

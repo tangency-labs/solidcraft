@@ -12,9 +12,13 @@
 //!
 //! **How it is decided.** A point of S at depth `h` under E, with outward normal `n`, moves to the
 //! depth `h + d n·e` (`e` the outward normal of E, `d` the wall), and lies beyond E' where
-//! `h < d (1 - n·e)`. That inequality is the wall only where the point is under E: a point on
-//! the outward side has `h < 0`, which satisfies it without the wall holding the piece. For a
-//! radius that runs straight between its corners, S is rolled out by balls
+//! `h < d (1 - n·e)`. That inequality is the wall only where S runs down from E: a piece that runs
+//! out from E has `h < 0`, which satisfies it without the wall holding the piece. The two edges of
+//! S along the round tell which it is, all their length: a round of half a turn about a point of E
+//! bulges out of it with all its corners on E. The points of S between those edges do not tell: the
+//! ball's touch circle leans, so with a corner of the radius close to E the middle of the circle
+//! reaches a little past E while its ends, on the two walls, lie under it, and E' passes such a
+//! piece all the same. For a radius that runs straight between its corners, S is rolled out by balls
 //! whose contacts keep one angle to the round's direction: `n·e` is one number all over S and `h`
 //! is greatest on its edge with the zone or with R. On the zone, a ball of centre depth `c` and
 //! radius `r`, `h = c - r n·e`, and the rule reads `c < d + (r - d) n·e`, which is linear in `n·e`
@@ -23,7 +27,9 @@
 //!
 //! **What is built.** S and the zone join the executive's collapsed faces and get no offset. R'
 //! and E' are mated across them, and the edges of the two walls along S, which close to the points
-//! where those meet R' and E', are squeezed out as the ends of an eliminated strip are.
+//! where those meet R' and E', are squeezed out as the ends of an eliminated strip are. The new edge
+//! ends where E' meets the edges of R' along the round, at the radius the round has there; the
+//! corner of the radius, which E' has passed, gives no end of it.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -274,10 +280,14 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
                     return Ok(false);
                 }
                 let depth = (end.origin - at.point).dot(end.normal);
-                // The wall holds the piece only where the piece lies under E. A point on
-                // the outward side has a negative depth, and the offset rule below then
+                // The wall holds the piece only where the piece runs down from E, so where its
+                // edges along the round do. One that runs out from E, as where E is the side of a
+                // box joined over the round, has negative depths, and the offset rule below then
                 // holds for every wall, so the piece would be left out and its offset refused.
-                if depth < -margin || depth + wall * n.dot(end.normal) > wall - margin {
+                if depth < -margin && last.along.iter().any(|&(along, _, _)| along == e) {
+                    return Ok(false);
+                }
+                if depth + wall * n.dot(end.normal) > wall - margin {
                     return Ok(false);
                 }
             }

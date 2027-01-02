@@ -8164,13 +8164,24 @@ impl OffsetGeometryCreation {
             // their corner, which the validity check refuses as a cusp. A sheet's free edges
             // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
             // the sheet's border): they bound one face each and end at the image themselves.
+            // Not at the end of a round that an inset's end wall passes (`round_end`): the curve
+            // is the piece before's meeting with the wall's offset, and the wall does not hold the
+            // vertex, so the image is not on it. The round's tangent edge is, where it meets the
+            // wall's offset, with the radius the round has there and not the one at the vertex.
+            let to_end_wall = match brep.edgeuse_radial(base_edgeuse)? {
+                Some(radial) => brep
+                    .edgeuse_face(radial)?
+                    .is_some_and(|face| executive.in_round_end(face)),
+                None => false,
+            };
             // In a local operation the offset distance is a length of the body's size, not how far
             // a face moves (solidcraft#38616): an image that far along the normal can lie past the
             // axis of a round the normal points to, nearest the far side of its arc. There the
             // vertex itself is dropped: a face's offset at `V` stands square to `V`'s normal, and a
             // face that stays holds `V`.
             let lamina = brep.edge_is_lamina(base_edge)?;
-            let vertex_image = !tan_eus.is_empty()
+            let vertex_image = !to_end_wall
+                && !tan_eus.is_empty()
                 && (lamina
                     || Self::runs_on_between_planes(
                         brep,
