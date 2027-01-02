@@ -8420,6 +8420,12 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// An `Import` feature's STEP text is read without its supplemental geometry, what only a
+    /// `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` refers to
+    /// (`format/pending/import-supplemental-geometry.rs`, #37224). Set on new imports; absent
+    /// (`false`) in designs saved before it, which keep the bodies they were saved with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supplemental_left_out: bool,
     /// Read a length or angle unit of an `Import` feature's STEP text whose conversion factor is a
     /// complex instance at its real size (`format/pending/import-complex-unit-factors.rs`, #33773).
     /// Set on new STEP imports, and by Update Links; absent (`false`) in designs saved before it,
@@ -8667,7 +8673,11 @@ impl Feature {
 
     /// How an `Import` feature reads its STEP text: as it did when it was made.
     pub fn step_read_mode(&self) -> solidcraft_kernel::StepReadMode {
-        solidcraft_kernel::StepReadMode { closed_surface_models: self.closed_surface_models, complex_unit_factors: self.complex_unit_factors }
+        solidcraft_kernel::StepReadMode {
+            closed_surface_models: self.closed_surface_models,
+            complex_unit_factors: self.complex_unit_factors,
+            leave_out_supplemental: self.supplemental_left_out,
+        }
     }
 
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
@@ -12531,6 +12541,8 @@ impl Document {
             geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
+            // Read as the command that made it read the file: on every new STEP import.
+            supplemental_left_out: reads_step,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             names_by_pick: false,

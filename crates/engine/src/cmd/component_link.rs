@@ -351,6 +351,10 @@ struct StepImportMode {
     body_index: Option<usize>,
     /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
     cadmpeg: bool,
+    /// How the Import feature reads its STEP text, which a re-read of the file keeps: a link
+    /// saved with the file's supplemental geometry as bodies keeps them.
+    #[serde(default)]
+    read: solidcraft_kernel::StepReadMode,
     /// Units are read as the import was saved with before #33773
     /// ([`solidcraft_doc::Feature::complex_unit_factors`]): opening the design keeps the part's size.
     #[serde(default)]
@@ -386,8 +390,12 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
         Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
         _ => (None, false),
     };
-    let first_record_units = !cadmpeg && doc.feature(link.feature).is_some_and(|f| !f.complex_unit_factors);
-    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, first_record_units }
+    let feature = doc.feature(link.feature);
+    // The units go by `first_record_units`, which only some files need.
+    let read =
+        solidcraft_kernel::StepReadMode { complex_unit_factors: true, ..feature.map(solidcraft_doc::Feature::step_read_mode).unwrap_or_default() };
+    let first_record_units = !cadmpeg && feature.is_some_and(|f| !f.complex_unit_factors);
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, read, first_record_units }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -1461,6 +1469,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             "",
                             solidcraft_io::StepNames::default(),
                             false,
+                            Default::default(),
                             &f.body_names,
                             &link.inherited,
                             &new_source_names,
@@ -2922,7 +2931,7 @@ fn source_bodies(
     // Only some files read otherwise: the rest share one kept read.
     let first_record_units = mode.first_record_units && solidcraft_geom::step_text::complex_measures(&String::from_utf8_lossy(bytes));
     let mode = StepImportMode { first_record_units, ..mode };
-    let read_mode = solidcraft_kernel::StepReadMode { complex_unit_factors: !first_record_units, ..Default::default() };
+    let read_mode = solidcraft_kernel::StepReadMode { complex_unit_factors: !first_record_units, ..mode.read };
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
@@ -6194,7 +6203,7 @@ fn apply_evaluated_link(
         ));
     }
     let same = !units_anew && same_file;
-    let flat_names = step_import_mode(&ctx.s.doc, comp, link).flat_names;
+    let StepImportMode { flat_names, read: read_mode, .. } = step_import_mode(&ctx.s.doc, comp, link);
     let new_source_names =
         if link.step_names.is_some() { step_source_names(link, &import, &eval.body_names, flat_names) } else { eval.body_names.clone() };
     let kept = ctx.s.doc.feature(link.feature).map(|f| &*f.link_faces);
@@ -6279,7 +6288,8 @@ fn apply_evaluated_link(
                 // A link saved without source names had them from what it imported then.
                 let parsed;
                 let stored: &[String] = if link.source_names.is_empty() && link.step_names.is_none() {
-                    parsed = old_source_body_names(&old.0, old.1.as_deref(), &file.display().to_string(), naming, flat_names).unwrap_or_default();
+                    parsed = old_source_body_names(&old.0, old.1.as_deref(), &file.display().to_string(), naming, flat_names, read_mode)
+                        .unwrap_or_default();
                     &parsed
                 } else {
                     &link.source_names
@@ -6296,6 +6306,7 @@ fn apply_evaluated_link(
                     &file.display().to_string(),
                     naming,
                     flat_names,
+                    read_mode,
                     &old_names,
                     &link.inherited,
                     &new_source_names,
@@ -7999,19 +8010,20 @@ fn old_source_body_names(
     file: &str,
     naming: solidcraft_io::StepNames,
     flat_names: bool,
+    read: solidcraft_kernel::StepReadMode,
 ) -> Option<Vec<String>> {
     if let Some(records) = old_records {
         return Some(solidcraft_io::records_body_names(records, naming));
     }
     (!old_step.is_empty())
         .then(|| {
-            solidcraft_io::step_import_feature_named(old_step.as_bytes(), file, naming).ok().map(|f| {
-                match file_names(&f.import, naming, flat_names) {
+            solidcraft_io::step_import_feature_selection(old_step.as_bytes(), file, naming, solidcraft_io::StepReader::SolidCraft, None, read)
+                .ok()
+                .map(|f| match file_names(&f.import, naming, flat_names) {
                     Some(names) => names,
                     None if flat_names => solidcraft_io::flat_body_names(&f.import, &f.body_names),
                     None => f.body_names,
-                }
-            })
+                })
         })
         .flatten()
 }
@@ -8104,6 +8116,7 @@ fn realign_linked_bodies(
         file,
         naming,
         flat_names,
+        Default::default(),
         old_names,
         old_inherited,
         new_names,
@@ -8283,6 +8296,7 @@ fn realign_linked_bodies_with_records(
     file: &str,
     naming: solidcraft_io::StepNames,
     flat_names: bool,
+    read: solidcraft_kernel::StepReadMode,
     old_names: &[String],
     old_inherited: &[LinkedBodyProperties],
     new_names: &[String],
@@ -8296,7 +8310,7 @@ fn realign_linked_bodies_with_records(
     let old_source: Option<&[String]> = if !old_source_names.is_empty() && old_source_names.len() == old_names.len() {
         Some(old_source_names)
     } else {
-        parsed_source = old_source_body_names(old_step, old_records, file, naming, flat_names).filter(|was| was.len() == old_names.len());
+        parsed_source = old_source_body_names(old_step, old_records, file, naming, flat_names, read).filter(|was| was.len() == old_names.len());
         parsed_source.as_deref()
     };
     let same_bodies = old_source
@@ -9692,6 +9706,7 @@ fn take_design(
                 inherited = next_inherited;
             }
         } else if old_names.len() != sf.body_names.len() || !same_import_source(&f.kind, &sf.kind) {
+            let read_mode = f.step_read_mode();
             let (old_step, old_records) = match &f.kind {
                 FeatureKind::Import { step, records, .. } => (step.as_ref(), records.as_deref()),
                 _ => ("", None),
@@ -9708,6 +9723,7 @@ fn take_design(
                 &file.display().to_string(),
                 solidcraft_io::StepNames::default(),
                 false,
+                read_mode,
                 &old_names,
                 &inherited,
                 &sf.body_names,

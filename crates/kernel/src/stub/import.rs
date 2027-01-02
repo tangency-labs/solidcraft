@@ -278,8 +278,7 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc
     unread("STEP import")
 }
 
-/// [`step_import_shared_with_workers`] choosing whether closed-shell surface models stay
-/// surfaces: refused.
+/// [`step_import_shared_with_workers`] read as `mode` says: refused.
 ///
 /// # Errors
 /// Always: no kernel.

@@ -604,6 +604,7 @@ fn trial(
             _ => name.to_string(),
         };
         f.closed_surface_models = records.is_none();
+        f.supplemental_left_out = records.is_none();
         f.complex_unit_factors = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];

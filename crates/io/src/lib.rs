@@ -996,7 +996,7 @@ pub(crate) fn step_text_import_feature(
 }
 
 /// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
-/// restated as, with the `restated` warnings of that.
+/// restated as, with the `restated` warnings of that. The text is read as `mode` says.
 pub(crate) fn restated_import_feature(
     text: String,
     restated: Vec<String>,

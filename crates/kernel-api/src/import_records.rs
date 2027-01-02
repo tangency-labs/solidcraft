@@ -28,7 +28,7 @@ pub const MAX_VISITS: usize = 100_000;
 
 /// How STEP text is read. A new import reads it as [`StepReadMode::default`]; an import saved by an
 /// older version keeps the reading it was made with, so the steps after it rebuild unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepReadMode {
     /// Closed-shell `SHELL_BASED_SURFACE_MODEL` entities stay closed surface bodies, rather than
     /// solids as before #35269.
@@ -37,11 +37,15 @@ pub struct StepReadMode {
     /// holds its value, rather than from its first record as before #33773, when an inch written so
     /// came in as 1 mm.
     pub complex_unit_factors: bool,
+    /// Supplemental geometry (what only a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` and styling
+    /// refer to, such as construction planes) is no body, unless the file holds nothing else,
+    /// rather than bodies as before #37224.
+    pub leave_out_supplemental: bool,
 }
 
 impl Default for StepReadMode {
     fn default() -> Self {
-        Self { closed_surface_models: true, complex_unit_factors: true }
+        Self { closed_surface_models: true, complex_unit_factors: true, leave_out_supplemental: true }
     }
 }
 

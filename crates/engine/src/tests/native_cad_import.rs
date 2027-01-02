@@ -471,6 +471,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         network_face_history: false,
         geometry_face_names: false,
         closed_surface_models: false,
+        supplemental_left_out: false,
         complex_unit_factors: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,

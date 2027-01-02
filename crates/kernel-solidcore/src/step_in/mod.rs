@@ -541,6 +541,8 @@ struct Reader {
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
     /// rather than legacy solids (`false`, for designs saved before #35269).
     pub(super) closed_surface_models: bool,
+    /// The file's supplemental geometry this read leaves out ([`Reader::find_supplemental`]).
+    supplemental: HashSet<u64>,
 }
 
 /// Whether a file of `solid_items` solids read by `workers` workers has one solid with workers
@@ -623,7 +625,47 @@ impl Reader {
             read_parts: Vec::new(),
             bodies_cut: false,
             closed_surface_models: true,
+            supplemental: HashSet::new(),
         }
+    }
+
+    /// Finds the file's supplemental geometry: the solids, surface models and tessellated items
+    /// that a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` lists and no other representation does
+    /// (construction planes and the like, which styling may also refer to). The walk makes no
+    /// body of them, and the warnings count them. A file with nothing else the reader would plan
+    /// (a representation's other body items, or the unlisted topology) keeps them: an empty
+    /// import would be worse. Run after [`Self::index`].
+    fn find_supplemental(&mut self) {
+        let ex = self.ex.clone();
+        let is_body = |id: u64| ex.get(id).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e));
+        // The faces, edges and vertices of a tessellated solid are no bodies of their own.
+        let is_whole = |id: u64| is_body(id) && !ex.get(id).is_some_and(tessellated::is_piece);
+        let mut construction = HashSet::new();
+        let mut shape = HashSet::new();
+        for (&rep, (items, _)) in &self.reps {
+            let into = if ex.get(rep).is_some_and(|e| e.has("CONSTRUCTIVE_GEOMETRY_REPRESENTATION")) { &mut construction } else { &mut shape };
+            into.extend(items.iter().copied());
+        }
+        construction.retain(|&id| !shape.contains(&id) && is_body(id));
+        if construction.is_empty() {
+            return;
+        }
+        // What the walk and the loose scan would plan, or failing that the topology fallback,
+        // which never takes a construction item: a representation refers to each.
+        let listed = self.reps.iter().any(|(&rep, (items, _))| {
+            items.iter().any(|&id| !construction.contains(&id) && ex.get(id).is_some_and(|e| body_item(rep, e.name()) && !tessellated::is_piece(e)))
+        });
+        if !listed && solidcore_step::topology::roots(&ex).is_empty() {
+            return;
+        }
+        let n = construction.len();
+        self.solid_items = self.solid_items.saturating_sub(construction.iter().filter(|&&id| is_whole(id)).count());
+        self.supplemental = construction;
+        self.warn(if n == 1 {
+            "1 item of supplemental (construction) geometry is not part of a body and was not imported".to_string()
+        } else {
+            format!("{n} items of supplemental (construction) geometry are not part of a body and were not imported")
+        });
     }
 
     /// Report progress; true once the import is cancelled (the walk then unwinds).
@@ -1366,6 +1408,9 @@ impl Reader {
                     });
                     let comes_in = self.comes_in(&self.within);
                     for item in batch {
+                        if self.supplemental.contains(&item) {
+                            continue;
+                        }
                         self.used_items.insert(item);
                         if self.node_items.contains(&item) {
                             continue;
@@ -2951,6 +2996,9 @@ fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> Impor
     if !mode.read.complex_unit_factors {
         "first-record-unit-factors".hash(&mut h);
     }
+    if !mode.read.leave_out_supplemental {
+        "supplemental-geometry-as-bodies".hash(&mut h);
+    }
     if let Some(saved) = mode.saved {
         ("shapes-as-saved", outline(saved)).hash(&mut h);
     }
@@ -3235,6 +3283,9 @@ impl LiveReading {
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         rd.note_uncertainties(uncertainty);
+        if mode.read.leave_out_supplemental {
+            rd.find_supplemental();
+        }
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {
@@ -3278,7 +3329,7 @@ impl LiveReading {
             .reps
             .iter()
             .flat_map(|(r, (items, _))| items.iter().map(move |i| (*r, *i)))
-            .filter(|(_, i)| !rd.used_items.contains(i) && !unplaced.contains(i))
+            .filter(|(_, i)| !rd.used_items.contains(i) && !unplaced.contains(i) && !rd.supplemental.contains(i))
             .filter(|(_, i)| ex.get(*i).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)))
             .map(|(r, _)| r)
             .collect();

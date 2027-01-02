@@ -53,6 +53,11 @@ const MENTIONS: &[(&str, &[&str], &str)] = &[
         ],
         "styles of something other than the surface, passed over",
     ),
+    (
+        "crates/kernel-solidcore/src/step_in/mod.rs:Reader::find_supplemental",
+        &["constructive_geometry_representation"],
+        "a body only it lists is left out, for the message; its planes, axes and points are lost without one",
+    ),
     ("crates/kernel-solidcore/src/step_in/mod.rs:step_validate", &[], "checks the files SolidCraft writes"),
     (
         "crates/kernel-solidcore/src/step_in/pmi.rs:Aspects::new",

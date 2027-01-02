@@ -1142,6 +1142,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.link_face_numbers = f.link_face_numbers.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
+            nf.supplemental_left_out = f.supplemental_left_out;
             // And its reading of units (#33773).
             nf.complex_unit_factors = f.complex_unit_factors;
             // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).

@@ -7571,10 +7571,11 @@ struct ImportDigests {
     records: std::collections::HashMap<u64, (kernel::SharedRecords, u64)>,
     meshes: std::collections::HashMap<u64, Vec<MeshDigest>>,
     /// The parts SMLib's checks of an import healed once they ended (after the import was
-    /// first shown: [`Model::settle_import_checks`]), by import feature, with the digest of the
-    /// text they were read from: the import is then its healed bodies, and its fingerprint (and
-    /// so every fingerprint after it) says so. Kept while the feature's text is the same.
-    heals: std::collections::HashMap<u64, (u64, ImportHeal)>,
+    /// first shown: [`Model::settle_import_checks`]), by import feature, with the read they are
+    /// of (the digest of the text, and how it was read): the import is then its healed bodies,
+    /// and its fingerprint (and so every fingerprint after it) says so. Kept while the feature's
+    /// text and reading are the same, for another reading may number the bodies otherwise.
+    heals: std::collections::HashMap<u64, ((u64, kernel::StepReadMode), ImportHeal)>,
     /// Evaluated with the tolerance heal preference off: imports and Repair features say so in
     /// their fingerprints ([`fingerprint`]), so turning the preference either way evaluates them
     /// again. Nothing is added with it on, so the fingerprints saved before it stand.
@@ -7590,7 +7591,8 @@ struct ImportDigests {
 }
 
 /// An import as last evaluated: the state after it, and what it was read from (the digest of its
-/// text and the body it selects, and of its records), so it only stands in for the same file.
+/// text, the body it selects and how it was read, and the digest of its records), so it only
+/// stands in for the same file read the same way.
 #[derive(Clone, Debug)]
 struct LastImport {
     of: ImportSource,
@@ -7809,7 +7811,7 @@ impl ImportDigests {
                     // and the import is read the same way: a heal is of the bodies it was read as.
                     if heal
                         && known.steps.get(&f.id).is_none_or(|(_, _, was)| *was == read)
-                        && let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest)
+                        && let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == (digest, read.1))
                     {
                         out.heals.insert(f.id, heals.clone());
                     }
@@ -7863,7 +7865,7 @@ impl ImportDigests {
     }
 
     fn get(&self, id: u64, step: &Arc<str>) -> Option<u64> {
-        self.steps.get(&id).filter(|(text, _, _)| Arc::ptr_eq(text, step)).map(|(_, digest, _)| *digest)
+        self.steps.get(&id).filter(|(text, ..)| Arc::ptr_eq(text, step)).map(|(_, digest, ..)| *digest)
     }
 
     fn records_digest(&self, id: u64, records: &kernel::SharedRecords) -> Option<u64> {
@@ -8093,6 +8095,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         geometry_face_names,
         sheet_walls,
         closed_surface_models,
+        supplemental_left_out,
         complex_unit_factors,
         copy_places,
         kind,
@@ -8150,6 +8153,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *supplemental_left_out == b.supplemental_left_out
         && *complex_unit_factors == b.complex_unit_factors
         && *copy_places == b.copy_places
         && file == file_b
@@ -15038,9 +15042,9 @@ impl Model {
             }
             if let Some(heals) = heals
                 && !known
-                && let Some((_, text, _)) = digests.steps.get(&r.id)
+                && let Some(&(_, text, (_, mode))) = digests.steps.get(&r.id)
             {
-                digests.heals.insert(r.id, (*text, ImportHeal::Bodies(heals)));
+                digests.heals.insert(r.id, ((text, mode), ImportHeal::Bodies(heals)));
                 stale_from = Some(stale_from.map_or(i, |s| s.min(i)));
             }
             let fresh = !known && run.issues().is_some_and(|i| !i.is_empty()) && !told.iter().any(|(id, t)| *id == r.id && t == run);
@@ -15099,9 +15103,9 @@ impl Model {
     /// the start, as `from` has it, rather than as read until a check of its own ends. A heal
     /// `from` holds only as its digest (restored from a saved model cache) has no parts to take.
     pub fn take_import_heals(&mut self, from: &Model) {
-        for (id, (text, heal)) in &from.import_digests.heals {
+        for (id, (read, heal)) in &from.import_digests.heals {
             if heal.bodies().is_some() {
-                self.import_digests.heals.insert(*id, (*text, heal.clone()));
+                self.import_digests.heals.insert(*id, (*read, heal.clone()));
             }
         }
     }

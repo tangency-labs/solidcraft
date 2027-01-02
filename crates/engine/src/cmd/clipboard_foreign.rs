@@ -452,6 +452,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.geometry_face_names = feature.geometry_face_names;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            added.supplemental_left_out = feature.supplemental_left_out;
             // And its reading of units (#33773).
             added.complex_unit_factors = feature.complex_unit_factors;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).

@@ -1643,6 +1643,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         geometry_face_names,
         sheet_walls,
         closed_surface_models,
+        supplemental_left_out,
         complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
@@ -1700,6 +1701,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *supplemental_left_out == b.supplemental_left_out
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
