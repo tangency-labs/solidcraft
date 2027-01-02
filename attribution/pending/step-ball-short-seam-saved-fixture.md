@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/step-ball-short-seam-0.80.0.sc` | SolidCraft | made for the test, not from anyone's model: a STEP ball with one flat, its seam from the flat's rim to a pole, saved by SolidCraft 0.80.0 | MIT OR Apache-2.0 |

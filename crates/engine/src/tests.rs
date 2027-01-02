@@ -8169,6 +8169,7 @@ mod split_picks;
 mod split_sides;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
+mod step_ball_short_seam_saved;
 mod step_import_options;
 mod step_loose_edge_saved;
 mod step_materials;

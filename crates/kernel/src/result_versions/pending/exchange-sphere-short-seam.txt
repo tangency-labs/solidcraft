@@ -1,0 +1,1 @@
+exchange: STEP balls with a short rim-to-pole seam keep the sphere outside the cut instead of importing the removed cap (#43226)

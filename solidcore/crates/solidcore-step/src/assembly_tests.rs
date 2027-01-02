@@ -2256,6 +2256,39 @@ fn sphere_between_rims(rims: &[([f64; 3], f64, bool)]) -> Assembly<'static> {
     asm
 }
 
+/// A seam from one rim to the written north pole is the sphere's own seam only if the rim
+/// winds round the written axis. At x=±2.5 it does not: the face contains both written poles
+/// and must be seated from its rim and the side the seam lies on. At z=-2.5 the rim winds
+/// round z already, and the existing seam and frame must stay.
+#[test]
+fn a_seam_attached_to_one_rim_still_has_to_close_the_written_frame() {
+    for (case, direction, completed) in [("x flat", [1.0, 0.0, 0.0], 1), ("-x flat", [-1.0, 0.0, 0.0], 1), ("-z flat", [0.0, 0.0, -1.0], 0)] {
+        let mut asm = sphere_between_rims(&[(direction, 2.5, true)]);
+        let rim = asm.faces[0].loops[0].clone();
+        let start = asm.edges[0].vertices[0];
+        let p = Vec3::from(asm.vertices[start as usize].point);
+        let north = asm.add_vertex([0.0, 0.0, 5.0]).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let normal = p.cross(Vec3::new(0.0, 0.0, 1.0)).normalized().unwrap_or_else(|| panic!("{case}: meridian normal"));
+        let (x, y) = (p * 0.2, normal.cross(p * 0.2));
+        let frame = Frame { origin: [0.0; 3], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] };
+        let curve = BCurve::Circle { frame, radius: 5.0 };
+        let (seam, along) = asm.add_edge(2, curve, [0.0, det::acos(p.z * 0.2)], [start, north]).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let Bound::Edges(mut joined) = rim.clone() else { panic!("{case}: rim") };
+        joined.extend([(seam, along), (seam, !along)]);
+        asm.faces[0].loops = vec![Bound::Edges(joined)];
+        let before = (asm.faces[0].surface.clone(), asm.faces[0].loops.clone());
+        assert_eq!(asm.complete_outsides(&[vec![(0, true)]]), Ok(completed), "{case}");
+        if completed == 0 {
+            assert_eq!((asm.faces[0].surface.clone(), asm.faces[0].loops.clone()), before, "{case}");
+        } else {
+            assert_eq!(asm.faces[0].loops, vec![rim], "{case}: only the redundant seam leaves");
+            let BSurface::Sphere { frame, .. } = &asm.faces[0].surface else { panic!("{case}: sphere") };
+            let up = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+            assert!(up.dist(Vec3::from(direction)) < 1e-12, "{case}: pole in the removed cap, {up:?}");
+        }
+    }
+}
+
 /// #34324: a sphere face bounded by two rims or more, and by nothing else, is the sphere less what
 /// they enclose where each has the others on its left, whatever lies beside it: its sphere is
 /// turned to have its axis through the first rim, clockwise round the upper pole, for its seam to
