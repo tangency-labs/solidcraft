@@ -209,7 +209,8 @@ const SKETCHES_FOLDER: &str = "c0/sketches";
 /// picks and what OK runs, in the commands' own terms rather than the form's internals (#9087).
 fn dialog_state(app: &SolveApp) -> Value {
     // No feature dialog: the "Recover unsaved design?" prompt, if it is up (answer it with ui.recover).
-    let Some(d) = app.dialog.as_ref() else { return crate::recovery_ui::describe(app).unwrap_or(Value::Null) };
+    // The drawing on the view comes before the tool that waits under it.
+    let Some(d) = crate::view_annotate::window(app).or(app.dialog.as_ref()) else { return crate::recovery_ui::describe(app).unwrap_or(Value::Null) };
     let runs = crate::dialogs::apply_commands(app, d);
     json!({
         "command": d.command(),
@@ -1124,6 +1125,7 @@ pub(crate) fn request_scope_for_request(
 /// What a picture of the view shows: the model as the window shows it (theme and colour vision
 /// mode, the section the viewport shows: an open Section Analysis dialog's preview, a sketch's
 /// Slice), with the grid and the origin's axes as `guides` says.
+#[cfg(test)]
 pub(crate) fn view_scene(app: &SolveApp, guides: solidcraft_engine::view::Guides) -> Result<solidcraft_viewport::Scene, String> {
     ViewLook::of(app, guides).scene(&app.session, &app.cam)
 }
@@ -1219,9 +1221,16 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
 /// A picture of the view as the window shows it, RGBA, drawn on the GPU with the viewport's
 /// pipelines (the renderer the app installs).
 pub(crate) fn view_rgba(app: &SolveApp, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    view_rgba_from(app, &app.cam, w, h)
+}
+
+/// [`view_rgba`] seen by `cam`: by `viewport::drawn_camera` each place of the model is where the
+/// window has it, in perspective too.
+pub(crate) fn view_rgba_from(app: &SolveApp, cam: &Camera, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut guides = window_guides(app);
     guides.viewport_height_px = h;
-    solidcraft_engine::capture::rgba(&view_scene(app, guides)?, &app.cam, w, h).map(|p| p.rgba)
+    let scene = ViewLook::of(app, guides).scene(&app.session, cam)?;
+    solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)
 }
 
 /// [`view_rgba`] as PNG.

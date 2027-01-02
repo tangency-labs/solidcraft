@@ -349,6 +349,11 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
 /// drag or pick to take back (`back`) or to bring back, and did so, so the design is left alone.
 /// The click on the button is not a plain click in the dialog: it forgets nothing.
 pub(crate) fn button(app: &mut SolveApp, back: bool) -> bool {
+    // Marks drawn on the view come first: the dialog or spline that waits under them keeps its steps.
+    if let Some(markup) = crate::agent_chat::markup::open_mut(app) {
+        markup.step(back);
+        return true;
+    }
     let Some(d) = app.dialog.as_mut() else { return false };
     let track = &mut d.drag_undo;
     if !track.dragged && !track.picked {
@@ -361,6 +366,9 @@ pub(crate) fn button(app: &mut SolveApp, back: bool) -> bool {
 /// Whether [`button`] has something to take back (`back`) or to bring back, for the button to be
 /// offered where the design has no step of its own.
 pub(crate) fn offers(app: &SolveApp, back: bool) -> bool {
+    if let Some(markup) = crate::agent_chat::markup::open(app) {
+        return markup.can_step(back);
+    }
     app.dialog.as_ref().is_some_and(|d| {
         matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::offers(k, back))
             || !if back { &d.drag_undo.undo } else { &d.drag_undo.redo }.is_empty()
@@ -376,6 +384,12 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     if let Kind::EndPlate(k) = &mut d.kind
         && crate::end_plate_canvas::step(k, back)
     {
+        return true;
+    }
+    // The marks drawn on the view for the Assistant (`agent_chat::markup`) go back one at a time.
+    // With none left the design stays as it is: it is only being pointed at.
+    if let Kind::Markup(markup) = &mut d.kind {
+        markup.step(back);
         return true;
     }
     settle(d);

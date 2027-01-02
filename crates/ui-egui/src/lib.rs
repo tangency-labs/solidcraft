@@ -597,6 +597,7 @@ pub mod update;
 pub mod usage_stats;
 mod value_step;
 pub(crate) mod view_angles;
+mod view_annotate;
 pub use solidcraft_ui_kit::view_compass;
 mod view_confirm;
 pub mod view_gizmo;
@@ -1282,6 +1283,8 @@ pub struct SolveApp {
     pub issue_report: issue_report::ReportState,
     /// Review pins over the view (`view.review`); window state, never saved in the design.
     pub(crate) review: review_pins::State,
+    /// In-View Annotation (`view.annotate`): what the window keeps for it between pictures.
+    pub(crate) annotate: view_annotate::State,
     /// Problem reports on the ticket server: sign-in, sending, the offline queue.
     pub tickets: tickets::Tickets,
     /// The Crash Reports window.
@@ -1921,6 +1924,7 @@ impl SolveApp {
             messages: messages::Messages::default(),
             issue_report: issue_report::ReportState::default(),
             review: review_pins::State::default(),
+            annotate: view_annotate::State::default(),
             tickets: tickets::Tickets::new(),
             crashes: crash_ui::CrashUi::default(),
             updater: update::Updater::default(),
@@ -2753,6 +2757,12 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        if id == agent_chat::markup::COMMAND {
+            return agent_chat::markup::run(self, &params);
+        }
+        if id == view_annotate::COMMAND {
+            return view_annotate::run(self, &params);
+        }
         // A save or a close takes the design with the part where a release still computing puts it.
         if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
@@ -3777,6 +3787,7 @@ impl SolveApp {
                     stand_up::clear_offer(self);
                     // The old document is already replaced: discard its editor without
                     // applying cancellation hooks (such as restoring its timeline marker).
+                    view_annotate::park(self);
                     self.dialog = None;
                     self.inline_sketch = None;
                     self.applying = None;
@@ -4063,6 +4074,10 @@ impl SolveApp {
         // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
         // `logic`): build its hint in the user's language, not the thread default.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        if view_annotate::accept(self, id) {
+            return;
+        }
+        view_annotate::before_start(self, id);
         if id == brush_3d::ERASE {
             brush_3d::select_mode(self, brush_3d::Mode::Erase);
             return;
@@ -4187,6 +4202,14 @@ impl SolveApp {
             if agent_chat::shown(self) {
                 agent_chat::toggle(self);
             }
+            return;
+        }
+        if id == agent_chat::markup::COMMAND {
+            view_annotate::start(self, view_annotate::To::Assistant);
+            return;
+        }
+        if id == view_annotate::COMMAND {
+            view_annotate::start(self, view_annotate::To::Clipboard);
             return;
         }
         if matches!(id, "form.blend.import" | "form.blend.export") {
@@ -7143,6 +7166,7 @@ impl SolveApp {
         easyprint_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
+        view_annotate::tick(self, ctx);
         parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -7682,7 +7706,7 @@ impl SolveApp {
         let set = &self.preferences;
         value_step::configure(ui.ctx(), set.step_values, set.wheel_steps_values(), set.wheel_focused_only);
         value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
-        canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
+        canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view && !view_annotate::waiting(self));
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
             let dock = canvas::BarDock::pref(dock);
@@ -7774,6 +7798,7 @@ impl SolveApp {
             view_windows::show_clean(self, ui);
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
+                view_annotate::back(self);
             } else {
                 dialogs::poll_apply(self, ui.ctx());
             }
@@ -7882,6 +7907,7 @@ impl SolveApp {
         small_window::show_buttons(self, ui.ctx());
         if tool_here {
             dialogs::show(self, ui.ctx());
+            view_annotate::back(self);
         }
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
@@ -8002,6 +8028,7 @@ impl SolveApp {
         } else {
             viewport::show(self, ui);
         }
+        view_annotate::show(self, ui);
         view_window_drag::paint_hover_outline(self, ui);
     }
 
@@ -8546,13 +8573,14 @@ impl SolveApp {
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
-        let report = issue_report::pending(self) || review_pins::pending(self);
+        let report = issue_report::pending(self) || review_pins::pending(self) || view_annotate::pending(self);
         let scopes = &self.shot_scopes;
         let shots = self.shots.collect(ctx, now_ms(), report, |token, image, path| control::save_requested_screenshot(scopes, token, image, path));
         let pending = &self.shots.pending;
         self.shot_scopes.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
         for (token, image) in shots {
             review_pins::receive(self, token, image.clone());
+            view_annotate::receive(self, token, &image);
             issue_report::receive(self, token, image);
         }
     }

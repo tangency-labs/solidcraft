@@ -38,6 +38,8 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "reads measured points a program gives it, and changes nothing",
         })
     },
+    crate::agent_chat::markup::registration,
+    crate::agent_chat::markup::annotate_registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.query",
@@ -2895,7 +2897,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             painter.circle_stroke(sp, 8.0, Stroke::new(2.0, tk.accent));
         }
         // The design's coordinates: not when hidden in Preferences, nor while a value is typed and the sketch is drawn at it.
-        if app.preferences.sketch_cursor_coordinates
+        if crate::sketch_cursor_readout::shown(app)
             && (t.kind == Kind::Dimension || !is_constraint_pick_tool(t))
             && crate::dim_view::preview_world(app).is_none()
         {

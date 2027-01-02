@@ -423,6 +423,7 @@ pub const DOCUMENTED: &[&str] = &[
     "timeline.delete",
     "timeline.dependents",
     "timeline.play",
+    "view.annotate",
     "view.apply",
     "view.browser",
     "view.delete",

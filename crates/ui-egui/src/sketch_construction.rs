@@ -37,7 +37,7 @@ pub(crate) fn typed_length(t: &Tool) -> Option<&str> {
 /// of a parallel one (#15618). The length is typed after the first click, as the Line tool's is.
 /// A letter still reaches the shortcuts.
 pub fn claim_typed_length(app: &SolveApp, ctx: &egui::Context) {
-    let Some(t) = app.tool.as_ref() else { return };
+    let Some(t) = app.tool.as_ref().filter(|_| !crate::agent_chat::markup::drawing(app)) else { return };
     if !construction_line_mode(t.cmd).is_some_and(length_box_at_start) || !t.pts.is_empty() || t.hover.is_none() {
         return;
     }
@@ -470,7 +470,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
 /// `point`'s sketch coordinates in grey below and right of the pointer at `at`, where the Line
 /// tool shows them.
 fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2, point: Vec2) {
-    if !app.preferences.sketch_cursor_coordinates {
+    if !crate::sketch_cursor_readout::shown(app) {
         return;
     }
     let start = crate::tool_cursor::readout_at(painter, proj.rect, at);

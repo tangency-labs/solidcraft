@@ -85,6 +85,9 @@ pub(crate) fn menu_commands(
 
 /// The command whose tool or dialog is open right now, shown pressed in the toolbar.
 fn running_command(app: &SolveApp) -> Option<String> {
+    if let Some(drawing) = crate::view_annotate::window(app) {
+        return drawing.command().map(str::to_string);
+    }
     match (&app.tool, &app.dialog) {
         (Some(tool), _) => Some(tool.cmd.to_string()),
         // Create Sketch never lands in last_command (it is not repeatable).
@@ -643,8 +646,12 @@ pub enum FileAction {
 }
 
 /// Whether Undo and Redo have something to take back and to bring back: the Form's own steps
-/// while a Form is edited, as that is where `edit.undo` and `edit.redo` go, else the design's.
+/// while a Form is edited, as that is where `edit.undo` and `edit.redo` go, else the design's. While
+/// marks are drawn on the view, only theirs.
 pub(crate) fn undo_redo_available(app: &SolveApp) -> (bool, bool) {
+    if let Some(markup) = crate::agent_chat::markup::open(app) {
+        return (markup.can_step(true), markup.can_step(false));
+    }
     let (undo, redo) = match &app.session.forms_prototype {
         Some(form) => {
             let (undo, redo) = form.history_available();
@@ -3673,6 +3680,10 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
     }
+    if crate::view_annotate::window(app).and_then(|d| d.command()) == Some(id) {
+        crate::view_annotate::close(app);
+        return true;
+    }
     let runs = crate::sketch3d::tool_command(app, id);
     if app.tool.as_ref().is_some_and(|t| t.cmd == runs) {
         crate::dim_view::cancel();
@@ -3785,6 +3796,12 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::save_typed::step(app, ctx) {
         return;
     }
+    crate::view_annotate::front(app);
+    shortcuts_of_sketch(app, ctx);
+    crate::view_annotate::back(app);
+}
+
+fn shortcuts_of_sketch(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
     // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc

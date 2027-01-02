@@ -940,12 +940,14 @@ tolerance.study.simulate          read-only random draws and counts of given dim
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display
+ui.assistant_markup               draws marks on a picture of the view, no geometry; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/agent_chat/markup_tests.rs
 ui.dialog_apply                   the view: runs Apply of the open feature dialog; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/dialogs.rs
 ui.dialog_ok                      the view: runs OK of the open feature dialog; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/dialogs.rs
 ui.palette                        the view: the command search; tested in crates/ui-egui/src/keymap.rs
 ui.toggle_visibility              the view: hides what the app has selected; tested in crates/ui-egui/src/keymap.rs
 view.ambient_occlusion            the view: camera, layout, display
 view.angle_readout                the view: camera, layout, display
+view.annotate                     draws marks on a picture of the view, no geometry; tested in crates/ui-egui/src/view_annotate_tests.rs
 view.apply                        the view: camera, layout, display
 view.back                         the view: camera, layout, display
 view.body_styles                  display only: view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone (crates/engine/tests/unit/schema/view_navigation_tests.rs)

@@ -10,6 +10,34 @@ use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
 
+/// Copy a picture of the view with these marks drawn on it to the clipboard. The marks belong to
+/// the picture only: the design does not change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotateParams {
+    /// The marks, drawn in this order.
+    #[schemars(length(min = 1, max = 200))]
+    pub marks: Vec<super::edit::MarkupMark>,
+}
+
+/// The picture is on the clipboard.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AnnotateResult {
+    /// How many marks are drawn on it.
+    pub marks: usize,
+    /// Its size in pixels.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The marks `view.annotate` is given, or what is wrong with them. The app reads them with this
+/// too, so a call says the same with a window and without one.
+pub fn annotate_params(params: &Value) -> Result<AnnotateParams, String> {
+    let given = super::path_de::deserialize_value::<AnnotateParams>(params).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
+    super::edit::check_marks(&given.marks)?;
+    Ok(given)
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderDock {

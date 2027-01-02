@@ -953,6 +953,10 @@ pub(crate) struct CameraInput {
 /// selectable, so a press that would start a selection navigates as on empty space; with
 /// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
+    // No split view moves under the marks drawn over them all.
+    if crate::agent_chat::markup::drawing(app) {
+        return still(app, rect);
+    }
     if app.viewport.selection_preview_centre.is_none() {
         remember_selection_pivot(app);
     }
@@ -960,6 +964,30 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     let input = handle_input(app, ui, rect, resp, canvas.into());
     hold_perspective_distance(app);
     input
+}
+
+/// What [`handle`] says while something drawn over the view has the pointer (the marks for the
+/// Assistant, `agent_chat::markup`): nothing under it, and the camera stays.
+pub(crate) fn still(app: &mut SolveApp, rect: Rect) -> CameraInput {
+    // A trackpad gesture ends here: the lift of its fingers is not read while drawing, and the view
+    // would count as moving afterwards.
+    app.viewport.trackpad_gesture = false;
+    app.viewport.trackpad_gesture_bracketed = false;
+    CameraInput {
+        hover: None,
+        scroll: 0.0,
+        mods: egui::Modifiers::default(),
+        middle: false,
+        secondary_down: false,
+        primary_down: false,
+        primary_pressed: false,
+        inside: false,
+        axes: axis_rect(app, rect),
+        pinch: 0.0,
+        pan: egui::Vec2::ZERO,
+        primary_nav: None,
+        mode: None,
+    }
 }
 
 /// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the

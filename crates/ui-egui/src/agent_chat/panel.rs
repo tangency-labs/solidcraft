@@ -83,6 +83,8 @@ pub enum PanelAction {
     StartPick {
         at: Option<usize>,
     },
+    /// Draw on the view: a picture of it with the marks goes on the next message.
+    DrawOnView,
     AttachDropped(Vec<std::path::PathBuf>),
     /// Choose files to attach, one or several: for an endpoint, those the chat can send or import;
     /// for a coding agent, any type.
@@ -172,6 +174,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::SetServiceTier(tier) => super::set_service_tier(app, tier),
         PanelAction::SetConfigOption { id, value } => set_config_option(app, &id, &value),
         PanelAction::StartPick { at } => start_pick(app, at),
+        PanelAction::DrawOnView => crate::view_annotate::start(app, crate::view_annotate::To::Assistant),
         PanelAction::AttachDropped(paths) => attach_dropped(app, paths.into_iter()),
         PanelAction::ChooseAttachment => {
             // A coding agent reads any file itself; an endpoint gets what the chat can send or import.
@@ -272,6 +275,8 @@ pub struct PanelView {
     pub selected: usize,
     /// A tool or dialog is open (picking context waits for it).
     pub dialog_open: bool,
+    /// Drawing on the view can start: it isn't open, and no tool is computing.
+    pub draws: bool,
     /// Changes allowed in one turn (0: no limit).
     pub turn_limit: u32,
     /// Each reply's thinking starts folded (`agent_thinking_folded`, #17072).
@@ -330,7 +335,8 @@ impl PanelView {
             permission_agent,
             permission,
             selected: selected_count(app),
-            dialog_open: app.dialog.is_some(),
+            dialog_open: app.dialog.is_some() || super::markup::drawing(app),
+            draws: !super::markup::drawing(app) && !crate::view_annotate::busy(app),
             turn_limit: app.preferences.agent_chat_turn_limit,
             thinking_folded: app.preferences.agent_thinking_folded,
             model_warning: settings::model_warning(app),
@@ -1671,6 +1677,17 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     solidcraft_ui_registry::publish_handle("agent_chat:save_notes", notes.rect.center());
                     if save_notes != view.save_notes {
                         chat.actions.push(PanelAction::SetSaveNotes(save_notes));
+                    }
+                    // Draw on the view with the pointer; the picture goes with the message. It stands on
+                    // the second row, where its label has room at the usual width.
+                    let draws = input_enabled && images && view.draws;
+                    let markup = ui_kit::button(ui, tr!("ui.markup.button"), ui_kit::Button::Enabled(draws))
+                        .backing_on_hover_text(tr!("ui.markup.button_tip"))
+                        .backing_on_disabled_hover_text(tr_by_id(if images { "ui.markup.button_tip" } else { "ui.agent_chat_no_images" }));
+                    solidcraft_ui_registry::publish_rect("agent_chat:markup", markup.rect);
+                    solidcraft_ui_registry::publish_handle("agent_chat:markup", markup.rect.center());
+                    if draws && markup.clicked() {
+                        chat.actions.push(PanelAction::DrawOnView);
                     }
                     if let Some(turn) = &chat.turn {
                         let n = turn.changes.to_string();
@@ -5015,6 +5032,29 @@ mod tests {
         assert!(notes.min.y >= permissions.min.y - 0.5, "Save notes comes after the permissions picker: {notes:?} {permissions:?}");
     }
 
+    /// Draw on view (#16585) stands on the footer's second row with its whole label at the panel's
+    /// usual width, and pressed it asks the host for the tool; the panel opens none itself.
+    #[test]
+    fn draw_on_view_keeps_its_whole_label_and_asks_the_host_for_the_tool() {
+        let ctx = crate::fonts::test_context();
+        let mut app = ready_app();
+        app.agent_chat.images = true;
+        let mut width_at = |width: f32| {
+            for _ in 0..3 {
+                composer_frame_at(&ctx, &mut app, Vec::new(), width);
+            }
+            solidcraft_ui_registry::rect_of("agent_chat:markup").expect("the button is drawn").width()
+        };
+        let whole = width_at(1200.0);
+        assert!(width_at(380.0) >= whole - 0.5, "{} wide at 380, {whole} in a wide panel", width_at(380.0));
+        let at = solidcraft_ui_registry::handle_at("agent_chat:markup").expect("the button is drawn");
+        for pressed in [true, false] {
+            composer_frame_at(&ctx, &mut app, crate::test_support::pointer(at, pressed), 380.0);
+        }
+        assert_eq!(app.agent_chat.actions, [PanelAction::DrawOnView]);
+        assert!(app.dialog.is_none(), "the panel opens no tool itself");
+    }
+
     /// Pick context records where its pill goes (the caret in the box) for the host to open the
     /// picker; the panel opens no dialog itself.
     #[test]
@@ -5069,6 +5109,7 @@ mod tests {
             permission: agents::Mode::default(),
             selected: 0,
             dialog_open: false,
+            draws: true,
             turn_limit: 0,
             thinking_folded: true,
             model_warning: None,

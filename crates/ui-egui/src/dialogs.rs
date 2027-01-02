@@ -786,6 +786,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Pick what the agent chat's next message is about (#2286): elements, features and bodies.
             /// OK hands the picks to the chat (`agent_chat::pick_done`); nothing is run.
             ChatContext,
+            /// Draw on the view (`view_annotate`): the picture goes to the clipboard or on the
+            /// Assistant's next message; nothing is run.
+            Markup(crate::agent_chat::markup::Markup),
             /// The selection fields of a plugin command's dialog (`plugin_menu`, by its dialog id):
             /// the viewport picks into them as into any dialog's inputs, while the plugin's own
             /// window draws them. No panel is drawn for it and nothing runs from it.
@@ -1934,6 +1937,12 @@ impl Dialog {
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
         let d = match id {
+            crate::agent_chat::markup::COMMAND => {
+                return Some(Opening::Complete(crate::agent_chat::markup::dialog(crate::view_annotate::To::Assistant, Default::default())));
+            }
+            crate::view_annotate::COMMAND => {
+                return Some(Opening::Complete(crate::agent_chat::markup::dialog(crate::view_annotate::To::Clipboard, Default::default())));
+            }
             crate::brush_3d::EDIT => {
                 let edit = crate::brush_3d::EditStroke::selected(app)?;
                 return Some(Opening::Complete(Dialog::new(Kind::EditInk(edit), vec![])));
@@ -4124,6 +4133,12 @@ impl Dialog {
             (state.panel.section_picked, state.panel.skipping) = (None, false);
             return true;
         }
+        // Words being typed on the view.
+        if let Kind::Markup(markup) = &mut self.kind
+            && markup.drop_text()
+        {
+            return true;
+        }
         let mut cleared = false;
         for input in &mut self.inputs {
             if input.multi && input.places && !input.items.is_empty() {
@@ -6291,6 +6306,8 @@ fn title(k: &Kind) -> &'static str {
         Kind::BoundaryFill { .. } => "BOUNDARY FILL",
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
+        Kind::Markup(k) if k.to == crate::view_annotate::To::Assistant => "ui.markup.title",
+        Kind::Markup(_) => "ui.annotate.title",
         Kind::PluginPick { .. } => "PLUGIN",
         Kind::InertiaAbout => "ui.properties.inertia",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
@@ -9824,6 +9841,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
         Kind::Section { .. } => ("Save", "Cancel"),
+        Kind::Markup(k) => (k.to.label(), "Cancel"),
         _ => ("OK", "Cancel"),
     }
 }
@@ -9955,6 +9973,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_feature_edit(app);
     app.op_check.poll();
     crate::command_sketch::tick(app);
+    // A tool that waits under In-View Annotation has kept up with the design; its card is not shown.
+    // The caller gives it its place back (`view_annotate::back`).
+    crate::view_annotate::front(app);
     // Where last frame's dialog stood, which this frame's view controls were placed around.
     let placed_around = app.viewport.dialog_rect;
     if app.tree.redefine.is_none() {
@@ -9992,6 +10013,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     };
     let mut d = d;
+    // The Browser has the drawing tools; only a window with no room for it shows them in a card.
+    if let Kind::Markup(markup) = &d.kind
+        && crate::view_annotate::in_browser(app, ctx, markup)
+    {
+        let close = escape_pressed && !app.esc_handled && escape_routed_here;
+        app.esc_handled |= close;
+        let close = close && !d.cancel_pending_places();
+        app.dialog = Some(d);
+        if close {
+            cancel(app);
+        }
+        return;
+    }
     // Edit Text lasts as long as its text: other design changes leave it open.
     if let Kind::Text(k) = &mut d.kind
         && !crate::sketch_text::refresh(app, k)
@@ -10121,6 +10155,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Text(k) if k.waiting() => false,
         // Nothing picked is an answer too: OK adds no pill.
         Kind::ChatContext => true,
+        Kind::Markup(k) => k.ready(),
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
@@ -10636,6 +10671,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             _ if missing.is_some() => missing.map(|why| Err(why.to_string())),
             Kind::Text(k) => Some(crate::sketch_text::apply(app, k)),
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
+            Kind::Markup(markup) => Some(crate::view_annotate::done(app, ctx, markup)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
             // The net editor's changes ran as they were made: OK keeps them.
@@ -10698,6 +10734,11 @@ pub(crate) fn poll_apply(app: &mut SolveApp, ctx: &egui::Context) {
 
 fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, completion: Completion) {
     let Completion { keep, mut cancel, mut applied, mut adopted, apply_again, then_start, convert_mesh } = completion;
+    // It changes no design, and the tool under it goes on.
+    if matches!(d.kind, Kind::Markup(_)) {
+        app.dialog = (keep && !cancel).then_some(d);
+        return;
+    }
     // Adopt the complete transaction. Never rerun a Boolean on the window thread.
     let finished = if cancel { None } else { app.applying.as_mut().and_then(Applying::finished) };
     // Preferences received after this frame's renderer setup take effect next frame.
@@ -11511,6 +11552,12 @@ pub(crate) fn escape(app: &mut SolveApp) {
 
 /// Close the dialog without applying it. An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
+    // In-View Annotation ends alone; the tool under it goes on.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Markup(_))) {
+        app.dialog = None;
+        return;
+    }
+    crate::view_annotate::close(app);
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
             crate::dialogs_appearance::cancelled(app, k);
@@ -13992,6 +14039,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     }
     let (cmd, params): (&str, Value) = match &d.kind {
         Kind::ChatContext => return Err("the chat takes these picks; nothing runs".into()),
+        Kind::Markup(_) => return Err("the clipboard or the chat takes the picture; nothing runs".into()),
         Kind::PluginPick { .. } => return Err("the plugin's dialog takes these picks; nothing runs here".into()),
         Kind::InertiaAbout => return Err("the Properties window takes this pick; nothing runs here".into()),
         Kind::Extrude {

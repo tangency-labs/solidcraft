@@ -14954,7 +14954,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
     let sketch = app.session.active_sketch;
     let held_tool = if sketch.is_some() && crate::sketch_view::active_sketch(app).is_none() { app.tool.take() } else { None };
+    // Under the still picture the view is the drawing's: the tool that waits puts no box over it.
+    if !crate::view_annotate::waiting(app) {
+        crate::view_annotate::front(app);
+    }
     show_view(app, ui);
+    crate::view_annotate::back(app);
     if let Some(tool) = held_tool
         && app.session.active_sketch == sketch
         && app.tool.is_none()
@@ -14999,7 +15004,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
     // In Form mode the view takes clicks but no drags: a drag on the cage or its gizmo is the Form's.
     let sense = if form.is_some() { Sense::click() } else { Sense::click_and_drag() };
-    let mut resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
+    // Marks drawn over the view take the pointer: the view shows as it is and sees no pointer.
+    let marking = crate::agent_chat::markup::drawing(app);
+    let mut resp = ui.interact(if marking { Rect::NOTHING } else { rect }, ui.scope_id().with("viewport"), sense);
     crate::canvas::size_arrows::pass_click(app, &mut resp);
     // Where the primary button went down, from its own press event: egui forgets the press origin
     // with the release (a quick click can press and let go in one frame), and its origin is that
@@ -15024,8 +15031,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::occurrence_rotate::end(app);
     }
     let cam_before = app.cam;
-    let input =
-        if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
+    let input = if marking {
+        crate::navigation::still(app, rect)
+    } else if flat {
+        crate::dialogs_sheet::navigate(app, ui, rect, &resp)
+    } else {
+        crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL)
+    };
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
@@ -17288,7 +17300,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::number_picks(app, tl, &painter, &proj);
     }
     ui.set_clip_rect(window_clip);
-    if !card {
+    // A drawing over the view is of the model alone: no bar, popup or readout floats over it.
+    let bare = card || marking;
+    if !bare {
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
@@ -17297,10 +17311,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The operations under way first, then the selection's measurement in the corner (clear of
     // them), then the notices and the agent chip above both, so the 3D mouse picture can keep
     // clear of them all.
-    if !card {
+    if !bare {
         crate::operations::show(app, ui, overlay_rect);
     }
-    let readout = if card { None } else { quick_measure_readout(app, ui, overlay_rect) };
+    let readout = if bare { None } else { quick_measure_readout(app, ui, overlay_rect) };
     let mut toasts = if card { Vec::new() } else { transient_messages(app, ui, notice, readout) };
     toasts.extend(app.operations.rect.filter(|_| !card));
     // The scale bar in the opposite corner, clear of all of the above (#375).
@@ -17357,6 +17371,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let badge_at = hover.filter(|p| {
         inside
             && !navigating
+            && !marking
             && resp.hovered()
             && ui.ctx().layer_id_at(*p).is_none_or(|layer| layer == ui.layer_id())
             && !crate::shell::covered(app, *p)
@@ -19830,24 +19845,33 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
         return;
     }
     refresh_layout(app, ui.ctx());
-    if crate::navigation_bar_view::canvas_caps(app).orbit {
+    // The still picture being drawn on has the compass and the pins; nothing on it moves the camera.
+    let [no_navigation, still] = crate::view_annotate::hides_controls(app);
+    if !still && crate::navigation_bar_view::canvas_caps(app).orbit {
         axis_view(app, ui, rect, true);
         if !crate::render_workspace::active(app) {
             crate::view_angles::show(app, ui, rect);
         }
     }
     crate::review_pins::poll(app, ui.ctx());
-    crate::review_pins::show(app, ui, rect);
-    crate::navigation_bar_view::show(app, ui, rect);
+    if !still {
+        crate::review_pins::show(app, ui, rect);
+    }
+    if !no_navigation {
+        crate::navigation_bar_view::show(app, ui, rect);
+    }
 }
 
 /// Controls inside a tiled card, acting on the view the app is standing in for.
 pub(crate) fn show_card_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     refresh_layout(app, ui.ctx());
-    if crate::navigation_bar_view::canvas_caps(app).orbit {
+    let [no_navigation, still] = crate::view_annotate::hides_controls(app);
+    if !still && crate::navigation_bar_view::canvas_caps(app).orbit {
         axis_view(app, ui, rect, false);
     }
-    crate::navigation_bar_view::show(app, ui, rect);
+    if !no_navigation {
+        crate::navigation_bar_view::show(app, ui, rect);
+    }
 }
 
 /// Orientation controls share the layout reservation used by model fitting.
@@ -19923,7 +19947,8 @@ fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
 /// (or the model's visible center on the custom Navigator, #26176). A stationary press
 /// on a tip chooses its view. Floating windows own their input over the gizmo.
 fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cube: bool) -> bool {
-    if !compass_enabled(app) {
+    // A drawing waiting for its picture has the compass in it, and the camera stays.
+    if !compass_enabled(app) || crate::agent_chat::markup::drawing(app) {
         app.viewport.axis_drag = None;
         app.viewport.axis_warp = None;
         return false;
@@ -19977,6 +20002,7 @@ fn gizmo_menu(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if ui.is_enabled()
         && ui.input(|i| i.pointer.secondary_clicked())
         && app.dialog.is_none()
+        && !crate::agent_chat::markup::drawing(app)
         && let Some(at) = ui.input(|i| i.pointer.interact_pos())
         && ui.rect_contains_pointer(outer)
         && view_gizmo_at(app, at)
@@ -20020,7 +20046,7 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
         centre: axis_center(app, rect),
         scale: compass_scale(axis),
         axes: view_axes(&app.cam),
-        hover: (!dragging)
+        hover: (!dragging && !crate::agent_chat::markup::drawing(app))
             .then(|| ui.input(|i| i.pointer.hover_pos()))
             .flatten()
             .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p)),
