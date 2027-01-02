@@ -117,6 +117,7 @@ pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
 pub use cmd::convert_blend_refusal;
+pub use cmd::cosmetic_thread_count;
 pub use cmd::dimension_operands;
 pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};
@@ -144,6 +145,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::{ThreadNote, ThreadReason, thread_note, thread_warnings};
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
@@ -1423,6 +1425,8 @@ pub(crate) struct SketchEntry {
     pub(crate) doc: Arc<Document>,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
+    /// Features that failed at entry. One that was skipped then, as it was after the marker, is in neither set.
+    pub(crate) failed_features: Arc<std::collections::BTreeSet<u64>>,
     /// What could be stored then of the names of bodies ([`Session::name_marks`]).
     pub(crate) name_marks: Arc<NameMarks>,
     /// The features' warnings when Edit Sketch opened the sketch, by id, for Finish to say which
@@ -2073,6 +2077,9 @@ pub struct Session {
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
+    /// While `sketch_finish_pending`: the features that failed when the finished sketch was opened. The
+    /// model still has those after the sketch as skipped.
+    sketch_finish_failed: Arc<std::collections::BTreeSet<u64>>,
     /// The commands that leave the evaluation of their change to the next command that reads
     /// the model: a standard part's drawing commands while `parts.insert` or `parts.resize`
     /// builds it. None otherwise.
@@ -2193,6 +2200,11 @@ pub struct Session {
     /// The rebuilds a copy took, in order, for the session it is a copy of to take as well
     /// ([`Session::take_rebuilds_of`]).
     pub(crate) rebuilds_taken: Vec<Arc<cmd::open_saved_model::Recheck>>,
+    /// The folders whoever opened or last changed the design may read ([`solidcraft_io::vfs::current_scope`]);
+    /// `None` for a person. A rebuild started again later reads within them too ([`Session::rebuilding_within`]).
+    pub(crate) changed_within: Option<solidcraft_io::vfs::PathScope>,
+    /// The folders of a change made inside the command that runs now: a plugin's, which a person runs.
+    limited_inside: Option<solidcraft_io::vfs::PathScope>,
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
@@ -2406,6 +2418,8 @@ pub struct Session {
     /// Whether each pattern and mirror makes its copies, for the welds that go along with them (W59).
     copies_made: cmd::weld_along::CopiesMade,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
+    /// Extrude asks for the same visible targets several times per frame.
+    shown_scope_cache: std::sync::Mutex<Option<Box<cmd::ShownScope>>>,
     /// How opaque each body is drawn ([`Session::display_opacity`]): asked of every body several
     /// times a frame.
     opacity_cache: std::sync::Mutex<Option<occurrences::OpacityCache>>,
@@ -3776,6 +3790,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            sketch_finish_failed: Arc::default(),
             leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
@@ -3815,6 +3830,8 @@ impl Session {
             open_stale: None,
             recheck: None,
             rebuilds_taken: Vec::new(),
+            changed_within: solidcraft_io::vfs::current_scope(),
+            limited_inside: None,
             kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
@@ -3875,6 +3892,7 @@ impl Session {
             names_in_file: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
+            shown_scope_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
@@ -4523,6 +4541,9 @@ impl Session {
     fn forget_document_caches(&mut self) {
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.carried_layout = None;
+        if let Ok(scope) = self.shown_scope_cache.get_mut() {
+            *scope = None;
+        }
         if let Ok(mut index) = self.placement_index_cache.lock() {
             *index = None;
         }
@@ -5242,7 +5263,8 @@ impl Session {
         let rechecking = self.recheck.take().map(|recheck| recheck.names());
         self.rebuild_from_nothing(None);
         if let Some(names) = rechecking {
-            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), names, self.model.state(), self.validation());
+            self.recheck = self
+                .rebuilding_within(|| cmd::open_saved_model::Recheck::start_named(self.doc.clone(), names, self.model.state(), self.validation()));
         }
     }
 
@@ -6069,9 +6091,11 @@ impl Session {
         self.joints_settled = Some(SettledJoints { doc: self.doc.clone(), model: Arc::downgrade(&self.model.state()), drag });
     }
 
-    /// Record that cam link tables are up to date for the current document and model state.
+    /// Record that cam link tables are up to date for the current document and model state. A design
+    /// without such tables is not held: its next change would copy it.
     pub(crate) fn cam_tables_recorded(&mut self) {
-        self.cam_tables_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+        let tables = self.doc.assembly.links.iter().any(|l| l.coupling.is_some());
+        self.cam_tables_settled = tables.then(|| (self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
     /// The document at which cam link tables were last refreshed for the current model state.
@@ -7436,6 +7460,60 @@ impl Session {
         Ok(())
     }
 
+    /// An offset an older design saved too near to its source keeps that shape until its distance is
+    /// edited (#36504): the free-form offsets whose distance this edit changed are looked at now.
+    fn keep_edited_offsets_clear(&mut self, solved_before: &SketchValues) -> Result<()> {
+        let vals = self.doc.evaluation_values();
+        let mut edited = Vec::new();
+        for f in &self.doc.features {
+            let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+            let Some(before) = solved_before.get(&f.id).filter(|_| sketch.has_freeform_offsets()) else { continue };
+            let mut trial = sketch.clone();
+            // A value it cannot take is refused by the solve that follows.
+            if self.doc.apply_dimension_values(&vals, &mut trial).is_err() {
+                continue;
+            }
+            let mut kept = sketch.clone();
+            keep_changed_offsets_clear(&mut kept, before, &trial);
+            if kept.clear_offsets != sketch.clear_offsets {
+                edited.push((f.id, kept));
+            }
+        }
+        for (id, sketch) in edited {
+            // design-only: a parameter edit marks the design's offsets it drives.
+            *self.doc_mut().sketch_mut(id)? = sketch;
+        }
+        Ok(())
+    }
+
+    /// [`Self::keep_edited_offsets_clear`] for a distance that reads a driven dimension: its new
+    /// value is known once the sketch it measures is solved. Says whether that marked an offset,
+    /// which the next refresh then trims; one that would need other curves refuses the edit.
+    fn keep_driven_offsets_clear(&mut self, solved_before: &SketchValues) -> Result<bool> {
+        let mut edited = Vec::new();
+        for r in &self.model.results {
+            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
+            let Some(sketch) = self.doc.sketch(r.id).ok().filter(|sk| sk.has_freeform_offsets()) else { continue };
+            let mut trial = k.sketch.clone();
+            keep_changed_offsets_clear(&mut trial, before, &k.sketch);
+            if trial.clear_offsets == k.sketch.clear_offsets {
+                continue;
+            }
+            if let Err(e) = trial.refresh_offsets() {
+                return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+            }
+            let mut kept = sketch.clone();
+            kept.clear_offsets = trial.clear_offsets;
+            edited.push((r.id, kept));
+        }
+        let any = !edited.is_empty();
+        for (id, sketch) in edited {
+            // design-only: a parameter edit marks the design's offsets it drives.
+            *self.doc_mut().sketch_mut(id)? = sketch;
+        }
+        Ok(any)
+    }
+
     /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
     /// sketch whose constraints the new values make conflict.
     pub(crate) fn settle_value_edit_as(
@@ -7490,12 +7568,16 @@ impl Session {
             }
         }
         if unsolvable == Unsolvable::Refuse {
+            self.keep_edited_offsets_clear(solved_before)?;
             self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry)?;
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
         self.hold_sheet_sketches();
-        let solved = self.refresh_with_joint_report(true);
+        let mut solved = self.refresh_with_joint_report(true);
+        if unsolvable == Unsolvable::Refuse && self.keep_driven_offsets_clear(solved_before)? {
+            solved = self.refresh_with_joint_report(true);
+        }
         if token_current {
             self.follow_design_token();
         }
@@ -7748,7 +7830,30 @@ impl Session {
     /// It runs on the design's own kernel ([`solidcraft_doc::kernel_stamp::RunsOn`]).
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let runs_on = self.doc.runs_on.clone();
-        runs_on.run(|| self.execute_on_its_kernel(id, params))
+        let (generation, revision, replacements) = (self.doc_generation, self.design_revision.clone(), self.replacements);
+        let (within, around) = (self.changed_within.clone(), self.limited_inside.take());
+        let out = runs_on.run(|| self.execute_on_its_kernel(id, params));
+        let inside = self.limited_inside.take();
+        // Another design in its place counts its own changes, from 0.
+        let changed = self.replacements != replacements
+            || (self.doc_generation != generation && (self.design_revision != revision || !self.design_token_is_current()));
+        if out.is_ok() && changed {
+            // What a plugin put in stays within its folders, whoever runs it.
+            self.changed_within = inside.or_else(solidcraft_io::vfs::current_scope);
+            self.limited_inside = self.changed_within.clone().or(around);
+        } else {
+            // A refused command changed nothing, nor did what it ran.
+            (self.changed_within, self.limited_inside) = (within, around);
+        }
+        out
+    }
+
+    /// `f`, which makes the rebuild beside the window ([`Session::settle_recheck`]) again, within the
+    /// folders the command that runs now may read, or else within those of the design's last change:
+    /// the window does this from its own frame, after that command has ended.
+    pub(crate) fn rebuilding_within<T>(&self, f: impl FnOnce() -> T) -> T {
+        let within = solidcraft_io::vfs::current_scope().or_else(|| self.changed_within.clone());
+        solidcraft_io::vfs::scoped(within, f)
     }
 
     fn execute_on_its_kernel(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -7982,6 +8087,13 @@ impl Session {
             "sketch.finish" if !self.sheet_sketching() => {
                 self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).map(|entry| entry.working_features.clone())
             }
+            _ => None,
+        };
+        // These can bring a failing feature back, or build one for the first time, so they are compared with
+        // what failed before (#30933). It is read from the results there are: nothing more is evaluated.
+        let failed_before = match spec.id {
+            "edit.undo" | "edit.redo" => Some(cmd::failed_before_history_step(self)),
+            "timeline.rollback" | "timeline.roll_to" | "timeline.roll_to_end" | "timeline.step_forward" => Some(cmd::failed_features(self)),
             _ => None,
         };
         // The warnings to compare with, likewise: a wall can be left floating (#36378).
@@ -8574,6 +8686,11 @@ impl Session {
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
                     }
+                } else if let Some(failed) = failed_before {
+                    let failing = cmd::failing_except(self, &failed);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
                 }
                 if let Some(warned) = warned_before {
                     cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
@@ -9151,6 +9268,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
+            sketch_finish_failed: self.sketch_finish_failed.clone(),
             leaves_evaluation: &[],
             sketch_by_person: self.sketch_by_person,
             edit_source_sketch: self.edit_source_sketch,
@@ -9190,6 +9308,8 @@ impl Session {
             open_stale: None,
             recheck: self.recheck.clone(),
             rebuilds_taken: Vec::new(),
+            changed_within: self.changed_within.clone(),
+            limited_inside: None,
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
@@ -9263,6 +9383,7 @@ impl Session {
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
             occurrence_visibility_cache: Default::default(),
+            shown_scope_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: self.visibility.opacity.clone(),
             disabled_cache: Default::default(),
@@ -9482,6 +9603,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            sketch_finish_failed: Arc::default(),
             leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
@@ -9521,6 +9643,8 @@ impl Session {
             open_stale: None,
             recheck: None,
             rebuilds_taken: Vec::new(),
+            changed_within: solidcraft_io::vfs::current_scope(),
+            limited_inside: None,
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
@@ -9589,6 +9713,7 @@ impl Session {
             names_in_file: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
+            shown_scope_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
@@ -10484,6 +10609,8 @@ impl Session {
         let owner = self.checked_sketch_owner(computed.active_sketch, computed.sketching_view)?;
         self.checked_sheet_sketch_owner(&self.view_context, computed.active_sheet_sketch.as_deref(), &computed.doc)?;
         computed.sketching_view = owner;
+        self.changed_within = computed.changed_within.take();
+        self.limited_inside = self.changed_within.clone();
         self.plugin_state.user.pending_user_settings = std::mem::take(&mut computed.plugin_state.user.pending_user_settings);
         // The files a caller named while the worker ran (Insert Design, opening a KiCad board) stay
         // its own choice for Update Links in the window's session.
@@ -10643,7 +10770,9 @@ impl Session {
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
         if let Some(recheck) = computed.recheck.as_ref().filter(|_| self.recheck.is_none()) {
-            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), recheck.names(), self.model.state(), self.validation());
+            self.recheck = self.rebuilding_within(|| {
+                cmd::open_saved_model::Recheck::start_named(self.doc.clone(), recheck.names(), self.model.state(), self.validation())
+            });
         }
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
@@ -10772,6 +10901,7 @@ impl Session {
         }
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
+        self.sketch_finish_failed = computed.sketch_finish_failed;
         self.noted_patterns = computed.noted_patterns;
         self.split_picks_asked = computed.split_picks_asked;
         self.sketch_by_person = computed.sketch_by_person;
@@ -11389,6 +11519,22 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     }
     copy.keep_last_good(dimension_values);
     std::borrow::Cow::Owned(copy)
+}
+
+/// Keep the free-form offsets of `sketch` clear whose distance in `now` is not the one `before` has.
+fn keep_changed_offsets_clear(
+    sketch: &mut solidcraft_sketch::Sketch,
+    before: &std::collections::BTreeMap<String, f64>,
+    now: &solidcraft_sketch::Sketch,
+) {
+    let values = own_values(now);
+    for c in &now.constraints {
+        if let solidcraft_sketch::ConstraintKind::OffsetDistance { output, .. } = &c.kind
+            && values.get(&c.id) != before.get(&c.id)
+        {
+            sketch.keep_offset_clear(output);
+        }
+    }
 }
 
 /// Where the points placed by parameters are (`SPoint::exprs`), by id.

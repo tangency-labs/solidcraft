@@ -236,6 +236,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod material_picker;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -387,6 +388,7 @@ pub mod op_auto;
 pub mod opacity_menu;
 pub mod open_elsewhere;
 pub(crate) mod open_meshing;
+pub use open_meshing::framing as design_still_meshing;
 pub mod operations;
 pub mod panel_runtime;
 mod parameter_hover;
@@ -1170,8 +1172,8 @@ pub struct SolveApp {
     file_picker: Option<file_picker::Pending>,
     /// A slicer started alone and waited for before the file is sent (Send to Slicer).
     pub(crate) slicer_wait: Option<dialogs_save_mesh::SlicerWait>,
-    /// Send to App: the program just started, whose early exit is read without blocking the window.
-    pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
+    /// Send to App: the programs just started, whose early exits are read without blocking the window.
+    pub(crate) app_exits: Vec<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
@@ -1361,6 +1363,8 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    /// The history marker drag whose rolls are one undo step.
+    marker_drag: Option<timeline::MarkerDrag>,
     pub(crate) pick_history: Option<timeline_pick::Panel>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
@@ -1864,7 +1868,7 @@ impl SolveApp {
             services,
             file_picker: None,
             slicer_wait: None,
-            app_exit: None,
+            app_exits: Vec::new(),
             easyprint: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
@@ -1959,6 +1963,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            marker_drag: None,
             pick_history: None,
             delete_check: None,
             apply_off_thread: None,
@@ -2904,6 +2909,9 @@ impl SolveApp {
             })
         };
         self.big_operation |= now_ms() - t0 >= recovery_ui::BIG_OPERATION_MS;
+        if id == "timeline.roll_to" && r.is_ok() {
+            timeline::fold_marker_drag(self);
+        }
         if let Some(picks) = sketch_picks
             && r.is_ok()
         {
@@ -3141,6 +3149,11 @@ impl SolveApp {
                 }
             }
             match id {
+                "parameters.change" => {
+                    for note in v.get("sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(note.to_string(), false);
+                    }
+                }
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {
@@ -5876,7 +5889,12 @@ impl SolveApp {
         if let Some(lit) = kept_measurements::lit(self) {
             v.extend(lit.iter().cloned());
         } else if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            if dialogs_surface::loft_guides(self).is_empty() {
+                v.extend(d.highlighted(&self.session));
+            } else if let Some(sections) = d.inputs.first() {
+                // The viewport draws the adapted guide in place of its source curve's highlight.
+                v.extend(sections.items.iter().cloned());
+            }
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
@@ -7222,6 +7240,7 @@ impl SolveApp {
         agent_cursor::step(self, ctx);
         if fresh_input {
             browser::eye_drag_frame(self, ctx);
+            timeline::marker_drag_frame(self, ctx);
         } else {
             semantic_content::ensure_session(self, ctx);
         }
@@ -7730,6 +7749,7 @@ impl SolveApp {
         plugin_events::tick(self, ui.ctx());
         touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
+        shortcut_box::read_schemas_ahead();
         // The frame ends last: a frame stuck after its panels is written down too (#32464).
         frame_watch::end(self);
     }

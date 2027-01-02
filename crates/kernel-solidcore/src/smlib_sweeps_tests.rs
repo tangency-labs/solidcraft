@@ -1578,12 +1578,34 @@ fn fast_torus_matches_revolve_geometry_and_history() {
     }
 }
 
+/// With the tube as wide as the ring or wider the torus has no hole (#15325): it is the revolve of
+/// the tube's outer arc, one face named after the circle like a ring's.
+#[test]
+fn a_torus_without_a_hole_is_the_revolve_of_its_outer_arc() {
+    for (major, minor) in [(4.0, 5.0), (5.0, 5.0)] {
+        let center = Vec3::new(12.5, -7.25, 3.5);
+        let apple = crate::torus(center, major, minor).unwrap();
+        assert_eq!(apple.validity(), Vec::<String>::new());
+        let sin = (1.0 - (major / minor) * (major / minor)).sqrt();
+        let e = (-major / minor).det_acos();
+        let volume = 2.0 * PI * (major * minor * minor * (e + sin * major / minor) + 2.0 / 3.0 * (minor * sin).det_powi(3));
+        let measured = crate::measure(&apple).unwrap();
+        close(measured.volume, volume, 1e-8, "volume");
+        assert!(measured.centroid.dist(center) < 1e-6);
+        let bounds = apple.exact_bounds().unwrap();
+        let out = Vec3::new(major + minor, major + minor, minor);
+        assert!(bounds.min.dist(center - out) < 1e-6 && bounds.max.dist(center + out) < 1e-6, "{bounds:?}");
+        crate::history::BodyHistory::check(apple.history().unwrap(), &apple, &[]).unwrap();
+        assert_eq!(origins(&apple), vec![profile(0)]);
+    }
+}
+
 #[test]
 fn fast_torus_rejects_invalid_inputs() {
     assert!(crate::torus(Vec3::ZERO, 10.0, 0.0).is_err());
     assert!(crate::torus(Vec3::ZERO, 10.0, -1.0).is_err());
-    assert!(crate::torus(Vec3::ZERO, 5.0, 5.0).is_err());
-    assert!(crate::torus(Vec3::ZERO, 4.0, 5.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, 0.0, 5.0).is_err());
+    assert!(crate::torus(Vec3::ZERO, -4.0, 5.0).is_err());
     assert!(crate::torus(Vec3::ZERO, f64::NAN, 1.0).is_err());
     assert!(crate::torus(Vec3::ZERO, 10.0, f64::INFINITY).is_err());
     assert!(crate::torus(Vec3::new(f64::NAN, 0.0, 0.0), 10.0, 2.0).is_err());

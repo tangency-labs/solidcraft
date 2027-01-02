@@ -1761,6 +1761,14 @@ pub struct Caches {
     /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_spline_by_analytic: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#42820): whether a global point solve on a small net
+    /// leaves out the search for a nearer minimum by the tree solve
+    /// (`surface::surface_point_solve::p2`). Set only while
+    /// `intersect::surface_drop_lib::p2::DropPt::get_next_point` drops the next point of a curve:
+    /// the pieces a drop is cut into at a corner of the domain depend on the foot found there, and
+    /// a boundary curve lying along the domain's own edge would get a sliver beside the corner. A
+    /// [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) net_minima_only: Cell<bool>,
     /// Not upstream (T349): whether the proof of a new UV trim's distance from its edge
     /// (`topology::edgeuse::p3::trim_raise_distance`) closes every bisection piece whose bound
     /// is at most the largest gap it has evaluated, instead of cutting each piece along the
@@ -1848,6 +1856,7 @@ impl Default for Caches {
             sunk_cylinders_apart: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
+            net_minima_only: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
             leaning_walls_apart: Cell::new(false),
@@ -1881,6 +1890,7 @@ impl Caches {
             sunk_cylinders_apart: Cell::new(self.sunk_cylinders_apart.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
+            net_minima_only: Cell::new(self.net_minima_only.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
@@ -2289,6 +2299,7 @@ pub struct WorkCounters {
     ball_certified_roots: Cell<u64>,
     curved_edge_runs: Cell<u64>,
     blends_recertified: Cell<u64>,
+    blend_spans_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
     boundary_vertices_classified: Cell<u64>,
@@ -2355,6 +2366,7 @@ pub struct WorkCounters {
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
+    blend_certificate_pieces: Cell<u64>,
     surface_control_net_weight_passes: Cell<u64>,
     rational_surface_approximation_rounds: Cell<u64>,
     boundary_solve_cache_copies: Cell<u64>,
@@ -2784,6 +2796,15 @@ impl WorkCounters {
         self.blends_recertified.get()
     }
 
+    /// Spans of procedural blends' nets certified again against their definitions
+    /// (`blend::fillet_section::recertify`): not one whose bound the round's build left
+    /// ([`crate::geom::certificates::Proof::BlendSpanWithRoom`]). Not the fork's (a test's witness
+    /// that a round read back is not proved whole once more, #11848).
+    #[must_use]
+    pub fn blend_spans_recertified(&self) -> u64 {
+        self.blend_spans_recertified.get()
+    }
+
     /// Face vertices a curve being classified on a face is solved against (the drops of
     /// `CurveClassification::intersect_vertices_in`): each vertex not passed over as out of
     /// the curve's reach. Not the fork's.
@@ -3108,6 +3129,13 @@ impl WorkCounters {
         self.blend_knot_line_checks.get()
     }
 
+    /// Pieces of its spans a blend's certificate enclosed ([`crate::blend::fillet_section`]): the
+    /// work of its proof, the same on every machine.
+    #[must_use]
+    pub fn blend_certificate_pieces(&self) -> u64 {
+        self.blend_certificate_pieces.get()
+    }
+
     /// Bisection pieces evaluated while certifying trim-image gaps across rigid moves
     /// (`topology::edgeuse::p3::cover_moved_trims`, through `query::curve_surface_gap`),
     /// so a far-origin boolean test can catch regressions back to `MAX_PIECES` pole-trim
@@ -3360,6 +3388,7 @@ impl WorkCounters {
         self.line_boxes_dropped_across.set(0);
         self.curved_edge_runs.set(0);
         self.blends_recertified.set(0);
+        self.blend_spans_recertified.set(0);
         self.vertex_drops.set(0);
         self.seam_tests.set(0);
         self.boundary_vertices_classified.set(0);
@@ -3407,6 +3436,7 @@ impl WorkCounters {
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
+        self.blend_certificate_pieces.set(0);
         self.surface_control_net_weight_passes.set(0);
         self.rational_surface_approximation_rounds.set(0);
         self.boundary_solve_cache_copies.set(0);
@@ -3612,6 +3642,15 @@ impl WorkCounters {
     pub(crate) fn add_blend_knot_line_check(&self) {
         self.blend_knot_line_checks
             .set(self.blend_knot_line_checks.get().saturating_add(1));
+    }
+
+    /// Counts pieces a blend's certificate enclosed.
+    pub(crate) fn add_blend_certificate_pieces(&self, pieces: usize) {
+        self.blend_certificate_pieces.set(
+            self.blend_certificate_pieces
+                .get()
+                .saturating_add(pieces as u64),
+        );
     }
 
     /// Counts one UV trim curve built.
@@ -3971,6 +4010,7 @@ impl WorkCounters {
             ball_certified_roots,
             curved_edge_runs,
             blends_recertified,
+            blend_spans_recertified,
             vertex_drops,
             seam_tests,
             boundary_vertices_classified,
@@ -4037,6 +4077,7 @@ impl WorkCounters {
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
+            blend_certificate_pieces,
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
@@ -4087,6 +4128,7 @@ impl WorkCounters {
             ball_certified_roots,
             curved_edge_runs,
             blends_recertified,
+            blend_spans_recertified,
             vertex_drops,
             seam_tests,
             boundary_vertices_classified,
@@ -4153,6 +4195,7 @@ impl WorkCounters {
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
+            blend_certificate_pieces,
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
@@ -4366,6 +4409,12 @@ impl WorkCounters {
     pub(crate) fn add_curved_edge_run(&self) {
         self.curved_edge_runs
             .set(self.curved_edge_runs.get().saturating_add(1));
+    }
+
+    /// Counts one span of a procedural blend's net certified again.
+    pub(crate) fn add_blend_span_recertified(&self) {
+        self.blend_spans_recertified
+            .set(self.blend_spans_recertified.get().saturating_add(1));
     }
 
     /// Counts one procedural blend recertified as its record's face got it back.

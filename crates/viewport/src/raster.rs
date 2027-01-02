@@ -278,18 +278,20 @@ fn render_over<const DRAW: bool>(
         // takes part in the solid pass too while a section is shown, for its cut face alone: the
         // cut is material, drawn opaque and hatched like any closed body's (#20870); its faces
         // are blended in the glass passes as without a section.
-        let cut_glass = |m: &crate::SceneMesh| m.glass() && m.closed && !scene.clip.is_empty();
+        let cut_glass = |m: &crate::SceneMesh| m.closed && !scene.clip.is_empty();
         let mut meshes: Vec<_> = scene
             .meshes
             .iter()
             .enumerate()
-            .filter(|(_, m)| (DRAW || m.shown > 0.0) && (m.glass() == pass.glass() || (!pass.glass() && cut_glass(m))))
+            .filter(|(_, m)| (DRAW || m.shown > 0.0) && (m.has(pass.glass()) || (!pass.glass() && cut_glass(m))))
             .collect();
         if !pass.glass() && !scene.clip.is_empty() {
             meshes.sort_by_key(|(_, m)| !m.closed);
         }
         for (mesh_index, sm) in meshes {
-            let alpha = sm.alpha();
+            // How the body is drawn, and its faces with an opacity of their own.
+            let (whole, own) = ((sm.glass(), sm.alpha()), sm.face_alphas());
+            let partly_glass = sm.has(true);
             let m = &sm.mesh;
             let body = sm.color.f();
             // The hatch of its cut face: its own by part, else the cap's at 45 degrees.
@@ -303,6 +305,10 @@ fn render_over<const DRAW: bool>(
             let inv_w: Vec<f64> = if world_positions { m.positions.iter().map(|p| 1.0 / vp.apply(*p)[3].max(1e-9)).collect() } else { Vec::new() };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let face = m.tri_face.get(ti).copied();
+                let (glass, alpha) = face.and_then(|f| own.get(&f).copied()).unwrap_or(whole);
+                if glass != pass.glass() && (pass.glass() || !cut_glass(sm)) {
+                    continue;
+                }
                 let base = sm.face_colors.iter().find(|(f, _, _)| Some(*f) == face).map_or(body, |(_, c, _)| c.f());
                 let wp = t.map(|k| m.positions.get(k as usize).copied().unwrap_or_default());
                 // Seen from inside: where a section cuts a solid body open, and the far side of
@@ -378,9 +384,9 @@ fn render_over<const DRAW: bool>(
                         if hid {
                             continue;
                         }
-                        // A see-through body in the solid pass only counts and offers its cut
+                        // A see-through face in the solid pass only counts and offers its cut
                         // face (above); the cap is drawn after the pass, where the count says so.
-                        if !pass.glass() && sm.glass() {
+                        if !pass.glass() && glass {
                             continue;
                         }
                         // Where the cut lies inside a body, the cap hides all the section keeps
@@ -405,7 +411,9 @@ fn render_over<const DRAW: bool>(
                             // in the solid pass. An open body has none: its back face is its
                             // other side, lit as it is without a section (the viewport's
                             // `fs_solid_open`).
-                            let cut = !pass.glass() && sm.closed && !scene.clip.is_empty() && inside;
+                            // Inside a body that is partly see-through a back face also shows
+                            // where nothing is cut; the cap is drawn over it where it is.
+                            let cut = !pass.glass() && sm.closed && !scene.clip.is_empty() && inside && !partly_glass;
                             let exit = if cut { cut_at(at) } else { None };
                             if let Some(d) = cap_depth.get_mut(i).filter(|_| !pass.glass()) {
                                 *d = exit.and_then(|(cz, _)| cz).map_or(f32::INFINITY, |c| c.min(z));
@@ -806,6 +814,7 @@ mod tests {
             mesh: Arc::new(panel(-5.0)),
             color: Rgb(255, 0, 0),
             face_colors: Vec::new(),
+            face_opacity: Vec::new(),
             finish: None,
             turns: Vec::new(),
             cones: Vec::new(),
@@ -904,6 +913,39 @@ mod tests {
         // picture changes all the way down.
         let faint = middle(0.0);
         assert!(faint[0] > 0 && faint[0] < glass[0], "opacity 0 is a trace, not nothing and not glass: {faint:?} vs {glass:?}");
+    }
+
+    /// #45042: a face with an opacity of its own is drawn at that opacity, whatever its body's is:
+    /// a see-through front face shows the solid back of the same body, and a solid front face of a
+    /// see-through body hides it.
+    #[test]
+    fn a_face_is_as_see_through_as_its_own_look() {
+        let picture = |body: f32, front: f32, back: f32| {
+            let (mut scene, cam) = two_panels(front);
+            let (a, b) = (panel(-5.0), panel(5.0));
+            let mesh = Mesh {
+                positions: [a.positions, b.positions].concat(),
+                normals: [a.normals, b.normals].concat(),
+                triangles: a.triangles.iter().copied().chain(b.triangles.iter().map(|t| t.map(|k| k + 4))).collect(),
+                tri_face: vec![0, 0, 1, 1],
+                ..Default::default()
+            };
+            let one = SceneMesh {
+                face_colors: vec![(1, Rgb(0, 255, 0), None)],
+                face_opacity: vec![(0, front), (1, back)],
+                opacity: body,
+                ..SceneMesh::solid(Arc::new(mesh), Rgb(255, 0, 0))
+            };
+            let two = render(&scene, &cam, 64, 64).rgba;
+            scene.meshes = vec![one];
+            (render(&scene, &cam, 64, 64).rgba, two)
+        };
+        for body in [1.0, 0.2] {
+            let (one, two) = picture(body, 0.35, 1.0);
+            assert_eq!(one, two, "body {body}: as a see-through panel before a solid one");
+            let (one, two) = picture(body, 1.0, 1.0);
+            assert_eq!(one, two, "body {body}: as two solid panels");
+        }
     }
 
     #[test]

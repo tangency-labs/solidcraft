@@ -1348,7 +1348,7 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
-    use solidcraft_kernel::{Members, PointClass, point_closest};
+    use solidcraft_kernel::{PointClass, points_closest};
 
     let cmd = "inspect.distance_to_body";
     let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1369,13 +1369,19 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
     // Measure against the boundary even in material, where distance to the solid itself is zero.
     let faces: Vec<usize> = (0..body.face_count()).collect();
     let names = solidcraft_doc::naming::face_names(b);
-    let mut results = Vec::with_capacity(points.len());
-    for (point, class) in points.into_iter().zip(classes) {
-        let hit = point_closest(point, body, Members::Faces(&faces))?
-            .filter(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
-            .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
-        let face = body
-            .face_at_point(hit.to)?
+    // Every point in one kernel call each: a call a point copies the whole body for each of them.
+    let hits = points_closest(&points, body, &faces)?
+        .filter(|hits| {
+            hits.len() == points.len() && hits.iter().all(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
+        })
+        .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
+    let on = body.faces_at_points(&hits.iter().map(|hit| hit.to).collect::<Vec<_>>())?;
+    if on.len() != hits.len() {
+        return Err(EngineError::Other(format!("{cmd}: finding the closest faces gave the wrong number of answers")));
+    }
+    let mut results = Vec::with_capacity(hits.len());
+    for ((hit, index), class) in hits.into_iter().zip(on).zip(classes) {
+        let face = index
             .and_then(|index| names.get(index))
             .filter(|name| !name.is_empty())
             .cloned()

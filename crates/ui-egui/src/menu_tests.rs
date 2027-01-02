@@ -5604,3 +5604,21 @@ fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
     assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
     assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
 }
+
+/// Show/Hide (V) with a component and a body picked hides both in one undo step.
+#[test]
+fn show_hide_of_a_component_and_a_body_is_one_undo_step() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Loose"})).unwrap();
+    app.run("component.create", json!({"name": "Part"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = app.session.occurrence_children(&[]).unwrap().into_iter().next().expect("the component's placement").path;
+    app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: path.clone() }, solidcraft_engine::Sel::Body { name: "Loose".into() }];
+    let hidden = |app: &SolveApp| (app.session.occurrence_hidden(&path), app.session.visibility.hidden_bodies.contains(&"Loose".to_string()));
+    let before = app.session.undo.len();
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(hidden(&app), (true, true), "both are hidden");
+    assert_eq!(app.session.undo.len(), before + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&app), (false, false), "one Undo shows both again");
+}

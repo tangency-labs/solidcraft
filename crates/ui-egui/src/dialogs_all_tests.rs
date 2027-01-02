@@ -7349,7 +7349,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
     /// with its purpose's constructor (`SelInput::axis`, `SelInput::direction`, `SelInput::plane`,
-    /// `SelInput::point`, `SelInput::frame`) instead of adding it here.
+    /// `SelInput::point`, `SelInput::frame`, `SelInput::face_place`, `SelInput::round_face`,
+    /// `SelInput::joint_origin`) instead of adding it here.
     ///
     /// Why they differ, and what has to come first:
     /// - A line whose place counts as well is no direction: Axis Through Edge's Edge, Perpendicular
@@ -7361,10 +7362,14 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// - A sketch pattern's directions are lines of the sketch being edited.
     /// - Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
     /// - Split Body's planes are several origin and construction planes, and no face.
+    /// - A boss, a rest and a snap fit stand on a flat face. Trim's Keep and a helix's start and end
+    ///   take a place on a face, and no sketch point.
+    /// - Thread and Shaft Spline take the round face, and no edge of it.
+    /// - The Joint window's own fields are built by hand until they take a position with a direction.
     /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
     /// - Align's sides take no component for bodies, which follow a frame on their own component
     ///   only, and no sketch point for components.
-    const EXCEPTIONS: [&str; 19] = [
+    const EXCEPTIONS: [&str; 31] = [
         "construct.axis.edge: Edge",
         "construct.axis.normal_to_face: Face or plane",
         "construct.plane.axis_point: Axis",
@@ -7374,16 +7379,28 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "construct.plane.two_edges: Second edge",
         "frame.rotate_member: ui.rotate_member.parallel_to",
         "inspect.section: Plane",
+        "joint.as_built: Position",
+        "joint.create: Component 1",
+        "joint.create: Component 2",
         "occurrence.align, frames: From",
         "occurrence.align, frames: To",
+        "plastic.boss: Position",
+        "plastic.rest: Position",
+        "plastic.snap_fit: Position",
         "scan.align: Direction",
         "scan.align: Primary plane",
+        "shaft_spline.insert: shaft_spline.pick_bore",
+        "shaft_spline.insert: shaft_spline.pick_shaft",
+        "sketch.helix, at a point: ui.helix_start_point",
         "sketch.pattern.rectangular: Direction",
         "sketch.pattern.rectangular: Direction 2",
         "solid.align, frames: From",
         "solid.align, frames: To",
         "solid.living_hinge: Anchor",
         "solid.split_body, keep one side: planes",
+        "solid.thread: Cylindrical face",
+        "surface.trim: Keep (points on it)",
+        "surface.trim: Keep of the other surface",
     ];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
@@ -7391,6 +7408,9 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Purpose::Direction => Some(selection::DIRECTION_PICKS),
         Purpose::Plane => Some(selection::PLANE_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
+        Purpose::FacePlace => Some(selection::FACE_PLACE_PICKS),
+        Purpose::RoundFace => Some(selection::ROUND_FACE_PICKS),
+        Purpose::JointOrigin => Some(crate::dialogs_assembly::SNAPS),
         Purpose::Frame => Some(selection::FRAME_PICKS),
         Purpose::PlaneOrCylinder => Some(selection::PLANES | selection::FACES),
     };
@@ -7418,6 +7438,13 @@ fn fields_of_one_purpose_take_the_same_picks() {
     show_angle_pivot(&mut angle, true);
     fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
     fields.push(("solid.split_body, keep one side: planes".to_string(), split_trim::plane_input(true)));
+    let start = crate::dialogs_helix::point_input(crate::dialogs_helix::START_POINT);
+    fields.push((format!("sketch.helix, at a point: {}", start.label), start));
+    // A cam being edited has the fields of a new one, but no Tangent Chain on its profile and no
+    // snap points for its tip.
+    let (cam, edited) = (crate::dialogs_coupling::cam::inputs(false), crate::dialogs_coupling::cam::inputs(true));
+    let changed: Vec<&str> = cam.iter().zip(&edited).filter(|(new, edited)| new != edited).map(|(new, _)| new.label).collect();
+    assert_eq!(changed, ["Profile", "Tip (optional)"], "the fields of an edited cam that differ from a new one's");
     let of = |purpose| {
         let mut of: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == purpose).map(|(field, _)| field.as_str()).collect();
         of.sort_unstable();
@@ -7480,6 +7507,46 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "the fields for one point of the model"
     );
 
+    assert_eq!(
+        of(Purpose::FacePlace),
+        [
+            "plastic.boss: Position",
+            "plastic.rest: Position",
+            "plastic.snap_fit: Position",
+            "sheet.hardware: ui.hardware_place",
+            "sketch.helix, at a point: ui.helix_start_point",
+            "solid.hole: Face",
+            "surface.trim: Keep (points on it)",
+            "surface.trim: Keep of the other surface",
+        ],
+        "the fields for a place on a face"
+    );
+    assert_eq!(
+        of(Purpose::RoundFace),
+        [
+            "construct.axis.through_cylinder: Face",
+            "joint.cam: Roller (optional)",
+            "joint.gear: Gear 1 (optional)",
+            "joint.gear: Gear 2 (optional)",
+            "joint.rack_pinion: Pinion (optional)",
+            "shaft_spline.insert: shaft_spline.pick_bore",
+            "shaft_spline.insert: shaft_spline.pick_shaft",
+            "solid.thread: Cylindrical face",
+        ],
+        "the fields for a round face"
+    );
+    assert_eq!(
+        of(Purpose::JointOrigin),
+        [
+            "assembly.constraint.create: Reference 1",
+            "assembly.constraint.create: Reference 2",
+            "joint.origin: Snap",
+            "motion.study: Point",
+            "motion.trace: Point",
+        ],
+        "the fields for a joint's origin"
+    );
+
     for command in ["solid.align", "occurrence.align"] {
         let mut align = Dialog::for_command(&h.app, command).unwrap();
         crate::dialogs_align::frames::configure(&mut align, true);
@@ -7493,12 +7560,14 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "the fields for a position and a direction"
     );
 
+    // A face or an edge alone says no purpose (an annotation's feature), so a round face field
+    // is known by its constructor only.
     let named = |label: &str| label == "Axis" || label.starts_with("Direction") || label.to_lowercase().contains("plane");
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
         None => {
             named(input.label)
-                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point, Purpose::Frame]
+                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point, Purpose::Frame, Purpose::FacePlace, Purpose::JointOrigin]
                     .into_iter()
                     .any(|p| kinds(p) == Some(input.accept))
         }
@@ -9741,6 +9810,93 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     .unwrap_or_else(|missing| panic!("{missing}"));
     for note in report {
         eprintln!("Viewport registration: {note}");
+    }
+}
+
+/// A saved plane of numbers or parameters lies on no pick, so Edit Feature left Split Body's tool
+/// slot empty and OK stayed waiting for it: no edit of such a split could be saved.
+#[test]
+fn edit_ok_keeps_a_split_bodys_saved_plane() {
+    for (moved, origin) in
+        [(false, json!([100, 100, 5])), (true, json!([100, 100, 5])), (false, json!([100, 100, "h"])), (true, json!([100, 100, "h"]))]
+    {
+        let mut h = Harness::new();
+        if moved {
+            h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        }
+        h.app.run("parameters.add", json!({"name":"h","expression":"5 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let plane = json!({"origin":origin,"normal":[0,0,1]});
+        let id = h.app.run("solid.split_body", json!({"body":"B","plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        if moved {
+            let occurrence = h.app.session.doc.occurrences[0].id;
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,30],"capture":false})).unwrap();
+        }
+        let case = format!("moved {moved}, plane at {origin}");
+        let volumes = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let mut v: Vec<i64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap().round() as i64).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(volumes(&mut h), [2000, 6000], "{case}");
+        h.app.edit_feature(id);
+        h.frames(6);
+        // The saved plane goes to the command as its `plane`, and only as that: strict
+        // validation refuses a parameter the command has no name for.
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(!sent[0].1.to_string().contains(SPLIT_SAVED_PLANE), "{case}: {}", sent[0].1);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        assert_eq!(volumes(&mut h), [2000, 6000], "{case}: nothing was changed");
+        // A plane given with a parameter goes on following it.
+        if origin[2] == "h" {
+            h.app.run("parameters.change", json!({"name":"h","expression":"8 mm"})).unwrap();
+            assert_eq!(volumes(&mut h), [3200, 4800], "{case}");
+        }
+    }
+}
+
+/// The same on a body turned inside its component (#46106): the saved plane is in the body's own frame.
+/// The block is 20 x 30 x 20 mm, split 5 mm above its foot and then turned a quarter about X, so that
+/// its height points to -y. A plane taken to the wrong frame would halve it along another side.
+#[test]
+fn edit_ok_keeps_a_split_bodys_saved_plane_on_a_turned_body() {
+    for origin in [json!([100, 100, 5]), json!([100, 100, "h"])] {
+        let case = format!("plane at {origin}");
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        h.app.run("parameters.add", json!({"name":"h","expression":"5 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":30,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let split = json!({"body":"B","plane":{"origin":origin,"normal":[0,0,1]}});
+        let id = h.app.run("solid.split_body", split).unwrap()["feature"].as_u64().unwrap();
+        let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        std::sync::Arc::make_mut(&mut h.app.session.doc).body_offsets.insert("B".into(), turn);
+        h.app.session.refresh();
+        let volumes = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let mut v: Vec<i64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap().round() as i64).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(volumes(&mut h), [3000, 9000], "{case}");
+        h.app.edit_feature(id);
+        h.frames(6);
+        let shown = h.app.dialog.as_ref().unwrap().extra.get(SPLIT_SAVED_PLANE).cloned().unwrap_or_default();
+        if origin[2] != "h" {
+            assert!(same_saved(&shown["origin"], &json!([100.0, -5.0, 100.0])), "{case}: shown at {shown}");
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        assert_eq!(volumes(&mut h), [3000, 9000], "{case}: nothing was changed");
+        if origin[2] == "h" {
+            h.app.run("parameters.change", json!({"name":"h","expression":"8 mm"})).unwrap();
+            assert_eq!(volumes(&mut h), [4800, 7200], "{case}: shown at {shown}");
+        }
     }
 }
 
