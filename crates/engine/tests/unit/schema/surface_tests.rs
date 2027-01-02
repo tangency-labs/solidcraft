@@ -1089,6 +1089,40 @@ fn a_lidded_cylinder_curvature_extend_and_offset_saved_by_0_70_0_opens_without_w
     assert!((oa - offset_area).abs() < 1e-6 && of == 1 && oe == 4, "Offset Body1 changed: area={oa} faces={of} edges={oe}");
 }
 
+/// `surface-extend-spreading-beside-a-rib-0.73.0.sc` and `surface-extend-widening-beside-a-rib-0.73.0.sc`
+/// were saved by the SolidCraft 0.73.0 release CLI. Each holds a flat sheet on XY extended (Natural)
+/// up to a wall x = 40 with a rib 3 wide from it back to x = 20, which stands beside the sheet's middle
+/// line. 0.73.0 stopped the extension on the rib's end plane x = 20, and now it goes on beside the rib
+/// to the wall (#44888):
+/// - a sector of radius 10, 45° to either side of +x, its arc extended: the triangle 20 · 20 = 400
+///   then, 40 · 40 less the rib's 3 · 20 now: 1540;
+/// - a sheet half as wide as 2 + 0.3 x, its edge x = 10 extended: 2 · (2 · 20 + 0.15 · 400) = 200 then,
+///   2 · (2 · 40 + 0.15 · 1600) less the rib's 60 now: 580.
+///
+/// Each opens as it was saved and says that it came out differently, and Undo shows it rebuilt.
+#[test]
+fn natural_extends_beside_a_rib_saved_by_0_73_0_say_they_came_out_differently() {
+    for (file, saved, right) in
+        [("surface-extend-spreading-beside-a-rib-0.73.0.sc", 400.0, 1540.0), ("surface-extend-widening-beside-a-rib-0.73.0.sc", 200.0, 580.0)]
+    {
+        let is = |s: &mut Session, want: f64, when: &str| {
+            let m = s.execute("inspect.measure", &json!({"bodies": ["P"]})).unwrap();
+            let got = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-6 * want, "{file}, {when}: {got}, not {want}");
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        is(&mut opened, saved, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{file}: {said}");
+        is(&mut opened, saved, "kept as saved");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        is(&mut opened, right, "rebuilt");
+    }
+}
+
 // Stitch's `stays_surface` (#34050): the closed surface body it keeps is trimmed, thickened,
 // matched and weighed as a surface. These need only the public API, so they are here and not
 // in the library's own tests.

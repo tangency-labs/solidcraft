@@ -986,13 +986,13 @@ pub(super) fn eval(
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
                     let (own, shown, placed) = target(name)?;
-                    if *extend_target {
+                    let (out, notes) = if *extend_target {
                         // The target's faces the extension stops on grow to meet it (#31077): the
                         // target is changed in place, under its name, and the grown body goes back
                         // into its own frame.
                         let j = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                         let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
-                        let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
+                        let (out, grown, notes) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
                             let grown = match placed {
                                 Some(m) => {
@@ -1006,19 +1006,23 @@ pub(super) fn eval(
                                 *slot = own.remade(Traced::step(grown, &[&own.traced()]));
                             }
                         }
-                        (out, Vec::new())
-                    } else {
-                        let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?;
-                        for n in &notes {
-                            if let kernel::ExtendNote::EndUnchecked { why } | kernel::ExtendNote::EndsPastBody { unchecked: Some(why), .. } = n {
-                                log::warn!("Surface Extend `{}`: the end could not all be measured against `{name}`: {why}", f.name);
-                            }
-                            if let Some(said) = ends_past_body(n, name) {
-                                append_warning(warning, said);
-                            }
-                        }
                         (out, notes)
+                    } else {
+                        kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
+                    };
+                    // Never silent: an extension that ends past the body, or whose end could not be
+                    // measured against it, and a tangent or curvature one, stopped at the body, that
+                    // could not be checked for running back through its own face.
+                    for n in &notes {
+                        log_unchecked(n, &f.name);
+                        if let kernel::ExtendNote::EndUnchecked { why } | kernel::ExtendNote::EndsPastBody { unchecked: Some(why), .. } = n {
+                            log::warn!("Surface Extend `{}`: the end could not all be measured against `{name}`: {why}", f.name);
+                        }
+                        for said in [ends_past_body(n, name), self_crossing_unchecked(n)].into_iter().flatten() {
+                            append_warning(warning, said);
+                        }
                     }
+                    (out, notes)
                 }
                 Some(crate::ExtendTo::Face(t)) => {
                     let (own, shown, placed) = target(&t.body)?;
@@ -6015,7 +6019,7 @@ fn ruled_note(n: &kernel::RuledNote, d: f64) -> Option<String> {
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
 /// built as asked, and the user is told it was not checked and what to do. The kernel's reason
-/// (an SMLib check's text) is not the user's: it goes to the log ([`say_distance_notes`],
+/// (an SMLib check's text) is not the user's: it goes to the log ([`log_unchecked`],
 /// #35352, #35483). Nothing for another note.
 fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     match n {
@@ -6025,6 +6029,14 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
                 .to_string(),
         ),
         _ => None,
+    }
+}
+
+/// Logs the kernel's reason for a check of the Surface Extend `feature` that could not be made
+/// ([`self_crossing_unchecked`]); nothing for another note.
+fn log_unchecked(n: &kernel::ExtendNote, feature: &str) {
+    if let kernel::ExtendNote::SelfCrossingUnchecked { why } = n {
+        log::warn!("Surface Extend `{feature}`: the check for running back through the extended face could not be made: {why}");
     }
 }
 
@@ -6054,9 +6066,7 @@ fn left_apart(n: &kernel::ExtendNote) -> Option<String> {
 fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warning: &mut Option<String>) {
     let mut unchecked_said = false;
     for n in notes {
-        if let kernel::ExtendNote::SelfCrossingUnchecked { why } = n {
-            log::warn!("Surface Extend `{feature}`: the check for running back through the extended face could not be made: {why}");
-        }
+        log_unchecked(n, feature);
         let said = match middle_only(n, d) {
             Some(said) => Some(said),
             None if unchecked_said => None,

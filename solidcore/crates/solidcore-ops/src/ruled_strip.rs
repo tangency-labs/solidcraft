@@ -237,6 +237,9 @@ pub enum Refused {
     },
     /// Not a matter of length: the search ends with the failure.
     Other,
+    /// The work was stopped (cancelled, or out of fuel): no answer about any length. The search
+    /// ends with it wherever it is, also where it takes any other failure as too long.
+    Stopped,
 }
 
 /// The strip up to a target, found by building strips of several lengths: `attempt(length)`
@@ -262,7 +265,7 @@ pub enum Refused {
 ///
 /// # Errors
 /// The first error of `attempt` that is not too long, before any bisection or the length the
-/// kernel names.
+/// kernel names; the first that is [`Refused::Stopped`] at any length.
 pub fn up_to_target<T, E>(
     first: f64,
     longest: f64,
@@ -300,7 +303,7 @@ pub fn up_to_target<T, E>(
                     Refused::TooLong { largest } => largest,
                     // a strip that fails at the length the kernel names is nearly too long
                     Refused::Other if named => None,
-                    Refused::Other => return Err(e),
+                    Refused::Other | Refused::Stopped => return Err(e),
                 };
                 too_long = Some(length);
                 let floor = missed.unwrap_or(0.0);
@@ -330,6 +333,7 @@ pub fn up_to_target<T, E>(
         match attempt(mid) {
             Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
             Ok(None) => lo = mid,
+            Err(e) if classify(&e) == Refused::Stopped => return Err(e),
             Err(_) => hi = mid,
         }
     }
@@ -344,6 +348,7 @@ mod tests {
     enum Fail {
         Fold,
         Other,
+        Stop,
     }
 
     /// A strip that folds from `fold` long on, and a target `target` out along it: the cut is
@@ -362,6 +367,7 @@ mod tests {
         match e {
             Fail::Fold => Refused::TooLong { largest: None },
             Fail::Other => Refused::Other,
+            Fail::Stop => Refused::Stopped,
         }
     }
 
@@ -432,6 +438,57 @@ mod tests {
         // so too from a first length short of the longest
         let failing = |_: f64| -> Result<Option<f64>, Fail> { Err(Fail::Other) };
         assert_eq!(up_to_target(1.0, 10.0, failing, folds), Err(Fail::Other));
+    }
+
+    /// A strip that folds from 11.547 on, its target 10 out, the work stopped at the `stop`-th
+    /// try. From 1 long: 1, 2, 4, 8 miss, 16 folds, then 12 folds and 10 cuts by bisection. A
+    /// stop at the first try, while lengthening (3), or in the bisection (6, 7) is the answer
+    /// at once, no further length tried; any other failure in the bisection is taken as too long.
+    /// So too at the length the kernel names: 11.5, the second try from 2000.
+    #[test]
+    fn stopped_work_ends_the_search_wherever_it_is() {
+        let fold = 11.547_005_383_792_516;
+        for stop in [1, 3, 6, 7] {
+            let n = std::cell::Cell::new(0);
+            let mut build = strip(fold, 10.0);
+            let got = up_to_target(
+                1.0,
+                2000.0,
+                counted(&n, |l| {
+                    if n.get() == stop {
+                        Err(Fail::Stop)
+                    } else {
+                        build(l)
+                    }
+                }),
+                folds,
+            );
+            assert_eq!((got, n.get()), (Err(Fail::Stop), stop));
+        }
+        let mut build = strip(fold, 14.0);
+        let failing = |l: f64| {
+            if l > 8.0 && l < 16.0 {
+                Err(Fail::Other)
+            } else {
+                build(l)
+            }
+        };
+        assert_eq!(up_to_target(1.0, 2000.0, failing, folds), Ok(Reach::Folded));
+        // a failure over 0 names the longest that builds, one of 0 is the stop
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(
+            2000.0,
+            2000.0,
+            counted(&n, |l| Err(if l > 11.5 { 11.5 } else { 0.0 })),
+            |e: &f64| {
+                if *e > 0.0 {
+                    Refused::TooLong { largest: Some(*e) }
+                } else {
+                    Refused::Stopped
+                }
+            },
+        );
+        assert_eq!((got, n.get()), (Err::<Reach<f64>, _>(0.0), 2));
     }
 
     /// From 1 long the target 10 out is reached by doubling: 1, 2, 4, 8 miss, 16 cuts (5 tries).

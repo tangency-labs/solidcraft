@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/surface-extend-spreading-beside-a-rib-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a flat sector extended up to a wall with a rib, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/surface-extend-widening-beside-a-rib-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a flat sheet that widens, extended up to a wall with a rib, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |

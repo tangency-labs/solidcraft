@@ -2413,6 +2413,34 @@ mod tests {
         );
     }
 
+    /// A sheet standing on the floor it is extended along, up to a wall on that floor, one solid: its
+    /// lower side lies on the floor all along and is no far side of it, nor is the wall. The sheet is
+    /// 2 long and 10 high, and 8 more reach the wall.
+    #[test]
+    fn an_extension_along_a_floor_stops_at_the_wall_on_it() {
+        all_fixes();
+        let up = [0.0, 0.0, 1.0];
+        let short = sheet([0.0; 3], [2.0, 0.0, 0.0], up, 10.0);
+        let long = sheet([0.0; 3], [50.0, 0.0, 0.0], up, 10.0);
+        let (_, order) = long.to_record().unwrap();
+        let floor = make_box([-5.0, -5.0, -3.0], [60.0, 10.0, 3.0]).unwrap();
+        let wall = make_box([10.0, -5.0, -3.0], [2.0, 10.0, 20.0]).unwrap();
+        let body = union_all(vec![floor, wall]).unwrap();
+        let s = stop_extension(
+            &long,
+            &order,
+            &BTreeSet::new(),
+            &short,
+            &[[1.0, 0.0, 5.0]],
+            &body,
+        )
+        .unwrap()
+        .unwrap();
+        let (out, _) = Body::from_record(&s.record, true).unwrap();
+        let area = out.area(1e-9).unwrap();
+        assert!((area - 100.0).abs() < 1e-6, "{area}");
+    }
+
     /// SolidCraft #41766: a sheet body with a wall at `x = 40` that turns back into a fin at
     /// `x = 30` covering only `y = 15..20` of a `20 x 20` sheet imprints a slit edge inside the
     /// kept face (`x = 0..40`). Both `stop_extension` and `stop_at_bodies` must check every edge
