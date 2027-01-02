@@ -196,7 +196,7 @@ pub(super) fn export_with_budget(
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     };
     let ladder = animation_ladder(p).map_err(|e| bad(cmd, e))?;
-    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)?, viewport_height_px: height, ladder };
+    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)?, sketches: true, viewport_height_px: height, ladder };
     let background = p.get("background").map(parse_background).transpose().map_err(|e| bad(cmd, e))?;
     if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));

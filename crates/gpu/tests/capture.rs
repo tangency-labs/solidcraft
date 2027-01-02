@@ -83,7 +83,7 @@ fn opengl_viewport_pipelines_render_a_model() {
                 &s,
                 &cam,
                 &[],
-                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
             )
             .unwrap(),
             &cam,
@@ -126,7 +126,7 @@ fn the_renderer_counts_what_it_draws() {
             s,
             &cam,
             &[],
-            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
         )
         .unwrap();
         let triangles: usize = scene.meshes.iter().map(|m| m.mesh.triangles.len()).sum();
@@ -160,7 +160,7 @@ fn pictures_drawn_at_once_each_count_their_own() {
                 s,
                 &cam,
                 &[],
-                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
             )
             .unwrap(),
             cam,
@@ -194,7 +194,7 @@ fn one_section_plane_draws_no_hole() {
             s,
             &cam,
             &s.section,
-            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
         )
         .unwrap();
         let triangles: usize = scene.meshes.iter().map(|m| m.mesh.triangles.len()).sum();
@@ -221,7 +221,7 @@ fn guides_change_the_picture() {
                 &s,
                 &cam,
                 &[],
-                Guides { grid, axes, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                Guides { grid, axes, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
             )
             .unwrap(),
             &cam,
@@ -246,7 +246,7 @@ fn pictures_draw_silhouettes_on_curved_surfaces() {
                 &s,
                 &cam,
                 &[],
-                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
             )
             .unwrap(),
             &cam,
@@ -486,7 +486,7 @@ fn pictures_cap_a_cut_that_reaches_past_another_plane() {
                 &s,
                 &cam,
                 &s.section,
-                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
             )
             .unwrap();
             sc.part_hatch = None;
@@ -557,7 +557,7 @@ fn a_hidden_surface_body_shows_no_cap() {
                     s,
                     &cam,
                     &s.section,
-                    Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
                 )
                 .unwrap();
                 (c.rgba(&sc, &cam, size.0 as u32, size.1 as u32).unwrap(), solidcraft_viewport::render(&sc, &cam, size.0, size.1).rgba)
@@ -588,7 +588,7 @@ fn hidden_material_casts_no_occlusion() {
     for fov in [0.0, 0.5] {
         let mut cam = view::home_camera(&cut).unwrap().looking_from(Vec3::new(1.0, -0.4, 0.9));
         cam.fov = fov;
-        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let guides = Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let a = view::scene_with_guides(&cut, &cam, &cut.section, guides).unwrap();
         let b = view::scene_with_guides(&short, &cam, &[], guides).unwrap();
         // The viewport's radius for the cut design.
@@ -701,7 +701,13 @@ fn a_surface_inside_a_cut_solid_hides_under_the_cap() {
                         s,
                         &cam,
                         &s.section,
-                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                        Guides {
+                            grid: false,
+                            axes: false,
+                            sketches: true,
+                            viewport_height_px: 0,
+                            ladder: solidcraft_engine::view::GridLadder::DEFAULT,
+                        },
                     )
                     .unwrap();
                     (c.rgba(&sc, &cam, 300, 220).unwrap(), solidcraft_viewport::render(&sc, &cam, 300, 220).rgba, sc.radius)
@@ -778,7 +784,7 @@ fn pictures_show_the_surface_analysis() {
                 s,
                 &cam,
                 &[],
-                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
             )
             .unwrap(),
             &cam,
@@ -831,7 +837,13 @@ fn zebra_on_flat_faces_holds_still_while_the_view_turns() {
                         &s,
                         &cam,
                         &[],
-                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                        Guides {
+                            grid: false,
+                            axes: false,
+                            sketches: true,
+                            viewport_height_px: 0,
+                            ladder: solidcraft_engine::view::GridLadder::DEFAULT,
+                        },
                     )
                     .unwrap(),
                     &cam,
@@ -855,7 +867,7 @@ fn isophotes_run_from_a_flat_face_into_a_round_and_break_at_a_chamfer() {
     let Some(c) = capturer() else { return };
     const SIZE: (u32, u32) = (640, 400);
     let picture = |s: &Session, cam: &Camera| {
-        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let guides = Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let scene = view::scene_with_guides(s, cam, &[], guides).unwrap();
         (c.rgba(&scene, cam, SIZE.0, SIZE.1).unwrap(), scene.radius)
     };

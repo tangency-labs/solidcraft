@@ -419,6 +419,7 @@ pub(crate) struct Render {
     pub height: f64,
     pub grid: Option<bool>,
     pub axes: Option<bool>,
+    pub sketches: Option<bool>,
     pub threads: Option<bool>,
     pub labels: Option<RenderLabels>,
     /// Leave the background out: clear pixels around the model, as `solidcraft-cli snapshot --transparent`.

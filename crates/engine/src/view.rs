@@ -1292,6 +1292,9 @@ pub struct Guides {
     /// The origin's axes. An axis hidden with `browser.visibility` (`X`, `Y`, `Z`, or the whole
     /// `origin` folder) stays hidden whatever this says, as in the viewport.
     pub axes: bool,
+    /// Visible sketches. False leaves all sketches out of the render, as `grid: false` and
+    /// `axes: false` leave out the ground grid and origin axes.
+    pub sketches: bool,
     /// Picture height in pixels. Minor grid lines fade by their spacing on a picture of this
     /// height, as they do in the window. `0` leaves them at full strength: the caller has no
     /// picture size.
@@ -1303,7 +1306,7 @@ pub struct Guides {
 
 impl Default for Guides {
     fn default() -> Self {
-        Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }
+        Guides { grid: true, axes: true, sketches: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }
     }
 }
 
@@ -1890,39 +1893,41 @@ fn build_scene(
             sides: None,
         });
     }
-    for ss in &st.sketches {
-        let active = s.active_sketch == Some(ss.feature);
-        if !sketch_shown(s, ss.feature) {
-            continue;
-        }
-        if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
-            tracked_ok = false;
-        }
-        let own = s.doc.sketch_color(ss.feature);
-        let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
-            sc.lines.push(SceneLine {
-                points: pts,
-                color: col,
-                alpha: 1.0,
-                width: if cons { 1.0 } else { 1.6 },
-                on_top: active,
-                motion_slot: 0,
-                sides: None,
-            });
-        }
-        for wire in &ss.sketch.wires {
-            if let Some(diameter) = wire.ink_diameter {
-                let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
+    if guides.sketches {
+        for ss in &st.sketches {
+            let active = s.active_sketch == Some(ss.feature);
+            if !sketch_shown(s, ss.feature) {
+                continue;
+            }
+            if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
+                tracked_ok = false;
+            }
+            let own = s.doc.sketch_color(ss.feature);
+            let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
+            for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
                 sc.lines.push(SceneLine {
-                    points: wire.pts.clone(),
-                    color,
+                    points: pts,
+                    color: col,
                     alpha: 1.0,
-                    width: (diameter * 8.0).clamp(0.5, 1024.0),
-                    on_top: false,
+                    width: if cons { 1.0 } else { 1.6 },
+                    on_top: active,
                     motion_slot: 0,
                     sides: None,
                 });
+            }
+            for wire in &ss.sketch.wires {
+                if let Some(diameter) = wire.ink_diameter {
+                    let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
+                    sc.lines.push(SceneLine {
+                        points: wire.pts.clone(),
+                        color,
+                        alpha: 1.0,
+                        width: (diameter * 8.0).clamp(0.5, 1024.0),
+                        on_top: false,
+                        motion_slot: 0,
+                        sides: None,
+                    });
+                }
             }
         }
     }
@@ -2645,7 +2650,7 @@ mod tests {
         let bead = drawn.bodies.last().unwrap();
         assert!(s.weld_of_body(&bead.name).is_some(), "{} is no bead", bead.name);
         assert!(bead.mesh().edges.iter().any(|e| along(e) == Some(true)), "the bead has no strips: this test shows nothing");
-        let bare = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT };
+        let bare = Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT };
         let lines = scene_with_guides(&s, &home_camera(&s).unwrap(), &[], bare).unwrap().lines;
         let pictured: Vec<bool> = lines.iter().filter_map(|l| along(&l.points)).collect();
         assert!(pictured.contains(&false), "the lines across the bead are drawn");
@@ -2668,12 +2673,25 @@ mod tests {
         assert_eq!(count(&all, &axes), 3);
         assert_eq!(all.lines.len(), scene_with_guides(&s, &cam, &s.section, Guides::default()).unwrap().lines.len());
         let render = |g: Guides| scene_with_guides(&s, &cam, &s.section, g).unwrap();
-        let no_grid = render(Guides { grid: false, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
+        let no_grid = render(Guides { grid: false, axes: true, sketches: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_grid, &grid), count(&no_grid, &axes), count(&no_grid, &[colors::EDGE])), (0, 3, edges));
-        let no_axes = render(Guides { grid: true, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
+        let no_axes = render(Guides { grid: true, axes: false, sketches: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_axes, &grid), count(&no_axes, &axes), count(&no_axes, &[colors::EDGE])), (grid_lines, 0, edges));
-        let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
+        let bare = render(Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((bare.lines.len(), bare.grid.len()), (edges, 0));
+    }
+
+    #[test]
+    fn guides_leave_sketches_out() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let with = scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false, sketches: true, ..Default::default() }).unwrap();
+        let without = scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false, sketches: false, ..Default::default() }).unwrap();
+        assert!(!with.lines.is_empty(), "visible sketch should produce scene lines");
+        assert!(without.lines.is_empty(), "sketches: false should omit all sketch lines");
     }
 
     /// A model render's own `isolate`, `hide` and `opacity` change what that one picture shows
@@ -2754,7 +2772,9 @@ mod tests {
         assert_eq!(shown(&s), [colors::AXIS_X, colors::AXIS_Z]);
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": false})).unwrap();
         assert!(shown(&s).is_empty());
-        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }).unwrap();
+        let sc =
+            scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, sketches: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT })
+                .unwrap();
         assert!(sc.grid.iter().any(|l| l.color == colors::GRID), "the grid is not part of the origin");
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": true})).unwrap();
         assert_eq!(shown(&s), axes);
