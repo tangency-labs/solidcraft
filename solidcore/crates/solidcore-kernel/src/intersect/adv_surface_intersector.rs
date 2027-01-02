@@ -136,13 +136,13 @@ use crate::kernel::Kernel;
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::knots::Side;
-use crate::surface::distance_bound::BezierPatches;
 use crate::surface::surface::p2::{
     compute_surface_point_type, drop_vectors, evaluate_geometric, LocalSurfaceType, TsectCurveType,
 };
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::{BezierPatch, SurfaceCache};
 
+mod apart;
 pub(crate) mod side_arcs;
 mod tangent_contacts;
 
@@ -248,9 +248,8 @@ pub struct AdvSurfaceIntersector<'s, 't, O> {
     /// parallel, seeds of the tangential curve pass (none where that pass does not run,
     /// [`AdvSurfaceIntersector::trivial_solution_in_both_domains`]).
     pub(crate) tangent_curve_seeds: Vec<[Point2; 2]>,
-    /// Each surface's Bezier patches for [`AdvSurfaceIntersector::patches_apart`], made at
-    /// its first use (`None`: the surface has no NURBS form it can measure).
-    bezier_forms: [std::cell::OnceCell<Option<BezierPatches>>; 2],
+    /// The pieces [`AdvSurfaceIntersector::patches_apart`] measured.
+    apart_proof: apart::ApartProof,
     /// Not upstream (#27461): whether every leaf pair the last interior solve met has been
     /// proved apart ([`AdvSurfaceIntersector::patches_apart`]); cleared by the first one that
     /// is not, after which no pair is tested.
@@ -287,12 +286,6 @@ fn add_sing_dir(sing_vec: Vec3, count: &mut usize, dirs: &mut [Vec3; MAX_SING_DI
     Ok(())
 }
 
-/// Not upstream (#27461): how many times [`AdvSurfaceIntersector::patches_apart`] may
-/// quarter the larger patch of a leaf pair. Measured on the shell of #27461: three levels
-/// prove all 2 212 pairs of a lofted face and its 2 mm offset apart; four and five prove
-/// none more and measure up to 75% more pieces.
-const APART_DEPTH: usize = 3;
-
 /// Not upstream (#27461): how many approximation tolerances apart
 /// [`AdvSurfaceIntersector::patches_apart`] must prove two patches: above every gap the
 /// interior passes accept (Newton's start points `tol / 100`, tangent contacts `1e-7 tol`,
@@ -304,26 +297,6 @@ thread_local! {
     /// Tests only: turns [`AdvSurfaceIntersector::patches_apart`] off on this thread, so that a
     /// test can compare an intersection with and without the hull test.
     pub(crate) static HULL_TEST_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Unit directions along `normal` and two across it, for a separating axis test; `None`
-/// where the normal has no direction.
-fn frame_of(normal: Vec3) -> Option<[[f64; 3]; 3]> {
-    let length = normal.length();
-    if !(length > 0.0 && length.is_finite()) {
-        return None;
-    }
-    let n = normal * (1.0 / length);
-    // any direction not along the normal starts the two across it
-    let seed = if n.x.abs() < 0.6 {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else {
-        Vec3::new(0.0, 1.0, 0.0)
-    };
-    let across = n.cross(seed);
-    let across = across * (1.0 / across.length());
-    let third = n.cross(across);
-    Some([n, across, third].map(|a| [a.x, a.y, a.z]))
 }
 
 /// `pPrev->CrvDeriv().AngleBetween(dir, angle)` under `SER`.
@@ -424,7 +397,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             separate_gauss_maps: true,
             solve_depth: 0,
             tangent_curve_seeds: Vec::new(),
-            bezier_forms: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            apart_proof: apart::ApartProof::default(),
             all_pairs_apart: true,
         })
     }
@@ -677,6 +650,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             opt_vectors: &[],
         };
         self.all_pairs_apart = true;
+        self.apart_proof.forget_pieces();
         self.solve_it(&request, &mut solutions)?;
 
         // Not upstream (#27461): where every leaf pair whose boxes meet is proved farther apart
@@ -942,123 +916,19 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         Ok(())
     }
 
-    /// Not upstream (#27461): whether the patches of the two surfaces over `uv` are proved
-    /// farther apart than [`APART_TOLERANCES`] tolerances, so that their leaf pair holds no
-    /// point of either surface within that distance of the other. `size` is the size of each
-    /// leaf's box. [`AdvSurfaceIntersector::find_interior_curves`] skips its start points
-    /// only when every pair is proved apart.
-    ///
-    /// The pseudo boxes of two leaves can meet where the surfaces do not: a large patch of a
-    /// curved face (a lofted side, 75 mm wide and curving 8 mm off its chord) has a box thicker
-    /// than the gap to a parallel surface 2 mm away (its shell's offset), and meets the boxes
-    /// of dozens of the small patches across it. Each such pair otherwise costs a local solve
-    /// and a tangent-contact search that find nothing.
-    ///
-    /// The test measures both patches along three directions, the smaller patch's normal at
-    /// its middle and two across it, and separates them when one direction shows a gap
-    /// larger than the tolerance (a separating axis). The ranges are certified: a rational
-    /// patch with positive weights lies in the convex hull of its control points (Piegl and
-    /// Tiller, *The NURBS Book*, 2nd ed., section 4.4), and [`Piece::extent_along`] widens
-    /// each range by the rounding of its arithmetic. Where the larger patch is not separated
-    /// whole, it is split by de Casteljau into quarters, down to [`APART_DEPTH`] levels, and
-    /// the pair is apart when every piece is (the fat-plane refinement of Bezier clipping,
-    /// Sederberg and Nishita, *Curve intersection using Bezier clipping*, 1990). Anything
-    /// that cannot be measured (a surface without a NURBS form of positive weights, a
-    /// vanishing normal) proves nothing: the pair is kept.
-    ///
-    /// [`Piece::extent_along`]: crate::surface::distance_bound::Piece::extent_along
-    fn patches_apart(&self, k: &Kernel, uv: [Extent2d; 2], size: [f64; 2]) -> bool {
+    /// Not upstream (#27461): whether the patches of the two surfaces over the `leaves` are proved
+    /// farther apart than [`APART_TOLERANCES`] tolerances ([`apart`]), so that their leaf pair
+    /// holds no point of either surface within that distance of the other.
+    /// [`AdvSurfaceIntersector::find_interior_curves`] skips its start points only when every
+    /// pair is proved apart.
+    fn patches_apart(&mut self, k: &Kernel, leaves: [(NodeId, Extent2d); 2]) -> bool {
         #[cfg(test)]
         if HULL_TEST_OFF.with(std::cell::Cell::get) {
             return false;
         }
+        let surfaces = [SrfIndex::First, SrfIndex::Second].map(|i| self.base.surface(i));
         let tolerance = APART_TOLERANCES * self.solver.tolerance_3d;
-        let index = |i: usize| {
-            if i == 0 {
-                SrfIndex::First
-            } else {
-                SrfIndex::Second
-            }
-        };
-        let form = |i: usize| {
-            self.bezier_forms
-                .get(i)?
-                .get_or_init(|| BezierPatches::of(k, self.base.surface(index(i))).ok())
-                .as_ref()
-        };
-        // the larger leaf is split; the smaller one gives the directions
-        let (large, small) = if size[0] >= size[1] { (0, 1) } else { (1, 0) };
-        let (Some(large_form), Some(small_form)) = (form(large), form(small)) else {
-            return false;
-        };
-        let (Some(&large_uv), Some(&small_uv)) = (uv.get(large), uv.get(small)) else {
-            return false;
-        };
-        let small_surface = self.base.surface(index(small));
-        let large_surface = self.base.surface(index(large));
-        let middle = small_uv.evaluate(0.5, 0.5);
-        let (Ok(normal), Ok(small_point), Ok(large_point)) = (
-            surface_evaluate_normal(k, small_surface, middle),
-            small_surface.evaluate_point(k, middle),
-            large_surface.evaluate_point(k, large_uv.evaluate(0.5, 0.5)),
-        ) else {
-            return false;
-        };
-        let Some(axes) = frame_of(normal) else {
-            return false;
-        };
-        // both measured about one point between them, so their ranges compare
-        let about = (small_point + large_point) * 0.5;
-        let (Ok((small_pieces, small_slack)), Ok((large_pieces, large_slack))) = (
-            small_form.pieces_about(Some(&small_uv), about),
-            large_form.pieces_about(Some(&large_uv), about),
-        ) else {
-            return false;
-        };
-        let margin = tolerance + small_slack + large_slack;
-        let mut ranges = [(f64::INFINITY, f64::NEG_INFINITY); 3];
-        for piece in &small_pieces {
-            for (range, axis) in ranges.iter_mut().zip(axes) {
-                let Ok((lo, hi)) = piece.extent_along(axis) else {
-                    return false;
-                };
-                *range = (range.0.min(lo), range.1.max(hi));
-            }
-        }
-        let deepest = large_pieces.iter().map(|p| p.depth).max().unwrap_or(0);
-        let mut pieces = large_pieces;
-        let mut measured = 0_u64;
-        let apart = loop {
-            let Some(piece) = pieces.pop() else {
-                break true;
-            };
-            measured += 1;
-            let mut separated = false;
-            for (range, axis) in ranges.iter().zip(axes) {
-                let Ok((lo, hi)) = piece.extent_along(axis) else {
-                    break;
-                };
-                if lo > range.1 + margin || hi < range.0 - margin {
-                    separated = true;
-                    break;
-                }
-            }
-            if separated {
-                continue;
-            }
-            if piece.depth >= deepest.saturating_add(APART_DEPTH) {
-                break false;
-            }
-            match piece.quarters() {
-                Ok(quarters) => pieces.extend(quarters),
-                Err(_) => break false,
-            }
-        };
-        k.work_counters.add_ssi_apart_pieces(measured);
-        if apart {
-            k.work_counters.add_ssi_leaf_pair_apart();
-        }
-        apart
+        self.apart_proof.holds(k, surfaces, leaves, tolerance)
     }
 
     /// Not upstream (WR-74, #394): records the patch UV domains of a node pair
@@ -1348,15 +1218,13 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
             tmp_pbox0.expand_absolute(self.solver.tolerance_3d);
             if !tmp_pbox0.are_disjoint(bez_patch2.pseudo_box(), None) {
                 // (#27461) the pair is still a candidate start point below, as upstream
-                if self.all_pairs_apart {
-                    self.all_pairs_apart = self.patches_apart(
-                        k,
-                        [uv_domain1, uv_domain2],
-                        [
-                            surface_node1.bbox.size().length(),
-                            surface_node2.bbox.size().length(),
-                        ],
-                    );
+                if self.skips_start_points() {
+                    self.all_pairs_apart = match (branch[0], branch[1]) {
+                        (Some(a), Some(b)) => {
+                            self.patches_apart(k, [(a, uv_domain1), (b, uv_domain2)])
+                        }
+                        _ => false,
+                    };
                 }
                 let size1 = surface_node1.bbox.size();
                 let size2 = surface_node2.bbox.size();
@@ -2186,7 +2054,12 @@ fn unbound_patch(op: &'static str) -> SolidError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intersect::surface_intersector::p5::do_intersection;
     use crate::math::det;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+    use crate::surface::surface::p2::SurfaceIntersection;
 
     #[test]
     fn audit_483_singularity_alignment_skips_a_failed_angle() {
@@ -2382,6 +2255,131 @@ mod tests {
             "a self intersection skipped its start points"
         );
         assert!(two.skips_start_points());
+    }
+
+    /// A wall of #45571: the cubic skin through four closed rings of 64 points at z = 0, 60,
+    /// 120 and 180, `r(t) = R + grow + 6 cos(8 (t + i / 10))` with R = 80, 110, 100 and 60.
+    fn wavy_wall(k: &Kernel, grow: [f64; 4], par: ParamMethod) -> Surface {
+        let rings: Vec<BSplineCurve> = [80.0, 110.0, 100.0, 60.0]
+            .iter()
+            .zip(grow)
+            .zip(0_u8..)
+            .map(|((&radius, grow), i)| {
+                let i = f64::from(i);
+                let mut points: Vec<Point3> = (0_u8..64)
+                    .map(|j| {
+                        let t = std::f64::consts::TAU * f64::from(j) / 64.0;
+                        let r = radius + grow + 6.0 * det::cos(8.0 * (t + 0.1 * i));
+                        Point3::new(r * det::cos(t), r * det::sin(t), 60.0 * i)
+                    })
+                    .collect();
+                points.push(points[0]);
+                BSplineCurve::interpolate_points(&points, None, 3, None, None, true, par).unwrap()
+            })
+            .collect();
+        let options = SkinnedSurfaceOptions {
+            degree: 3,
+            ..Default::default()
+        };
+        Surface::from(BSplineSurface::create_skinned_surface(k, &rings, options).unwrap())
+    }
+
+    /// What intersecting two surfaces at 0.01 mm, a Boolean's tolerance at the walls' size, gives
+    /// with the proof that they are apart or without it, and the kernel whose counters tell the
+    /// work.
+    fn walls_at_a_booleans_tolerance(
+        walls: [&Surface; 2],
+        proof: bool,
+    ) -> (Kernel, SurfaceIntersection) {
+        let k = Kernel::default();
+        let [one, other] = walls;
+        let [d1, d2] = walls.map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+        HULL_TEST_OFF.with(|c| c.set(!proof));
+        let r = do_intersection(&k, one, &d1, other, &d2, [true, true], Some(0.01), None);
+        HULL_TEST_OFF.with(|c| c.set(false));
+        (k, r.unwrap())
+    }
+
+    /// #45571: two wavy walls 1 mm or 0.5 mm apart, a loft and its shell's inner wall, are proved
+    /// apart pair by pair, in either order, so none of their start points is solved. (3 440 to
+    /// 7 003 pairs, 5.1 to 23.4 comparisons a pair.)
+    #[test]
+    fn wavy_walls_a_millimetre_apart_are_proved_apart() {
+        for par in [ParamMethod::Uniform, ParamMethod::ChordLength] {
+            for (gap, most) in [(1.0, 7), (0.5, 25)] {
+                let k = Kernel::default();
+                let outer = wavy_wall(&k, [0.0; 4], par);
+                let inner = wavy_wall(&k, [-gap; 4], par);
+                for walls in [[&outer, &inner], [&inner, &outer]] {
+                    let (k, met) = walls_at_a_booleans_tolerance(walls, true);
+                    let c = &k.work_counters;
+                    let (pairs, compared) = (c.ssi_leaf_pairs_apart(), c.ssi_apart_pieces());
+                    let what = format!("{par:?}, {gap} mm: {pairs} pairs, {compared} compared");
+                    assert!(met.curves_3d.is_empty(), "{what}: {met:?}");
+                    assert!(pairs > 3000, "{what}");
+                    assert_eq!(c.ssi_starts_skipped(), pairs, "{what}");
+                    assert_eq!(c.ssi_starts_solved(), 0, "{what}");
+                    assert!(compared <= most * pairs, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The pieces are dropped once too many are kept, and made again: far fewer are kept at a time,
+    /// and the same pairs are proved apart by the same comparisons.
+    #[test]
+    fn dropped_pieces_are_made_again() {
+        let k = Kernel::default();
+        let outer = wavy_wall(&k, [0.0; 4], ParamMethod::Uniform);
+        let inner = wavy_wall(&k, [-1.0; 4], ParamMethod::Uniform);
+        let work = |most| {
+            let before = apart::KEPT_IN_TEST.with(|c| c.replace((most, 0)));
+            let (k, _) = walls_at_a_booleans_tolerance([&outer, &inner], true);
+            let (_, kept) = apart::KEPT_IN_TEST.with(|c| c.replace(before));
+            let c = &k.work_counters;
+            ((c.ssi_leaf_pairs_apart(), c.ssi_apart_pieces()), kept)
+        };
+        let (with_all, all) = work(usize::MAX);
+        let (with_few, few) = work(64);
+        assert_eq!(with_all, with_few);
+        assert!(all > 1000 && few < 200, "{all} and {few} pieces kept");
+    }
+
+    /// #45571: walls 0.3 mm apart, which is less than the proof asks for where they are steep, are
+    /// given up at one pair after a bounded number of comparisons, and their start points are
+    /// solved as without the proof.
+    #[test]
+    fn wavy_walls_too_near_to_prove_are_given_up_at_one_pair() {
+        let k = Kernel::default();
+        let outer = wavy_wall(&k, [0.0; 4], ParamMethod::Uniform);
+        let inner = wavy_wall(&k, [-0.3; 4], ParamMethod::Uniform);
+        let [(with, met), (without, plain)] =
+            [true, false].map(|proof| walls_at_a_booleans_tolerance([&outer, &inner], proof));
+        let (with, without) = (&with.work_counters, &without.work_counters);
+        assert_eq!(with.ssi_leaf_pairs_apart(), 0);
+        assert_eq!(with.ssi_apart_pieces(), 1024);
+        assert_eq!(with.ssi_starts_skipped(), 0);
+        assert!(with.ssi_starts_solved() > 3000);
+        assert_eq!(with.ssi_starts_solved(), without.ssi_starts_solved());
+        assert_eq!(format!("{met:?}"), format!("{plain:?}"));
+    }
+
+    /// #45571: where the inner wall crosses the outer one (1 mm outside it at the third ring),
+    /// every start point is solved, and all that comes of it is bit for bit what comes without the
+    /// proof.
+    #[test]
+    fn crossing_wavy_walls_keep_every_start_point() {
+        let k = Kernel::default();
+        let outer = wavy_wall(&k, [0.0; 4], ParamMethod::Uniform);
+        let inner = wavy_wall(&k, [-1.0, -1.0, 1.0, -1.0], ParamMethod::Uniform);
+        let [(with, met), (without, plain)] =
+            [true, false].map(|proof| walls_at_a_booleans_tolerance([&outer, &inner], proof));
+        let (with, without) = (&with.work_counters, &without.work_counters);
+        assert!(!met.curves_3d.is_empty(), "the walls cross");
+        assert_eq!(with.ssi_starts_skipped(), 0);
+        assert!(with.ssi_starts_solved() > 0);
+        assert_eq!(with.ssi_starts_solved(), without.ssi_starts_solved());
+        assert_eq!(format!("{met:?}"), format!("{plain:?}"));
     }
 
     #[test]
