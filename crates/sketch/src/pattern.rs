@@ -542,6 +542,20 @@ impl Sketch {
                     t.points.iter().find(|(_, copy)| copy == id).and_then(|(seed, _)| self.resolve_point(seed))
                 };
                 let map: Vec<(usize, usize)> = map.iter().filter_map(|(q, n)| Some((seed_of(*q)?, *n))).collect();
+                // The shape is the pristine copy's, the line types are the original's as they are now.
+                for (seed, copy) in &map {
+                    self.copy_construction(*copy, *seed);
+                }
+                let seeds: Vec<usize> = entity_ids.iter().filter_map(|id| self.curve_index(id)).collect();
+                for (seed, copy) in seeds.iter().zip(&made) {
+                    let Some((construction, centerline, infinite)) = self.curves.get(*seed).map(|c| (c.construction, c.centerline, c.infinite))
+                    else {
+                        continue;
+                    };
+                    if let Some(c) = self.curves.get_mut(*copy) {
+                        (c.construction, c.centerline, c.infinite) = (construction, centerline, infinite);
+                    }
+                }
                 let radii: Vec<(usize, usize)> = t
                     .constraints
                     .iter()

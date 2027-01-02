@@ -1551,12 +1551,11 @@ impl Sketch {
         Ok(i)
     }
 
-    /// Make the new point `copy` construction when point `of` is.
-    fn copy_construction(&mut self, copy: usize, of: usize) {
-        if self.points.get(of).is_some_and(|p| p.construction)
-            && let Some(p) = self.points.get_mut(copy)
-        {
-            p.construction = true;
+    /// Make point `copy` construction when point `of` is, and an ordinary point when it is not.
+    pub(crate) fn copy_construction(&mut self, copy: usize, of: usize) {
+        let construction = self.points.get(of).is_some_and(|p| p.construction);
+        if let Some(p) = self.points.get_mut(copy) {
+            p.construction = construction;
         }
     }
 
