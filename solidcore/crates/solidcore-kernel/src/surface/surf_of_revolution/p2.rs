@@ -1115,7 +1115,7 @@ impl SurfOfRevolution {
             let (at, off) = nearest_parameter(k, gen, off_curve.evaluate_point(k, t)?)?;
             Ok((gen.convert_t_from_nurbs_to_step(k, at)?, off))
         };
-        let mut stretches = Vec::with_capacity(past.len());
+        let mut stretches = Vec::new();
         for (lo, hi) in past {
             stretches.push(stretch_on_generator(
                 whole,
@@ -1230,7 +1230,7 @@ impl SurfOfRevolution {
                 Vec::new()
             }
         };
-        let mut stretches = Vec::with_capacity(past.len());
+        let mut stretches = Vec::new();
         for (lo, hi) in past {
             let (a, b) = (
                 gen.convert_t_from_nurbs_to_step(k, lo)?,

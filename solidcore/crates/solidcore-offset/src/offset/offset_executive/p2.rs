@@ -376,6 +376,7 @@ const OP_SOLID: &str = "offset::offset_executive::p2::do_solid_offset";
 const OP_EXTENDED: &str = "offset::offset_executive::p2::do_extended_offset";
 const OP_API_SHELL: &str = "offset::offset_executive::p2::api_shell_brep_full";
 const OP_API_OFFSET: &str = "offset::offset_executive::p2::api_offset_brep_full";
+const OP_TRIM_BOX: &str = "offset::offset_executive::p2::own_trim_box";
 
 /// Caller-owned notification capability for an offset operation.
 ///
@@ -954,10 +955,17 @@ pub(crate) fn refuse_offset_past_axis(
 ///
 /// # Errors
 ///
-/// Those of the face's domain, loops and trims.
+/// [`SolidError::InvalidInput`] where the face's domain is not finite, or a side of it runs
+/// backwards; those of the face's domain, loops and trims.
 fn own_trim_box(kernel: &Kernel, brep: &Brep, face: FaceId) -> Result<([f64; 4], [f64; 4])> {
     let domain = crate::topology::face::p2::uv_domain(brep, face)?;
     let whole = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    if !(whole.iter().all(|x| x.is_finite()) && whole[0] <= whole[1] && whole[2] <= whole[3]) {
+        return Err(SolidError::invalid_input(
+            OP_TRIM_BOX,
+            "the face's parameter domain is not finite and ordered",
+        ));
+    }
     // the boxes at most a 512th of the box's narrower side across, so that each is that close
     // to the trims in either parameter
     let size = (whole[1] - whole[0]).abs().min((whole[3] - whole[2]).abs());
@@ -991,13 +999,14 @@ fn own_trim_box(kernel: &Kernel, brep: &Brep, face: FaceId) -> Result<([f64; 4],
     Ok((own, whole))
 }
 
-/// `own` clamped to `whole` (boxes as [`own_trim_box`] gives them).
+/// `own` clamped to `whole` (boxes as [`own_trim_box`] gives them, which refuses a `whole` that
+/// is not finite and ordered): for such a `whole` the same as `f64::clamp`, without its panic.
 fn clamp_box(own: [f64; 4], whole: [f64; 4]) -> [f64; 4] {
     [
-        own[0].clamp(whole[0], whole[1]),
-        own[1].clamp(whole[0], whole[1]),
-        own[2].clamp(whole[2], whole[3]),
-        own[3].clamp(whole[2], whole[3]),
+        own[0].max(whole[0]).min(whole[1]),
+        own[1].max(whole[0]).min(whole[1]),
+        own[2].max(whole[2]).min(whole[3]),
+        own[3].max(whole[2]).min(whole[3]),
     ]
 }
 
