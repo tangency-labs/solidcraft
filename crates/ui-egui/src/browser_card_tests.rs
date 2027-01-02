@@ -4099,6 +4099,34 @@ fn move_to_folder_lists_the_groups_and_moves_the_selection_into_one() {
     assert_eq!(of_sketch.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Layouts"]);
 }
 
+/// A body of a component's second copy has a name of its own in the Browser. Move to Folder on that row moves the
+/// body the folder lists, once when both copies are selected (#46219).
+#[test]
+fn move_to_folder_works_on_a_body_of_a_second_copy() {
+    use crate::context_menu::{self, Target};
+    let mut h = Harness::new();
+    let first = h.app.run("component.create", json!({"name": "Arm"})).unwrap();
+    let (component, occurrence) = (first["component"].as_u64().unwrap(), first["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.copy", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+    h.app.run("browser.group", json!({"component": component, "folder": "bodies", "name": "Plates", "items": []})).unwrap();
+    h.settle();
+    let worlds: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let copy = worlds.iter().find(|name| *name != "Plate").expect("the copy's body has its own name").clone();
+    for selected in [vec![], vec!["Plate".to_string(), copy.clone()]] {
+        h.app.session.selection = selected.into_iter().map(|name| Sel::Body { name }).collect();
+        let menu = context_menu::shown(&h.app, &Target::Body { name: copy.clone() });
+        let modify = menu.iter().find(|i| i.id == "ui.menu.modify").unwrap();
+        let to = modify.children.iter().find(|i| i.id == "ui.moveToGroup").expect("Move to Folder on the copy's body");
+        assert_eq!(to.children[0].params.as_ref().unwrap()["items"], json!(["Plate"]));
+        context_menu::run_item(&mut h.app, &to.children[0], egui::Pos2::ZERO);
+        assert!(h.app.session.doc.browser_groups[0].has_item("Plate"));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(!h.app.session.doc.browser_groups[0].has_item("Plate"));
+    }
+}
+
 /// #26898: the Exploded Views folder lists the design's exploded views under an Assembled row. A
 /// click on a row's mark shows that view and marks it; Assembled, or Collapse on the folder's
 /// menu, puts the parts back. A view deleted while shown leaves its placements shown (#30315):
