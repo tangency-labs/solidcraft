@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-foot-of-a-rounded-rib-0.76.0.sc` | SolidCraft | the plate and rib of issue #43469, made from its numbers in the test and filleted, saved with SolidCraft 0.76.0 (#43469) | MIT OR Apache-2.0 |

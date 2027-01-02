@@ -67,11 +67,13 @@ use super::p1::{
     FilletSolver, FilletSolverOps, FilletSolverType, FilletSphereSolveEnfo, FindClippedRadiusEfo,
     RailOwnership,
 };
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_geom::p1::{
     BoundaryTrimmingType, FilStatus, FilletBrep, FilletCornerId, FilletEdgeType, FilletGeomId,
     FilletGeomType, FilletVertex, FilletVertexType,
 };
+use crate::blend::fillet_standard_solver::p2::edge_support_guess;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::curve::iso_curve::IsoCurve;
@@ -148,12 +150,95 @@ impl FilletSolver {
 
 // ---- sm_FindFilletTsectPnt --------------------------------------------------------------
 
+const OP_F: &str = "blend::fillet_solver::p3::find_fillet_tsect_pnt";
+
+/// The first guess of [`find_fillet_tsect_pnt_in`] on `surface`, the base surface of the
+/// solver's side `side`: `pnt` dropped onto it over `domain`.
+///
+/// Not upstream (SolidCraft #43469): on a side rolled onto an edge
+/// ([`FilletSolver::rolled_edges`]) the base is the edge itself, and its fan parameter is only the
+/// direction from the edge to the ball. Every direction is equally near `pnt` there, so a drop
+/// gives an arbitrary one, and often the wrong end of the edge too. From such a guess the section
+/// was missed, or found on the far side of the edge. The guess there is the edge's point nearest
+/// `pnt`, at the middle of the fan ([`edge_support_guess`]).
+///
+/// # Errors
+///
+/// `SM_ERR` when the drop finds nothing; those of the drop and of the domain.
+fn tsect_guess(
+    solver: &FilletSolver,
+    k: &Kernel,
+    side: usize,
+    surface: &Surface,
+    domain: &Extent2d,
+    pnt: Point3,
+) -> Result<Point2> {
+    let rolled = solver.rolled_edges.get(side).copied().flatten();
+    if let Some(guess) = edge_support_guess(k, surface, rolled.map(|r| r.fan), pnt)? {
+        return Ok(guess);
+    }
+    // The cache's point test is turned off (`m_bPointTestEnabled = FALSE`) so every solution on
+    // the requested domain is kept without classifying it against a face's trim boundaries (see
+    // `blend.fillet_geom_p1`, "Surface cache flags").
+    let solutions = surface.global_point_solve_point_test_off::<NoObject>(
+        k,
+        None,
+        domain,
+        SolverOperation::Minimize,
+        pnt,
+        solver.this_approx_tol_3d(),
+        None,
+        SolutionRequested::All,
+    )?;
+    let first = solutions.get(0).ok_or_else(|| {
+        SolidError::blend_solver(OP_F, SolverFailure::PointDoesNotDropOnSurface { side })
+    })?;
+    Ok(Point2::new(first.start.param(0)?, first.start.param(1)?))
+}
+
+/// `domain` of `surface`, the base surface of the solver's side `side`, held to the edge's fan
+/// where that side is rolled onto an edge: past the fan the ball rests on no edge. `None` where
+/// nothing of `domain` lies within the fan.
+///
+/// Not upstream (SolidCraft #43469): a trace's domains are extended past the faces, and past the
+/// fan of an edge too. Another section lies there, with the ball on the far side of the edge. The
+/// guess at the middle of a wide fan (a thin rib's rounded top) led to it.
+///
+/// # Errors
+///
+/// Those of the surface's domain.
+fn domain_within_fan(
+    solver: &FilletSolver,
+    k: &Kernel,
+    side: usize,
+    surface: &Surface,
+    domain: &Extent2d,
+) -> Result<Option<Extent2d>> {
+    let Some(rolled) = solver.rolled_edges.get(side).copied().flatten() else {
+        return Ok(Some(*domain));
+    };
+    let own = surface.natural_uv_domain_with_nurb(k)?;
+    let mut held = *domain;
+    match rolled.fan {
+        FanParameter::U => {
+            held.min.x = held.min.x.max(own.min.x);
+            held.max.x = held.max.x.min(own.max.x);
+        }
+        FanParameter::V => {
+            held.min.y = held.min.y.max(own.min.y);
+            held.max.y = held.max.y.min(own.max.y);
+        }
+    }
+    Ok((!held.has_negative_area()).then_some(held))
+}
+
 /// `sm_FindFilletTsectPnt(pFilSolver, cpSurf1, cpSurf2, rPntToDrop, rTraceDir,
 /// rNewTsectPnt)`: drops the guess point onto both base surfaces (minimum distance,
-/// every solution kept), then solves for the rail points whose offset point lies on
-/// the plane through `pnt_to_drop` normal to `trace_dir` (`PointOnPlaneSolve`, given
-/// the target `brep` holding the solver's edge uses) and stores `trace_dir` as the
-/// curve derivative of `new_tsect`.
+/// every solution kept; on an edge's support see [`tsect_guess`]), then solves for the rail
+/// points whose offset point lies on the plane through `pnt_to_drop` normal to `trace_dir`
+/// (`PointOnPlaneSolve`, given the target `brep` holding the solver's edge uses) and stores
+/// `trace_dir` as the curve derivative of `new_tsect`. On an edge the section is looked for within
+/// the edge's fan ([`domain_within_fan`]).
 ///
 /// # Errors
 ///
@@ -204,11 +289,9 @@ pub fn find_fillet_tsect_pnt_in(
     domain1: Option<&Extent2d>,
     domain2: Option<&Extent2d>,
 ) -> Result<()> {
-    const OP_F: &str = "blend::fillet_solver::p3::find_fillet_tsect_pnt";
     // check state: SM_ASSERTs only
 
     // locals
-    let this_approx_tol_3d = ops.solver().this_approx_tol_3d();
     let domain1 = match domain1 {
         Some(d) => *d,
         None => surf1.natural_uv_domain_with_nurb(k)?,
@@ -240,58 +323,28 @@ pub fn find_fillet_tsect_pnt_in(
         }
     }
 
-    // The cache's point test is turned off (`m_bPointTestEnabled = FALSE`) around
-    // the drops below so every solution on the requested domain is kept without
-    // classifying it against a face's trim boundaries (see `blend.fillet_geom_p1`,
-    // "Surface cache flags").
-
-    // Drop guess point to cpSurf1
-    let solutions = surf1.global_point_solve_point_test_off::<NoObject>(
-        k,
-        None,
-        &domain1,
-        SolverOperation::Minimize,
-        pnt_to_drop,
-        this_approx_tol_3d,
-        None,
-        SolutionRequested::All,
-    )?;
-    let first = solutions.get(0).ok_or_else(|| {
-        SolidError::blend_solver(OP_F, SolverFailure::PointDoesNotDropOnSurface { side: 0 })
-    })?;
-    // extract surface1 UVPoint
-    let uv1 = Point2::new(first.start.param(0)?, first.start.param(1)?);
-
-    // Drop guess point to cpSurf2
-    let solutions = surf2.global_point_solve_point_test_off::<NoObject>(
-        k,
-        None,
-        &domain2,
-        SolverOperation::Minimize,
-        pnt_to_drop,
-        this_approx_tol_3d,
-        None,
-        SolutionRequested::All,
-    )?;
-    let first = solutions.get(0).ok_or_else(|| {
-        SolidError::blend_solver(OP_F, SolverFailure::PointDoesNotDropOnSurface { side: 1 })
-    })?;
-    // extract surface2 UVPoint
-    let uv2 = Point2::new(first.start.param(0)?, first.start.param(1)?);
+    // The guess on each surface
+    let uv1 = tsect_guess(ops.solver(), k, 0, surf1, &domain1, pnt_to_drop)?;
+    let uv2 = tsect_guess(ops.solver(), k, 1, surf2, &domain2, pnt_to_drop)?;
 
     // Find surface uvPnts on plane = [rPntToDrop, rTraceDir]
     // (virtual: the solver's override, the base's in unit blend.fillet_solver_p2)
-    let found_solution = ops.point_on_plane_solve(
-        k,
-        brep,
-        pnt_to_drop,
-        trace_dir,
-        &domain1,
-        &domain2,
-        uv1,
-        uv2,
-        new_tsect,
-    )?;
+    let fan1 = domain_within_fan(ops.solver(), k, 0, surf1, &domain1)?;
+    let fan2 = domain_within_fan(ops.solver(), k, 1, surf2, &domain2)?;
+    let found_solution = match (fan1, fan2) {
+        (Some(fan1), Some(fan2)) => ops.point_on_plane_solve(
+            k,
+            brep,
+            pnt_to_drop,
+            trace_dir,
+            &fan1,
+            &fan2,
+            uv1,
+            uv2,
+            new_tsect,
+        )?,
+        _ => false,
+    };
     if !found_solution {
         return Err(
             SolidError::blend_solver(OP_F, SolverFailure::CrossSectionNotFound)

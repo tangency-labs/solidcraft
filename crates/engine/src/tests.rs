@@ -7906,6 +7906,7 @@ mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_corner_beside_a_round_saved;
 mod fillet_ends_on_round_saved;
+mod fillet_foot_of_rounded_rib_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_keep_edges_saved;
