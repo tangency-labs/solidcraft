@@ -57,7 +57,7 @@ pub fn read_vrml(bytes: &[u8], file: &str) -> Result<VrmlMesh> {
     if bytes.len() > MAX_VRML_BYTES {
         return Err(IoError::Invalid(format!("VRML model too large ({} MB, limit {} MB)", bytes.len() >> 20, MAX_VRML_BYTES >> 20)));
     }
-    let source = std::str::from_utf8(bytes).map_err(|_| IoError::Invalid("VRML model is not UTF-8".into()))?;
+    let source = std::str::from_utf8(crate::without_byte_order_mark(bytes)).map_err(|_| IoError::Invalid("VRML model is not UTF-8".into()))?;
     let version = source.lines().find(|l| l.trim_start().starts_with("#VRML")).map(str::trim).unwrap_or("");
     if version.contains("V1.0") {
         return Err(IoError::Invalid("VRML 1.0 models are not supported; convert the model to VRML 2.0".into()));

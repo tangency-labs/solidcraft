@@ -1,0 +1,63 @@
+{
+  "area": "shell",
+  "case": "40879-shell-as-thick-as-the-ledge-fin",
+  "sources": [
+    "tangency-labs/solidcraft#40879"
+  ],
+  "what": "A 20 x 20 x 5 mm plate with a fin 2.5 mm thick and 10 mm high along the whole of y, whose outer side stands 0.5 mm in from the plate's. Shell it 0.5 mm with that side open. The ledge beside the open side is exactly as wide as the wall is thick, so its inset has no width.",
+  "bodies": {
+    "b1": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "records": "40879-shell-as-thick-as-the-ledge-fin.bodies.json.gz",
+  "calls": [
+    {
+      "op": "shell",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "points": [
+            [
+              19.5,
+              10,
+              10
+            ]
+          ],
+          "tolerance": 0.001,
+          "picked": [
+            {
+              "index": 8,
+              "at": []
+            }
+          ]
+        },
+        "thickness": -0.5
+      },
+      "outputs": [
+        "b2"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b2"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "method": "The bodies hold 20*20*5 + 2.5*20*10 = 2500 mm^3. The hollow is the plate moved in by 0.5 mm all round, 19*19*4 = 1444, and the fin moved in at its other sides and top, 2 mm by 19 mm, over the 10 mm from the plate's hollow at z = 4.5 to z = 14.5, 380. 2500 - 1444 - 380 = 676 mm^3.",
+    "body_count": 1,
+    "volume_mm3": 676,
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "valid_after_reimport": true
+  },
+  "expressible": true,
+  "operation_expressible": true
+}

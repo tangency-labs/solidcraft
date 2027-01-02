@@ -14,7 +14,7 @@
 //! listed by id.
 
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{CellAlign, Content, Format, PaperText, Part, Source};
+use solidcraft_geom::cell::{CellAlign, Content, Format, PADDING_MM, PaperText, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::{self, BALLOONED, Column, Filter, Heading, Table};
@@ -23,7 +23,7 @@ use super::by_id::Record;
 use super::{Drawing, SheetComponent, require};
 use crate::assembly::BomType;
 use crate::bom::{self, Bom, Group, Mass, Quantity, Request, View};
-use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number};
+use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number, legible_mass};
 use crate::hardware_catalog::HardwareKind;
 use crate::{DocError, Result, ids};
 
@@ -238,12 +238,13 @@ impl MassFormat {
     /// A mass as this format shows it, without its unit: the column's heading says that.
     fn text(self, mass: Mass) -> Option<String> {
         let Mass::Grams(grams) = mass else { return None };
-        let in_grams = match self.unit {
-            MassUnit::G => 1.0,
-            MassUnit::Kg => 1000.0,
-            MassUnit::Lb => 453.592_37,
+        let (unit, in_grams) = match self.unit {
+            MassUnit::G => ("g", 1.0),
+            MassUnit::Kg => ("kg", 1000.0),
+            MassUnit::Lb => ("lb", 453.592_37),
         };
-        format_number(grams / in_grams, self.decimals, &NumberFormat::default()).ok().map(|shown| shown.text)
+        let shown = format_number(grams / in_grams, self.decimals, &NumberFormat::default()).ok()?.text;
+        Some(legible_mass(shown, grams, unit, self.decimals))
     }
 }
 
@@ -278,6 +279,8 @@ impl Kind {
             columns,
             heading: Heading::Top,
             row_height_mm: 7.0,
+            padding_horizontal_mm: PADDING_MM,
+            padding_vertical_mm: PADDING_MM,
             cap_mm: 3.5,
             outline_line_mm: 0.7,
             cell_line_mm: 0.35,

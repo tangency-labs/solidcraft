@@ -123,7 +123,7 @@ fn ball_reporting_refuses_degrees_that_would_overflow() {
     // Inject that internal branch directly; public joint commands already bound their values.
     map.initial_values.insert(joint, vec![f64::MAX / 4.0, 0.0, 0.0]);
     let mut near = std::collections::BTreeMap::new();
-    let error = super::sample(&map, first, first, &mut near).unwrap_err().to_string();
+    let error = super::sample(&map, first, first, &[], &mut near).unwrap_err().to_string();
     assert!(error.contains("invalid values") && error.contains(&joint.to_string()), "{error}");
     assert!(near.is_empty(), "a rejected sample must not update the Ball branch");
 }
@@ -280,6 +280,34 @@ fn a_free_block_falls_freely() {
     // Gravity can be given, here along +X at 1000 mm/s².
     let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "output_interval": 0.5, "gravity": [1000, 0, 0]}));
     assert!((num(&r["samples"][2]["groups"][0]["origin"][0]) - 500.0).abs() < 1e-6, "{}", r["samples"][2]);
+}
+
+#[test]
+fn closure_between_output_samples_is_checked_for_both_motion_commands() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a":"Left hinge","b":"Right hinge","ra":20,"rb":10}));
+    // The shafts agree at both reported instants, but the follower makes a
+    // quarter turn and comes back while the driver is held still.
+    let mut sim = json!({"duration":1.0, "output_interval":1.0, "step":0.01, "gravity":[0,0,0], "drives":[
+        {"joint":"Left hinge","profile":{"type":"constant","value":0}},
+        {"joint":"Right hinge","profile":{"type":"table","points":[[0,0],[0.5,90],[1,0]]}}
+    ]});
+    let loads = |params: &Value| json!({"occurrence":"Left", "simulation":params});
+    for (cmd, params) in [("motion.simulate", sim.clone()), ("motion.load_case", loads(&sim))] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("came apart") && error.contains("Right hinge") && error.contains("require_closure: false"), "{cmd}: {error}");
+    }
+    sim["require_closure"] = json!(false);
+    let diagnostic = run(&mut s, "motion.simulate", sim.clone());
+    assert_eq!(diagnostic["samples"].as_array().unwrap().len(), 2);
+    assert!(diagnostic["max_constraint_error"].as_f64().unwrap() < 1e-6);
+    assert!(diagnostic["warnings"].to_string().contains("came apart"));
+    let part = run(&mut s, "motion.load_case", loads(&sim));
+    assert_eq!(part["balance"]["complete"], false);
+    assert!(part["warnings"].to_string().contains("came apart"));
 }
 
 #[test]
@@ -513,6 +541,12 @@ fn keys(v: &Value) -> std::collections::BTreeSet<String> {
     v.as_object().unwrap().keys().cloned().collect()
 }
 
+/// A run's reply without the breakdown of the joints' settings.
+fn without_settings(mut reply: Value) -> Value {
+    reply.as_object_mut().unwrap().remove("joint_settings").expect("the breakdown");
+    reply
+}
+
 /// `base` with the keys of `extra` set.
 fn with(base: Value, extra: Value) -> Value {
     let mut p = base;
@@ -623,6 +657,22 @@ fn a_table_drive_holds_its_points() {
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         assert!((joint_value(smp, 0) - 40.0 * t.min(0.5)).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+    }
+}
+
+#[test]
+fn a_driven_angle_counts_from_the_first_key_even_if_it_starts_on_another_turn() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let params = json!({"duration":1.0, "output_interval":0.1, "step":0.001, "gravity":[0,0,0],
+        "drives":[{"joint":"Arm hinge","profile":{"type":"table","points":[[0,450],[1,810]]}}]});
+    let run = run(&mut s, "motion.simulate", params);
+    let samples = run["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 11);
+    for sample in samples {
+        let t = num(&sample["time"]);
+        assert!((joint_value(sample, 0) - (450.0 + 360.0 * t)).abs() < 1e-6, "{sample}");
+        assert!((num(&sample["drives"][0]["velocity"]) - 360.0).abs() < 1e-6, "{sample}");
     }
 }
 
@@ -859,8 +909,8 @@ fn joint_dynamics_damp_the_joint_only_when_asked_and_limits_warn_drives() {
     // An effort limit of half gravity's torque on the level arm, which the ramp below needs at its start.
     let effort_limit = m * G_SI * 0.05 / 2.0;
     run(&mut s, "joint.dynamics", json!({"joint": "Arm hinge", "damping": 0.05, "effort": effort_limit, "velocity": 0.5}));
-    // Without the flag the joint dynamics change nothing, and a run without drives has no limit warnings.
-    assert_eq!(run(&mut s, "motion.simulate", motor.clone()), before);
+    // Without the flag the joint dynamics change nothing but the list of them, and a run without drives has no limit warnings.
+    assert_eq!(without_settings(run(&mut s, "motion.simulate", motor.clone())), without_settings(before));
     let r = run(&mut s, "motion.simulate", with(motor, json!({"use_joint_dynamics": true})));
     // I·ω' = τ − c·ω: θ = (τ/c)·(t − (I/c)(1 − e^(−c·t/I))).
     let (tau, c) = (0.05, 0.05);
@@ -934,7 +984,10 @@ fn a_call_without_the_new_parameters_replies_as_before() {
     arm(&mut s);
     let minimal = run(&mut s, "motion.simulate", json!({"duration": 0.2, "output_interval": 0.05}));
     let want: std::collections::BTreeSet<String> =
-        ["groups", "joints", "links", "max_constraint_error", "redundant_equations", "samples", "steps"].iter().map(|k| k.to_string()).collect();
+        ["groups", "joint_settings", "joints", "links", "max_constraint_error", "redundant_equations", "samples", "steps"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
     let mut got = keys(&minimal);
     got.remove("warnings");
     assert_eq!(got, want);
@@ -1073,4 +1126,253 @@ fn a_link_to_a_joint_that_is_not_simulated_is_refused_for_what_holds_it() {
     run(&mut s, "joint.motion_link", json!({"a": "Stand hinge", "b": "Left hinge", "ratio": 1}));
     let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
     assert!(e.contains("motion link 0 ties a simulated joint to one between fixed parts"), "{e}");
+}
+
+/// A support and a 120 × 12 × 12 mm box of 1.29 g/cm³ (0.0222912 kg) hinged to it by `Hinge` at the
+/// origin about +Z, the box or, with `box_first`, the support being the joint's B side, with the
+/// joint dynamics of issue #44183.
+fn hinged_box(s: &mut Session, box_first: bool) {
+    part(s, "Support", true, [20.0, 20.0, 20.0], [-10.0, -10.0, -40.0]);
+    part(s, "Box", false, [120.0, 12.0, 12.0], [0.0, -6.0, -6.0]);
+    run(s, "material.create", json!({"name": "Test plastic", "density_g_cm3": 1.29}));
+    let body = s.model.state().bodies.last().unwrap().name.clone();
+    run(s, "material.assign", json!({"bodies": [body], "material": "Test plastic"}));
+    let side = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    let (a, b) = if box_first { ("Box", "Support") } else { ("Support", "Box") };
+    run(s, "joint.create", json!({"type": "revolute", "name": "Hinge", "flip": true, "a": side(a), "b": side(b)}));
+    run(s, "joint.dynamics", hinge_dynamics(json!({})));
+}
+
+fn hinge_dynamics(extra: Value) -> Value {
+    with(json!({"joint": "Hinge", "damping": 0.001, "friction": 0.01, "armature": 0.00003, "velocity": 12, "effort": 0.15}), extra)
+}
+
+/// The issue's run: 0.02 N·m for 0.1 s with no gravity.
+fn motor_run(s: &mut Session, extra: Value) -> Value {
+    let p = json!({"duration": 0.1, "step": 0.0002, "output_interval": 0.02, "gravity": [0, 0, 0],
+        "forces": [{"type": "motor", "joint": "Hinge", "effort": {"type": "constant", "value": 0.02}}]});
+    run(s, "motion.simulate", with(p, extra))
+}
+
+/// The setting `setting` of value `index` of joint `name` in a reply's breakdown.
+fn setting(reply: &Value, name: &str, index: usize, setting: &str) -> Value {
+    let joint = joint_report(reply, name);
+    let settings = joint["values"][index]["settings"].as_array().unwrap_or_else(|| panic!("{joint}"));
+    settings.iter().find(|s| s["setting"] == setting).unwrap_or_else(|| panic!("no {setting}: {joint}")).clone()
+}
+
+fn joint_report(reply: &Value, name: &str) -> Value {
+    let joints = reply["joint_settings"]["joints"].as_array().unwrap_or_else(|| panic!("{reply}"));
+    joints.iter().find(|j| j["name"] == name).unwrap_or_else(|| panic!("no {name}: {reply}")).clone()
+}
+
+/// Issue #44183: the box about its hinge has I = m((0.120² + 0.012²)/12 + 0.060²). Undamped it
+/// turns θ = Tt²/(2I); damped by c, θ = (T/c)(t − (I/c)(1 − e^(−ct/I))). The run applies the damping
+/// only when asked, warns of the friction, and lets the rest travel with an OpenUSD export, which
+/// has no place for an effort limit without a position drive.
+#[test]
+fn a_run_says_which_joint_settings_acted_and_which_only_travel() {
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    let (torque, t, c) = (0.02, 0.1, 0.001);
+    let inertia = 0.0222912 * ((0.12_f64 * 0.12 + 0.012 * 0.012) / 12.0 + 0.06 * 0.06);
+    let free = (torque * t * t / (2.0 * inertia)).to_degrees();
+    let damped = (torque / c * (t - inertia / c * (1.0 - (-c * t / inertia).det_exp()))).to_degrees();
+    assert!((free - 53.4150409).abs() < 1e-6 && (damped - 40.062078).abs() < 1e-5, "{free} {damped}");
+    let last = |r: &Value| joint_value(r["samples"].as_array().unwrap().last().unwrap(), 0);
+
+    let r = motor_run(&mut s, json!({}));
+    assert!((mass_of(&r) - 0.0222912).abs() < 1e-12, "{}", r["groups"]);
+    assert!((last(&r) - free).abs() < 1e-5, "{}", last(&r));
+    let report = &r["joint_settings"];
+    assert_eq!((report["of"].as_str(), report["collision"].as_str()), (Some("run"), Some("export_only")));
+    assert!(report.get("file").is_none(), "a run writes no file: {report}");
+    let hinge = joint_report(&r, "Hinge");
+    assert_eq!((hinge["type"].as_str(), hinge["state"].as_str()), (Some("revolute"), Some("simulated")), "{hinge}");
+    assert_eq!((hinge["parent"]["path"].as_str(), hinge["parent"]["fixed"].as_bool()), (Some("Support:1"), Some(true)), "{hinge}");
+    assert_eq!((hinge["child"]["path"].as_str(), hinge["child"]["fixed"].as_bool()), (Some("Box:1"), Some(false)), "{hinge}");
+    assert_eq!(hinge["child"]["collision_shapes"], json!({"auto": 1}), "{hinge}");
+    let value = &hinge["values"][0];
+    assert_eq!((value["name"].as_str(), value["unit"].as_str()), (Some("angle"), Some("deg")), "{value}");
+    assert_eq!(value["inputs"], json!(["motor"]), "a motor pushes, it does not impose the motion: {value}");
+    assert_eq!(value["not_saved"], json!(["drive_stiffness", "drive_damping", "drive_target", "lower_limit", "upper_limit"]), "{value}");
+    let role = |r: &Value, name: &str| setting(r, "Hinge", 0, name)["role"].as_str().unwrap().to_string();
+    for (name, want) in [
+        ("damping", "export_only"),
+        ("friction", "export_only"),
+        ("armature", "export_only"),
+        ("speed_limit", "export_only"),
+        ("effort_limit", "not_used"),
+    ] {
+        assert_eq!(role(&r, name), want, "{name}");
+        assert!(setting(&r, "Hinge", 0, name).get("effective").is_none(), "{name}");
+    }
+
+    let r = motor_run(&mut s, json!({"use_joint_dynamics": true}));
+    assert!((last(&r) - damped).abs() < 1e-5, "{}", last(&r));
+    let damping = setting(&r, "Hinge", 0, "damping");
+    assert_eq!(
+        (damping["role"].as_str(), damping["source"].as_str(), damping["unit"].as_str()),
+        (Some("applied"), Some("joint_dynamics"), Some("N·m·s/rad"))
+    );
+    assert_eq!((num(&damping["saved"]), num(&damping["effective"])), (0.001, 0.001), "{damping}");
+    assert_eq!(joint_report(&r, "Hinge")["values"][0]["inputs"], json!(["motor"]), "the damper is a setting, not a spring asked for");
+    for (name, saved, unit, want) in [
+        ("friction", 0.01, "N·m", "warning_only"),
+        ("armature", 0.00003, "kg·m²", "export_only"),
+        ("speed_limit", 12.0, "rad/s", "export_only"),
+        ("effort_limit", 0.15, "N·m", "not_used"),
+    ] {
+        let got = setting(&r, "Hinge", 0, name);
+        assert_eq!((got["role"].as_str(), num(&got["saved"]), got["unit"].as_str()), (Some(want), saved, Some(unit)), "{got}");
+    }
+    assert!(r["warnings"].to_string().contains("its friction is not simulated"), "{}", r["warnings"]);
+    // Each setting said to be unused changes nothing in the motion.
+    for change in [json!({"friction": 0}), json!({"armature": 0}), json!({"velocity": 1}), json!({"effort": 0.005})] {
+        run(&mut s, "joint.dynamics", hinge_dynamics(change.clone()));
+        assert_eq!(motor_run(&mut s, json!({"use_joint_dynamics": true}))["samples"], r["samples"], "{change}");
+    }
+}
+
+/// With the box as the joint's parent a growing value turns the box about −Z, so the same torque on
+/// the value turns the box the other way in the world; the second box, on a hinge about +X, turns
+/// about +X. In each case the box's frame in the samples is where the reported axis puts it.
+#[test]
+fn the_reported_axis_gives_the_sign_of_the_motion_in_the_world() {
+    for box_first in [false, true] {
+        let mut s = Session::default();
+        hinged_box(&mut s, box_first);
+        run(&mut s, "occurrence.copy", json!({"component": "Box", "translate": [0, 0, 200]}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "revolute", "name": "Turned", "flip": true,
+                   "a": {"occurrence": "Support", "point": [0, 0, 200], "z": [1, 0, 0], "x": [0, 1, 0]},
+                   "b": {"occurrence": "Box:2", "point": [0, 0, 200], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+        );
+        let r = run(
+            &mut s,
+            "motion.simulate",
+            json!({"duration": 0.1, "output_interval": 0.05, "gravity": [0, 0, 0],
+                   "forces": [{"type": "motor", "joint": "Hinge", "effort": {"type": "constant", "value": 0.02}},
+                              {"type": "motor", "joint": "Turned", "effort": {"type": "constant", "value": 0.02}}]}),
+        );
+        let sample = r["samples"].as_array().unwrap().last().unwrap();
+        // The box's own x axis at rest, and the axis its hinge turns it about.
+        for (name, path, x0, axis) in [
+            ("Hinge", "Box:1", [1.0, 0.0, 0.0], if box_first { [0.0, 0.0, -1.0] } else { [0.0, 0.0, 1.0] }),
+            ("Turned", "Box:2", [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ] {
+            let joint = joint_report(&r, name);
+            let side = if name == "Hinge" && box_first { "parent" } else { "child" };
+            assert_eq!(joint[side]["path"], path, "{joint}");
+            let positive = &joint["values"][0]["positive"];
+            assert_eq!((positive["moves"].as_str(), positive["sense"].as_str()), (Some(side), Some("turns_right_handed")), "{positive}");
+            for (i, want) in axis.iter().enumerate() {
+                assert!((num(&positive["axis"][i]) - want).abs() < 1e-9, "{name}: {positive}");
+            }
+            let id = joint["joint"].clone();
+            let value = sample["joints"].as_array().unwrap().iter().find(|j| j["joint"] == id).map(|j| num(&j["values"][0]).to_radians()).unwrap();
+            assert!(value > 0.9, "the torque turns the value up: {value}");
+            // x turned right-handed by `value` about `axis`: x cos + (axis × x) sin.
+            let cross = [axis[1] * x0[2] - axis[2] * x0[1], axis[2] * x0[0] - axis[0] * x0[2], axis[0] * x0[1] - axis[1] * x0[0]];
+            let occurrence = joint[side]["occurrence"].clone();
+            let group = r["groups"].as_array().unwrap().iter().find(|g| g["occurrences"].as_array().unwrap().contains(&occurrence)).unwrap();
+            let pose = sample["groups"].as_array().unwrap().iter().find(|g| g["group"] == group["group"]).unwrap();
+            for i in 0..3 {
+                let want = x0[i] * value.det_cos() + cross[i] * value.det_sin();
+                assert!((num(&pose["x"][i]) - want).abs() < 1e-6, "{name}, box first {box_first}: {pose}");
+            }
+        }
+    }
+}
+
+/// A drive imposes the motion, so the limits of effort and speed are only compared with it; a
+/// saved limit of the angle is a stop, and parts held together are one body.
+#[test]
+fn a_run_tells_imposed_motion_stops_and_merged_parts() {
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    part(&mut s, "Tip", false, [10.0; 3], [120.0, -5.0, -5.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Held", "flip": true,
+               "a": {"occurrence": "Box", "point": [120, 0, 0], "z": [1, 0, 0]}, "b": {"occurrence": "Tip", "point": [120, 0, 0], "z": [1, 0, 0]}}),
+    );
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -90, "max": 45}));
+    let drive = json!({"duration": 0.1, "output_interval": 0.05,
+        "drives": [{"joint": "Hinge", "profile": {"type": "ramp", "from": 0, "to": 30, "duration": 0.1}}]});
+    let r = run(&mut s, "motion.simulate", drive);
+    let hinge = joint_report(&r, "Hinge");
+    assert_eq!(hinge["values"][0]["inputs"], json!(["imposed_motion"]), "{hinge}");
+    for name in ["effort_limit", "speed_limit"] {
+        assert_eq!(setting(&r, "Hinge", 0, name)["role"], "warning_only");
+    }
+    for (name, want) in [("lower_limit", -90.0), ("upper_limit", 45.0)] {
+        let limit = setting(&r, "Hinge", 0, name);
+        assert_eq!((limit["role"].as_str(), limit["source"].as_str(), limit["unit"].as_str()), (Some("applied"), Some("joint_limits"), Some("deg")));
+        assert!((num(&limit["effective"]) - want).abs() < 1e-9 && limit["note"] == "a rigid stop", "{limit}");
+    }
+    assert_eq!((hinge["child"]["merged_with"].clone(), hinge["child"]["merged_count"].as_u64()), (json!(["Tip:1"]), Some(1)), "{hinge}");
+    let held = joint_report(&r, "Held");
+    assert_eq!(held["state"], "left_out", "{held}");
+    assert!(held["reason"].as_str().unwrap().contains("one rigid group") && held.get("values").is_none(), "{held}");
+
+    let r = motor_run(&mut s, json!({"end_stops": {"stiffness": 1.0}}));
+    assert_eq!(setting(&r, "Hinge", 0, "upper_limit")["note"], "a compliant end-stop");
+}
+
+/// A ball joint has nothing for its saved numbers in the run or in OpenUSD, and a number no
+/// command accepts, which a hand-edited file could hold, is ignored and says so.
+#[test]
+fn settings_nothing_takes_are_named_one_by_one() {
+    let (mut s, joint) = joint_at("ball", &[0.0; 3]);
+    run(&mut s, "joint.dynamics", json!({"joint": joint, "index": 1, "damping": 0.5, "friction": 0.1, "armature": 0.2}));
+    run(&mut s, "joint.limits", json!({"joint": joint, "index": 0, "min": -10, "max": 10}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.002, "use_joint_dynamics": true}));
+    for (index, name, want) in
+        [(1, "damping", "warning_only"), (1, "friction", "warning_only"), (1, "armature", "not_used"), (0, "lower_limit", "warning_only")]
+    {
+        assert_eq!(setting(&r, "Test joint", index, name)["role"], want, "{name}");
+    }
+    assert!(joint_report(&r, "Test joint")["values"][0].get("positive").is_none(), "a ball joint's angles have no axis of their own");
+
+    // A suppressed joint is in no run and in no export: nothing uses its settings.
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "suppressed": true}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.002, "gravity": [0, 0, 0]}));
+    assert!(joint_report(&r, "Hinge")["reason"].as_str().unwrap().contains("suppressed"), "{r}");
+    for name in ["damping", "friction", "armature", "speed_limit", "effort_limit"] {
+        assert_eq!(setting(&r, "Hinge", 0, name)["role"], "not_used", "{name}");
+    }
+
+    // One whose parts both stay put is not simulated, and its two ranges still travel with an export.
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    part(&mut s, "Sleeve", true, [10.0; 3], [200.0, 0.0, 0.0]);
+    let side = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "name": "Rod", "flip": true, "a": side("Support"), "b": side("Sleeve")}));
+    for (index, min, max) in [(0, -30, 60), (1, -5, 20)] {
+        run(&mut s, "joint.limits", json!({"joint": "Rod", "index": index, "min": min, "max": max}));
+    }
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.002, "gravity": [0, 0, 0]}));
+    assert_eq!(joint_report(&r, "Rod")["state"], "left_out", "{r}");
+    for index in [0, 1] {
+        assert_eq!(setting(&r, "Rod", index, "upper_limit")["role"], "export_only", "{index}");
+    }
+
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    if let Some(d) = s.doc_mut().assembly.joints[0].dynamics[0].as_mut() {
+        (d.velocity, d.damping) = (Some(-1.0), Some(f64::INFINITY));
+    }
+    let r = motor_run(&mut s, json!({"use_joint_dynamics": true}));
+    assert_eq!(
+        (setting(&r, "Hinge", 0, "speed_limit")["role"].as_str(), num(&setting(&r, "Hinge", 0, "speed_limit")["saved"])),
+        (Some("unsupported"), -1.0)
+    );
+    let damping = setting(&r, "Hinge", 0, "damping");
+    assert!(damping["role"] == "unsupported" && damping.get("saved").is_none() && damping.get("effective").is_none(), "{damping}");
 }

@@ -9,7 +9,7 @@
 use crate::det;
 
 /// The step between two states of a `SplitMix64` sequence.
-const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// The shape of a process's spread, symmetric about the middle of the tolerance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ fn numbers(start: u64, trial: u64) -> [f64; 2] {
 }
 
 /// `SplitMix64`'s finaliser: every bit of the result depends on every bit of `z`.
-fn mix(mut z: u64) -> u64 {
+pub(crate) fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)

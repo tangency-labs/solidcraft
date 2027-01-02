@@ -204,6 +204,50 @@ pub struct Extrude {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// One profile of sketch curves or CAD edges, open or closed, turned about an axis in its plane.
+/// At most 128 curves or edges in one half-plane beside the axis. The profile may meet the axis
+/// at its ends, or along one whole side when it is closed; a curve that lies on the axis is the
+/// axis drawn beside the profile and is left out.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// The axis to turn about, as `solid.revolve` takes its own, a construction line of the
+    /// sketch included. A profile drawn in a sketch takes an axis in the sketch's plane. A
+    /// profile of CAD edges or 3D sketch curves has no such plane: it takes an edge or face, a
+    /// construction axis, X, Y, Z, `{sketch, curve}` or `{origin, dir}`. Without an axis, the
+    /// open Form keeps the one it has. `{origin, dir}` and the point of `{edge|face}` are read in
+    /// the world, as a new feature's geometry is, and kept in the Form's component. The reply's
+    /// `pipe` gives the picks of edges and faces in the world, and a stated line in that
+    /// component, as the design saves it: in a component placed elsewhere, send no axis to keep
+    /// the Form's rather than sending that line back.
+    pub axis: Option<super::types::RevolveAxis>,
+    /// Degrees, 0.001..360 either way (360). A positive angle turns a profile drawn in a sketch
+    /// out of the sketch plane towards the side the sketch's normal points, whichever way the
+    /// axis points, as `solid.revolve` does; a profile of CAD edges or 3D sketch curves turns
+    /// right-handed about the axis. 360 closes on itself.
+    pub angle: Option<f64>,
+    /// Half of the angle to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments along the profile, 1..256 (16), and at least 3 for a closed profile and for one
+    /// that meets the axis at both ends. Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments around the axis, 1..256 (16), and at least 3 for a full turn. A profile that
+    /// meets the axis takes the next multiple of 8 for a full turn, and of two for each started
+    /// quarter of a partial one. Each segment spans less than a half turn, so a profile off the
+    /// axis takes at least 2 from a half turn up. The cage has at most 1875 faces.
+    pub around: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, and above
+    /// which a profile that leaves the axis makes a pointed tip, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends of a partial turn of a closed profile (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -504,6 +548,36 @@ pub struct Smooth {
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlidePath {
+    /// Along the curve through the point, the next point and the point on the other side.
+    #[default]
+    Curved,
+    /// Along the straight edge to the next point.
+    Straight,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlideEdge {
+    /// The edges to slide: one path or one closed loop of cage edges.
+    pub edges: Vec<[usize; 2]>,
+    /// The share of each point's way to the next point, above -1 and below 1 and not 0. Positive
+    /// slides toward the face that has the first edge in the direction it is given, negative
+    /// toward the face on the other side. Give this or `distance`.
+    pub fraction: Option<f64>,
+    /// How far each point moves, in mm in a straight line, with the sign of `fraction`: at most
+    /// 0.999999 of the shortest edge the points slide along.
+    pub distance: Option<f64>,
+    /// `curved` (each point follows the curve through the point behind it, itself and the next
+    /// point; the default) or `straight` (each point follows its cage edge).
+    #[serde(default)]
+    pub path: SlidePath,
+    /// `surface` (the points on the evaluated Form slide, and their control points are solved
+    /// for) or `control` (the cage points slide).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Interpolate {
@@ -529,6 +603,52 @@ pub struct InterpolateReply {
     pub before: f64,
     /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
     pub deviation: f64,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditCurve {
+    /// The chain: edges of the Form as [a, b] point IDs that join end to end, in any order. An
+    /// open chain or a closed one (a ring).
+    pub edges: Vec<[usize; 2]>,
+    /// How many handles the curve has: 2 to 16 on an open chain, 3 to 16 on a closed one, and at
+    /// most as many as the chain has points. Omitted: the count of `positions`, else 5 on an
+    /// open chain and 6 on a closed one, or the chain's points when it has fewer. On a chain
+    /// that is its own image under the Form's symmetry: an even count where no point stays in
+    /// place, a multiple of the sectors on a ring around the axis; omitted, the nearest count
+    /// that has such places.
+    pub handles: Option<usize>,
+    /// Where the handles are (mm), one for each, in the chain's order as the reply's
+    /// `edit_curve.handles` gives them. Omitted: the handles that bring the curve nearest the
+    /// chain as it is.
+    pub positions: Option<Vec<[f64; 3]>>,
+    /// `surface` (the curve carries points of the evaluated Form) or `control` (cage points).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+    /// Put the points onto the curve, each at its place along the chain, which evens the chain
+    /// out. Omitted or false: each point keeps its offset from the curve and moves by as much
+    /// as the curve has moved at its place since it was fitted, so the fitted curve moves
+    /// nothing.
+    #[serde(default)]
+    pub on_curve: bool,
+}
+/// The curve of Edit by Curve: `edit_curve` in the reply of `form.prototype.edit_curve` and of
+/// its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct EditCurveReply {
+    /// The chain's points in order, by ID.
+    pub vertices: Vec<usize>,
+    /// The chain goes on from its last point to its first.
+    pub closed: bool,
+    /// The handles the curve passes through (mm), in the chain's order.
+    pub handles: Vec<[f64; 3]>,
+    /// For each handle, the index in `vertices` of the point whose place along the chain it has.
+    pub stations: Vec<usize>,
+    /// The curve as a polyline (mm), from the first handle; a closed curve ends where it begins.
+    pub curve: Vec<[f64; 3]>,
+    /// Points of the chain that the curve does not move: frozen points and the fixed rim of a
+    /// Form Surface. A frozen point keeps its control point, as in every edit; the surface there
+    /// still follows the points moved beside it, with `points: surface` too.
+    pub held: Vec<usize>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -686,9 +806,19 @@ pub struct Topology {
     /// openings, from 0 (straight lines between the openings) to 1 (the default).
     #[serde(default = "full_blend")]
     pub blend: f64,
+    /// Bridge: join only the picked rim `edges`, two separate runs on one opening or on two,
+    /// instead of the two whole openings they lie on.
+    #[serde(default)]
+    pub picked: bool,
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
     /// (only the picked `vertices` when there are any), instead of the picked points into one.
     pub within: Option<f64>,
+    /// Inset faces: the width of the border, as a share of the cage edges it goes along, above 0.
+    /// Give this or `distance` in mm.
+    pub fraction: Option<f64>,
+    /// Inset faces: a border for each face on its own, instead of one around neighbouring faces.
+    #[serde(default)]
+    pub each: bool,
 }
 fn full_blend() -> f64 {
     1.0
@@ -731,6 +861,7 @@ fn half() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
+    pub revolve: Option<Revolve>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,
@@ -738,11 +869,14 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub slide_edge: Option<SlideEdge>,
     pub interpolate: Option<Interpolate>,
+    pub edit_curve: Option<EditCurve>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
+    pub merge_edge: Option<MergeEdge>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -799,6 +933,45 @@ pub struct Weld {
     /// Instead of the openings, a distance in mm: every rim point of the other Form at most this
     /// far from a rim point of this one joins it.
     pub within: Option<f64>,
+}
+/// Where the points of two merged rims go.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeKeep {
+    /// Halfway between the two rims.
+    #[default]
+    Middle,
+    /// Onto the first rim.
+    First,
+    /// Onto the second rim.
+    Second,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeEdge {
+    /// The open edges of the first rim, each by its two points: a whole opening or a stretch of one.
+    pub first: Vec<[usize; 2]>,
+    /// The open edges of the second rim, as many as `first` has. With `other` they are edges of
+    /// that Form, and without them the nearest stretch of its openings is taken.
+    pub second: Option<Vec<[usize; 2]>>,
+    /// Another Form whose rim is merged; all of it becomes part of this Form.
+    pub other: Option<FormObject>,
+    #[serde(default)]
+    pub keep: MergeKeep,
+}
+/// What a Merge Edge did: `merge_edge` in the reply of `form.prototype.merge_edge` and of its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct MergeEdgeReply {
+    /// How many pairs of points became one point, those of the symmetry copies included.
+    pub merged: usize,
+    /// The largest distance between the two points of a pair before (mm).
+    pub gap: f64,
+    /// Whether the piece of the second rim was turned over to face the same way as the first.
+    pub flipped: bool,
+    /// The second rim as it was merged, given or found; with `other`, in that Form's point numbers.
+    pub second: Vec<[usize; 2]>,
+    /// How many times the pair of rims was merged: 1, or once per distinct copy of the pair of rims with symmetry on.
+    pub copies: usize,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -873,6 +1046,9 @@ pub struct Reply {
     /// Logical seam edges created by base cage Insert Loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_seams: Option<Vec<[usize; 2]>>,
+    /// Where the edges turned by Spin Edge went, in the order they were given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spun_edges: Option<Vec<[usize; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_options: Option<FinishOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -928,6 +1104,9 @@ pub struct Reply {
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_circular: Option<serde_json::Value>,
+    /// What Merge Edge did, in its own reply and in its preview's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_edge: Option<MergeEdgeReply>,
     /// What Pull did, in its own reply and in its preview's: the points it moved and left, and
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -939,6 +1118,10 @@ pub struct Reply {
     /// now passes through, how far they moved and what is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolate: Option<InterpolateReply>,
+    /// The curve of Edit by Curve, in its own reply and in its preview's: its handles, the
+    /// chain's points in order and the curve to draw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_curve: Option<EditCurveReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

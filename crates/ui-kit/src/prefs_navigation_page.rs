@@ -257,6 +257,14 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 Some(text("nav.catia_edge_roll.help")),
                 Some("prefs:catia_edge_roll"),
             );
+        } else if s.nav == "freecad" {
+            check(
+                ui,
+                text("nav.catia_edge_roll.label"),
+                &mut s.freecad_edge_roll,
+                Some(text("nav.catia_edge_roll.help")),
+                Some("prefs:freecad_edge_roll"),
+            );
         }
         if s.nav == "maya" {
             let axis = crate::checkbox(ui, text("nav.zoom_drag_horizontal.label"), &mut s.maya_horizontal_zoom)

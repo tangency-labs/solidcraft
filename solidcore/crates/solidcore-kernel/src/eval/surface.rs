@@ -309,6 +309,15 @@ impl SurfaceEval {
         self.derivs(uv[0], uv[1]).map(|d| d.0)
     }
 
+    /// Natural normal, including the spline evaluator's limit at a pole.
+    pub(super) fn natural_normal(&self, [u, v]: [f64; 2]) -> Option<Vec3> {
+        if let Self::Eval(s @ EvalSurface::Nurbs(_), _) = self {
+            return s.eval(u, v).ok().map(|(_, n)| n);
+        }
+        let (_, du, dv) = self.derivs(u, v)?;
+        du.cross(dv).normalized()
+    }
+
     /// Whether the natural orientations of two qualified coplanar supports
     /// oppose each other. Each parameter rectangle must have a regular interior.
     pub fn opposed_to(
@@ -319,8 +328,7 @@ impl SurfaceEval {
     ) -> Option<bool> {
         let normal = |surface: &Self, domain: [[f64; 2]; 2]| {
             let [u, v] = domain.map(|[a, b]| a + (b - a) * 0.37);
-            let (_, du, dv) = surface.derivs(u, v)?;
-            du.cross(dv).normalized()
+            surface.natural_normal([u, v])
         };
         Some(normal(self, domain)?.dot(normal(support, support_domain)?) < 0.0)
     }
@@ -520,6 +528,20 @@ impl SurfaceEval {
         let d = p - q;
         let sideways = d - n * (d.dot(n) / nn);
         Some(sideways.length() <= reach)
+    }
+
+    /// Whether this surface's natural normal (`∂S/∂u × ∂S/∂v`) and `other`'s, each at the point of
+    /// its surface nearest `p`, lean against each other: are more than a right angle apart. `None`
+    /// where a surface has no point for `p` or its partials are parallel there (a pole, an apex).
+    pub fn normals_oppose(&self, other: &SurfaceEval, p: Vec3) -> Option<bool> {
+        let normal = |s: &SurfaceEval| {
+            let [u, v] = s.project(p, None, f64::INFINITY)?;
+            let (_, su, sv) = s.derivs(u, v)?;
+            let n = su.cross(sv);
+            let nn = n.dot(n);
+            (nn > 0.0 && nn.is_finite()).then_some(n)
+        };
+        Some(normal(self)?.dot(normal(other)?) < 0.0)
     }
 
     /// [`SurfaceEval::project`] with the search grid of a spline or revolution kept in `starts`
@@ -996,8 +1018,6 @@ pub fn face_flux_resolved(
     let mut total = 0.0;
     for &(c, forward, pieces) in loops.iter().flatten() {
         let [t0, t1] = c.interval()?;
-        // Prepared once: a curve evaluated by itself copies all its points each time.
-        let c = c.evaluator()?;
         let count = pieces.max(1);
         let at = |k: f64| {
             let f = k / count as f64;

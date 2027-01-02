@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use cad_geom::disjoint::{join_least, root};
 use solidcore_nurbs::spline::{HPoint, NurbsSurface};
 use solidcore_nurbs::tspline::sheet::SheetFace;
 use solidcore_record::brep::{
@@ -272,13 +273,7 @@ fn uses_of(f: &Face) -> impl Iterator<Item = u32> + '_ {
 /// order of their first face, each shell's faces in face order.
 fn shells(faces: &[Face], edges: usize) -> Result<Vec<Vec<usize>>> {
     let n = faces.len();
-    let mut root: Vec<usize> = (0..n).collect();
-    let find = |root: &[usize], mut i: usize| {
-        while let Some(&g) = root.get(i).filter(|g| **g != i) {
-            i = g;
-        }
-        i
-    };
+    let mut parent: Vec<usize> = (0..n).collect();
     let mut first: Vec<Option<usize>> = vec![None; edges];
     for (fi, f) in faces.iter().enumerate() {
         for e in uses_of(f) {
@@ -287,19 +282,14 @@ fn shells(faces: &[Face], edges: usize) -> Result<Vec<Vec<usize>>> {
                 .ok_or_else(|| defect("an edge reference"))?;
             match *slot {
                 None => *slot = Some(fi),
-                Some(other) => {
-                    let (a, c) = (find(&root, other), find(&root, fi));
-                    if let Some(g) = root.get_mut(a.max(c)) {
-                        *g = a.min(c);
-                    }
-                }
+                Some(other) => join_least(&mut parent, other, fi),
             }
         }
     }
     let mut shells: Vec<Vec<usize>> = Vec::new();
     let mut shell_of: HashMap<usize, usize> = HashMap::new();
     for fi in 0..n {
-        let s = *shell_of.entry(find(&root, fi)).or_insert_with(|| {
+        let s = *shell_of.entry(root(&mut parent, fi)).or_insert_with(|| {
             shells.push(Vec::new());
             shells.len() - 1
         });

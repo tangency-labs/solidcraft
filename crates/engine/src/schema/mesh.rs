@@ -7,6 +7,61 @@ use serde::{Deserialize, Serialize};
 use super::sketch_session::SketchPlane;
 use super::types::{LengthExpr, StringList};
 
+/// Check a mesh and preview the repair used by Convert Mesh without editing the design.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshCheckParams {
+    /// Mesh body name. Omit it or use a blank name for the selected body.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// The source mesh as stored, and the result of a separate trial repair.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshCheckResult {
+    /// The mesh body's name in its owning component.
+    pub body: String,
+    /// Number of source triangles, before the trial.
+    pub triangles: usize,
+    /// Whether the source is closed and consistently wound.
+    pub closed: bool,
+    /// A preview only. No repaired body is added to the design.
+    pub repair: MeshRepairPreview,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Counts from the kernel's repair. Filled areas are estimates, not measured surfaces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshRepairPreview {
+    pub triangles_before: usize,
+    pub triangles_after: usize,
+    /// Nonempty with two triangles per edge. This does not certify a solid or a conversion.
+    pub closed: bool,
+    /// Repeated facets removed.
+    pub facets_doubled: usize,
+    pub edges_split: usize,
+    /// Facets removed from edges with more than two triangles.
+    pub facets_unhooked: usize,
+    pub holes_filled: usize,
+    /// Triangles introduced to fill holes.
+    pub triangles_added: usize,
+    pub pieces_removed: usize,
+    pub triangles_removed: usize,
+    pub slivers_removed: usize,
+    pub folds_laid_flat: usize,
+    pub corners_merged: usize,
+    /// Edges still belonging to just one triangle after the trial.
+    pub open_edges: usize,
+    /// Edges still belonging to more than two triangles after the trial.
+    pub crowded_edges: usize,
+    pub sheets_left_open: usize,
+    pub shells_sharing_edges: bool,
+    pub pinched_edges: usize,
+    /// Both endpoints in mm in the owning component's coordinates, when known.
+    pub first_pinched_edge: Option<[[f64; 3]; 2]>,
+}
+
 /// How Convert Mesh finds the mesh's faces.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

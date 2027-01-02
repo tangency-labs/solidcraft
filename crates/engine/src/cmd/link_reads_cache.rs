@@ -88,14 +88,10 @@ struct BuildIdentity {
 }
 
 fn no_model_cache() -> bool {
-    if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
-        return true;
-    }
+    let off = solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some();
     #[cfg(test)]
-    if TEST_NO_MODEL_CACHE.load(Ordering::Relaxed) {
-        return true;
-    }
-    false
+    let off = off || TEST_NO_MODEL_CACHE.load(Ordering::Relaxed);
+    off
 }
 
 impl BuildIdentity {

@@ -1,1 +1,0 @@
-offset: a cut's tool grown with its edges rounded is rounded by the fillet's code, so a round carried on past its edge's end stops there too (tangency-labs/solidcore#3795)

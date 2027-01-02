@@ -3875,11 +3875,7 @@ fn cert_p2_row(inputs: &Value, vals: &Values) -> Verdict {
                 within("the edit's size against the rebuild's tolerance", d, z)?;
                 let dist = moved_net_distance(&a, &b, d);
                 within("the kept net's distance from the rebuilt cone", dist, z)?;
-                let pc = s
-                    .polar_curve
-                    .as_ref()
-                    .map(CurveData::points)
-                    .unwrap_or_default();
+                let pc = s.polar_curve.as_ref().map_or_default(CurveData::points);
                 let Some(cd) = circle_distance(&pc, &b) else {
                     return fail("the polar curve is no 9-point rational circle");
                 };
