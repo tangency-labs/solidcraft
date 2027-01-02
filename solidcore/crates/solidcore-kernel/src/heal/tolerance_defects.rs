@@ -4395,6 +4395,24 @@ pub fn heal_short_edges_and_slivers(
     heal_short_edges_and_slivers_within(k, b, env, None)
 }
 
+/// Tolerances wider than the slots they bound lowered to their proved widths, when that alone
+/// clears every face's spacing tests; nothing else, and nothing at all when it does not. For a
+/// body [`heal_short_edges_and_slivers`] leaves failing them: a squeeze under a tolerance wider
+/// than a real slot runs its walls together. Run inside an edit. Not upstream.
+///
+/// # Errors
+///
+/// As [`heal_short_edges_and_slivers`].
+pub fn tighten_alone(k: &mut Kernel, b: &mut Brep) -> Result<Healed> {
+    let tightened = super::bad_gaps::tighten_where_it_clears(k, b)?.unwrap_or_default();
+    Ok(Healed {
+        tightened_edges: tightened.edges,
+        tightened_vertices: tightened.vertices,
+        tightened_tolerances: tightened.body,
+        ..Healed::default()
+    })
+}
+
 /// [`heal_short_edges_and_slivers`], stopped after the step that passes `most`
 /// ([`Most::passed_by`]): `b` is then healed part way, for a caller that drops it.
 ///

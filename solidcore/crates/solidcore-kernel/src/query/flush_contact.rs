@@ -1,5 +1,6 @@
 //! Centroids of one body's planar faces that lie back-to-back on a planar face of
-//! another: the contact a flush join overlaps so the boolean can finish.
+//! another: the contact a flush join overlaps so the boolean can finish. And whether two faces of
+//! one body turn back on each other at an edge between them ([`faces_turn_back`]).
 //!
 //! Not upstream. Applications must not compute this themselves (solidcore/docs/layers.md
 //! §4); they call [`flush_contact_points`].
@@ -12,7 +13,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::face_centroid;
 use crate::query::api_queries::{
-    brep_bounding_box, face_bounding_box, face_normal_at_edge, get_faces,
+    brep_bounding_box, face_bounding_box, face_normal_at_edge, get_edges, get_faces,
 };
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
@@ -345,9 +346,82 @@ pub fn flush_contact_points(
     Ok(points)
 }
 
+/// The cosine two faces' outward normals at an edge between them are below when the faces turn back
+/// on each other there: opposite to within a hundredth of a radian.
+const TURNED_BACK: f64 = -0.999_95;
+
+/// Whether two faces of `body` turn back on each other at an edge between them, their outward
+/// normals at its middle opposite to within a hundredth of a radian: the walls of a slot, or the
+/// sides of a fin, with no width left between them. A face whose normal is not known there is not
+/// counted, nor is an edge that does not join exactly two different faces.
+///
+/// # Errors
+/// A cancel or an empty work budget, and those of the topology lists ([`edge::faces`],
+/// [`outer_faceuse`]).
+pub fn faces_turn_back(k: &Kernel, body: &mut Brep) -> Result<bool> {
+    let Ok(edges) = get_edges(body) else {
+        return Ok(false);
+    };
+    for e in edges {
+        k.check_cancelled("query::flush_contact::faces_turn_back")?;
+        let [f, g] = edge::faces(body, e, None)?[..] else {
+            continue;
+        };
+        let mut normal = |f: FaceId| -> Result<Option<Vec3>> {
+            let Some(fu) = outer_faceuse(body, f)? else {
+                return Ok(None);
+            };
+            match face_normal_at_edge(k, body, e, f, fu) {
+                Ok(frame) => Ok(Some(frame.normal.value)),
+                Err(stop) if stop.is_cancelled() => Err(stop),
+                Err(_) => Ok(None),
+            }
+        };
+        if let (Some(a), Some(b)) = (normal(f)?, normal(g)?) {
+            if a.dot(b) < TURNED_BACK {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::CancelToken;
+    use crate::primitive::api_primitives::{create_box, create_tetrahedron};
+
+    /// A tetrahedron whose two long faces meet along an edge at the angle whose tangent is
+    /// `opening` / 10: their outward normals there are opposite to within that angle, so it turns
+    /// back at 0.05 (0.005 rad) and not at 0.2 (0.02 rad), either side of a hundredth.
+    #[test]
+    fn faces_a_hundredth_of_a_radian_from_flat_on_each_other_turn_back() {
+        for (opening, turns) in [(0.05, true), (0.2, false)] {
+            let mut k = Kernel::default();
+            let corners = [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 8.0],
+                [10.0, 0.0, 4.0],
+                [10.0, opening, 4.0],
+            ];
+            let corners = corners.map(|[x, y, z]| Point3::new(x, y, z));
+            let mut b = create_tetrahedron(&mut k, corners).unwrap();
+            assert_eq!(faces_turn_back(&k, &mut b).unwrap(), turns, "{opening}");
+        }
+        let mut k = Kernel::default();
+        let mut square = create_box(&mut k, Point3::ZERO, 6.0, 7.0, 8.0).unwrap();
+        assert!(!faces_turn_back(&k, &mut square).unwrap());
+    }
+
+    /// A stop is an error, never "no face turns back".
+    #[test]
+    fn a_stop_is_not_an_answer() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 6.0, 7.0, 8.0).unwrap();
+        k.set_cancel_token(CancelToken::after_polls(1));
+        assert!(faces_turn_back(&k, &mut b).unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn opposite_coplanar_faces_are_a_flush_contact() {

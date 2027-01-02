@@ -32,7 +32,10 @@ use solidcore::heal::periodic_seams::{
     heal_periodic_seams as core_heal_periodic_seams, PeriodicSeamHealed, SeamHealKind, SeamRefusal,
 };
 pub use solidcore::heal::tolerance_defects::Most;
-use solidcore::heal::tolerance_defects::{heal_short_edges_and_slivers_within, Healed, Refusal};
+use solidcore::heal::tolerance_defects::{
+    heal_short_edges_and_slivers_within, tighten_alone, Healed, Refusal,
+};
+use solidcore::query::flush_contact::faces_turn_back;
 use solidcore::topology::brep::p3::{brep_copy_mapped, edit_brep};
 use solidcore::topology::Brep;
 use solidcore::EntityRef;
@@ -41,7 +44,7 @@ use solidcore_record::brep::Brep as Record;
 use crate::body::{finish, Body, Expect};
 use crate::check::{CheckLevel, CheckReport};
 use crate::order::Order;
-use crate::session::run_on;
+use crate::session::{run_on, with_body};
 use crate::split::copies_of;
 use crate::{Error, Result};
 
@@ -223,6 +226,20 @@ fn classes(report: &CheckReport) -> BTreeMap<String, usize> {
         }
     }
     out
+}
+
+/// Whether `report` has a test that edges closer together than their tolerances fail: coincident
+/// or partly coincident edges of a face, a loop on both sides of itself, a trim of no length.
+fn edges_read_as_one(report: &CheckReport) -> bool {
+    let failed = classes(report);
+    [
+        "SmFace::Test #33",
+        "SmFace::Test #34",
+        "SmLoop::Test #2",
+        "SmEdgeuse::Test #11",
+    ]
+    .iter()
+    .any(|class| failed.contains_key(*class))
 }
 
 fn refusal_text(r: &Refusal) -> String {
@@ -431,11 +448,71 @@ pub fn heal_tolerance_defects_within(
     tolerance_defects_healed(body, order, None, Some(most))
 }
 
+/// The heal, and where it ran two walls together ([`walls_together`]) or could keep nothing on a
+/// body whose edges read as on each other, the body's tolerances lowered alone, from the body as
+/// it was: a slot narrower than its edges' tolerances is squeezed by the heal until its walls
+/// touch, and is only held too loosely. Where lowering them passes as many tests as the heal, it
+/// is the answer: it moves nothing.
 fn tolerance_defects_healed(
     body: &Body,
     order: &Order,
     join: Option<&dyn Join>,
     most: Option<Most>,
+) -> Result<(Option<HealedBody>, HealReport)> {
+    let (healed, report) = healed_by(body, order, join, most, Way::Whole)?;
+    let failures = match (&healed, &report.before, &report.after) {
+        (Some(healed), _, Some(after))
+            if report.squeezed_edges > 0 && walls_together(&healed.body)? =>
+        {
+            after.failures
+        }
+        // (tolerances past the body's ratio stop the check before its faces' own tests, so such a
+        // body shows them only once healed)
+        (None, Some(before), after)
+            if edges_read_as_one(before) || after.as_ref().is_some_and(edges_read_as_one) =>
+        {
+            before.failures.saturating_sub(1)
+        }
+        _ => return Ok((healed, report)),
+    };
+    Ok(
+        match healed_by(body, order, None, most, Way::TightenAlone) {
+            Ok((Some(tight), tight_report))
+                if tight_report
+                    .after
+                    .as_ref()
+                    .is_some_and(|after| after.failures <= failures) =>
+            {
+                (Some(tight), tight_report)
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            // the first heal's answer stands
+            _ => (healed, report),
+        },
+    )
+}
+
+/// Whether two faces of `body` turn back on each other at an edge between them
+/// ([`faces_turn_back`]): the walls of a slot with no width left between them.
+fn walls_together(body: &Body) -> Result<bool> {
+    with_body("walls_together", body, |k, b| faces_turn_back(k, b))
+}
+
+/// Which heal [`healed_by`] runs.
+#[derive(Clone, Copy)]
+enum Way {
+    /// Everything the heal does.
+    Whole,
+    /// Tolerances lowered, and nothing moved.
+    TightenAlone,
+}
+
+fn healed_by(
+    body: &Body,
+    order: &Order,
+    join: Option<&dyn Join>,
+    most: Option<Most>,
+    way: Way,
 ) -> Result<(Option<HealedBody>, HealReport)> {
     let mut report = HealReport {
         before: None,
@@ -482,8 +559,9 @@ fn tolerance_defects_healed(
                 }
                 (a, expect_copy, copies, tolerances, g.proof())
             };
-            let healed = match edit_brep(k, &mut a, |k, b, scope| {
-                heal_short_edges_and_slivers_within(k, b, scope.env, most)
+            let healed = match edit_brep(k, &mut a, |k, b, scope| match way {
+                Way::Whole => heal_short_edges_and_slivers_within(k, b, scope.env, most),
+                Way::TightenAlone => tighten_alone(k, b),
             }) {
                 Ok(h) => h,
                 // a stopped heal is the caller's stop, never "not kept"

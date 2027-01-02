@@ -1,0 +1,1 @@
+exchange: Repair: edges doubled on each other, or lying partly on each other, within the kernel's finest tolerance become one edge, and the walls and slivers of no width between them are removed; a real slot, however narrow, stays open

@@ -1,0 +1,1 @@
+exchange: Repair: an edge whose own curve stops, turns back, has a cusp or lies off a face gets the curve its two faces cross in, between the same corners, at most the repair's gap away; faces and corners do not move, and an edge the faces do not place is left and named with why

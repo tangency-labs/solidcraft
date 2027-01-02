@@ -1099,6 +1099,43 @@ pub(super) fn tighten_wide_tolerances(
     Ok(tightened)
 }
 
+/// [`tighten_wide_tolerances`], kept only where every face then passes its spacing tests
+/// ([`fails_spacing_tests`]); `None`, with `b` as it was, where one still fails or nothing
+/// narrows. Not upstream.
+///
+/// Asked of a body as it is, nothing squeezed or folded: a slot narrower than the widths the
+/// geometry is proved to need still fails.
+pub(super) fn tighten_where_it_clears(k: &mut Kernel, b: &mut Brep) -> Result<Option<Tightened>> {
+    let zone = k.tolerances.zone_tol_3d;
+    let edges = b.edge_list().to_vec();
+    let mut wide = b.tolerance() > zone;
+    for &e in &edges {
+        wide |= b.edge(e)?.tolerance > zone;
+    }
+    if !wide || !any_face_fails_spacing(k, b)? {
+        return Ok(None);
+    }
+    b.with_rollback(
+        |b| {
+            let tightened = tighten_wide_tolerances(k, b, edges)?;
+            let narrower = tightened.body || tightened.edges > 0 || tightened.vertices > 0;
+            Ok((narrower && !any_face_fails_spacing(k, b)?).then_some(tightened))
+        },
+        |r| matches!(r, Ok(Some(_))),
+    )
+}
+
+/// Whether any face of `b` fails its spacing tests ([`fails_spacing_tests`]).
+fn any_face_fails_spacing(k: &mut Kernel, b: &Brep) -> Result<bool> {
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        if fails_spacing_tests(k, b, f)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a face's coincident edge tests (`SmFace` #33, #34) or one of its loops' side test
 /// (`SmLoop` #2) fails: the defects a tolerance wider than the face's features causes.
 fn fails_spacing_tests(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
@@ -1120,7 +1157,7 @@ fn fails_spacing_tests(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
 
 /// Lower a body whose tolerances are wider than its features to the widths its geometry is proved
 /// to need ([`tighten_wide_tolerances`]' second step). Each edge goes to its certified width
-/// ([`certified_edge_width`]) and each vertex to the widest of its edges where its own width is
+/// ([`narrowest_proved_width`]) and each vertex to the widest of its edges where its own width is
 /// certified ([`certified_vertex_width`]), never under the context's zone tolerance; an entity
 /// whose width is not proved keeps its tolerance. A face goes to its narrowest edge's width. The
 /// body then goes to the smallest tolerance that keeps every entity inside the check's ratio
@@ -1148,15 +1185,7 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
         }
     }
     let faces = brep1::faces(b, None)?;
-    let mut failing = false;
-    for &f in &faces {
-        k.check_cancelled(OP)?;
-        if fails_spacing_tests(k, b, f)? {
-            failing = true;
-            break;
-        }
-    }
-    if !failing {
+    if !any_face_fails_spacing(k, b)? {
         return Ok(None);
     }
     let vertices = brep1::vertices(b, None)?;
@@ -1165,7 +1194,7 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
         k.check_cancelled(OP)?;
         let old = b.edge(e)?.tolerance;
         let proved = if old.is_finite() && old > zone {
-            certified_edge_width(k, b, e, old)?
+            narrowest_proved_width(k, b, e, old)?
         } else {
             None
         };
@@ -1190,13 +1219,39 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
             };
             let regressed = match (before.as_ref(), after.as_ref()) {
                 (Some(before), Some(after)) => after.regressed_from(before),
-                _ => false,
+                // checked before and no longer: not known to be as good
+                (Some(_), None) => true,
+                (None, _) => false,
             };
             Ok((!regressed).then_some(lowered))
         },
         |r| matches!(r, Ok(Some(_))),
     )?;
     Ok(kept)
+}
+
+/// The narrowest width [`certified_edge_width`] proves for `e` below `limit`, down to the
+/// context's zone tolerance. An enclosure stops as soon as it is inside the width it is asked
+/// for, so one question answers little below `limit` however well the edge fits: each answer is
+/// asked again at three tenths of it until one is not proved. (An enclosure that halves its
+/// parts answers in powers of two of the first, and an answer must be under what it was asked:
+/// a quarter would be met exactly, as `limit` is where it is such an answer itself, so `limit`
+/// not proved is asked again too.) Not upstream.
+fn narrowest_proved_width(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<f64>> {
+    let zone = k.tolerances.zone_tol_3d;
+    let mut proved = certified_edge_width(k, b, e, limit)?;
+    loop {
+        let width = proved.unwrap_or(limit);
+        let ask = (0.3 * width).max(zone);
+        if width <= zone || ask >= width {
+            return Ok(proved);
+        }
+        k.check_cancelled(OP)?;
+        match certified_edge_width(k, b, e, ask)? {
+            Some(narrower) => proved = Some(narrower),
+            None => return Ok(proved),
+        }
+    }
 }
 
 /// [`tighten_to_proved_widths`]' edit: the edges to their widths, then the vertices, faces and
