@@ -2403,7 +2403,7 @@ fn compute_file(
     // The display meshes are made once the design is in the window, which shows its bodies as
     // they come ([`crate::open_meshing`]): framing, picking and drawing never mesh on the UI.
     // Its outlines frame it in the window until it is meshed: measured here, not there.
-    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
         let _ = b.outline_bounds();
     });
     drop(world);
@@ -2716,18 +2716,33 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
         say_dropped(app, params);
     }
     let tab = app.docs.current_tab();
-    if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
+    // (one of them waits for a weld's bead: the ones after it stay here until it is done)
+    // (nor while a save is written, which would refuse them)
+    if app.session.provisional || app.file_load_holds() || app.file_picker_busy() || crate::weld_wait::waiting(app) || !rebuild_pending(app) {
         return;
     }
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
-    for (_, id, params) in mine {
+    let mut mine = mine.into_iter();
+    while !crate::weld_wait::waiting(app)
+        && let Some((_, id, params)) = mine.next()
+    {
         match app.run(&id, params.clone()) {
             Ok(result) if writes_a_file(&id) && !waits_for_rebuild(&result) => say_after_rebuild(app, &id, &params, &result),
             Ok(_) => {}
-            Err(e) => app.set_status(crate::friendly_error(&id, &e), true),
+            Err(e) => {
+                app.set_status(crate::friendly_error(&id, &e), true);
+                crate::weld_wait::failed(app);
+            }
         }
     }
+    app.rebuild_queue.extend(mine);
+}
+
+/// Whether commands asked for during the active design's rebuild are still to run ([`run_after_rebuild`]).
+pub(crate) fn rebuild_pending(app: &SolveApp) -> bool {
+    let tab = app.docs.current_tab();
+    app.rebuild_queue.iter().any(|(t, _, _)| *t == tab)
 }
 
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
@@ -3362,6 +3377,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.open_meshing_next = true;
                     crate::frame_watch::step(app, "before the open");
                     let tabs = app.docs.count();
+                    let cut_off = crate::documents::cuts_off_ok(app);
                     let pending_edit = !request.insert() && app.edit_in_place.pending_matches(&request.path);
                     if request.insert() {
                         let before = app.session.doc.clone();
@@ -3417,7 +3433,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         }
                         // Edit in place rejected the newly opened design (missing/replaced or broken
                         // configuration row) and closed its tab back to the assembly: keep that error status.
-                        if pending_edit && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path)) {
+                        // (one still pending waits for the part's weld beads, and the part stays open: W966)
+                        if pending_edit
+                            && !app.edit_in_place.pending_matches(&request.path)
+                            && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path))
+                        {
                             app.open_meshing_next = false;
                             let err = app
                                 .edit_in_place
@@ -3500,7 +3520,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             } else {
                                 "file_load.opened"
                             };
-                            app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            // (an OK the new tab cut off was told, `switch`: that stays)
+                            if !cut_off || app.docs.count() == tabs {
+                                app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            }
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }
@@ -6461,6 +6484,40 @@ M30
         assert!(h.app.rebuild_queue.is_empty());
         assert!(!std::path::Path::new(&lost).exists());
         assert!(h.app.messages.iter().any(|m| m.error && m.count == 1 && m.text.contains("Not exported") && m.text.contains("lost.step")));
+    }
+
+    /// #45421: named views saved, renamed and deleted, and a Home view set, while the tab shows its
+    /// saved model are in the rebuilt design, which replaces the one shown. Restoring a view and
+    /// turning the camera don't wait.
+    #[test]
+    fn view_changes_made_during_the_rebuild_are_in_the_rebuilt_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        for name in ["Old", "Gone"] {
+            h.app.run("view.save", json!({"name": name, "camera": h.app.cam.captured()})).unwrap();
+        }
+        let file = h.app.session.doc.to_json();
+        h.app.session.provisional = true;
+        h.app.cam.distance = 321.0;
+        assert_eq!(crate::browser::save_view(&mut h.app, None), None, "it has no name yet");
+        h.app.cam.distance = 50.0;
+        h.app.run("view.rename", json!({"view": "Old", "name": "New"})).unwrap();
+        h.app.run("view.delete", json!({"view": "Gone"})).unwrap();
+        crate::view_gizmo::set_home(&mut h.app);
+        assert_eq!(h.app.rebuild_queue.len(), 4);
+        assert!(h.app.status.clone().unwrap_or_default().0.contains("rebuilding"), "{:?}", h.app.status);
+        h.app.run("view.apply", json!({"view": "Gone"})).unwrap();
+        h.app.run("view.apply", json!({"view": "front"})).unwrap();
+        assert_eq!(h.app.rebuild_queue.len(), 4, "a look at the design doesn't wait");
+
+        let rebuilt = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file).unwrap());
+        assert!(crate::documents::replace_provisional(&mut h.app, rebuilt));
+        run_after_rebuild(&mut h.app);
+        let doc = &h.app.session.doc;
+        let views: Vec<_> = doc.named_views.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(views, ["New", "Named View3"], "named as the third of three, before the other is deleted");
+        assert!((doc.named_views[1].distance - 321.0).abs() < 1e-9, "the camera as it was when it was saved");
+        assert!(doc.home_view.is_some());
     }
 
     #[test]

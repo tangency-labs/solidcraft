@@ -233,7 +233,7 @@ jobs:
       # the designs a pull request changes (naming_designs).
       naming_corpus: ${{ steps.paths.outputs.naming_corpus }}
       naming_designs: ${{ steps.paths.outputs.naming_designs }}
-      # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
+      # A pull request that touches STEP code, STEP test files or curve and surface evaluation: Native Linux tests also runs the
       # STEP export byte test, which other pull requests leave to the merge queue.
       step_export: ${{ steps.paths.outputs.step_export }}
       doctests: ${{ steps.paths.outputs.doctests }}
@@ -367,6 +367,10 @@ jobs:
               solidcore_filter="$solidcore_filter | package(=$crate)"
               case "$crate" in solidcore-ops|solidcore) solidcore_split=true ;; esac
             done
+            # And a few tests by name of crates it doesn't change (solidcore_extra in scripts/ci/affected.py).
+            local more
+            more=$(sed -n 's/^solidcore_extra=//p' <<<"$own")
+            if [ -n "$more" ]; then solidcore_filter="$solidcore_filter | $more"; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2) reach what the Windows D3D12 jobs
           # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu),
@@ -453,10 +457,14 @@ jobs:
           }
           # Whether the NUL-separated paths in $1 reach the STEP export byte test (step_export): the
           # STEP reader and writer in solidcore/ and in the kernel crates, the STEP files and saved
-          # bodies it reads, and the test with its table. Only pull requests ask: the merge queue
-          # always runs the test.
+          # bodies it reads, the test with its table, and an entry for a changed import or export
+          # (result_versions/pending/exchange-*). Whether they reach the kernel's curve and surface
+          # evaluation, which computes the numbers the file holds (step_evaluation): that runs the test
+          # only beside others, see test_nothing below. Only pull requests ask: the merge queue always
+          # runs the test.
           step_export_paths() {
-            if grep -qzE '^(solidcore/crates/solidcore-step/|solidcore/crates/solidcore-record/src/step|solidcore/crates/solidcore-kernel/src/(curve|geom|surface)/step_|solidcore/crates/solidcore-ops/src/step_|crates/kernel-solidcore/src/step|crates/kernel-solidcore/tests/(step_export_bytes\.rs$|fixtures/step-export-inputs/)|tests/step-(regressions|conformance)/|tests/kernel-cases/import/)' "$1"; then step_export=true; fi
+            if grep -qzE '^(solidcore/crates/solidcore-step/|solidcore/crates/solidcore-record/src/step|solidcore/crates/solidcore-kernel/src/(curve|geom|surface)/step_|crates/kernel/src/result_versions/pending/exchange-|solidcore/crates/solidcore-ops/src/step_|crates/kernel-solidcore/src/step|crates/kernel-solidcore/tests/(step_export_bytes\.rs$|fixtures/step-export-inputs/)|tests/step-(regressions|conformance)/|tests/kernel-cases/import/)' "$1"; then step_export=true; fi
+            if grep -qzE '^solidcore/crates/solidcore-kernel/src/(curve|eval|surface)(\.rs$|/)' "$1"; then step_evaluation=true; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2..$3) change what the build jobs' caches
           # are keyed on, and which (cache_key): rust-cache hashes the toolchain file and the lockfile,
@@ -592,7 +600,7 @@ jobs:
                 native=false
                 windows=false
                 windows_shaders=false
-                deps=false
+                # Not deps: deny.toml reaches no package, and the dependency check reads it.
                 full=true
                 packages=
               elif [ "$full" != true ]; then
@@ -890,6 +898,9 @@ jobs:
             case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
               " false false false false") test_nothing=true ;;
             esac
+            # Changed evaluation runs the STEP export test too, but not alone: for a pull request in
+            # solidcore/ only, the job would build the whole workspace for that one test.
+            if [ "$test_nothing" = false ] && [ "${step_evaluation:-false}" = true ]; then step_export=true; fi
           fi
           {
             echo "native=$native"
@@ -1558,7 +1569,8 @@ jobs:
             # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
-            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine solidcraft-kernel-solidcore); fi
+            # The packages of the further tests stand in their filter as package(=NAME).
+            while read -r p; do if [ -n "$p" ]; then pkgs+=("$p"); fi; done < <(grep -oP 'package\(=\K[\w-]+' <<< "$EXTRA" | sort -u)
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
@@ -1571,7 +1583,7 @@ jobs:
           if { [ "$EVENT_NAME" = pull_request ] || [ "$profile" = ci-merge ]; } && { [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ]; }; then
             base="($base) | (package(=solidcraft-cli) & binary(=naming_corpus))"
           fi
-          # A pull request that touches STEP code or STEP test files also runs the STEP export byte
+          # A pull request that step_export_paths picks also runs the STEP export byte
           # test (1 to 2.5 minutes), one of the heavy tests `default()` leaves out: a changed digest then
           # fails there and not in the batch it rides in.
           if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then

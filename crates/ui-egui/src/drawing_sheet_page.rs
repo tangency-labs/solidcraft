@@ -1892,9 +1892,18 @@ struct Only<'a> {
     labels: &'a [u64],
 }
 
-impl Only<'_> {
-    fn keeps(&self, group: &GroupMarks) -> bool {
-        self.owners.contains(&group.owner) || (group.kind == ObjectKind::ViewLabel && self.labels.contains(&group.owner))
+/// Highlight IDs arrive in order. Dragged groups can arrive in sheet order instead.
+/// Decide once per pass, without sorting or copying either list.
+fn owner_lookup(ids: &[u64]) -> impl Fn(u64) -> bool + '_ {
+    let ordered = ids.len() > 1 && ids.is_sorted();
+    move |id| if ordered { ids.binary_search(&id).is_ok() } else { ids.contains(&id) }
+}
+
+impl<'a> Only<'a> {
+    fn group_filter(self) -> impl Fn(&GroupMarks) -> bool + 'a {
+        let owners = owner_lookup(self.owners);
+        let labels = owner_lookup(self.labels);
+        move |group| owners(group.owner) || (group.kind == ObjectKind::ViewLabel && labels(group.owner))
     }
 }
 
@@ -2549,13 +2558,15 @@ impl Marks {
     /// The groups whose marks kept ink holds: those `only` picks (every group without it), less
     /// those of `except`, a detail view's callout left out with `skip_callouts`.
     fn ink_groups<'a>(&'a self, only: Option<Only<'a>>, except: &'a [u64], skip_callouts: bool) -> impl Iterator<Item = (usize, &'a GroupMarks)> {
-        self.picked(only, skip_callouts).filter(move |(_, group)| !except.contains(&group.owner))
+        let excluded = owner_lookup(except);
+        self.picked(only, skip_callouts).filter(move |(_, group)| !excluded(group.owner))
     }
 
     /// The groups `only` picks (every group without it), by index, a detail view's callout left out
     /// with `skip_callouts`.
     fn picked<'a>(&'a self, only: Option<Only<'a>>, skip_callouts: bool) -> impl Iterator<Item = (usize, &'a GroupMarks)> {
-        let keeps = move |group: &GroupMarks| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group));
+        let selected = only.map(Only::group_filter);
+        let keeps = move |group: &GroupMarks| !(skip_callouts && group.callout) && selected.as_ref().is_none_or(|accept| accept(group));
         self.groups.iter().enumerate().filter(move |(_, group)| keeps(group))
     }
 
@@ -2759,10 +2770,7 @@ impl Marks {
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
         let mut dash_budget = MAX_POINTS;
-        let visible_groups = self
-            .groups
-            .iter()
-            .filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)) && !except.contains(&group.owner));
+        let visible_groups = self.ink_groups(only, except, skip_callouts).map(|(_, group)| group);
         for (mark, ink) in visible_groups.flat_map(|group| group.inked(colours)) {
             match mark {
                 Mark::Line { .. } | Mark::Dashed { .. } | Mark::Fill { .. } => {

@@ -1,1 +1,0 @@
-blend: smooth variable rounds on open edges ignore false fit joints, fit separately across radius-law knots to retain arc-length radii on arcs in the first try and in the strips tried after it, and shorten unused run-on after a skin refusal; smooth variable rounds of a whole rim keep their arc-length radii where the fit used to give up at a knot of the radius law (#42139)
