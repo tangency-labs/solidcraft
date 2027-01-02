@@ -15350,7 +15350,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // bare numbers in mm; typed here they are in the design's unit.
             let length = |label: &str, text: &str| {
                 let text = crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
-                s.typed_length_text(&text).ok_or_else(|| {
+                app.viewport.typed_lengths.text(s, &text).ok_or_else(|| {
                     let unit = crate::length_input::unit(&s.doc);
                     format!("{label}: write the unit of each length in `{text}`, as in `1 {unit}`")
                 })

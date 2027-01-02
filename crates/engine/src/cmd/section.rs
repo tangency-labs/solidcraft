@@ -121,6 +121,23 @@ impl Session {
         if made { copy.section_state() } else { on_show }
     }
 
+    /// The saved section that is the section on show, as `inspect.section.list` names it.
+    pub fn saved_section_on_show(&self) -> Option<&SavedSection> {
+        if self.section_folder.is_some() || (self.section.is_empty() && self.section_hidden.is_empty()) {
+            return None;
+        }
+        let on = self.section_state();
+        self.doc.saved_sections.iter().find(|x| {
+            state_of(&shown_section(self, x)).is_ok_and(|st| {
+                st.sources == on.sources
+                    && st.hatch == on.hatch
+                    && same_planes(&st.planes, &on.planes)
+                    && same_planes(&st.hidden, &on.hidden)
+                    && st.slices == on.slices
+            })
+        })
+    }
+
     /// The copy [`Session::section_preview`] tries the change on, and whether it was made.
     pub(crate) fn section_tried(&self, on_show: &SectionState, params: &Value) -> (Session, bool) {
         let mut copy = self.scratch();
@@ -1178,22 +1195,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     let cmd = "inspect.section.list";
-    let on = (s.section_folder.is_none() && !(s.section.is_empty() && s.section_hidden.is_empty())).then(|| s.section_state());
-    let shown = on.and_then(|on| {
-        s.doc
-            .saved_sections
-            .iter()
-            .find(|x| {
-                state_of(&shown_section(s, x)).is_ok_and(|st| {
-                    st.sources == on.sources
-                        && st.hatch == on.hatch
-                        && same_planes(&st.planes, &on.planes)
-                        && same_planes(&st.hidden, &on.hidden)
-                        && st.slices == on.slices
-                })
-            })
-            .map(|x| x.name.clone())
-    });
+    let shown = s.saved_section_on_show().map(|x| x.name.clone());
     let sections = s
         .doc
         .saved_sections
