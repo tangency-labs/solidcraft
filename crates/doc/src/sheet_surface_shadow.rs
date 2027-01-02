@@ -32,7 +32,7 @@
 
 use cad_geom::cylinder::plane_square_through_wall;
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends};
+use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends, without_doubling_back};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
@@ -1563,7 +1563,7 @@ fn cycle_to_segs(
     } else {
         runs
     };
-    let junctions: Vec<Vec2> = runs.iter().filter_map(Run::start).collect();
+    let mut junctions: Vec<Vec2> = runs.iter().filter_map(Run::start).collect();
     let segs: Vec<Seg2> = runs
         .iter()
         .flat_map(|run| match run {
@@ -1578,7 +1578,23 @@ fn cycle_to_segs(
     if segs.is_empty() {
         return Err(broken());
     }
-    Ok(Some((segs, junctions)))
+    // A wall edge-on to the fibers has both its rims on one line of the flat. Where the wall it
+    // meets ends on the farther rim, their edge leads back over that line to the nearer one, and
+    // the rim out over it again: the outline has no side there (#41391).
+    let near = Vec2::new(r.tol, r.tol * scale);
+    let left = without_doubling_back(segs.clone(), closed, near);
+    if left.is_empty() {
+        // Run out and back whole, an open piece bounds nothing; a closed one stays as it is.
+        return Ok(closed.then_some((segs, junctions)));
+    }
+    if left.len() != segs.len() {
+        let on = |j: Vec2, s: &Seg2| {
+            let off = s.point_at(s.closest_param(j).clamp(0.0, 1.0)) - j;
+            off.x.abs() <= near.x && off.y.abs() <= near.y
+        };
+        junctions.retain(|j| left.iter().any(|s| on(*j, s)));
+    }
+    Ok(Some((left, junctions)))
 }
 
 /// Orients an open chain of the outline so that the hole lies on its left, as a boundary loop

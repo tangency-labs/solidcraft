@@ -1,0 +1,1 @@
+boolean: a stepped cut through a sheet metal bend whose low step ends inside the bend leaves the flange above that step standing, where it could take it away to the top (#41391)

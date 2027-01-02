@@ -5077,6 +5077,117 @@ fn a_saved_perforated_sheet_with_a_moved_side_gains_no_holes() {
     }
 }
 
+/// `steps` (from x, to x, up to z) of boxes through the bend of [`bend_of`]'s part, from y = -5 to 8,
+/// joined to one tool and cut at once. `dz` puts them on a part whose sheet lies that much higher.
+fn stepped_cut(s: &mut Session, steps: &[(f64, f64, f64)], dz: f64) -> crate::Result<Value> {
+    for (i, &(x, to, z)) in steps.iter().enumerate() {
+        let mut p = json!({"corner": [x, -5, -10], "length": to - x, "width": 13, "height": z + dz + 10.0, "operation": "new", "body_name": "Tool"});
+        if i > 0 {
+            p = json!({"corner": [x, -5, -10], "length": to - x, "width": 13, "height": z + dz + 10.0, "operation": "join", "targets": ["Tool"]});
+        }
+        run(s, "solid.box", p);
+    }
+    s.execute("solid.combine", &json!({"target": "Plate", "tools": ["Tool"], "operation": "cut"}))
+}
+
+/// What [`stepped_cut`] leaves of a part 3 thick, bent with a radius of 3 (the bend ends at 6). Each
+/// mm of x loses 2 mm of the plate past the bend, the quarter ring between radius 3 and 6 as far
+/// round as the step's height reaches on the outside (the sheet is cut square), and the flange up to
+/// the step. `strips` are the widths and heights as the steps leave them side by side.
+fn left_by_steps(strips: &[(f64, f64)]) -> f64 {
+    let whole = 100.0 * 3.0 * (54.0 + 24.0) + 100.0 * PI / 4.0 * 27.0;
+    let gone = |z: f64| 6.0 + 13.5 * ((6.0 - z) / 6.0).clamp(0.0, 1.0).det_acos() + 3.0 * (z.min(30.0) - 6.0).max(0.0);
+    whole - strips.iter().map(|&(w, z)| w * gone(z)).sum::<f64>()
+}
+
+/// #41391: a stepped cut whose low step ends inside a bend took the flange above that step away to
+/// the top, without a message: 23442.26 mm³ were left, not 24215.16. The outline of the cut ran
+/// along the high step's wall to the bend's inside and back. With the high step ending in the
+/// flange, or a low step on both sides, the cut was refused.
+#[test]
+fn a_step_that_ends_inside_a_bend_leaves_the_flange_above_it() {
+    type Steps = &'static [(f64, f64, f64)];
+    type Strips = &'static [(f64, f64)];
+    let cases: [(Steps, Strips); 6] = [
+        (&[(44.0, 55.0, 30.0), (35.0, 46.0, 4.5)], &[(9.0, 4.5), (11.0, 30.0)]),
+        (&[(45.0, 56.0, 30.0), (54.0, 65.0, 4.5)], &[(11.0, 30.0), (9.0, 4.5)]),
+        (&[(44.0, 55.0, 30.0), (35.0, 46.0, 3.5)], &[(9.0, 3.5), (11.0, 30.0)]),
+        (&[(44.0, 55.0, 20.0), (35.0, 46.0, 4.5)], &[(9.0, 4.5), (11.0, 20.0)]),
+        (&[(44.0, 55.0, 30.0), (35.0, 46.0, 4.5), (53.0, 64.0, 5.5)], &[(9.0, 4.5), (11.0, 30.0), (9.0, 5.5)]),
+        // Two steps in the bend: the wall between them starts and ends in it.
+        (&[(44.0, 55.0, 30.0), (35.0, 46.0, 5.0), (26.0, 36.0, 4.0)], &[(9.0, 4.0), (9.0, 5.0), (11.0, 30.0)]),
+    ];
+    for (steps, strips) in cases {
+        let mut s = bend_of(3.0, 0.44, 3.0);
+        let want = left_by_steps(strips);
+        stepped_cut(&mut s, steps, 0.0).unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{steps:?}: {} vs {want}", exact_volume(&s));
+        // The flat has the same outline, and folds to the same part.
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{steps:?}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// The part of [`a_step_that_ends_inside_a_bend_leaves_the_flange_above_it`] with the sheet on the
+/// other side of its sketch, so that its surface is the bend's outside: cut right before, and still.
+#[test]
+fn a_step_that_ends_inside_a_bend_is_cut_from_a_sheet_facing_out() {
+    let mut s = session();
+    rule(&mut s, "Q", 3.0, 0.44, 3.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate", "flip": true}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 0]], "height": 30}));
+    stepped_cut(&mut s, &[(44.0, 55.0, 31.0), (35.0, 46.0, 4.5)], -3.0).unwrap();
+    let want = left_by_steps(&[(9.0, 4.5), (11.0, 30.0)]);
+    assert!((exact_volume(&s) - want).abs() < 1e-3, "{} vs {want}", exact_volume(&s));
+}
+
+/// The same outline in a flat plate (#41391): an L-shaped hole whose wall at the inner corner leans,
+/// 34 to 36 mm from the edge over the thickness. It takes what its wider end does, and was refused
+/// where that is the face away from the sheet's surface.
+#[test]
+fn a_leaning_wall_at_the_inner_corner_of_a_hole_is_cut() {
+    for lean in [2.0, -2.0] {
+        let mut s = session();
+        rule(&mut s, "Q", 3.0, 0.44, 3.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        let at = |z: f64| 35.0 + lean * (z - 1.5) / 3.0;
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Wedge"}));
+        run(&mut s, "sketch.line", json!({"points": [[20, -1], [at(-1.0), -1], [at(4.0), 4], [20, 4], [20, -1]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 11, "start_offset": 35, "operation": "new", "body_name": "Tool"}));
+        let high = json!({"corner": [44, 20, -1], "length": 11, "width": 30, "height": 5, "operation": "join", "targets": ["Tool"]});
+        run(&mut s, "solid.box", high);
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut"}));
+        let want = 3.0 * (100.0 * 60.0 - 11.0 * 30.0 - 9.0 * 16.0);
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "leaning {lean}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-stepped-cut-in-a-bend-0.73.0.sc` is the part of #41391 as the 0.73.0 release saved it, the
+/// flange gone above the low step: it opens as saved, says that it came out differently, and Undo
+/// shows it with the flange.
+#[test]
+fn a_design_saved_without_the_flange_above_a_step_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-stepped-cut-in-a-bend-0.73.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 23442.2588;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    let want = left_by_steps(&[(9.0, 4.5), (11.0, 30.0)]);
+    assert!((exact_volume(&old) - want).abs() < 1e-3, "rebuilt: {} vs {want}", exact_volume(&old));
+}
+
 /// #39520: a box that takes a whole bend and ends exactly where the bend does, `radius + t` from
 /// the corner, takes no more than the bend. The bend came back whole, without a message. What is
 /// left is the flat of the plate and of the flange, 100 long and `t` thick: 60 and 30 less where

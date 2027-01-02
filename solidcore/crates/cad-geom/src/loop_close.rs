@@ -10,6 +10,7 @@
 //! | [`without_runs_along`] | a chain less what its two ends run along the boundary |
 //! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
 //! | [`unhook_ends`] | a fitted chain whose first and last pieces don't start or end by running backwards |
+//! | [`without_doubling_back`] | an outline less what it runs out along a line and straight back over it |
 //! | [`on_turn_near`] | a point of a roll's chart on the turn a chain is drawn on |
 //!
 //! The boundary is walked in one direction: an outer loop anticlockwise, a hole clockwise, which
@@ -530,6 +531,82 @@ fn unhooked(first: &Seg2, next: &Seg2) -> Option<Seg2> {
     })
 }
 
+/// `segs`, an outline each of whose segments starts where the one before ends, less what it runs
+/// out along a line and straight back over the same line.
+///
+/// Such a stretch holds no area, and on it the outline has no side: a chain with one can be turned
+/// or closed the wrong way round, and the planar booleans refuse a loop with one. It comes from a
+/// wall seen edge-on, whose two rims lie on one line of the chart: where the wall beside it ends on
+/// the farther rim, the outline goes back over the line to the nearer one, and out again.
+///
+/// Two lines count as one where neither leaves the other by more than `tol` as far as they lie
+/// over each other: `tol` along x and along y, for a chart whose axes have units of their own (a
+/// roll's, in mm along it and radians round it). What is left of the two runs from the first one's
+/// start to the second one's end, and is looked at again with the segment before it. Where nothing
+/// is left, the line or cubic before is moved to that end; after any other curve an
+/// opening within `tol` stays. `closed`: the last segment meets the first, and the two are looked
+/// at as well. Arcs and curves that double back are kept as they are. An outline that is all run
+/// out and back gives no segments.
+#[must_use]
+pub fn without_doubling_back(segs: Vec<Seg2>, closed: bool, tol: Vec2) -> Vec<Seg2> {
+    let mut out: Vec<Seg2> = Vec::with_capacity(segs.len());
+    for s in segs {
+        put_on(&mut out, s, tol);
+    }
+    while closed
+        && let [first, .., last] = out.as_slice()
+        && doubles_back(last, first, tol)
+    {
+        let first = out.remove(0);
+        put_on(&mut out, first, tol);
+    }
+    out
+}
+
+/// The vector `v` of the chart in units of `tol` along each axis.
+fn in_units(v: Vec2, tol: Vec2) -> Vec2 {
+    Vec2::new(v.x / tol.x, v.y / tol.y)
+}
+
+/// Puts `next` on the end of the outline `out`, less what it runs back over there.
+fn put_on(out: &mut Vec<Seg2>, mut next: Seg2, tol: Vec2) {
+    while let Some(last) = out.last() {
+        if !doubles_back(last, &next, tol) {
+            break;
+        }
+        let (start, end) = (last.start(), next.end());
+        out.pop();
+        if in_units(end - start, tol).len() <= 1.0 {
+            // All the way back: the outline goes on from where the two set out.
+            if let Some(Seg2::Line { b, .. } | Seg2::Cubic { p3: b, .. }) = out.last_mut() {
+                *b = end;
+            }
+            return;
+        }
+        next = Seg2::Line { a: start, b: end };
+    }
+    out.push(next);
+}
+
+/// Whether line `next` runs back over line `last`, which it follows, each within `tol` of the other
+/// as far as the shorter of the two reaches.
+fn doubles_back(last: &Seg2, next: &Seg2, tol: Vec2) -> bool {
+    let (&Seg2::Line { a, b: turn }, &Seg2::Line { b, .. }) = (last, next) else {
+        return false;
+    };
+    let (out, back) = (in_units(a - turn, tol), in_units(b - turn, tol));
+    let (short, long) = if out.len() <= back.len() {
+        (out, back)
+    } else {
+        (back, out)
+    };
+    short.len() > 1.0
+        && short.dot(long) > 0.0
+        && long
+            .normalized()
+            .is_some_and(|way| way.cross(short).abs() <= 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,5 +1047,141 @@ mod tests {
         let kept = chain;
         unhook_ends(&mut chain);
         assert_eq!(chain, kept);
+    }
+
+    /// A tolerance of 1e-6 along both axes.
+    const TOL: Vec2 = Vec2 { x: 1e-6, y: 1e-6 };
+
+    /// The points of `segs`' lines, end to end.
+    fn corners(segs: &[Seg2]) -> Vec<(f64, f64)> {
+        segs.iter()
+            .map(Seg2::start)
+            .chain(segs.last().map(Seg2::end))
+            .map(|p| (p.x, p.y))
+            .collect()
+    }
+
+    /// The outline of a stepped cut whose low step ends inside a bend (#41391): along the step to
+    /// the high step's wall, back down that wall's line to its nearer rim, and up it again.
+    #[test]
+    fn a_stretch_run_out_and_back_is_taken_out() {
+        let back = lines(&[
+            (35.0, 0.0),
+            (35.0, 9.0),
+            (44.0, 9.0),
+            (44.0, 7.0),
+            (44.0, 40.0),
+        ]);
+        assert_eq!(
+            corners(&without_doubling_back(back, false, TOL)),
+            [(35.0, 0.0), (35.0, 9.0), (44.0, 9.0), (44.0, 40.0)]
+        );
+        // The other way round, the stretch comes at the end of the wall's line.
+        let over = lines(&[
+            (44.0, 40.0),
+            (44.0, 7.0),
+            (44.0, 9.0),
+            (35.0, 9.0),
+            (35.0, 0.0),
+        ]);
+        assert_eq!(
+            corners(&without_doubling_back(over, false, TOL)),
+            [(44.0, 40.0), (44.0, 9.0), (35.0, 9.0), (35.0, 0.0)]
+        );
+    }
+
+    /// A wall between two steps in the bend goes back at both its ends.
+    #[test]
+    fn stretches_one_after_the_other_are_taken_out() {
+        let both = lines(&[
+            (0.0, 9.0),
+            (4.0, 9.0),
+            (4.0, 6.0),
+            (4.0, 8.0),
+            (4.0, 11.0),
+            (9.0, 11.0),
+        ]);
+        assert_eq!(
+            corners(&without_doubling_back(both, false, TOL)),
+            [(0.0, 9.0), (4.0, 9.0), (4.0, 11.0), (9.0, 11.0)]
+        );
+        // Out and all the way back leaves nothing, and the outline goes on.
+        let spike = lines(&[(0.0, 0.0), (5.0, 0.0), (5.0, 3.0), (5.0, 0.0), (8.0, 1.0)]);
+        assert_eq!(
+            corners(&without_doubling_back(spike, false, TOL)),
+            [(0.0, 0.0), (5.0, 0.0), (8.0, 1.0)]
+        );
+    }
+
+    /// A closed outline may start in the middle of such a stretch.
+    #[test]
+    fn a_closed_outline_is_looked_at_across_its_start() {
+        let points = [
+            (4.0, 6.0),
+            (4.0, 20.0),
+            (0.0, 20.0),
+            (0.0, 9.0),
+            (4.0, 9.0),
+            (4.0, 6.0),
+        ];
+        let segs = without_doubling_back(lines(&points), true, TOL);
+        assert_eq!(segs.len(), 4, "{segs:?}");
+        assert!(
+            segs.iter()
+                .zip(segs.iter().cycle().skip(1))
+                .all(|(s, n)| s.end() == n.start()),
+            "{segs:?}"
+        );
+        assert!((Loop2 { segs }.signed_area().abs() - 44.0).abs() < 1e-9);
+    }
+
+    /// Lines that go on, that turn a corner or that come back beside themselves stay.
+    #[test]
+    fn an_outline_that_does_not_double_back_stays() {
+        for points in [
+            vec![(0.0, 0.0), (5.0, 0.0), (9.0, 0.0), (9.0, 4.0)],
+            vec![(0.0, 0.0), (5.0, 0.0), (0.0, 0.01), (0.0, 4.0)],
+        ] {
+            let segs = lines(&points);
+            assert_eq!(without_doubling_back(segs.clone(), false, TOL), segs);
+        }
+        let square = lines(&[(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (0.0, 0.0)]);
+        assert_eq!(without_doubling_back(square.clone(), true, TOL), square);
+    }
+
+    /// On a roll x is in mm and y in radians, a thousandth as much allowed: a wall along y whose two
+    /// rims read 1e-7 mm apart is one line, and one along x whose rims read 1e-7 rad apart is not.
+    #[test]
+    fn each_axis_has_its_own_tolerance() {
+        let roll = Vec2::new(1e-6, 1e-9);
+        let along_y = lines(&[(35.0, 0.9), (44.0, 0.9), (44.0 + 1e-7, 0.7), (44.0, 4.0)]);
+        assert_eq!(
+            corners(&without_doubling_back(along_y, false, roll)),
+            [(35.0, 0.9), (44.0, 0.9), (44.0, 4.0)]
+        );
+        let along_x = lines(&[(9.0, 0.0), (9.0, 1.0), (7.0, 1.0 + 1e-7), (40.0, 1.0)]);
+        assert_eq!(without_doubling_back(along_x.clone(), false, roll), along_x);
+    }
+
+    /// Run out and back whole, nothing is left; and a cubic before such a stretch meets what follows.
+    #[test]
+    fn what_is_left_of_a_whole_way_back_meets() {
+        let there = lines(&[(0.0, 0.0), (5.0, 0.0), (0.0, 0.0)]);
+        assert!(without_doubling_back(there, false, TOL).is_empty());
+        let mut segs = vec![Seg2::Cubic {
+            p0: pt(0.0, 0.0),
+            p1: pt(1.0, 1.0),
+            p2: pt(2.0, 1.0),
+            p3: pt(3.0, 0.0),
+        }];
+        segs.extend(lines(&[
+            (3.0, 0.0),
+            (3.0, 4.0),
+            (3.0 + 5e-7, 0.0),
+            (8.0, 0.0),
+        ]));
+        let left = without_doubling_back(segs, false, TOL);
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].end(), left[1].start());
     }
 }
