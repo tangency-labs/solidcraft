@@ -1,0 +1,101 @@
+{
+  "en": {
+    "ui.thickness_at_end": "Thickness at end",
+    "ui.thickness_at_end_tip": "The thickness at the end point. Empty: the same as at the start.",
+    "ui.varies_across_sheet": "Varies across the surface",
+    "ui.varies_across_sheet_tip": "The thickness changes evenly from the start point, where it is the Thickness above, to the end point, and goes on the same way past them. Flat surfaces only.",
+    "ui.varying_end_point": "End point",
+    "ui.varying_end_tag": "End",
+    "ui.varying_needs_points": "select the start point and the end point first",
+    "ui.varying_point_tip": "A corner, a middle, a center, a sketch or construction point, or any place on a face.",
+    "ui.varying_start_point": "Start point",
+    "ui.varying_start_tag": "Start"
+  },
+  "en-GB": {
+    "ui.varying_point_tip": "A corner, a middle, a centre, a sketch or construction point, or any place on a face."
+  },
+  "ar": {
+    "ui.thickness_at_end": "السُمك عند النهاية",
+    "ui.thickness_at_end_tip": "السُمك عند نقطة النهاية. إذا كان فارغًا: كما عند البداية.",
+    "ui.varies_across_sheet": "يتغير عبر السطح",
+    "ui.varies_across_sheet_tip": "يتغير السُمك بانتظام من نقطة البداية، حيث يساوي السُمك أعلاه، إلى نقطة النهاية، ويستمر بالطريقة نفسها بعدهما. للأسطح المستوية فقط.",
+    "ui.varying_end_point": "نقطة النهاية",
+    "ui.varying_end_tag": "النهاية",
+    "ui.varying_needs_points": "حدد نقطة البداية ونقطة النهاية أولاً",
+    "ui.varying_point_tip": "زاوية أو منتصف أو مركز أو نقطة رسم أو نقطة إنشاء، أو أي موضع على وجه.",
+    "ui.varying_start_point": "نقطة البداية",
+    "ui.varying_start_tag": "البداية"
+  },
+  "de": {
+    "ui.thickness_at_end": "Dicke am Ende",
+    "ui.thickness_at_end_tip": "Die Dicke am Endpunkt. Leer: wie am Anfang.",
+    "ui.varies_across_sheet": "Ändert sich über den Flächenkörper",
+    "ui.varies_across_sheet_tip": "Die Dicke ändert sich gleichmäßig vom Anfangspunkt, wo sie die Dicke oben ist, bis zum Endpunkt und geht darüber hinaus ebenso weiter. Nur ebene Flächenkörper.",
+    "ui.varying_end_point": "Endpunkt",
+    "ui.varying_end_tag": "Ende",
+    "ui.varying_needs_points": "zuerst den Anfangspunkt und den Endpunkt wählen",
+    "ui.varying_point_tip": "Eine Ecke, eine Mitte, ein Mittelpunkt, ein Skizzen- oder Konstruktionspunkt oder eine beliebige Stelle auf einer Fläche.",
+    "ui.varying_start_point": "Anfangspunkt",
+    "ui.varying_start_tag": "Anfang"
+  },
+  "he": {
+    "ui.thickness_at_end": "העובי בסוף",
+    "ui.thickness_at_end_tip": "העובי בנקודת הסוף. ריק: כמו בהתחלה.",
+    "ui.varies_across_sheet": "משתנה לרוחב המשטח",
+    "ui.varies_across_sheet_tip": "העובי משתנה באופן אחיד מנקודת ההתחלה, שבה הוא העובי שלמעלה, עד נקודת הסוף, וממשיך כך גם מעבר להן. משטחים מישוריים בלבד.",
+    "ui.varying_end_point": "נקודת סוף",
+    "ui.varying_end_tag": "סוף",
+    "ui.varying_needs_points": "יש לבחור קודם את נקודת ההתחלה ואת נקודת הסוף",
+    "ui.varying_point_tip": "פינה, אמצע, מרכז, נקודת סקיצה או נקודת בנייה, או כל מקום על פאה.",
+    "ui.varying_start_point": "נקודת התחלה",
+    "ui.varying_start_tag": "התחלה"
+  },
+  "ja": {
+    "ui.thickness_at_end": "終点の厚み",
+    "ui.thickness_at_end_tip": "終点での厚み。空欄の場合は始点と同じです。",
+    "ui.varies_across_sheet": "サーフェス全体で変化",
+    "ui.varies_across_sheet_tip": "厚みは、上の厚みになる始点から終点まで均等に変化し、その先も同じ割合で続きます。平らなサーフェスだけで使えます。",
+    "ui.varying_end_point": "終点",
+    "ui.varying_end_tag": "終端",
+    "ui.varying_needs_points": "先に始点と終点を選択してください",
+    "ui.varying_point_tip": "頂点、中点、中心、スケッチの点、コンストラクション点、または面上の任意の位置。",
+    "ui.varying_start_point": "始点",
+    "ui.varying_start_tag": "始端"
+  },
+  "ko": {
+    "ui.thickness_at_end": "끝의 두께",
+    "ui.thickness_at_end_tip": "끝점에서의 두께입니다. 비워 두면 시작과 같습니다.",
+    "ui.varies_across_sheet": "곡면 전체에서 변화",
+    "ui.varies_across_sheet_tip": "두께가 위의 두께인 시작점에서 끝점까지 고르게 변하고, 그 너머로도 같은 비율로 이어집니다. 평평한 곡면에서만 됩니다.",
+    "ui.varying_end_point": "끝점",
+    "ui.varying_end_tag": "끝",
+    "ui.varying_needs_points": "먼저 시작점과 끝점을 선택하세요",
+    "ui.varying_point_tip": "꼭짓점, 중간점, 중심, 스케치 점, 구성 점 또는 면 위의 아무 위치.",
+    "ui.varying_start_point": "시작점",
+    "ui.varying_start_tag": "시작"
+  },
+  "vi": {
+    "ui.thickness_at_end": "Độ dày ở cuối",
+    "ui.thickness_at_end_tip": "Độ dày tại điểm cuối. Để trống: giống như ở đầu.",
+    "ui.varies_across_sheet": "Thay đổi trên bề mặt",
+    "ui.varies_across_sheet_tip": "Độ dày thay đổi đều từ điểm đầu, nơi nó bằng Độ dày ở trên, đến điểm cuối, và tiếp tục như vậy ở bên ngoài. Chỉ dùng cho bề mặt phẳng.",
+    "ui.varying_end_point": "Điểm cuối",
+    "ui.varying_end_tag": "Cuối",
+    "ui.varying_needs_points": "hãy chọn điểm đầu và điểm cuối trước",
+    "ui.varying_point_tip": "Một góc, trung điểm, tâm, điểm phác thảo hoặc điểm dựng, hoặc vị trí bất kỳ trên một mặt.",
+    "ui.varying_start_point": "Điểm đầu",
+    "ui.varying_start_tag": "Đầu"
+  },
+  "zh": {
+    "ui.thickness_at_end": "终点厚度",
+    "ui.thickness_at_end_tip": "终点处的厚度。留空则与起点相同。",
+    "ui.varies_across_sheet": "在曲面上变化",
+    "ui.varies_across_sheet_tip": "厚度从起点（即上方的厚度）均匀变化到终点，并在两点之外按同样的比例继续。仅限平整的曲面。",
+    "ui.varying_end_point": "终点",
+    "ui.varying_end_tag": "终点",
+    "ui.varying_needs_points": "请先选择起点和终点",
+    "ui.varying_point_tip": "角点、中点、圆心、草图点或构造点，或面上的任意位置。",
+    "ui.varying_start_point": "起点",
+    "ui.varying_start_tag": "起点"
+  }
+}
