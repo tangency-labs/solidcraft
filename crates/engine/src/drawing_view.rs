@@ -733,6 +733,13 @@ impl Choice {
         Choice { pose, study, ..self.clone() }
     }
 
+    /// The same choice with its modelled threads cut, as they are in the design, whether or not its view
+    /// draws them as symbols: the key of the session to read a shape or a mass from. The bodies of a copy
+    /// with thread symbols lack the threads' grooves ([`copy_for`]).
+    pub fn with_threads_cut(&self) -> Choice {
+        Choice { thread_symbols: false, ..self.clone() }
+    }
+
     /// Whether it draws the design as it places its parts, as the default choice does.
     pub fn is_placed(&self) -> bool {
         self.configuration.is_none() && self.exploded == Exploded::Assembled && self.pose.is_empty() && self.study.is_none() && !self.thread_symbols

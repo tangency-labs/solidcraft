@@ -2040,6 +2040,67 @@ fn a_sheet_of_the_active_configuration_makes_no_copy_of_the_design() {
     assert_eq!(read(&s), (0, 0), "both of the active configuration by its name");
 }
 
+/// A view that draws its modelled threads as symbols is told the mass its configuration has with them cut, as
+/// the title block prints it (#43638): `Same` has nothing to list, alone or beside a view with the threads
+/// cut, whichever of the two has the symbols, and `Long` has the mass the sheet prints once it is active.
+///
+/// By hand, for steel of 7.85 g/cm³: a rod 64 mm across loses to an M64x6 thread, in each pitch P = 6, a
+/// ring as deep as 5H/8 (H = P√3/2), 7P/8 wide at the surface and P/4 at its root.
+#[test]
+fn a_view_with_thread_symbols_is_read_with_its_threads_cut_in_another_configuration() {
+    let by_hand = |length: f64| {
+        let (pitch, pi) = (6.0, std::f64::consts::PI);
+        let (wide, narrow, deep) = (7.0 * pitch / 8.0, pitch / 4.0, 5.0 / 8.0 * pitch * 3f64.sqrt() / 2.0);
+        let middle = 32.0 - deep / 3.0 * (wide + 2.0 * narrow) / (wide + narrow);
+        let ring = (wide + narrow) / 2.0 * deep * 2.0 * pi * middle;
+        format!("{:.2} kg", (pi * 32.0 * 32.0 - ring / pitch) * length * 7.85e-6)
+    };
+    let (short, long) = (by_hand(24.0), by_hand(36.0));
+    assert_eq!((short.as_str(), long.as_str()), ("0.54 kg", "0.81 kg"), "0.61 kg and 0.91 kg with no thread cut");
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "24 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": "l", "body_name": "Rod"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "config.configure", json!({"params": ["l"]}));
+    for (name, length) in [("Same", "24 mm"), ("Long", "36 mm")] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"l": length}}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let mass = |s: &mut Session| {
+        let cells = run(s, "drawing.inspect", json!({}))["sheets"][0]["title_block_cells"].clone();
+        cells.as_array().unwrap().iter().find(|cell| cell["name"] == "mass").unwrap()["text"].clone()
+    };
+    assert_eq!(mass(&mut s), short);
+
+    let base = |x: f64| json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": "Same"});
+    let set = |s: &mut Session, view: &Value, set: Value| run(s, "drawing.view.edit", json!({"view": view, "set": set}));
+    let first = run(&mut s, "drawing.view.base", base(100.0))["view"].clone();
+    set(&mut s, &first, json!({"thread_symbols": true}));
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "alone: {reply}");
+    let second = run(&mut s, "drawing.view.base", base(200.0))["view"].clone();
+    for (cut, symbols) in [(&second, &first), (&first, &second)] {
+        set(&mut s, cut, json!({"thread_symbols": null}));
+        set(&mut s, symbols, json!({"thread_symbols": true}));
+        let reply = checked(&mut s, json!({}));
+        assert!(of_kind(&reply, "other_configuration").is_empty(), "beside a view with the threads cut: {reply}");
+    }
+
+    for view in [&first, &second] {
+        set(&mut s, view, json!({"configuration": "Long"}));
+    }
+    let why = other_why(&checked(&mut s, json!({})), &sheet);
+    let told = format!(
+        "its mass is \"{short}\", from the active configuration `Default`, but every view on the sheet shows `Long`, where it is \"{long}\":"
+    );
+    assert!(why.starts_with(&told), "{why}");
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Long"})));
+    assert_eq!(mass(&mut s), long, "as the sheet prints once `Long` is active");
+}
+
 /// A configuration with the same numbers has nothing to list. Views of two others are listed with both
 /// names, where the number is neither's; and a list that lacks the part the views show says so (#43638).
 #[test]
