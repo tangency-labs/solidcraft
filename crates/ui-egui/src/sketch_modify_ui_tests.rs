@@ -258,6 +258,77 @@ fn spatial_move_axis_arrows_lock_the_other_coordinates_and_obey_snap() {
     }
 }
 
+/// Two lines from a corner at (5, 5), 40 mm along X and 30 mm along Y, seen from the top with the
+/// corner picked for Move/Copy: its X and Y arrows lie along the lines.
+fn corner_between_two_lines(spatial: bool) -> Harness {
+    let mut h = Harness::new();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[45, 5], [5, 5], [5, 35]]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.camera", json!({"target": [5, 15, 0], "distance": 160}));
+    h.settle();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    h.step(&json!({"click": {"sketch": [5, 5]}})).unwrap();
+    if spatial {
+        h.app.dialog.as_mut().unwrap().extra.insert("spatial_mode".into(), json!(true));
+    }
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().inputs[0].items.as_slice(), [Sel::SketchPoint { .. }]), "the corner is picked");
+    h
+}
+
+/// An arrow that lies along a line nobody picked still drags (#46335), with the flat handles and
+/// with the 3D manipulator. Just beside the arrow, a click still picks the line.
+#[test]
+fn a_move_arrow_drags_where_it_lies_along_an_unpicked_line() {
+    for spatial in [false, true] {
+        for (axis, name) in [(0, "move_x"), (1, "move_y")] {
+            let mut h = corner_between_two_lines(spatial);
+            let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+            let [x, y] = h.at(&json!({"handle": name})).unwrap();
+            let to = if axis == 0 { [x + 60.0, y] } else { [x, y - 60.0] };
+            h.step(&json!({"move": [x, y]})).unwrap();
+            assert!(matches!(h.app.viewport.hover, Some(crate::viewport::Hit::SketchCurve { .. })), "{name}: the line lies under the arrow");
+            h.step(&json!({"drag": [[x, y], to]})).unwrap();
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs[0].items, picked, "{name}, 3D {spatial}: the drag picks nothing");
+            let command = apply_commands(&h.app, d).unwrap_or_else(|e| panic!("{name}, 3D {spatial}: the arrow did not move the corner: {e}"));
+            let by = if spatial { &command[0].1["spatial"]["translate"] } else { &command[0].1["translate"] };
+            let by = [by[0].as_f64().unwrap(), by[1].as_f64().unwrap()];
+            assert!(by[axis] > 1.0 && by[1 - axis].abs() < 1e-9, "{name}, 3D {spatial}: {by:?}");
+        }
+    }
+
+    let mut h = corner_between_two_lines(false);
+    let [x, y] = h.at(&json!({"handle": "move_x"})).unwrap();
+    h.step(&json!({"click": [x, y + 7.0]})).unwrap();
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(items.as_slice(), [Sel::SketchPoint { .. }, Sel::SketchCurve { .. }]), "{items:?}");
+}
+
+/// A line that only crosses an arrow keeps its pick there: the opposite side of a rectangle,
+/// clicked at its middle, under the arrow of the side picked first.
+#[test]
+fn a_click_picks_a_line_that_crosses_a_move_arrow() {
+    let mut h = rectangle();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.camera", json!({"target": [5, 10, 0], "distance": 160}));
+    h.settle();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    h.step(&json!({"click": {"sketch": [10, 0]}})).unwrap();
+    h.frames(3);
+    let [x, y] = h.at(&json!({"sketch": [10, 10]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let d = h.app.dialog.as_ref().unwrap();
+    let triad = crate::canvas::sketch_move_triad(&h.app, d, Vec3::new(10.0, 0.0, 0.0)).unwrap();
+    assert!(crate::gizmo::arrow_at(&proj, &triad, egui::pos2(x as f32, y as f32)).is_some(), "the Y arrow crosses the upper side");
+    h.step(&json!({"click": [x, y]})).unwrap();
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items.len(), 2, "both sides are picked: {items:?}");
+}
+
 /// Each ring rotates about its world axis and follows the sketch Snap setting.
 #[test]
 fn spatial_move_rotation_rings_turn_about_each_world_axis() {

@@ -943,10 +943,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                 if spatial { crate::sketch_move_ui::triad(app, d) } else { sketch_move_triad(app, d, pivot?) }
             };
             let (mut dragged, mut released) = (false, false);
-            // An entity pick comes first, except when the anchor is being placed.
+            // An entity pick comes first, except when the anchor is being placed, and except on an
+            // arrow the curve runs along: a line under the whole arrow would leave no place to drag it by.
             let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
             let unpicked = match &app.viewport.hover {
-                Some(crate::viewport::Hit::SketchCurve { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchCurve { id: p, .. } if p == id)),
+                Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) => {
+                    !picked.iter().any(|s| matches!(s, Sel::SketchCurve { id: p, .. } if p == id))
+                        && !triad(&d).is_some_and(|t| covers_arrow(app, ui, proj, &t, *sketch, id))
+                }
                 Some(crate::viewport::Hit::SketchPoint { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchPoint { id: p } if p == id)),
                 _ => false,
             };
@@ -1198,6 +1202,39 @@ pub(crate) fn sketch_move_triad(app: &SolveApp, d: &Dialog, pivot: Vec3) -> Opti
         frame: [px, py, pn],
         axes: [true, true, *three_d],
         rings: [false, false, true],
+    })
+}
+
+/// How near a curve of the sketch being edited the pointer picks it (screen points).
+const SKETCH_CURVE_REACH: f32 = 8.0;
+
+/// Whether the curve `id` under the pointer runs along the arrow there, however long it is: so near
+/// the arrow's direction that, going on, its picks would take the arrow from end to end. A curve
+/// that crosses the arrow takes only a part of it.
+fn covers_arrow(app: &SolveApp, ui: &egui::Ui, proj: &Proj, t: &crate::gizmo::Triad, sketch: u64, id: &str) -> bool {
+    use solidcraft_kernel::form_maths::{pixel_component, pixel_distance};
+    // Where the handles take a press: where it began, else under the pointer.
+    let at = ui.input(|i| i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten().or_else(|| i.pointer.hover_pos()));
+    let Some((p, [base, tip])) = at.and_then(|p| Some((p, crate::gizmo::arrow_at(proj, t, p)?))) else { return false };
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sketch) else { return false };
+    let parts = if let Some(i) = ss.sketch.curve_index(id) {
+        crate::sketch_display::curve_sample(app, sketch, i, &ss.plane, proj).parts.clone()
+    } else if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
+        vec![w.pts.clone()]
+    } else {
+        return false;
+    };
+    let nearest = parts
+        .iter()
+        .flat_map(|part| part.windows(2))
+        .filter_map(|w| proj.to_screen(w[0]).zip(proj.to_screen(w[1])))
+        .filter(|(a, b)| a != b)
+        .min_by(|(a, b), (c, d)| to_segment(p, *a, *b).total_cmp(&to_segment(p, *c, *d)));
+    // At an angle v to the arrow the curve takes 2 * reach / sin v of it.
+    nearest.is_some_and(|(a, b)| {
+        let across = pixel_component((b - a).into(), (tip - base).rot90().into()).abs();
+        across <= 2.0 * SKETCH_CURVE_REACH * pixel_distance(a.into(), b.into())
     })
 }
 

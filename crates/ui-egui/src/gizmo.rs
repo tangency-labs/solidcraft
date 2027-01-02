@@ -370,6 +370,13 @@ pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
 }
 
+/// The arrow a press at `p` takes, if any: its two ends on screen.
+pub(crate) fn arrow_at(proj: &Proj, t: &Triad, p: Pos2) -> Option<[Pos2; 2]> {
+    let sh = mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX))?;
+    let Some(Handle::Axis(i)) = hit(&sh, p) else { return None };
+    sh.arrows.iter().find(|a| a.0 == i).map(|(_, a, b, _)| [*a, *b])
+}
+
 /// How far the triad's handles go to be in reach: nowhere while `centre` shows in the view, else
 /// to the place in `room` (the view free of panels) nearest to it, the arrows clear of its edge.
 pub(crate) fn way_into_view(proj: &Proj, centre: Vec3, room: egui::Rect) -> Vec3 {
