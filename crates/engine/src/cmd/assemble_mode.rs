@@ -57,6 +57,7 @@ const GEOMETRY: &[&str] = &[
     "scan",
     "gear",
     "pulley",
+    "relief_groove",
     "shaft_spline",
 ];
 

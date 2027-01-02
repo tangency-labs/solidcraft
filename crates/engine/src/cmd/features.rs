@@ -1878,6 +1878,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
             )
         }
+        // A relief groove's shoulder edge is found again as a blend's edges are (#36469), choosing the body in
+        // the same own-component-first order that rebuild uses.
+        FeatureKind::ReliefGroove { edge, body, .. } => {
+            let st = s.model.state();
+            solidcraft_doc::relief_groove_edge_picks(&st, s.active_component, edge.0, body.as_deref())
+        }
         // A path along a body's edges follows each edge by name, as a blend does (#35212).
         kind if kind.edge_path().is_some() => (Vec::new(), solidcraft_doc::edge_path_names(&s.doc, &s.model.state(), s.active_component, kind)),
         // Sheet metal edges are named by the sheet model.

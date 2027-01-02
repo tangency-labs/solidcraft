@@ -10907,6 +10907,7 @@ impl Feature {
                 | FeatureKind::Chamfer { body: None, .. }
                 | FeatureKind::VertexChamfer { body: None, .. }
                 | FeatureKind::Dogbone { body: None, .. }
+                | FeatureKind::ReliefGroove { body: None, .. }
                 | FeatureKind::Shell { body: None, .. }
                 | FeatureKind::Dome { body: None, .. }
                 | FeatureKind::Draft { body: None, .. }
@@ -42749,10 +42750,13 @@ pub(crate) mod loft_shape;
 mod net_edit;
 #[path = "eval_release.rs"]
 mod release;
+#[path = "eval_relief_groove.rs"]
+mod relief_groove;
 #[path = "eval_shaft_spline.rs"]
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
+pub use relief_groove::{relief_groove_edge_picks, relief_groove_resolved_edge, relief_groove_seat_at};
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
@@ -46864,6 +46868,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
+        FeatureKind::ReliefGroove { .. } => relief_groove::eval(doc, vals, f, st, warning),
         FeatureKind::ShaftSpline { .. } => shaft_spline::eval(vals, f, st, warning),
         FeatureKind::Shell { faces, thickness, body, direction, tangent_chain } => {
             let t = val(vals, thickness, Kind::Length)?;

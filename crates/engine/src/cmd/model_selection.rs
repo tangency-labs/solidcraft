@@ -1,5 +1,5 @@
-//! How model commands take the current selection (#5501): edges for Fillet and Chamfer, faces
-//! for Shell and Draft, one face for Press Pull, sketch profiles for Extrude and Revolve, a plane
+//! How model commands take the current selection (#5501): edges for Fillet and Chamfer, one edge
+//! for Relief Groove, faces for Shell and Draft, one face for Press Pull, sketch profiles for Extrude and Revolve, a plane
 //! or a face for Create Sketch. Each gives the parameters the selection fills in; these commands
 //! open a dialog, which takes the selection and asks for the rest (a radius, a distance). Menus
 //! offer a command for the selection only when its hook here gives parameters
@@ -58,6 +58,12 @@ pub(super) fn blend_edges(s: &Session) -> Option<Value> {
 /// Faces of one body: Shell and Draft.
 pub(super) fn body_faces(s: &Session) -> Option<Value> {
     faces(s)
+}
+
+/// One edge: a Relief Groove's shoulder edge.
+pub(super) fn one_edge(s: &Session) -> Option<Value> {
+    let [Sel::Edge { body, point, .. }] = s.selection.as_slice() else { return None };
+    s.active_sketch.is_none().then(|| json!({"edge": xyz(point), "body": body}))
 }
 
 /// One face: Press Pull.

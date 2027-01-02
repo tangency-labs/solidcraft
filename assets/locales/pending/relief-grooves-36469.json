@@ -1,0 +1,32 @@
+{
+  "en": {
+    "cmd.relief_groove.insert": "Relief Groove"
+  },
+  "ar": {
+    "cmd.relief_groove.insert": "أخدود تحرير"
+  },
+  "de": {
+    "cmd.relief_groove.insert": "Freistich"
+  },
+  "es": {
+    "cmd.relief_groove.insert": "Ranura de alivio"
+  },
+  "fr": {
+    "cmd.relief_groove.insert": "Gorge de dégagement"
+  },
+  "he": {
+    "cmd.relief_groove.insert": "חריץ שחרור"
+  },
+  "ja": {
+    "cmd.relief_groove.insert": "逃げ溝"
+  },
+  "ko": {
+    "cmd.relief_groove.insert": "릴리프 홈"
+  },
+  "vi": {
+    "cmd.relief_groove.insert": "Rãnh thoát dao"
+  },
+  "zh": {
+    "cmd.relief_groove.insert": "退刀槽"
+  }
+}

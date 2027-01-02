@@ -459,6 +459,7 @@ mod point_cloud_deviation;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
+mod relief_groove;
 pub mod scale_size;
 pub(crate) mod scan_align;
 mod scan_mesh;
@@ -1222,6 +1223,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(gears::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
+    v.extend(relief_groove::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
     v.extend(assembly_stability::COMMANDS.iter());

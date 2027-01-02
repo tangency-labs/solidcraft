@@ -3567,6 +3567,31 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.edge_refs = refs;
         nf.edge_names = names;
     }
+    // New shoulder edge for a Relief Groove (or edge re-sent at the same coordinates, as for a
+    // broken reference re-picked via #16661): remember where it sits now, keeping the saved name
+    // and reference when the same trusted edge is still there (#31498).
+    if let (FeatureKind::ReliefGroove { edge: a, body, .. }, FeatureKind::ReliefGroove { edge: b, body: was, .. }) = (&nf.kind, &f.kind)
+        && (a != b || body != was || sets_path(set, "edge"))
+    {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "picked edge"));
+        }
+        s.flush_deferred_edits();
+        let before = s.model.state_before(id);
+        let point = a.0;
+        let kept = body == was && b.0.dist(point) < 1e-9 && {
+            let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+            solidcraft_doc::trusted_edge_name(&f, 0, point).is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, point).is_ok()))
+        };
+        if kept {
+            nf.edge_refs = f.edge_refs.clone();
+            nf.edge_names = f.edge_names.clone();
+        } else {
+            let (refs, names) = solidcraft_doc::relief_groove_edge_picks(&before, nf.component, point, body.as_deref());
+            nf.edge_refs = refs;
+            nf.edge_names = names;
+        }
+    }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
     if let Some(path) = nf.kind.edge_path() {
@@ -7293,6 +7318,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         .chain(super::living_hinge::COMMANDS)
         .chain(super::solid_sweep::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
+        .chain(super::relief_groove::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
@@ -8081,6 +8107,19 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
                 *point = json!([now.x, now.y, now.z]);
             }
         }
+    }
+    // A Relief Groove redefined with its stored edge point keeps following its saved shoulder edge when an
+    // upstream diameter or position change moved that edge (#36469): resolve the unchanged pick through its
+    // saved lasting identity on `model_before` so the constructor validates and re-captures the current shoulder.
+    if let FeatureKind::ReliefGroove { edge: stored, body, .. } = &old.kind
+        && cid == "relief_groove.insert"
+        && let named = params.get("body").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty())
+        && named == body.as_ref().map(|b| b.0.as_str())
+        && params.get("edge").and_then(crate::params::vec3).is_some_and(|p| p.dist(stored.0) < 1e-9)
+        && let Some(now) = solidcraft_doc::relief_groove_resolved_edge(&s.doc, &model_before, &old)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("edge".into(), json!([now.x, now.y, now.z]));
     }
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).

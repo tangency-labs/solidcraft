@@ -192,6 +192,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "relief_groove.insert",
+            reason: "it has no window yet: it is called with its parameters, from a script or an agent",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.fillet.edit",
             reason: "takes rounds already in the sketch and has no window yet",
         })
