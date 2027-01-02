@@ -5017,14 +5017,20 @@ impl FilletSession<'_> {
         let mut along: Vec<Curve> = Vec::new();
         let mut void_loops: Vec<Curve> = Vec::new();
         let mut cuts_behind_protrusion_face: Option<FaceId> = None;
+        let mut blended_faces: BTreeSet<FaceId> = BTreeSet::new();
+        for &e in blended_edges {
+            blended_faces.extend(edge::faces(self.objects.target, e, None)?);
+        }
         for &f in &target_faces {
             let mut rails = Vec::new();
             let mut own_convex_rails: Vec<(EdgeId, bool)> = Vec::new();
             let mut cliff_rails = Vec::new();
             let rim = continued_walls.get(&f);
-            // (SolidCraft #46596) the other pieces of a flat face that lines cut in pieces: the
-            // first piece a rail lies on is carried on to it for all of them
-            let mut beside = if on_faces.iter().any(|on| on.contains(&f)) {
+            // (SolidCraft #46596) the other pieces of a flat end face that lines cut in pieces: the
+            // first piece a rail lies on is carried on to it for all of them. A face beside a
+            // blended edge is carried on alone: how far the blend goes past it is another choice
+            let ends_here = on_faces.iter().any(|on| on.contains(&f));
+            let mut beside = if ends_here && !blended_faces.contains(&f) {
                 flat_pieces(k, self.objects.target, f, tol, face_tangency)?
             } else {
                 Vec::new()

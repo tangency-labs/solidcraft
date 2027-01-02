@@ -3081,19 +3081,15 @@ pub(crate) fn band_breaks_through_the_part_cached(
     if !cache.faces.iter().any(|face| faces.decides(face.id)) {
         return Ok(None);
     }
-    // (SolidCraft #46596) a flat face that lines cut in pieces is one face here as well
+    // (SolidCraft #46596) a flat end face that lines cut in pieces is one face here as well
     let tangency_tol = solver.base().tangency_tolerance();
     let flat_tol = target.tolerance();
+    let blended = edge::faces(target, edge_id, None)?;
     for f in faces.skip.clone() {
-        faces
-            .skip
-            .extend(flat_pieces(k, target, f, flat_tol, tangency_tol)?);
-    }
-    for f in edge::faces(target, edge_id, None)? {
-        for piece in flat_pieces(k, target, f, flat_tol, tangency_tol)? {
-            for e in face::p4::edges(target, piece, None, false, None)? {
-                faces.reached.extend(edge::faces(target, e, None)?);
-            }
+        if !blended.contains(&f) {
+            faces
+                .skip
+                .extend(flat_pieces(k, target, f, flat_tol, tangency_tol)?);
         }
     }
     if !cache.faces.iter().any(|face| faces.decides(face.id)) {

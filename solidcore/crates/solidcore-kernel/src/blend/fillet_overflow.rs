@@ -1877,6 +1877,12 @@ pub fn extend(
             }
         }
     }
+    let own = face::p4::edges(target, f, None, false, None)?;
+    let own_edges: Vec<EdgeId> = face_edges
+        .iter()
+        .copied()
+        .filter(|e| own.contains(e))
+        .collect();
 
     let run = |i: usize| -> Result<&OffRun> { runs.get(i).ok_or_else(|| null_defect(CHAIN_RUNS)) };
     let mut extensions = Vec::new();
@@ -1954,7 +1960,12 @@ pub fn extend(
             if cross.is_some() {
                 continue;
             }
-            let found = side_lines_through(k, target, &face_edges, end, blended, 10.0 * tol)?;
+            // (the face's own side edges first: a side edge of another piece counts only where the
+            // rail runs on past that piece)
+            let mut found = side_lines_through(k, target, &own_edges, end, blended, 10.0 * tol)?;
+            if found.is_empty() && !beside.is_empty() {
+                found = side_lines_through(k, target, &face_edges, end, blended, 10.0 * tol)?;
+            }
             if found.is_empty() {
                 return Ok(ExtendOutcome::Refused(
                     "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",

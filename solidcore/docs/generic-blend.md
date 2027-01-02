@@ -842,7 +842,8 @@ Its pieces are therefore read together: the End's face and every face its plane 
 a smooth edge (`band_room::flat_pieces`). The side edge runs on past a line that ends on it, the end
 section is classified on each piece, and the face under the post is bounded by the outline of the
 pieces together, which the lines are no part of. Only a blend that takes material off is judged this
-way; a concave blend's End keeps to its one end face. Test:
+way; a concave blend's End keeps to its one end face, and a face beside the blended edge is
+not joined with its pieces. Test:
 `solidcore-ops/tests/blend_chamfer_corner.rs` `a_post_past_a_line_on_the_end_face_is_left_whole`.
 
 **An End whose end face runs on into the next face.** A slot through a plate and the wall on it, the
