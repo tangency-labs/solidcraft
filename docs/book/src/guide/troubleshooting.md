@@ -196,6 +196,22 @@ system then resets the GPU. SolidCraft already builds bodies on the CPU on the A
 D300/D500/D700 (Mac Pro 2013). On another GPU that does this, start SolidCraft with
 `SOLIDCRAFT_CPU_TESS=1` set to build bodies on the CPU, and open an issue with the GPU's name.
 
+## Section Analysis freezes an Intel Mac with an AMD graphics card
+
+On some Intel Macs with an AMD Radeon graphics card, showing a cut with **Section Analysis** can
+freeze SolidCraft or the whole Mac. macOS may then go back to the login window or restart, and
+unsaved work in every open app is lost. It has been reported with the Radeon Pro 455, 560 and 580,
+also with a design that is only a box. The cause isn't known yet.
+
+On such a Mac, save your work in every app before you use Section Analysis, or don't use it until
+this is fixed. To see every graphics card a Mac has, hold Option, choose Apple menu › System
+Information, then Graphics/Displays: a MacBook Pro can have two, and About This Mac may show only the
+one in use.
+
+The reports are [#36939](https://github.com/tangency-labs/solidcraft/issues/36939) and
+[#33869](https://github.com/tangency-labs/solidcraft/issues/33869). If it happens on your Mac, add
+the graphics card, the macOS version and the SolidCraft version there.
+
 ## The interface looks blurry on Linux with display scaling
 
 On Linux, SolidCraft runs through XWayland whenever an X display is available, because file

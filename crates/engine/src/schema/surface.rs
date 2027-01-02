@@ -412,6 +412,9 @@ pub struct UntrimFace(pub Value);
 impl<'de> Deserialize<'de> for UntrimFace {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let face = Value::deserialize(d)?;
+        if face.is_array() {
+            return Err(D::Error::custom(whole(UNTRIM_FACE_LIST)));
+        }
         if !face.get("body").is_some_and(Value::is_string) {
             return Err(D::Error::custom(whole("`face.body` must name a body")));
         }
@@ -435,6 +438,55 @@ impl JsonSchema for UntrimFace {
             "type": "object",
             "required": ["body", "point"],
             "properties": {"body": {"type": "string"}, "point": point_schema(generator)}
+        })
+    }
+}
+
+/// The handler's message for a list given as Untrim's `face`.
+pub(crate) const UNTRIM_FACE_LIST: &str = "`face` takes one {body, point}: give several faces as `faces`";
+/// The handler's message for Untrim's `faces` that isn't a list of 1 to [`MAX_UNTRIM_FACES`]
+/// faces, each `{body, point}`.
+pub(crate) const UNTRIM_FACES_FORM: &str = "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face";
+/// The most faces one Untrim takes.
+pub(crate) const MAX_UNTRIM_FACES: usize = 1000;
+
+/// Untrim's `faces` (#34052): 1 to 1000 faces, each `{body, point}`, read as the handler reads
+/// them, with its message. Whether each body exists stays the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UntrimFaces(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for UntrimFaces {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Array(faces)
+                if (1..=MAX_UNTRIM_FACES).contains(&faces.len())
+                    && faces.iter().all(|f| f.get("body").is_some_and(Value::is_string) && f.get("point").and_then(params::vec3).is_some()) =>
+            {
+                Ok(UntrimFaces(faces))
+            }
+            _ => Err(D::Error::custom(whole(UNTRIM_FACES_FORM))),
+        }
+    }
+}
+
+impl JsonSchema for UntrimFaces {
+    fn schema_name() -> Cow<'static, str> {
+        "UntrimFaces".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The faces to untrim alike in one feature, 1 to 1000, each `body`, by name, and `point`, a point on the face. Not with `face`.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_UNTRIM_FACES,
+            "items": {
+                "type": "object",
+                "required": ["body", "point"],
+                "properties": {"body": {"type": "string"}, "point": point_schema(generator)}
+            }
         })
     }
 }
@@ -507,21 +559,26 @@ impl JsonSchema for UntrimOuter {
     }
 }
 
-fn face_required(schema: &mut Schema) {
-    require(schema, "face");
+fn face_or_faces_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["face"]}, {"required": ["faces"]}]));
 }
 
 /// Remove a face's holes, or restore its outer boundary, as a surface body; the face keeps its
-/// name. A solid's face is copied out. One undo step.
+/// name. A solid's face is copied out. Several faces (`faces`) are untrimmed alike in the one
+/// feature, each as its own surface body, or each where it is. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = face_required)]
+#[schemars(deny_unknown_fields, transform = face_or_faces_required)]
 pub struct UntrimParams {
-    // Optional in the type, required in the schema: left out, the handler refuses the call with
-    // its own message ("`face` is required: {body, point}"). A `null` goes to `UntrimFace`
-    // (`present`), which refuses it as the handler does.
+    // Optional in the type, one of the two required in the schema: both left out, the handler
+    // refuses the call with its own message ("`face` is required: …"), and both given ("give
+    // `face` or `faces`, not both"). A `null` goes to `UntrimFace` or `UntrimFaces` (`present`),
+    // which refuse it as the handler does.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "UntrimFace")]
     pub face: Option<UntrimFace>,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "UntrimFaces")]
+    pub faces: Option<UntrimFaces>,
     #[serde(default)]
     pub holes: Option<UntrimHoles>,
     #[serde(default)]
@@ -1230,12 +1287,21 @@ pub struct SurfaceLoftParams {
     /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
+    /// Adapt the guide copy at planar G1/G2 ends. Default: false.
+    #[serde(default)]
+    pub adapt_guide: Option<bool>,
+    /// Align the guide at [first, last] in section order. Overrides legacy planar adaptation.
+    #[serde(default)]
+    pub guide_alignment: Option<[bool; 2]>,
     /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
     /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
     /// sections, body edges, connectors, `keep_between` or ends above g0.
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
+    /// Join tangent edges made by separately drawn planar section curves. Requires G0 ends and no guide.
+    #[serde(default)]
+    pub merge_tangent: Option<bool>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned
@@ -1258,8 +1324,9 @@ pub struct SurfaceLoftParams {
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
     /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
     /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
-    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
-    /// points, open or closed, and may round its sections' corners.
+    /// a loft with `connectors`. A loft with a body's edges is blended through sampled points, open
+    /// or closed, and may round its sections' corners, unless it follows guide rails with both
+    /// ends g0.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:

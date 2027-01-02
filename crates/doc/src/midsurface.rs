@@ -7316,8 +7316,7 @@ fn sewn_sheets(body: &Body, patches: &[Patch]) -> Result<Option<Vec<SewnSheet>>>
         Err(e @ KernelError::Stopped(_)) => Err(DocError::Kernel(e)),
         r => Ok(r.ok().flatten()),
     };
-    let Ok(record) = body.try_record() else { return Ok(None) };
-    let q = Query::new(record);
+    let q = Query::of(body);
     let close = (body.size() * 1e-5).max(1e-5);
     let mut sheets: Vec<Option<SewnSheet>> = vec![None; body.face_count()];
     for patch in patches {
@@ -7382,14 +7381,12 @@ fn by_wall(mut built: Built, patches: &[Patch]) -> Result<Built> {
 fn facing_together(body: &Body) -> Vec<Vec<usize>> {
     let faces = body.face_count();
     let mut beside: Vec<Vec<usize>> = vec![Vec::new(); faces];
-    if let Ok(record) = body.try_record() {
-        let q = Query::new(record);
-        for e in 0..body.edge_count() {
-            if let [fa, fb] = q.edge_faces(e).as_slice() {
-                for (f, g) in [(*fa, *fb), (*fb, *fa)] {
-                    if let Some(list) = beside.get_mut(f) {
-                        list.push(g);
-                    }
+    let q = Query::of(body);
+    for e in 0..body.edge_count() {
+        if let [fa, fb] = q.edge_faces(e).as_slice() {
+            for (f, g) in [(*fa, *fb), (*fb, *fa)] {
+                if let Some(list) = beside.get_mut(f) {
+                    list.push(g);
                 }
             }
         }
@@ -9378,13 +9375,15 @@ pub(crate) mod tests {
 
         use super::array;
 
-        /// It answers its topology, its queries, its surfaces and its edges' curves as `own` does
-        /// (each face's exact surface from `surfaces`), and refuses its record.
+        /// It answers its topology, its queries, its surfaces, the points on its faces and its edges'
+        /// curves as `own` does (each face's exact surface from `surfaces`, each edge's exact curve
+        /// from `edges`), and refuses its record.
         #[derive(Debug)]
         struct Held {
             own: Body,
             asked: Body,
             surfaces: Vec<FaceExact>,
+            edges: Vec<EdgeExact>,
         }
 
         /// `b`, held without a record.
@@ -9394,8 +9393,17 @@ pub(crate) mod tests {
 
         /// [`hold`], its faces said to lie on `surfaces`.
         pub(crate) fn hold_on(b: &Body, surfaces: Vec<FaceExact>) -> Body {
+            held(b, surfaces, (0..b.edge_count()).map(|e| b.edge_exact(e).unwrap()).collect())
+        }
+
+        /// [`hold`], its edges said to lie on `edges`.
+        pub(crate) fn hold_along(b: &Body, edges: Vec<EdgeExact>) -> Body {
+            held(b, (0..b.face_count()).map(|f| b.face_exact(f).unwrap()).collect(), edges)
+        }
+
+        fn held(b: &Body, surfaces: Vec<FaceExact>, edges: Vec<EdgeExact>) -> Body {
             let asked = crate::sheet_surface_shadow::tests::sampled_once::hold(b, true);
-            Body::held(std::sync::Arc::new(Held { own: b.clone(), asked, surfaces }))
+            Body::held(std::sync::Arc::new(Held { own: b.clone(), asked, surfaces, edges }))
         }
 
         fn ix(id: u64) -> Option<usize> {
@@ -9441,7 +9449,15 @@ pub(crate) mod tests {
                 self.own.vertex_point(ix(vertex)?).map(|p| Ok(array(p)))
             }
             fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
-                Some(Ok(Box::new(Along(self.own.edge_exact(ix(edge)?)?))))
+                Some(Ok(Box::new(Along(self.edges.get(ix(edge)?)?.clone()))))
+            }
+            fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+                let found = self.own.face_normal_at(ix(face)?, point.into());
+                Some(found.map(|n| n.map(array)).map_err(|e| BackendError::Failed(e.to_string())))
+            }
+            fn point_on_face(&self, face: u64, point: [f64; 3], tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+                let found = self.own.point_lies_on_face(ix(face)?, point.into(), tolerance);
+                Some(found.map(|p| p.map(array)).map_err(|e| BackendError::Failed(e.to_string())))
             }
             fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
                 self.own.edge_tolerance(ix(edge)?).map(Ok)
@@ -9547,6 +9563,70 @@ pub(crate) mod tests {
             let held = no_record::hold(part);
             assert_eq!(meeting_anywhere(&held, &pairs, &kind), found);
             assert_eq!(held.held_record_reads(), Some((false, 0)));
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn the_sheet_each_face_was_sewn_from_is_found_in_a_body_without_a_record() {
+        // An L of two walls 2 thick: the floor's sheet is at y = 1, the upright's at x = 1.
+        let ell = l_bracket();
+        let pairs = analyze(&ell, &opts(5.0)).unwrap().pairs;
+        let floor = pairs.iter().position(|p| p.points.iter().all(|at| at[1] < 2.0 + 1e-6)).unwrap();
+        let (bodies, patches) = bodies_and_patches(&sheets(&ell, &pairs).unwrap(), Some(Sew::InOrder)).unwrap();
+        let [sewn] = bodies.as_slice() else { panic!("one body, not {}", bodies.len()) };
+        // Two sheets of four edges each, one of them shared.
+        assert_eq!((pairs.len(), patches.len(), sewn.face_count(), sewn.edge_count()), (2, 2, 2, 7));
+        let read = |body: &Body| -> Vec<(usize, Vec3, bool)> {
+            sewn_sheets(body, &patches).unwrap().expect("each face is one sheet").iter().map(|s| (s.sheet, s.at, s.turned)).collect()
+        };
+        let every: Vec<Vec3> = read(sewn).iter().map(|s| s.1).collect();
+        let over = reverse_faces(sewn, &every).unwrap();
+        for body in [sewn, &over] {
+            let found = read(body);
+            assert_eq!(found.iter().map(|s| s.0).collect::<HashSet<_>>(), HashSet::from([0, 1]));
+            for (face, (sheet, at, turned)) in found.iter().enumerate() {
+                assert!(body.point_lies_on_face(face, *at, 1e-6).unwrap().is_some(), "face {face}, {at:?}");
+                assert!((if *sheet == floor { at.y } else { at.x } - 1.0).abs() < 1e-9, "sheet {sheet}, {at:?}");
+                let patch = patches.iter().find(|p| p.sheet == *sheet).unwrap();
+                let (made, now) = (patch.body.face_normal_at(0, *at).unwrap().unwrap(), body.face_normal_at(face, *at).unwrap().unwrap());
+                assert!((made.dot(now) - if *turned { -1.0 } else { 1.0 }).abs() < 1e-9, "face {face}: {made:?}, now {now:?}");
+            }
+            // The same from a kernel that gives no record, which is never asked for.
+            let held = no_record::hold(body);
+            assert_eq!(read(&held), found);
+            assert_eq!(held.held_record_reads(), Some((false, 0)));
+        }
+        // Turned over, each sheet faces the other way.
+        let turned = |body: &Body| read(body).iter().map(|s| (s.0, s.2)).collect::<HashMap<_, _>>();
+        let (before, after) = (turned(sewn), turned(&over));
+        assert!(before.iter().all(|(sheet, was)| after[sheet] != *was), "{before:?}, then {after:?}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn faces_that_must_face_one_way_are_grouped_in_a_body_without_a_record() {
+        // The L's two sheets meet along one edge: one group. A plate cut in two by a slot across it
+        // is one body of two boxes: two groups of six, one on either side of the slot.
+        let ell = l_bracket();
+        let sewn = surface_body(&sheets(&ell, &analyze(&ell, &opts(5.0)).unwrap().pairs).unwrap()).unwrap();
+        let halves =
+            solidcraft_kernel::boolean(&block(40.0, 30.0, 2.0), &cuboid([10.0, -1.0, -1.0], [20.0, 31.0, 3.0]), BoolOp::Cut).unwrap().unwrap();
+        assert_eq!((sewn.edge_count(), halves.edge_count()), (7, 24));
+        for (body, sizes) in [(&sewn, vec![2]), (&halves, vec![6, 6])] {
+            let groups = facing_together(body);
+            assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), sizes, "{groups:?}");
+            let every: HashSet<usize> = groups.iter().flatten().copied().collect();
+            assert_eq!(every.len(), body.face_count());
+            // The same groups in the same order from a kernel that gives no record, which is never asked for.
+            let held = no_record::hold(body);
+            assert_eq!(facing_together(&held), groups);
+            assert_eq!(held.held_record_reads(), Some((false, 0)));
+        }
+        for group in facing_together(&halves) {
+            let left = |f: &usize| halves.face_edge_polylines(*f).iter().flatten().all(|p| p.x < 15.0);
+            let lefts = group.iter().filter(|f| left(f)).count();
+            assert!(lefts == 0 || lefts == 6, "{group:?}");
         }
     }
 

@@ -17,8 +17,9 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::cell::{LazyCell, RefCell};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
@@ -1345,6 +1346,11 @@ thread_local! {
     /// its parameter (or constraint id, when driven), the spot in stored (frame-relative) form,
     /// what the dimension measures, and the orientation it showed.
     static AUTO_SPOT: RefCell<Option<AutoSpot>> = const { RefCell::new(None) };
+    /// The curves the open sketch's dimensions kept clear of last ([`curve_lines`]).
+    static CURVE_LINES: RefCell<Option<Rc<CurveLines>>> = const { RefCell::new(None) };
+    /// How many curves [`curve_lines`] has collected (tests).
+    #[cfg(test)]
+    static CURVES_COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
     static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
@@ -1964,7 +1970,17 @@ fn dimension_value_or_definition(
     if let Some(p) = source.param(param) {
         let length = solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
         let expr = if length {
-            crate::length_input::stored(source, &p.expr)
+            // A bare value is read in the dimension's own unit here, but in the design's unit in
+            // the new variable: write the unit out.
+            let value = without_formula_marker(&p.expr).trim();
+            let unit = p.unit.trim();
+            if solidcraft_engine::doc::expr::is_bare_number(value) {
+                format!("{value} {unit}")
+            } else if unit != crate::length_input::unit(source) && source.eval(value, solidcraft_engine::doc::expr::Kind::Unitless).is_ok() {
+                format!("({value}) * 1 {unit}")
+            } else {
+                value.to_string()
+            }
         } else if let Some(ratio) = diametral_taper_ratio(&p.expr)
             && solidcraft_engine::cmd::is_taper_dimension(source, param)
         {
@@ -3031,6 +3047,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let st = typed.clone().unwrap_or_else(|| crate::open_meshing::shown_world(app));
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else {
         set_drawn_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile, Vec::new());
+        CURVE_LINES.set(None);
         // Only a finished sketch's dimension edited from the model view stays open, at its text.
         let model = EDIT.with(|e| {
             let mut e = e.borrow_mut();
@@ -3082,8 +3099,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
     }
     let tk = Tokens::get();
-    let curve_polys = curve_lines(app, ss, typed.is_some(), proj);
-    let curves = gap::Curves::new(&curve_polys);
+    // Collected for the first dimension drawn: a large sketch without one does not pay for them.
+    let curves = LazyCell::new(|| curve_lines(app, typed.as_ref(), ss, proj));
     let is_sel = |id: &str| app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { id: x } if x == id));
     let hover =
         ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)).and_then(hit);
@@ -3171,7 +3188,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let mut covering = crate::shell::covered_rects(app);
             // this view's own glyphs: another Model window's lie at its own camera (#29997 review)
             covering.extend(crate::sketch_tools::glyph_rects_in((ui.ctx().viewport_id(), proj.rect), crate::sketch_tools::glyph_px_now()));
-            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect, covered: &covering };
+            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curves.screen, canvas: proj.rect, covered: &covering };
             let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
             // A spot keeps the frame, and for an ellipse's half-axis the end the command will take
             // from it: the end on the text's side (#29994 review).
@@ -3256,7 +3273,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 extension_segs = segs.len();
             }
             // The lines stop short of the sketch's curves, so no edge looks broken (#25124).
-            for run in curves.clear_runs(&pts) {
+            for run in curves.gaps.clear_runs(&pts) {
                 if let Some(rim) = rim {
                     crate::icons::markers::rounded_rim_line(painter, &run, 3.0, rim);
                 }
@@ -3338,30 +3355,75 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     edit_box(app, ui.ctx());
 }
 
+/// The open sketch's curves on screen, which its dimensions keep clear of, and what they were
+/// collected for. The model is held weakly: its address is not used again while this remembers it.
+struct CurveLines {
+    model: Weak<solidcraft_engine::doc::ModelState>,
+    typed: bool,
+    sketch: u64,
+    curves: usize,
+    plane: cad_values::Plane,
+    view: u64,
+    screen: Vec<Vec<Pos2>>,
+    gaps: gap::Curves,
+}
+
 /// The open sketch's curves on screen, as the viewport draws them: from the display cache, or
-/// sampled from `ss` while a typed value redraws the sketch.
-fn curve_lines(app: &SolveApp, ss: &solidcraft_engine::doc::SolvedSketch, typed: bool, proj: &Proj) -> Vec<Vec<Pos2>> {
-    let Some(sid) = app.session.active_sketch else { return Vec::new() };
+/// sampled from `ss` while a typed value redraws the sketch (`typed`, the model solved with it).
+/// Kept until the view, the model or the sketch changes.
+fn curve_lines(
+    app: &SolveApp,
+    typed: Option<&Arc<solidcraft_engine::doc::ModelState>>,
+    ss: &solidcraft_engine::doc::SolvedSketch,
+    proj: &Proj,
+) -> Rc<CurveLines> {
+    let model = typed.cloned().unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
     let ppp = app.viewport.pixels_per_point();
+    let view = crate::sketch_display::projection_key(proj, ppp);
+    // Taken out: lines no longer right are freed before the new ones take their room.
+    let kept = CURVE_LINES.with_borrow_mut(Option::take).filter(|kept| {
+        std::ptr::eq(kept.model.as_ptr(), Arc::as_ptr(&model))
+            && (kept.typed, kept.sketch, kept.curves) == (typed.is_some(), ss.feature, ss.sketch.curves.len())
+            && kept.plane == ss.plane
+            && kept.view == view
+    });
+    if let Some(kept) = kept {
+        CURVE_LINES.set(Some(kept.clone()));
+        return kept;
+    }
     let mut budget = solidcraft_engine::render::SamplingBudget::new(4096, 65_536);
-    let mut lines = Vec::new();
+    let mut screen = Vec::new();
     for index in 0..ss.sketch.curves.len() {
-        let sampled = if typed {
+        #[cfg(test)]
+        CURVES_COLLECTED.with(|n| n.set(n.get() + 1));
+        let sampled = if typed.is_some() {
             Arc::new(crate::sketch_display::curve_with_budget(&ss.sketch, index, &ss.plane, proj, ppp, &mut budget))
         } else {
-            crate::sketch_display::curve_sample(app, sid, index, &ss.plane, proj)
+            crate::sketch_display::curve_sample(app, ss.feature, index, &ss.plane, proj)
         };
         for part in &sampled.parts {
             let mut run = Vec::new();
             for p in part {
                 match proj.to_screen(*p) {
                     Some(q) => run.push(q),
-                    None => lines.push(std::mem::take(&mut run)),
+                    None => screen.push(std::mem::take(&mut run)),
                 }
             }
-            lines.push(run);
+            screen.push(run);
         }
     }
+    let gaps = gap::Curves::new(&screen);
+    let lines = Rc::new(CurveLines {
+        model: Arc::downgrade(&model),
+        typed: typed.is_some(),
+        sketch: ss.feature,
+        curves: ss.sketch.curves.len(),
+        plane: ss.plane,
+        view,
+        screen,
+        gaps,
+    });
+    CURVE_LINES.set(Some(lines.clone()));
     lines
 }
 
@@ -5699,6 +5761,137 @@ mod tests {
         let first = rects[0].1.center();
         assert!((first.x as f64 - want[0]).abs() < 1.5 && (first.y as f64 - want[1]).abs() < 1.5, "the first text stays where it was clicked");
         assert!(!rects[0].1.expand(-0.5).intersects(rects[1].1.expand(-0.5)), "the second text stepped clear: {:?} {:?}", rects[0].1, rects[1].1);
+    }
+
+    /// A sketch open for editing, seen from above: lines, two of them at an angle and two that run
+    /// through where the dimensions of the others are drawn, a circle and an arc.
+    fn crossed_sketch() -> crate::scenario::Harness {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        for points in [[[0, 0], [40, 0]], [[-5, 6], [30, 9]], [[60, 0], [90, 0]], [[60, 0], [80, 20]], [[70, 2], [88, 14]]] {
+            h.app.run("sketch.line", json!({"points":points,"connect":false,"infer":false})).unwrap();
+        }
+        h.app.run("sketch.circle.center", json!({"center":[20,40],"radius":8})).unwrap();
+        h.app.run("sketch.arc.three_point", json!({"start":[-30,0],"end":[-10,0],"through":[-20,9]})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.fit_view();
+        h.app.session.selection.clear();
+        h.settle();
+        h
+    }
+
+    fn collected(h: &mut crate::scenario::Harness) -> usize {
+        let before = CURVES_COLLECTED.with(std::cell::Cell::get);
+        h.frame();
+        CURVES_COLLECTED.with(std::cell::Cell::get) - before
+    }
+
+    /// #46129: an open sketch's curves are collected for its dimensions only: never without one,
+    /// and with one once for each view and each state of the sketch, not in every frame.
+    #[test]
+    fn an_open_sketchs_curves_are_collected_once_and_only_for_a_dimension() {
+        let mut h = crossed_sketch();
+        let all = crate::open_meshing::session_world(&h.app.session).sketches[0].sketch.curves.len();
+        assert!(all >= 7, "{all} curves");
+        let before = CURVES_COLLECTED.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            h.app.cam.yaw += 0.1;
+            h.frames(2);
+        }
+        assert_eq!(CURVES_COLLECTED.with(std::cell::Cell::get), before, "no dimension, nothing collected");
+
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"text_at":[20,14]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l3"],"text_at":[75,-9]})).unwrap();
+        assert_eq!(collected(&mut h), all, "once for both dimensions");
+        h.settle();
+        assert_eq!(drawn().len(), 2);
+        assert_eq!(collected(&mut h), 0, "a still view keeps them");
+        h.app.cam.yaw += 0.1;
+        assert_eq!(collected(&mut h), all, "a turned view");
+        assert_eq!(collected(&mut h), 0);
+        h.app.run("sketch.line", json!({"points":[[0,20],[40,24]],"connect":false,"infer":false})).unwrap();
+        assert_eq!(collected(&mut h), all + 1, "a changed sketch");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.settle();
+        assert!(CURVE_LINES.with_borrow(Option::is_none), "nothing is kept of a finished sketch");
+        cancel();
+    }
+
+    /// The dimensions as the last frame painted them: where they are picked, and every shape
+    /// of the 3D view.
+    fn painted(h: &crate::scenario::Harness) -> (String, Vec<egui::epaint::ClippedShape>) {
+        let picked = DRAWN.with(|d| d.borrow().iter().map(|d| format!("{} {:?} {:?} {:?}\n", d.id, d.text, d.segs, d.marks)).collect());
+        let view = h.app.viewport.rect.expect("the view is shown");
+        (picked, h.shapes.iter().filter(|s| s.clip_rect == view).cloned().collect())
+    }
+
+    /// The next frame, painted with the curves kept from the frames before, is the one painted
+    /// with the curves collected again. Returns how many dimensions it has.
+    fn same_as_collected_again(h: &mut crate::scenario::Harness, step: &str) -> usize {
+        h.settle();
+        h.frame();
+        let (picked, shapes) = painted(h);
+        CURVE_LINES.set(None);
+        h.frame();
+        let (picked_again, shapes_again) = painted(h);
+        assert_eq!(picked, picked_again, "{step}");
+        let values = shapes.iter().filter(|s| matches!(s.shape, Shape::Text(_))).count();
+        assert!(values >= drawn().len(), "{step}: {values} texts in the view");
+        assert_eq!(shapes.len(), shapes_again.len(), "{step}");
+        for (shape, again) in shapes.iter().zip(&shapes_again) {
+            assert_eq!(shape, again, "{step}");
+        }
+        drawn().len()
+    }
+
+    /// #46129: a dimension's value and lines, with their gaps at the curves, are painted in the
+    /// same places as with the curves collected in every frame, after everything that moves them.
+    #[test]
+    fn dimensions_keep_clear_of_the_curves_where_they_are_now() {
+        let mut h = crossed_sketch();
+        assert_eq!(same_as_collected_again(&mut h, "no dimension"), 0);
+        let length = h.app.run("sketch.dimension", json!({"entities":["l1"],"text_at":[20,14]})).unwrap()["param"].as_str().unwrap().to_owned();
+        assert_eq!(same_as_collected_again(&mut h, "first dimension"), 1);
+        h.app.run("sketch.dimension", json!({"entities":["l3","l4"],"text_at":[78,8]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["c1"],"text_at":[45,52]})).unwrap();
+        assert_eq!(same_as_collected_again(&mut h, "length, angle and diameter"), 3);
+        h.app.cam.yaw += 0.6;
+        h.app.cam.pitch -= 0.5;
+        assert_eq!(same_as_collected_again(&mut h, "turned"), 3);
+        h.app.cam.distance *= 0.6;
+        assert_eq!(same_as_collected_again(&mut h, "zoomed"), 3);
+        h.app.cam.target.x += 9.0;
+        assert_eq!(same_as_collected_again(&mut h, "panned"), 3);
+        h.call("ui.resize", json!({"width":1200,"height":900}));
+        assert_eq!(same_as_collected_again(&mut h, "resized"), 3);
+        // Only a curve moves, not what the dimensions measure.
+        h.app.run("sketch.move", json!({"entities":["l2"],"translate":[3,4]})).unwrap();
+        assert_eq!(same_as_collected_again(&mut h, "a crossing line moved"), 3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(same_as_collected_again(&mut h, "undone"), 3);
+        h.app.run("parameters.change", json!({"name":length,"expression":"25"})).unwrap();
+        assert_eq!(same_as_collected_again(&mut h, "value changed"), 3);
+        h.app.run("sketch.delete", json!({"entities":["l2"]})).unwrap();
+        assert_eq!(same_as_collected_again(&mut h, "a crossing line deleted"), 3);
+        // A value being typed draws the sketch as it would leave it.
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.fit_view();
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[85,12]}})).unwrap();
+        for typed in ["2", "28"] {
+            EDIT.with(|edit| {
+                let mut edit = edit.borrow_mut();
+                let edit = edit.as_mut().expect("the value is open");
+                (edit.expr, edit.typed) = (typed.to_owned(), true);
+            });
+            same_as_collected_again(&mut h, typed);
+            assert!(preview_world(&h.app).is_some(), "{typed} is previewed");
+            assert!(CURVE_LINES.with_borrow(|kept| kept.as_ref().is_some_and(|kept| kept.typed)), "{typed}");
+        }
+        cancel();
     }
 
     /// Editing a dimension's value moves the geometry it measures; its placed text keeps its

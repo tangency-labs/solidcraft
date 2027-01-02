@@ -201,6 +201,29 @@ fn a_parts_list_never_prints_a_small_part_as_weighing_nothing() {
     assert!(words.contains(&"0.0040"), "{words:?}");
 }
 
+/// A quantity worked out as 0.1 + 0.2 pieces is printed as 0.3, a tiny one with its digits, and the
+/// bill of materials keeps the number itself (#46072).
+#[test]
+fn a_parts_list_prints_a_quantity_without_rounding_noise() {
+    for (expression, printed, number) in [("0.1 + 0.2", "0.3", 0.1 + 0.2), ("0.1 + 0.7", "0.8", 0.1 + 0.7), ("0.0000025", "0.0000025", 0.0000025)] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 8, "width": 8, "height": 8})).unwrap();
+        s.execute("component.create", &json!({"name": "Clips", "virtual": true, "bom_quantity": expression})).unwrap();
+        let bom = s.execute("assembly.bom", &json!({})).unwrap();
+        assert!(bom["rows"].as_array().unwrap().iter().any(|row| row["quantity"] == json!(number)), "{bom}");
+        s.execute("drawing.create", &json!({})).unwrap();
+        let sheet = sheet_of(&s);
+        let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+        let d = s.drawing("test").unwrap().clone();
+        let table = d.tables.by_id(list).unwrap();
+        let lettering = PaperFonts::new(&d.font, &d.language, true);
+        let placed = place(&s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+        let words: Vec<&str> =
+            placed.layout.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).map(|line| line.text.as_str()).collect();
+        assert!(words.contains(&printed), "{expression}: {words:?}");
+    }
+}
+
 /// A new parts list has no FINISH column, so its width and columns are what they were; a column named
 /// `finish` added through the table's columns shows each part's finish property, or its free `finish`
 /// property when it has none, and nothing for a part with neither.
