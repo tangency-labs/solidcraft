@@ -435,6 +435,10 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+  A trace that runs on past the last point it was asked through (a blend's, past its edge) can also
+  come to where the curve itself ends. There its steps shrink without end: it breaks off at 1e-10 or
+  stalls. It then ends at its last point farther than the tolerance from there, with every point it
+  was asked through traced (`end_short_of_break`, `p4.rs`).
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a

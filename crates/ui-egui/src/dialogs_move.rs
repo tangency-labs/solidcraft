@@ -770,7 +770,11 @@ pub(crate) fn drawn_as_layer(app: &SolveApp) -> bool {
 
 /// Whether the triad is being dragged in a Move dialog (`drag` keeps the values it began from).
 pub(crate) fn dragging(app: &SolveApp) -> bool {
-    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && (d.extra.contains_key("drag0") || coordinates::dragging(d)))
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && under_way(d))
+}
+
+fn under_way(d: &Dialog) -> bool {
+    d.extra.contains_key("drag0") || coordinates::dragging(d)
 }
 
 /// The current type's own move, when its picks and values make one. Stopped at contact, it is the
@@ -2940,6 +2944,17 @@ fn fields(d: &Dialog) -> &'static [usize] {
     }
 }
 
+/// Which of the form's `editors` value fields, in the order they are drawn, holds the value a move's
+/// box shows: its rows stand in the box's Tab order. None where a joint holds some of them, as those
+/// take no text and are not counted, and for any other command.
+pub(crate) fn value_editor(d: &Dialog, editors: usize) -> Option<usize> {
+    let fields = fields(d);
+    if fields.len() < 2 || editors < fields.len() {
+        return None;
+    }
+    fields.iter().position(|f| *f == value_field(d))
+}
+
 /// Show the next (`step` 1) or previous (`step` -1) value in the box, round the type's values.
 pub fn step_value_field(d: &mut Dialog, step: i64) {
     let fields = fields(d);
@@ -3057,6 +3072,10 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     if !move_constraint.allows_values() {
         return;
     }
+    // With no start, this is the rest of a drag that began in a dialog since closed.
+    if !g.started && !under_way(d) {
+        return;
+    }
     show_handle_value(app, d, g.handle);
     if coordinates::active(d) {
         coordinates::drag(app, d, g);
@@ -3068,7 +3087,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         d.extra.insert("drag0".into(), json!(v));
         d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
-    if g.started || !d.extra.contains_key("drag0") {
+    if g.started {
         snapshot(d);
         d.extra.remove("ring_set");
     }
@@ -3169,9 +3188,16 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         }
     }
     if g.done {
-        for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
-            d.extra.remove(key);
-        }
+        end_drag(d);
+    }
+}
+
+/// End the triad drag in progress where it is: on its release, or when the handles are gone and
+/// the release never comes.
+pub(crate) fn end_drag(d: &mut Dialog) {
+    coordinates::end_drag(d);
+    for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
+        d.extra.remove(key);
     }
 }
 

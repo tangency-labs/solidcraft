@@ -1106,6 +1106,10 @@ impl crate::Feature {
         for n in &mut self.face_names {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
+        for (face, body) in &mut self.pieces_by_face {
+            *face = remap_frozen_faces(face, ids, bodies, frozen_faces)?;
+            mapped_name(body, bodies);
+        }
         for kept in &mut self.piece_axes {
             kept.remap(ids, bodies);
         }

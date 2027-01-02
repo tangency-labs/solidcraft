@@ -21,7 +21,8 @@
 //! open say.
 
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
+    CertifiedRetry, SizesLeft, certified_retry_follows, certified_retry_is_due, follow_designs, following_designs, for_design, leaves_sizes,
+    retry_follows, rigor, sizes_left_to_a_later_run, within_retry, worded_by_rigor,
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};

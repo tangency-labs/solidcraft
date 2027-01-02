@@ -694,6 +694,7 @@ impl<'a> Grid<'a> {
     /// committed by a key opens again with the text that was refused, the message beside it; a
     /// cell committed by leaving it keeps its value and shows the message.
     pub fn refuse(ctx: &egui::Context, id: egui::Id, message: &str) {
+        crate::refuse_typed(ctx, message);
         let mut state = load(ctx, id);
         if let Some((at, text, by_key)) = state.last.take() {
             if by_key {
@@ -1061,6 +1062,9 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
         });
     }
     commit(state, source, shown, key, all, out);
+    if left && let Some(message) = &out.refused {
+        crate::refuse_typed(ui.ctx(), message);
+    }
 }
 
 /// End the open edit: hand back its edit (or, with `all`, one for every writable selected cell),

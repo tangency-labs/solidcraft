@@ -88,7 +88,10 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // traced run (`solidcraft_smlib::trace`), as a second try where it is one
     // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
-    // caller's thread once all items are done.
+    // caller's thread once all items are done. So is one that leaves the search for a size to a later
+    // run, where the caller does (`crate::rigor::SizesLeft`).
+    // The memos of a counted search (`solidcore_ops::session::with_memos_of_its_own`) are not handed
+    // over: the work such a search makes stays on its thread (`first_beside`).
     let kernels = thread_kernels();
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
@@ -99,7 +102,10 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let retried = crate::rigor::retry_follows();
     let second = crate::rigor::is_second_try();
     let worded = std::sync::atomic::AtomicBool::new(false);
+    let leaves = crate::rigor::leaves_sizes();
+    let left = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
+        let sizes = crate::rigor::SizesLeft::to_a_later_run(leaves);
         let (r, w) = kernels.within(|| {
             crate::rigor::within_retry(retried, || {
                 crate::rigor::with_rigor(rigor, || {
@@ -120,6 +126,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
         if w {
             worded.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if sizes.left_out() {
+            left.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         r
     };
     // Std threads on the desktop, the browser build's worker pool, or this thread
@@ -127,6 +136,10 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let out: Vec<Option<R>> = solidcore_par::map("solidcraft-each", items, max_threads, one).into_iter().map(Option::flatten).collect();
     if worded.load(std::sync::atomic::Ordering::Relaxed) {
         crate::rigor::worded_by_rigor();
+    }
+    if left.load(std::sync::atomic::Ordering::Relaxed) {
+        // (asked for its note in the caller's scope)
+        let _ = crate::rigor::sizes_left_to_a_later_run();
     }
     out
 }
@@ -388,6 +401,32 @@ mod tests {
             // Outside the scope its items are not run again, and the caller's own setting is back.
             assert!(map_on_threads(&items, 4, |_| crate::rigor::certified_retry_follows()).iter().all(|r| *r == Some(false)));
         });
+    }
+
+    /// The first pass of a live preview leaves the search for a size a refusal can name to a later
+    /// run. Its worker threads leave it too, and one that did is noted in the feature's scope: a
+    /// fillet over two bodies rounds each on its own thread.
+    #[test]
+    fn map_on_threads_carries_the_sizes_left_to_a_later_run_and_their_note() {
+        use crate::rigor::{SizesLeft, leaves_sizes, sizes_left_to_a_later_run};
+        let caller = std::thread::current().id();
+        let items: Vec<u32> = (0..64).collect();
+        let sizes = SizesLeft::to_a_later_run(true);
+        assert!(map_on_threads(&items, 4, |_| leaves_sizes()).iter().all(|r| *r == Some(true)));
+        assert!(!sizes.left_out(), "no refusal was worded");
+        let out = map_on_threads(&items, 4, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let helper = std::thread::current().id() != caller;
+            (!helper || sizes_left_to_a_later_run(), helper)
+        });
+        assert!(out.iter().all(|r| matches!(r, Some((true, _)))), "{out:?}");
+        let helped = out.iter().any(|r| matches!(r, Some((_, true))));
+        assert_eq!(sizes.left_out(), helped);
+        drop(sizes);
+        // Outside the scope a refusal is searched for its size, and none is noted as left.
+        let sizes = SizesLeft::to_a_later_run(false);
+        assert!(map_on_threads(&items, 4, |_| sizes_left_to_a_later_run()).iter().all(|r| *r == Some(false)));
+        assert!(!sizes.left_out());
     }
 
     #[test]

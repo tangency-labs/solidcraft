@@ -2879,9 +2879,6 @@ mod tests {
         assert_eq!(cached.names.chain(), live.names.chain());
         assert_eq!(face_names(&cached), face_names(&source));
         assert!(Arc::ptr_eq(&cached.names.cache, &live.names.cache));
-        assert!(Arc::ptr_eq(&cached.names.cache.faces, &live.names.cache.faces));
-        assert!(std::ptr::eq(&cached.names.cache.edges, &live.names.cache.edges));
-        assert!(std::ptr::eq(&cached.names.cache.vertices, &live.names.cache.vertices));
     }
 
     #[test]

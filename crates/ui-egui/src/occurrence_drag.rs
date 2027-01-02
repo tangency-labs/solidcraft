@@ -261,6 +261,15 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(local) = app.session.shown_occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
         return false;
     };
+    // In Joint, move only the grabbed placement (the first member of the group).
+    // A picked point must stay put even in another copy that shares this placement.
+    if let Some(d) = &app.dialog {
+        let Some(id) = path.last() else { return false };
+        let mut picked = d.inputs.iter().flat_map(|i| &i.items).filter_map(|sel| crate::dialogs_assembly::joint_pick_path(&app.session, sel));
+        if group.len() != 1 || picked.any(|path| path.contains(id)) {
+            return false;
+        }
+    }
     let begin = crate::weld_drag::begin(app, "occurrence.drag", true);
     if begin == crate::weld_drag::Begin::Refused {
         return true;
