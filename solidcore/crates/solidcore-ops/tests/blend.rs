@@ -45750,6 +45750,112 @@ fn a_round_beside_a_tube_never_drops_a_closed_boss_or_a_blind_hole() {
     }
 }
 
+/// Tubes on one plate have their feet rounded one fillet after the other, in any order
+/// (tangency-labs/solidcraft#45730), and beside one whose bore's mouth is rounded already. The
+/// foot, or the mouth, rounded before meets its face smoothly, and with a plain tube still on the
+/// plate that edge was asked for a wedge it has not: "the edge has no blend edge use". So too a
+/// wall's foot beside a plain tube and one with a rounded foot.
+///
+/// By hand: at `u` from its contact line, `7 - u` from the axis of a tube of radius 5, a round of 2
+/// is `2 - sqrt(4 - u^2)` high, which over the turn is `2 pi (7 (4 - pi) - 4/3)`. At a straight foot
+/// 40 long a round of 6 is `(1 - pi/4) 36 * 40`.
+#[test]
+fn a_foot_rounds_beside_tubes_whose_edges_are_rounded_already() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let with_tube = |b: Body, x: f64, r: f64, bore: f64, height: f64| {
+        let post = make_cylinder([x, 0.0, 0.0], r, height).unwrap();
+        let drill = make_cylinder([x, 0.0, -8.0], bore, 40.0).unwrap();
+        let b = solidcore_ops::boolean::boolean(b, post, Union);
+        solidcore_ops::boolean::boolean(b.unwrap().unwrap(), drill, Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let round = |b: &Body, at: [f64; 3], r: f64| {
+        blend(
+            b,
+            Blend::Round,
+            &[edge_at(b, at)],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+    };
+    let mut failed = Vec::new();
+    // the round of `r` at the edge at `at` adds `want`
+    let mut adds = |b: &Body, at: [f64; 3], r: f64, want: f64, what: String| {
+        let before = volume(b);
+        if let Err(e) = round(b, at, r) {
+            failed.push(format!("{what}: {e}"));
+            return;
+        }
+        let (got, report) = (volume(b) - before, b.check(CheckLevel::All).unwrap());
+        if !report.is_valid() || (got - want).abs() > 1e-6 {
+            failed.push(format!("{what}: {got} for {want}, {}", report.text));
+        }
+    };
+    let foot = 2.0 * PI * (7.0 * (4.0 - PI) - 4.0 / 3.0);
+    for (mouth, order) in [
+        (false, [-35.0, 0.0, 35.0]),
+        (false, [35.0, -35.0, 0.0]),
+        (true, [0.0, 35.0, -35.0]),
+    ] {
+        let mut b = make_box([-60.0, -20.0, -5.0], [120.0, 40.0, 5.0]).unwrap();
+        for x in [-35.0, 0.0, 35.0] {
+            b = with_tube(b, x, 5.0, 2.0, 8.0);
+        }
+        if mouth {
+            round(&b, [-33.0, 0.0, 8.0], 0.5).unwrap();
+        }
+        for x in order {
+            let what = format!("mouth {mouth}, {order:?}, the foot at {x}");
+            adds(&b, [x + 5.0, 0.0, 0.0], 2.0, foot, what);
+        }
+    }
+    let b = with_tube(floor_and_wall(), 15.0, 1.5, 0.8, 12.0);
+    let b = with_tube(b, 30.0, 1.5, 0.8, 12.0);
+    round(&b, [16.5, 0.0, 0.0], 0.5).unwrap();
+    let want = (1.0 - PI / 4.0) * 36.0 * 40.0;
+    adds(&b, [0.0, 15.0, 0.0], 6.0, want, "the wall".to_string());
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A boss 0.4 high, 2.7 from a wall, is all under a round of 6 at the wall's foot, which is
+/// `6 - sqrt(36 - 2.3^2)`, 0.458, high over its far side. The blind hole in its top, of radius 0.5
+/// and 0.2 deep, has its mouth rounded 0.1: the hole stays open or the round is refused, never made
+/// over it without a message, wherever the part stands. The points that watch the hole were taken a
+/// share of its distance from the world's axis aside, out of it where that is 20 to 30
+/// (tangency-labs/solidcraft#45730).
+#[test]
+fn a_round_never_fills_a_blind_hole_with_a_rounded_mouth() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    for y in [0.0, 18.0, 25.0, 40.0] {
+        let mut b = make_box([-5.0, -60.0, -5.0], [45.0, 120.0, 5.0]).unwrap();
+        for (tool, op) in [
+            (make_box([-5.0, -60.0, 0.0], [5.0, 120.0, 20.0]), Union),
+            (make_cylinder([2.7, y, 0.0], 1.0, 0.4), Union),
+            (make_cylinder([2.7, y, 0.2], 0.5, 5.0), Subtract),
+        ] {
+            b = solidcore_ops::boolean::boolean(b, tool.unwrap(), op)
+                .unwrap()
+                .unwrap();
+        }
+        let round = |at: [f64; 3], r: f64| {
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        };
+        round([3.2, y, 0.4], 0.1).unwrap();
+        let before = volume(&b);
+        let made = round([0.0, -50.0, 0.0], 6.0);
+        let in_hole = b.classify_point([2.7, y, 0.3]).unwrap();
+        assert_eq!(in_hole, solidcore_ops::PointClass::Outside, "{y}: {made:?}");
+        if made.is_err() {
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{y}");
+        }
+    }
+}
+
 /// #38840: a boss 0.7 high and 1.1 in radius, 1.7 from the wall, is all under a round of 6, which
 /// is `6 - sqrt(36 - 3.2^2)`, 0.925, high over its far side. A hole of radius 0.45 in its top, that
 /// ends in the boss (0.25 up) or 2 down in the floor, goes on up through the round, and nothing else

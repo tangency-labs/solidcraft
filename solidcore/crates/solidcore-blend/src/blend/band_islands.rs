@@ -683,7 +683,15 @@ fn bored(
         }
         #[allow(clippy::cast_precision_loss)]
         let share = 1.0 / at.len().max(1) as f64;
-        let middle = at.iter().fold(Vec3::ZERO, |sum, &(p, _)| sum + p * share);
+        // (a rounded mouth's wall is level with the top there, and gives no points: the mouth's own)
+        let middle = if at.is_empty() {
+            let Some((_, middle)) = rim_points(k, b, &edges)? else {
+                continue;
+            };
+            middle
+        } else {
+            at.iter().fold(Vec3::ZERO, |sum, &(p, _)| sum + p * share)
+        };
         let aside = |p: Point3, out: Vec3| {
             let off = p - middle;
             out * ((off - up * off.dot(up)).length() * AROUND_STEP).max(2.0 * zone)

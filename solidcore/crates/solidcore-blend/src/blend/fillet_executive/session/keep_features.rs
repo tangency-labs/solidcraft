@@ -1220,10 +1220,15 @@ const SMOOTH: f64 = crate::math::PI / 360.0;
 
 /// Not the fork's: whether a face of the feature meets its support smoothly somewhere along
 /// `rim` (a pin with a rounded foot, a hole with a rounded mouth): its rim then tells neither a
-/// boss from a cut nor which way its walls go.
+/// boss from a cut nor which way its walls go. An edge between tangent faces has no blend edge use
+/// to read a wedge at ([`edge::blend_edgeuse`]), so that is asked first (solidcraft#45730).
 fn smooth_rim(k: &Kernel, b: &mut Brep, rim: &[EdgeId]) -> Result<bool> {
     for &e in rim {
-        if chamfer_side::wedge_at_middle(k, b, e)? <= SMOOTH {
+        let tangent = matches!(
+            edge::blend_edgeuse_or_why(k, b, e)?,
+            Err(edge::NotBlendable::Smooth | edge::NotBlendable::Tangent)
+        );
+        if tangent || chamfer_side::wedge_at_middle(k, b, e)? <= SMOOTH {
             return Ok(true);
         }
     }

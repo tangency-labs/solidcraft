@@ -816,6 +816,63 @@ fn a_wall_moved_over_a_low_boss_keeps_the_holes_in_it_open() {
     }
 }
 
+/// A wall with a rounded foot moves toward bosses whose own edges are rounded, and its round is put
+/// back (tangency-labs/solidcraft#45730): a tube with a rounded mouth, and a tube with a rounded
+/// foot beside a plain one. Each was refused, at the edge where the round meets its face smoothly.
+/// Clear of them all, the move adds the wall's `LENGTH * 7` and no more.
+///
+/// Where the round comes to cover a boss 0.4 high whose blind hole has a rounded mouth, the hole
+/// stays open or the move is refused: it is never filled.
+#[test]
+fn a_wall_moves_beside_bosses_with_rounded_edges() {
+    let round = |b: &Body, at: [f64; 3], r: f64| {
+        let e = solidcore_ops::pick::edges(b, &[at], 1e-6).unwrap().unwrap()[0];
+        blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    };
+    // (each circle is picked away from its +x point, where the cylinder's seam ends on it)
+    let tube = [[0.0, 1.0, -20.0]];
+    let mut failed = Vec::new();
+    for (what, at) in [
+        ("a rounded mouth", [6.946, 24.8, TOP + 5.0]),
+        ("a rounded foot", [7.546, 25.6, TOP]),
+    ] {
+        let mut b = walled_boss(WALL, 24.0, (2.0, 5.0), &tube);
+        for (tool, op) in [
+            (
+                make_cylinder([18.0, 24.0, 11.0], 2.0, 6.0),
+                BooleanOp::Union,
+            ),
+            (
+                make_cylinder([18.0, 24.0, -1.0], 1.0, 30.0),
+                BooleanOp::Subtract,
+            ),
+        ] {
+            b = joined(b, tool.unwrap(), op);
+        }
+        round(&b, at, 0.5);
+        round_foot(&b, WALL, 2.0).unwrap();
+        let before = b.volume(1e-10).unwrap();
+        let want = LENGTH * 7.0 * 1.5;
+        match moved(b, [1.0, WALL, 18.5], 1.5).map(|b| b.volume(1e-10).unwrap() - before) {
+            Ok(got) if (got - want).abs() < 1e-6 => {}
+            other => failed.push(format!("{what}: {other:?} for {want}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // the boss 18.8 and 25.0 from the world's axis, which the points that watch the hole once
+    // followed
+    for wall in [WALL, 16.5] {
+        let y = wall + 7.7;
+        let b = walled_boss(wall, y, (1.0, 0.4), &[[0.0, 0.5, 0.2]]);
+        round(&b, [6.646, y + 0.4, TOP + 0.4], 0.1);
+        round_foot(&b, wall, 6.0).unwrap();
+        if let Ok(b) = moved(b, [1.0, wall, 18.5], 5.0) {
+            let in_hole = b.classify_point([6.346, y, TOP + 0.3]).unwrap();
+            assert_eq!(in_hole, solidcore_ops::PointClass::Outside, "{wall}");
+        }
+    }
+}
+
 /// A round that reaches only a sliver of the hole's mouth, 0.013 of its radius of 0.679, but is still
 /// 0.119 higher than the hole's floor there. It used to run on down into the hole, with no message.
 /// Trimming it there isn't built yet, so the move and the fillet both refuse, naming the hole.
