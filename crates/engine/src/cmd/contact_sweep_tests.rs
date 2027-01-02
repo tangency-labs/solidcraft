@@ -3218,6 +3218,30 @@ fn parts_the_faces_cannot_read_stop_next_to_their_contact() {
     }
 }
 
+/// An ellipsoid of half axes 13, 10 and 8 let down 6 into a pocket of half axes 14, 11 and 9, which it
+/// meets at its lowest point first: it curves more there than the pocket does. The two run side by side
+/// all the way, where a gap takes the most steps, and the drive still stops within 0.01 of the contact
+/// (0.116 short of it when the gap was measured on triangles), never past it.
+#[test]
+fn a_part_that_runs_beside_a_curved_face_stops_close_to_its_contact() {
+    let mut s = Session::default();
+    let scaled = |name: &str, half: [f64; 3], at: [f64; 3]| {
+        [
+            ("solid.sphere", json!({"radius": 1, "center": at, "operation": "new", "body_name": name})),
+            ("solid.scale", json!({"bodies": [name], "factors": half, "about": {"point": at}})),
+        ]
+    };
+    let mut pocket = scaled("Hollow", [14.0, 11.0, 9.0], [0.0; 3]).to_vec();
+    let block = json!({"length": 40, "width": 40, "height": 15, "corner": [-20, -20, -15], "operation": "new", "body_name": "Block"});
+    pocket.push(("solid.box", block));
+    pocket.push(("solid.combine", json!({"target": "Block", "tools": ["Hollow"], "operation": "cut"})));
+    part(&mut s, "Pocket", &pocket);
+    part(&mut s, "Ellipsoid", &scaled("Ellipsoid", [13.0, 10.0, 8.0], [0.0, 0.0, 5.0]));
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Pocket", "Ellipsoid");
+    let (value, stopped) = drive(&mut s, json!(-8));
+    assert!(stopped && (-6.0..-5.99).contains(&value), "{value}");
+}
+
 /// The gap closing in goes by between solids, of the slanted bar (its near end flat) and of an ellipsoid at
 /// a wall, each standing `gap` off it: never more than that and at least half of it, however near the two
 /// are and whether or not the pair was measured before, also nearer. Further apart than the largest body is
