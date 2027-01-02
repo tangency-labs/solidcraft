@@ -10619,6 +10619,12 @@ impl Document {
                 f.body = new.to_string();
             }
         }
+        // A note's link follows its body, so the note isn't lost, or put on a body given the old name.
+        for body in self.notes.iter_mut().filter_map(|n| n.link.as_mut()?.body_mut()) {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        }
         self.annotations.rename_bodies(&renames);
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
@@ -11950,6 +11956,13 @@ impl Document {
             frame = crate::mat_mul(&frame, offset);
         }
         Ok(frame)
+    }
+
+    /// The frame `body` was made in, placed as [`Document::body_frame_at`] places its geometry: with
+    /// the turns and shifts of the Moves, the Aligns and the transfers since. A spot kept in it stays on the
+    /// body wherever the body goes.
+    pub(crate) fn body_made_at(&self, body: &crate::ModelBody, path: &[u64]) -> Result<crate::Mat> {
+        Ok(crate::mat_mul(&self.body_frame_at(body, path)?, &body.made_frame()))
     }
 
     /// Add a component under `parent` and return its id.

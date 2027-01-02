@@ -5983,6 +5983,7 @@ fn separate_placements(
             component: 0,
             plane: None,
             color: None,
+            link: None,
             requirement: false,
         });
     }
@@ -6124,6 +6125,7 @@ pub(crate) fn place_used_parts_apart(
             component: 0,
             plane: None,
             color: None,
+            link: None,
             requirement: false,
         });
         apart.push(PlacedApart { placements, said: IndependentPlacement { part: part_name, copy: copy_name, component: copy, combine, body } });

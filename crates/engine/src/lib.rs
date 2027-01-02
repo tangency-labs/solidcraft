@@ -5355,6 +5355,16 @@ impl Session {
     pub(crate) fn flush_deferred_edits(&mut self) {
         if self.deferred_dirty {
             self.refresh();
+            self.keep_note_places();
+        }
+    }
+
+    /// Save where the linked notes are after deferred edits were evaluated: the edits' own steps
+    /// kept no places, as nothing was evaluated then (#34414).
+    fn keep_note_places(&mut self) {
+        let noted = self.doc.clone();
+        if cmd::notes::keep_places(self) {
+            self.refresh_render(&noted);
         }
     }
 
@@ -5366,6 +5376,7 @@ impl Session {
             if let Some(e) = self.take_deferred_edit_error() {
                 return Err(EngineError::Other(e));
             }
+            self.keep_note_places();
         }
         Ok(())
     }
@@ -8319,6 +8330,14 @@ impl Session {
                     if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                         self.hide_split_pieces();
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
+                    }
+                    // A linked note's saved place follows what it is linked to, in the same undo
+                    // step: where it stays if its link is lost later (#34414). It moves nothing.
+                    if pin && spec.undoable && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        let noted = self.doc.clone();
+                        if cmd::notes::keep_places(self) {
+                            self.refresh_render(&noted);
+                        }
                     }
                     if pin {
                         if let Some(was) = unsplit {

@@ -9,11 +9,13 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::annotations::{ModelControls, PlaneSource};
 use solidcraft_doc::model_ref::Status;
+use solidcraft_doc::notes::NoteLink;
 use solidcraft_doc::{Document, Mat, NamedSelection, PlaneRef, WorldNames, apply_point, map_plane, mat_inverse};
 use solidcraft_sketch::{LinkSource, Sketch};
 
 use super::{Scope, local_path};
 use crate::Session;
+use crate::cmd::notes::{note_name, settle_links};
 
 /// What the component `sc` had on it in `s`, on its way into the new design.
 pub(super) struct Along<'a> {
@@ -72,6 +74,18 @@ impl Along<'_> {
             ModelControls::Edge { edge, .. } => self.take(part, &edge.body, edge.origin_feature, &mut edge.path).is_some(),
             ModelControls::Dimension { .. } => true,
         }
+    }
+
+    /// Moves what a note is linked to, and gives the way inward there. `None` where that does not go along.
+    fn take_link(&self, part: &Document, link: &mut NoteLink) -> Option<Mat> {
+        if let (Some(body), Some(maker)) = (link.body().map(str::to_owned), link.body_maker()) {
+            return self.take(part, &body, maker, link.path_mut());
+        }
+        let feature = part.feature(link.feature()?)?.id;
+        self.s.doc.feature(feature).filter(|f| self.sc.subtree.contains(&f.component))?;
+        let inward = self.inward(link.path())?;
+        local_path(link.path_mut(), &self.sc.own);
+        Some(inward)
     }
 
     fn stays(&self, what: &str) -> String {
@@ -133,16 +147,24 @@ impl Along<'_> {
             true
         });
         part.annotations = annotations;
-        part.notes.retain_mut(|note| {
+        let mut notes = std::mem::take(&mut part.notes);
+        notes.retain_mut(|note| {
             let Some(component) = self.to(note.component) else { return false };
             note.component = component;
             note.plane = note.plane.filter(|plane| planes.contains_key(plane));
-            let inward = note.plane.and_then(|plane| planes.get(&plane).copied().flatten()).or_else(|| self.inward(&[]));
-            if let Some(inward) = inward {
+            // A linked note stands on the placement it is linked through, and is a point where what it is on stays here.
+            let linked = note.link.as_mut().and_then(|link| self.take_link(part, link));
+            if note.link.is_some() && linked.is_none() {
+                left.push(self.stays(&format!("the link of {}", note_name(note))));
+                note.link = None;
+            }
+            let on_plane = || note.plane.and_then(|plane| planes.get(&plane).copied().flatten());
+            if let Some(inward) = linked.or_else(on_plane).or_else(|| self.inward(&[])) {
                 note.anchor = apply_point(&inward, note.anchor);
             }
             true
         });
+        part.notes = notes;
         left
     }
 
@@ -209,6 +231,7 @@ impl Along<'_> {
             let selections = self.selections(part);
             part.doc_mut().named_selections = selections;
         }
+        left.extend(settle_links(part, 0).iter().map(|note| self.stays(&format!("the link of {note}"))));
         left
     }
 

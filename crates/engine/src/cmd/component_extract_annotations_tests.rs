@@ -168,6 +168,55 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
     at(&part.doc.named_selections[0].items[0]["point"], TOP);
 }
 
+/// #34414: a linked note is linked to the same in the file, where the unit is there, whichever placement it was linked
+/// through, and follows it. One linked to the assembly's block is a point there, and the reply says so.
+#[test]
+fn a_linked_note_is_linked_in_the_file_too() {
+    let dir = crate::tests::Folder::new("extract-linked-notes");
+    let (mut s, unit, pin) = assembly();
+    let maker = |s: &Session, body: &str| s.doc.features.iter().find(|f| f.body_names.iter().any(|name| name == body)).unwrap().id;
+    let block = maker(&s, "UnitBody");
+    for (component, text, place) in [
+        (unit, "face", json!({"anchor": placed(TOP, 0.0), "link": true})),
+        (unit, "second", json!({"anchor": placed(TOP, 200.0), "link": true})),
+        (pin, "on pin", json!({"anchor": placed(PIN_TOP, 0.0), "link": true})),
+        (unit, "body", json!({"link": {"body": "UnitBody", "offset": [1, 2, 3]}})),
+        (unit, "feature", json!({"link": {"feature": block, "offset": [4, 5, 6]}})),
+        (unit, "on base", json!({"anchor": [5, -45, 10], "link": true})),
+    ] {
+        let mut note = json!({"component": component, "text": text, "requirement": text == "face"});
+        note.as_object_mut().unwrap().extend(place.as_object().unwrap().clone());
+        run(&mut s, "note.add", note);
+    }
+    assert!(s.doc.notes.iter().skip(3).all(|n| n.link.is_some()));
+    let file = dir.path("unit.sc");
+    let out = run(&mut s, "component.extract", json!({"component": unit, "path": file}));
+    let said = "the link of the note \"on base\" stays in this design: what it is on is not in unit";
+    assert!(out["notices"].as_array().unwrap().iter().filter(|n| n.as_str().unwrap().contains("the link of")).eq([said]), "{out}");
+
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    let listed = |part: &mut Session| -> Vec<Value> {
+        let notes = run(part, "note.list", json!({}))["notes"].as_array().unwrap().clone();
+        notes.into_iter().filter(|n| !["unit", "pin"].contains(&n["text"].as_str().unwrap())).collect()
+    };
+    let notes = listed(&mut part);
+    let rows: Vec<_> = notes.iter().map(|n| (n["text"].as_str().unwrap(), n["link"]["kind"].as_str(), n["link"]["status"].as_str())).collect();
+    let linked = |text, kind| (text, Some(kind), Some("ok"));
+    let want = [linked("face", "face"), linked("second", "face"), linked("on pin", "face"), linked("body", "body"), linked("feature", "feature")];
+    assert_eq!(rows, [&want[..], &[("on base", None, None)]].concat());
+    for (note, want) in notes.iter().zip([TOP, TOP, PIN_TOP, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) {
+        at(&note["anchor"], want);
+    }
+    assert_eq!(notes.iter().map(|n| n["requirement"] == true).collect::<Vec<_>>(), [true, false, false, false, false, false]);
+    // (the block's point, where the unit is turned back: x and y of the unit are y and 100 - x of the assembly)
+    at(&notes[5]["anchor"], [-45.0, 95.0, 10.0]);
+
+    let block = maker(&part, "UnitBody");
+    run(&mut part, "timeline.edit", json!({"feature": block, "set": {"height": "12"}}));
+    at(&listed(&mut part)[0]["anchor"], [25.0, 15.0, 12.0]);
+}
+
 /// Where the assembly has the annotation plane `id` now, in the design's frame.
 fn frame_of(s: &Session, id: u64) -> cad_values::Plane {
     let plane = s.doc.annotations.plane(id).unwrap();

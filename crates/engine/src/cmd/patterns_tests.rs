@@ -15927,6 +15927,7 @@ mod combine_placement_reads {
                 component: 0,
                 plane: None,
                 color: None,
+                link: None,
                 requirement: false,
             });
         }

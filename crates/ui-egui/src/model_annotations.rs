@@ -33,6 +33,7 @@ use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneS
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::model_ref::ModelFace;
+use solidcraft_engine::doc::notes::LinkState;
 use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
@@ -1004,6 +1005,8 @@ fn note_rows(
     let mut menu = None;
     for (id, label, hidden) in notes {
         let row_key = format!("note:{id}");
+        let note = app.session.doc.notes.iter().find(|n| n.id == *id);
+        let linked = note.is_none_or(|n| crate::model_notes::place(app, n).state == LinkState::Ok);
         let r = node_row(
             rows,
             Spec { key: &row_key, item: true, class: crate::browser::class::NOTE, ..Default::default() },
@@ -1015,6 +1018,7 @@ fn note_rows(
                 name: true,
                 selected: app.viewport.notes.selected == Some(*id),
                 dim: *hidden || faded,
+                status: (!linked).then_some(crate::ui_kit::Status::Warning),
                 ..Default::default()
             },
         );

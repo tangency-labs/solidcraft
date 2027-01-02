@@ -435,7 +435,7 @@ pub mod motion_warm;
 pub(crate) mod named_picks;
 mod named_selection;
 mod net_edits;
-mod notes;
+pub(crate) mod notes;
 pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
