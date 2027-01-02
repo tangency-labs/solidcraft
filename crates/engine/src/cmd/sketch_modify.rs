@@ -7682,11 +7682,13 @@ fn involved_points(sk: &Sketch, cs: &[usize], ps: &[usize]) -> Vec<usize> {
 /// - a virtual sharp corner whose two sides move whole, whatever else is tied to it: it goes as
 ///   the corner did before it was rounded or cut, with the end of any line still drawn to it (a
 ///   Center Rectangle's diagonals), and a dimension to what stays is let go. One that cannot move,
-///   as the sketch origin, goes only where `place` leaves it;
+///   as the sketch origin, goes only where `place` leaves it, and one in a closed group that
+///   stays is left to the group;
 /// - free points on no curve held, directly or through each other, by moved points and by nothing
 ///   that stays, like a rounded rectangle's centre kept at the middle of its construction
-///   diagonal. Without `dimensioned` a dimension ties no such point: one that only a dimension
-///   ties to the selection stays, and the dimension is let go.
+///   diagonal. A reference dimension only measures and ties nothing. Without `dimensioned` no
+///   dimension does: a point that only a dimension ties to the selection stays, and the
+///   dimension is let go.
 fn riders(sk: &Sketch, moved: &[usize], place: &dyn Fn(Vec2) -> Vec2, dimensioned: bool) -> Vec<usize> {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     // The points curves use, and those of them that are more than a curve's end.
@@ -7700,8 +7702,14 @@ fn riders(sk: &Sketch, moved: &[usize], place: &dyn Fn(Vec2) -> Vec2, dimensione
             }
         }
     }
+    // A closed group that nothing moved belongs to keeps all its points.
+    let touched = sk.groups_touching(&[], moved);
+    let grouped: HashSet<&str> =
+        sk.groups.iter().filter(|g| !g.is_open() && !touched.contains(&g.id)).flat_map(|g| g.points.iter().map(|(id, _)| id.as_str())).collect();
     let mut moves: HashSet<usize> = moved.iter().copied().collect();
-    let goes = |q: usize| sk.points.get(q).is_some_and(|p| (!p.fixed && p.link.is_none()) || place(p.pos).dist(p.pos) <= TOL);
+    let goes = |q: usize| {
+        sk.points.get(q).is_some_and(|p| !grouped.contains(p.id.as_str()) && ((!p.fixed && p.link.is_none()) || place(p.pos).dist(p.pos) <= TOL))
+    };
     // The points that stay unless picked: fixed ones (a fixed corner goes with its sides, as one
     // that is not rounded does), ones on another sketch's curve, and a pattern's, which the
     // pattern places.
@@ -7732,10 +7740,6 @@ fn riders(sk: &Sketch, moved: &[usize], place: &dyn Fn(Vec2) -> Vec2, dimensione
     let mut riding: Vec<usize> = sides.into_iter().filter(|(p, on)| on.len() > 1 && !pierced.contains(p)).map(|(p, _)| p).collect();
     moves.extend(&riding);
 
-    // A closed group that nothing moved belongs to keeps all its points.
-    let touched = sk.groups_touching(&[], moved);
-    let grouped: HashSet<&str> =
-        sk.groups.iter().filter(|g| !g.is_open() && !touched.contains(&g.id)).flat_map(|g| g.points.iter().map(|(id, _)| id.as_str())).collect();
     let free = |q: usize| {
         !used.contains(&q)
             && !stays.contains(&q)
@@ -7743,7 +7747,7 @@ fn riders(sk: &Sketch, moved: &[usize], place: &dyn Fn(Vec2) -> Vec2, dimensione
     };
     // The constraints on each free point: one on no curve is only ever named as a point.
     let mut tied: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, k) in sk.constraints.iter().enumerate().filter(|(_, k)| dimensioned || !k.kind.is_dimension()) {
+    for (i, k) in sk.constraints.iter().enumerate().filter(|(_, k)| !k.driven && (dimensioned || !k.kind.is_dimension())) {
         for q in k.kind.indices().0 {
             if !moves.contains(&q) && free(q) {
                 tied.entry(q).or_default().push(i);

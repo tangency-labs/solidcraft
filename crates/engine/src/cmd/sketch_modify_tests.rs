@@ -4689,6 +4689,66 @@ fn a_pattern_of_a_point_moves_by_its_original_only() {
     }
 }
 
+/// #46567: a closed group that is not picked keeps its place and shape, also when one of its lines
+/// ends at a cut corner of what is scaled or moved: the outline goes exactly where it is sent, and
+/// the corner stays with the group.
+#[test]
+fn a_cut_corner_in_a_group_that_is_not_picked_stays_with_the_group() {
+    for (command, how, lo, hi) in [
+        ("sketch.move", json!({"translate": [30, 5]}), [40.0, 15.0], [80.0, 45.0]),
+        ("sketch.scale", json!({"factor": 2}), [20.0, 20.0], [100.0, 80.0]),
+    ] {
+        let mut s = new_sketch();
+        let mut curves = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [50, 40]}))["curves"]);
+        for (side, value) in [(0, 40), (1, 30)] {
+            run(&mut s, "sketch.dimension", json!({"entities": [curves[side]], "value": value}));
+        }
+        let corner = format!("{}.end", curves[0]);
+        run(&mut s, "sketch.line", json!({"points": [corner, [70, 0], [80, 20]], "ids": ["g1", "g2"]}));
+        let sides = json!([{"a": curves[0], "b": curves[1]}]);
+        curves.extend(ids(&run(&mut s, "sketch.fillet", json!({"points": sides, "radius": 5}))["curves"]));
+        run(&mut s, "sketch.group.make", json!({"curves": ["g1", "g2"], "scale": "fixed"}));
+        let mut given = how.clone();
+        given["entities"] = json!(curves);
+        let out = run(&mut s, command, given);
+        assert_eq!(out["sketch"]["solved"], true, "{command}: {out}");
+        let sk = sketch(&s);
+        assert!(box_is(&sk, &curves, lo, hi), "{command}: {:?}", bounds(&sk, &curves));
+        for (id, x, y) in [("g1.start", 50.0, 10.0), ("g1.end", 70.0, 0.0), ("g2.end", 80.0, 20.0)] {
+            let at = sk.point(sk.resolve_point(id).unwrap()).unwrap();
+            assert!(at.dist(Vec2::new(x, y)) < 1e-6, "{command}: {id} at {at:?}");
+        }
+    }
+}
+
+/// #46567: a reference dimension only measures: a point it joins to the moved line, or to the
+/// midpoint that goes with the line, stays where it is.
+#[test]
+fn a_reference_dimension_takes_no_point_along() {
+    for (command, how, middle) in [
+        ("sketch.move", json!({"translate": [30, 5]}), [60.0, 15.0]),
+        ("sketch.transform", json!({"factor": 2}), [60.0, 20.0]),
+        ("sketch.scale", json!({"factor": 2}), [60.0, 20.0]),
+    ] {
+        for from in ["bar.end", "mid"] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]], "ids": ["bar"]}));
+            run(&mut s, "sketch.point", json!({"point": [30, 10], "id": "mid"}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"point": "mid", "line": "bar"}));
+            run(&mut s, "sketch.point", json!({"point": [60, 30], "id": "free"}));
+            run(&mut s, "sketch.dimension", json!({"entities": [from, "free"], "type": "horizontal", "driven": true}));
+            let mut given = how.clone();
+            given["entities"] = json!(["bar"]);
+            run(&mut s, command, given);
+            let sk = sketch(&s);
+            for (id, [x, y]) in [("mid", middle), ("free", [60.0, 30.0])] {
+                let at = sk.point(sk.resolve_point(id).unwrap()).unwrap();
+                assert!(at.dist(Vec2::new(x, y)) < 1e-6, "{command}, measured from {from}: {id} at {at:?}");
+            }
+        }
+    }
+}
+
 /// #46567: two sides and the round between them, scaled about their sharp corner without the rest
 /// of the rectangle: the corner is theirs, so both dimensions scale.
 #[test]
