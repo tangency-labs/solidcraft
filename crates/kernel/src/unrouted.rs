@@ -4,10 +4,10 @@
 //! family, and a release that changed what they make never reached a design saved before it. Each
 //! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
 //! Those made of operations the router asks a kernel for run on the kernel that holds the bodies,
-//! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ([`lofted`]) and what runs
-//! To Next ask the kernel for the whole of it. Nothing asks a kernel for the others
-//! yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
-//! but for a body solidcore holds.
+//! step by step ([`by_its_kernel`], and the cuts at a plane). The lofts ([`lofted`]), what runs To
+//! Next, and the boundary surfaces, patches and sewn solids ask the kernel for the whole of it.
+//! Nothing asks a kernel for the others yet, so work that runs on another kernel
+//! ([`crate::held_kernel::WorkKernel`]) is refused them, but for a body solidcore holds.
 //! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
 //! leaves them.
 
@@ -250,26 +250,27 @@ pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_patch`], marking the Loft operation's family used.
-#[allow(clippy::too_many_arguments)]
 pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples)
+    lofted(|k| k.boundary_patch(boundaries, crown, samples), || solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples))
 }
 
 /// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
 pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[sheet], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown, orders)
+    let op = OpKind::Loft;
+    let _ = which(op);
+    // A crown of 0 gives the sheet back, whichever kernel holds it.
+    if crown != 0.0 {
+        let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| k.crown_loop_sheet(*held.first()?, crown, orders);
+        if let Some(made) = crate::surface_ops::held_as(&[sheet], op.name(), || Ok(()), ask, |made| adopt::made_from(made, sheet)) {
+            return made;
+        }
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown, orders))
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
-#[allow(clippy::too_many_arguments)]
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&curve_bodies(u, v), OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::boundary_surface(u, v)
+    boundary_surface_noted(u, v).map(|(body, _)| body)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_side_seams`]: a measurement, which marks no family.
@@ -284,25 +285,33 @@ pub fn boundary_side_seams(
 
 /// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
 pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&curve_bodies(u, v), OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
+    let op = OpKind::Loft;
+    let _ = which(op);
+    if let Some(operands) = crate::held_kernel::holds_all(&curve_bodies(u, v), op.name()) {
+        let operands = operands?;
+        let ask = |k: &dyn HeldKernel| {
+            // The bodies of the picked edges in the curves' order, as `curve_bodies` has them.
+            let mut bodies = operands.iter();
+            let mut held = |curve| BoundaryCurve::over(curve, |_| bodies.next().map(crate::held_kernel::Operand::held));
+            let u = u.iter().map(&mut held).collect::<Option<Vec<_>>>()?;
+            let v = v.iter().map(&mut held).collect::<Option<Vec<_>>>()?;
+            k.boundary_surface(&u, &v)
+        };
+        if let Some(made) = crate::held_kernel::ask(op.name(), ask) {
+            return made.and_then(|(body, notes)| Ok((adopt::made_from_nothing(body)?, notes)));
+        }
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::boundary_surface_noted(u, v))
 }
 
 /// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.
-#[allow(clippy::too_many_arguments)]
 pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::patch_region(plane, region)
+    lofted(|k| k.patch_region(plane, region), || solidcraft_kernel_solidcore::patch_region(plane, region))
 }
 
 /// [`solidcraft_kernel_solidcore::patch_path`], marking the Loft operation's family used.
-#[allow(clippy::too_many_arguments)]
 pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::patch_path(path, crown)
+    lofted(|k| k.patch_path(path, crown), || solidcraft_kernel_solidcore::patch_path(path, crown))
 }
 
 /// [`solidcraft_kernel_solidcore::ruled_chain_edge_direction`].
@@ -324,11 +333,14 @@ pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Optio
 }
 
 /// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.
-#[allow(clippy::too_many_arguments)]
 pub fn sew_touching_traced(faces: &[FaceSpec]) -> Result<(Body, Option<Vec<usize>>)> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::sew_touching_traced(faces)
+    let op = OpKind::Loft;
+    let _ = which(op);
+    let ask = |k: &dyn HeldKernel| k.sew_touching(faces).map(|made| made.map(|made| (made, k.backend().0)));
+    if let Some(made) = crate::held_kernel::ask(op.name(), ask) {
+        return made.and_then(|(made, kernel)| adopt::sewn(made, kernel, faces.len()));
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::sew_touching_traced(faces))
 }
 
 /// [`solidcraft_kernel_solidcore::extrude_sheet_tapered`], marking the Extrude operation's family used.
@@ -1778,5 +1790,364 @@ mod tests {
         let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Takes));
         let refused = work.run(|| loft_with_rails_shaped(&squares, &[false; 8], &[], RailFit::Scale, &LoftShape::default()));
         assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{refused:?}");
+    }
+
+    /// Boundary, patch and sew: each with its name, the volume (a solid) or area (a sheet) it has by
+    /// hand (`None`: a dome, told by its height), its faces and what was made.
+    #[allow(clippy::type_complexity)]
+    fn boundaries_and_patches() -> Vec<(&'static str, Option<f64>, usize, Body)> {
+        use solidcraft_kernel_api::PointPiece;
+        use solidcraft_kernel_api::op_values::{CurveSource, Frame};
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let mut out = Vec::new();
+
+        // A 20 x 10 plate less two 2 x 2 holes, one drawn each way round.
+        for clockwise in [false, true] {
+            out.push(("region", Some(192.0), 1, patch_region(&Plane::XY, &plate(clockwise)).expect("a plate")));
+        }
+
+        // A 10 x 10 square leaning at 45 degrees, its sides four curves in space.
+        let corners = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 50f64.sqrt(), 50f64.sqrt()), v(0.0, 50f64.sqrt(), 50f64.sqrt())];
+        let sides = (0..4).map(|k| PointPiece::Polyline(vec![corners[k], corners[(k + 1) % 4]])).collect();
+        out.push(("path", Some(100.0), 1, patch_path(&PointPath { pieces: sides }, 0.0).expect("a patch")));
+
+        // The square from 0 to 10, flat and raised.
+        let square = flat([0.0, 0.0], [10.0, 10.0], 0.0);
+        out.push(("no crown", Some(100.0), 1, crown_loop_sheet(&square, 0.0, &[]).expect("the sheet itself")));
+        out.push(("crown", None, 1, crown_loop_sheet(&square, 0.2, &[Continuity::G1]).expect("a dome")));
+
+        // Two sides 10 long and 10 apart, joined flat.
+        let side = |y: f64, towards: f64| Boundary {
+            frames: (0..5)
+                .map(|k| Frame {
+                    p: v(2.5 * f64::from(k), y, 0.0),
+                    leave: v(0.0, towards, 0.0),
+                    bend: v(0.0, 0.0, 0.0),
+                    bend_change: v(0.0, 0.0, 0.0),
+                })
+                .collect(),
+            order: Continuity::G1,
+        };
+        out.push(("boundaries", Some(100.0), 1, boundary_patch(&[side(0.0, 1.0), side(10.0, -1.0)], 0.0, 5).expect("a patch")));
+
+        // The square between four sketch lines, and between the edges of two sheets it runs on from.
+        let p = |x: f64, y: f64| solidcraft_kernel_api::Vec2::new(x, y);
+        let line = |label: &str, a, b| BoundaryCurve {
+            label: label.into(),
+            source: CurveSource::Sketch { plane: Plane::XY, segs: vec![Seg2::Line { a, b }] },
+            continuity: Continuity::G0,
+            strength: 1.0,
+        };
+        let u = [line("u1", p(0.0, 0.0), p(10.0, 0.0)), line("u2", p(0.0, 10.0), p(10.0, 10.0))];
+        let across = [line("v1", p(0.0, 0.0), p(0.0, 10.0)), line("v2", p(10.0, 0.0), p(10.0, 10.0))];
+        out.push(("lines", Some(100.0), 1, boundary_surface(&u, &across).expect("a surface")));
+        let beside = [flat([0.0, -10.0], [10.0, 0.0], 0.0), flat([0.0, 10.0], [10.0, 20.0], 0.0)];
+        let (made, notes) = between(&beside).expect("a surface");
+        assert_eq!(notes, vec![]);
+        out.push(("edges", Some(100.0), 1, made));
+
+        // From an edge in an upright mirror plane to one 10 further and 10 higher in a level one. Square to
+        // both planes the surface is bent, so larger than the flat one between the edges: 10 x 14.142.
+        let apart = [flat([0.0, -10.0], [10.0, 0.0], 0.0), flat([0.0, 10.0], [10.0, 20.0], 10.0)];
+        let made = square_to_planes(&apart).expect("a surface");
+        assert!(size(&made) > 145.0, "square to its mirror planes: {}", size(&made));
+        out.push(("mirrored edges", None, 1, made));
+
+        // Where the two cubes touch, each has an edge of its own: 36, not 35.
+        let given = self_touching();
+        let (made, from) = sew_touching_traced(&given).expect("a solid");
+        assert_eq!(made.edge_count(), 36);
+        let from = from.expect("which face each was made from");
+        for (f, &k) in from.iter().enumerate() {
+            let (plane, (at, normal)) = (made.planar_face(f).expect("a flat face"), plane_of(&given[k]));
+            assert!(plane.normal().dot(normal) > 0.99 && (plane.origin - at).dot(normal).abs() < 1e-9, "face {f} from {k}");
+        }
+        let mut each = from;
+        each.sort_unstable();
+        assert_eq!(each, (0..17).collect::<Vec<_>>(), "each face once");
+        out.push(("sewn", Some(6000.0), 17, made));
+        out
+    }
+
+    /// The surface from the edge at y 0 of the first sheet to the edge at y 10 of the second, going
+    /// on from both.
+    fn between(beside: &[Body; 2]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+        let edge = |label: &str, body, y: f64| BoundaryCurve {
+            label: label.into(),
+            source: solidcraft_kernel_api::op_values::CurveSource::Edges { body, at: vec![solidcraft_kernel_api::record::Vec3::new(5.0, y, 0.0)] },
+            continuity: Continuity::G1,
+            strength: 1.0,
+        };
+        boundary_surface_noted(&[edge("near", &beside[0], 0.0), edge("far", &beside[1], 10.0)], &[])
+    }
+
+    /// The surface from the edge at y 0 of the first sheet, square to the upright plane there, to the
+    /// edge at y 10 of the second, square to the level plane it lies in.
+    fn square_to_planes(apart: &[Body; 2]) -> Result<Body> {
+        use solidcraft_kernel_api::op_values::CurveSource;
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let edge = |label: &str, body, at, plane| BoundaryCurve {
+            label: label.into(),
+            source: CurveSource::Mirrored { curve: Box::new(CurveSource::Edges { body, at: vec![at] }), plane: Some(plane) },
+            continuity: Continuity::G0,
+            strength: 1.0,
+        };
+        let upright = Plane { origin: v(0.0, 0.0, 0.0), x: v(1.0, 0.0, 0.0), y: v(0.0, 0.0, 1.0) };
+        let level = Plane { origin: v(0.0, 0.0, 10.0), ..Plane::XY };
+        boundary_surface(&[edge("near", &apart[0], v(5.0, 0.0, 0.0), upright), edge("far", &apart[1], v(5.0, 10.0, 10.0), level)], &[])
+    }
+
+    /// A 20 x 10 plate with two 2 x 2 holes: the first drawn counter-clockwise, the second clockwise,
+    /// the outline either way.
+    fn plate(clockwise: bool) -> Region2 {
+        let ring = |points: [[f64; 2]; 4]| Loop2::polygon(&points.map(|[x, y]| solidcraft_kernel_api::Vec2::new(x, y)));
+        Region2 {
+            outer: ring(if clockwise {
+                [[0.0, 10.0], [20.0, 10.0], [20.0, 0.0], [0.0, 0.0]]
+            } else {
+                [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]]
+            }),
+            holes: vec![ring([[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]]), ring([[12.0, 2.0], [12.0, 4.0], [14.0, 4.0], [14.0, 2.0]])],
+        }
+    }
+
+    /// The middles of the straight edges of `b`, in its numbering.
+    fn middles(b: &Body) -> Vec<[f64; 2]> {
+        let middle = |points: &[Vec3]| {
+            let (a, z) = (points.first().expect("a start"), points.last().expect("an end"));
+            [(a.x + z.x) / 2.0, (a.y + z.y) / 2.0].map(|x| (x * 1e6).round() / 1e6)
+        };
+        b.edge_faces_and_points().iter().map(|(_, points)| middle(points)).collect()
+    }
+
+    /// The outward normal of side `k` of a cube.
+    fn cube_normal(k: usize) -> Vec3 {
+        let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let axis = |a: usize| if k / 2 == a { sign } else { 0.0 };
+        solidcraft_kernel_api::record::Vec3::new(axis(0), axis(1), axis(2))
+    }
+
+    /// The faces of a 20 x 20 x 10 block with a cube of side 10 on each of two opposite quarters: one
+    /// solid, 6000 mm3, whose cubes touch along the edge above its middle.
+    fn self_touching() -> Vec<FaceSpec> {
+        // Each outline counter-clockwise from outside; the block's sides meet a cube over half their top.
+        let mut outlines = vec![
+            vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [20.0, 20.0, 0.0], [20.0, 0.0, 0.0]],
+            vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, 10.0]],
+            vec![[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [20.0, 20.0, 10.0], [20.0, 10.0, 10.0], [20.0, 0.0, 10.0]],
+            vec![[20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0, 20.0, 10.0], [10.0, 20.0, 10.0], [20.0, 20.0, 10.0]],
+            vec![[0.0, 20.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0, 10.0, 10.0], [0.0, 20.0, 10.0]],
+            vec![[10.0, 0.0, 10.0], [20.0, 0.0, 10.0], [20.0, 10.0, 10.0], [10.0, 10.0, 10.0]],
+            vec![[0.0, 10.0, 10.0], [10.0, 10.0, 10.0], [10.0, 20.0, 10.0], [0.0, 20.0, 10.0]],
+        ];
+        for o in [0.0, 10.0] {
+            let ring = [[o, o], [o + 10.0, o], [o + 10.0, o + 10.0], [o, o + 10.0]];
+            for k in 0..4 {
+                let ([ax, ay], [bx, by]) = (ring[k], ring[(k + 1) % 4]);
+                outlines.push(vec![[ax, ay, 10.0], [bx, by, 10.0], [bx, by, 20.0], [ax, ay, 20.0]]);
+            }
+            outlines.push(ring.map(|[x, y]| [x, y, 20.0]).to_vec());
+        }
+        let face = |points: Vec<[f64; 3]>| {
+            let at = |i: usize| Vec3::from(points[i % points.len()]);
+            let outline = (0..points.len()).map(|i| EdgeSpec::Line { a: at(i), b: at(i + 1) }).collect();
+            FaceSpec { loops: vec![outline], surface: SurfSpec::Plane, probe: None }
+        };
+        outlines.into_iter().map(face).collect()
+    }
+
+    /// A corner of a flat face with straight edges, and its outward normal.
+    fn plane_of(face: &FaceSpec) -> (Vec3, Vec3) {
+        let [EdgeSpec::Line { a, b }, EdgeSpec::Line { b: c, .. }, ..] = face.loops[0].as_slice() else { panic!("two lines") };
+        (*a, (*b - *a).cross(*c - *b).normalized().expect("a direction"))
+    }
+
+    /// Volume of a solid, area of a sheet.
+    fn size(b: &Body) -> f64 {
+        let mass = crate::measure::measure_mass(b).expect("measured");
+        if b.is_surface() { mass.area } else { mass.volume }
+    }
+
+    /// On solidcore each has the size and faces it has by hand, and a filled region numbers its
+    /// edges round the outline from the region's first segment, then round each hole; a loop drawn the
+    /// other way from its last.
+    #[test]
+    fn boundaries_and_patches_give_solidcores_shapes() {
+        for (what, want, faces, made) in boundaries_and_patches() {
+            assert_eq!(made.face_count(), faces, "{what}");
+            match want {
+                Some(want) => assert!((size(&made) - want).abs() < 1e-9 * want, "{what}: {} is not {want}", size(&made)),
+                None => assert!(size(&made) > 101.0, "{what}: {}", size(&made)),
+            }
+        }
+        let holes = [[2.0, 3.0], [3.0, 4.0], [4.0, 3.0], [3.0, 2.0], [12.0, 3.0], [13.0, 4.0], [14.0, 3.0], [13.0, 2.0]];
+        let outlines = [[[10.0, 0.0], [20.0, 5.0], [10.0, 10.0], [0.0, 5.0]], [[0.0, 5.0], [10.0, 0.0], [20.0, 5.0], [10.0, 10.0]]];
+        for (clockwise, outline) in [false, true].into_iter().zip(outlines) {
+            let want: Vec<[f64; 2]> = outline.into_iter().chain(holes).collect();
+            assert_eq!(middles(&patch_region(&Plane::XY, &plate(clockwise)).expect("a plate")), want, "clockwise: {clockwise}");
+        }
+    }
+
+    /// In work on another kernel that kernel makes and holds each, as solidcore makes them, with the
+    /// same history and the same edge numbers. Edges of bodies of two kernels are refused.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn boundaries_and_patches_run_on_the_kernel_of_the_work() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let want = boundaries_and_patches();
+        let beside = || [flat([0.0, -10.0], [10.0, 0.0], 0.0), flat([0.0, 10.0], [10.0, 20.0], 0.0)];
+        let own = beside();
+        crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| {
+            let got = boundaries_and_patches();
+            assert_eq!(got.len(), want.len());
+            for ((what, _, _, got), (_, _, _, want)) in got.iter().zip(&want) {
+                assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the kernel of the work holds it");
+                assert!((size(got) - size(want)).abs() < 1e-9 * size(want), "{what}");
+                assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+                assert_eq!(got.history(), want.history(), "{what}");
+                assert_eq!(middles(got), middles(want), "{what}");
+            }
+            let [near, _] = beside();
+            let [_, far] = own.clone();
+            assert!(matches!(between(&[near, far]), Err(crate::KernelError::Refused { .. })), "bodies of two kernels");
+            assert!(between(&own).expect("solidcore's bodies stay with it").0.held_body().is_none());
+            let [near, _] = beside();
+            assert!(matches!(square_to_planes(&[near, own[1].clone()]), Err(crate::KernelError::Refused { .. })), "mirrored edges too");
+        });
+    }
+
+    /// The straight upright edges of `b` over (`x`, `y`): for each the faces it bounds, once for each
+    /// use, and its end vertices, in order.
+    fn upright_edges(b: &Body, x: f64, y: f64) -> Vec<(Vec<usize>, Vec<u32>)> {
+        let over = |p: &Vec3| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+        let edges = b.edge_faces_and_points();
+        let at = edges.iter().enumerate().filter(|(_, (_, points))| !points.is_empty() && points.iter().all(over));
+        at.map(|(e, _)| {
+            let mut ends = b.topology().edge_vertices(e).expect("its ends").to_vec();
+            ends.sort_unstable();
+            (b.topology().edge_uses(e).into_iter().flatten().map(|u| u.face as usize).collect(), ends)
+        })
+        .collect()
+    }
+
+    /// Runs `check` on solidcore and in work on solidcore behind another kernel's interface.
+    fn on_both_kernels(check: impl Fn(&str)) {
+        check("solidcore");
+        #[cfg(feature = "backend-loopback")]
+        crate::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel)).run(|| check("loopback"));
+    }
+
+    /// Two solids touching along an edge each have an edge and end vertices of their own there: two
+    /// blocks have 24 edges and 16 vertices, not 23 and 14 ([`solidcraft_kernel_api::HeldTopology`]).
+    #[test]
+    fn two_solids_touching_along_an_edge_share_neither_it_nor_its_ends() {
+        on_both_kernels(|on| {
+            let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+            let boxed = |a: Vec3, b: Vec3| crate::box_solid(a, b).expect("a box");
+            let cut = |a: &Body, b: &Body| crate::boolean(a, b, BoolOp::Cut).expect("cut").expect("something left");
+            // Two opposite quarters cut off a slab.
+            let slab = boxed(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0));
+            let made = cut(&slab, &boxed(v(10.0, -1.0, -1.0), v(21.0, 10.0, 11.0)));
+            let made = cut(&made, &boxed(v(-1.0, 10.0, -1.0), v(10.0, 21.0, 11.0)));
+            assert_eq!((made.shell_count(), made.face_count(), made.edge_count(), made.vertex_count()), (2, 12, 24, 16), "{on}");
+            let edges = upright_edges(&made, 10.0, 10.0);
+            assert_eq!(edges.len(), 2, "{on}: {edges:?}");
+            assert!(edges[0].1.iter().all(|end| !edges[1].1.contains(end)), "{on}: {edges:?}");
+            assert!(edges[0].0.iter().all(|face| !edges[1].0.contains(face)), "{on}: {edges:?}");
+        });
+    }
+
+    /// Where a solid touches itself along an edge and a face lies on both sides of it, the faces are
+    /// paired so that none lies on both new edges ([`solidcraft_kernel_api::HeldTopology`]): a blind
+    /// hole whose wall touches a block's side from inside gives one edge to the side alone and one to
+    /// the wall alone, with the same ends. Paired by wedges, the side would lie on both.
+    #[test]
+    fn a_face_on_both_sides_of_a_touch_lies_on_one_of_its_edges() {
+        on_both_kernels(|on| {
+            let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+            let block = crate::box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).expect("a box");
+            let hole = crate::cylinder(v(10.0, 15.0, 2.0), v(0.0, 0.0, 1.0), 5.0, 9.0).expect("a round body");
+            let made = crate::boolean(&block, &hole, BoolOp::Cut).expect("cut").expect("something left");
+            assert_eq!(made.shell_count(), 1, "{on}");
+            let edges = upright_edges(&made, 10.0, 20.0);
+            assert_eq!(edges.len(), 2, "{on}: {edges:?}");
+            // The block's side is the one flat face there; the hole's wall is round.
+            let flat = |k: usize| edges[k].0.iter().map(|&f| made.planar_face(f).is_some()).collect::<Vec<_>>();
+            let mut sides = [flat(0), flat(1)];
+            sides.sort_unstable();
+            assert_eq!(sides, [vec![false; 2], vec![true; 2]], "{on}: {edges:?}");
+            assert_eq!(edges[0].1, edges[1].1, "{on}: the ends stay shared");
+        });
+    }
+
+    /// A kernel that takes none of them: work on it is refused each, and solidcore makes none.
+    #[test]
+    fn boundaries_and_patches_a_kernel_does_not_take_are_refused_in_its_work() {
+        use solidcraft_kernel_probe::ProbeKernel;
+        let v = |x: f64, y: f64| solidcraft_kernel_api::record::Vec3::new(x, y, 0.0);
+        let path = PointPath::polyline(vec![v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 0.0)]);
+        let own = flat([0.0, 0.0], [10.0, 10.0], 0.0);
+        crate::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| {
+            let boxed = crate::box_solid(v(0.0, 0.0), solidcraft_kernel_api::record::Vec3::new(1.0, 1.0, 1.0)).expect("a box");
+            for (what, refused) in [
+                ("region", patch_region(&Plane::XY, &plate(false)).map(drop)),
+                ("path", patch_path(&path, 0.0).map(drop)),
+                ("crown", crown_loop_sheet(&boxed, 0.2, &[]).map(drop)),
+                ("boundaries", boundary_patch(&[], 0.0, 5).map(drop)),
+                ("surface", boundary_surface(&[], &[]).map(drop)),
+                ("sewn", sew_touching_traced(&self_touching()).map(drop)),
+            ] {
+                assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{what}: {refused:?}");
+            }
+            assert!(crown_loop_sheet(&own, 0.2, &[]).expect("solidcore's body").held_body().is_none());
+        });
+    }
+
+    /// A kernel whose face ids are not our face numbers: what each face of a sewn solid was made from
+    /// comes back in our face order. A kernel that says it of some faces only, or names a face it was
+    /// not given, is refused; one that can't tell is not.
+    #[test]
+    fn a_sewn_solids_faces_are_told_by_our_numbers_whatever_the_kernels_ids() {
+        use solidcraft_kernel_api::HeldSewn;
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        /// Sews any faces into one cube, and says which side each face is: of all but one with `lapse`
+        /// 1, one too far with 2, of none with 3.
+        #[derive(Debug)]
+        struct Sews {
+            lapse: usize,
+        }
+        impl HeldKernel for Sews {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                ProbeKernel.backend()
+            }
+            fn sew_touching(&self, given: &[FaceSpec]) -> Option<std::result::Result<HeldSewn, BackendError>> {
+                let body = std::sync::Arc::new(ProbeBox::new([0.0; 3], [10.0; 3])?);
+                let topology = body.topology()?.ok()?;
+                let side = |id: u64| {
+                    let plane = body.face_plane(id)?.ok()??;
+                    let n = Vec3::from(plane.x).cross(Vec3::from(plane.y));
+                    (0..6).find(|&k| cube_normal(k).dot(n) > 0.99)
+                };
+                let mut from = topology.faces.iter().map(|f| Some((f.id, side(f.id)?))).collect::<Option<Vec<_>>>()?;
+                match self.lapse {
+                    1 => drop(from.pop()),
+                    2 => from[0].1 = given.len(),
+                    _ => {}
+                }
+                Some(Ok(HeldSewn { body, from: (self.lapse != 3).then_some(from) }))
+            }
+        }
+        let sewn = |lapse| crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Sews { lapse })).run(|| sew_touching_traced(&self_touching()));
+        let (body, from) = sewn(0).expect("a solid");
+        let from = from.expect("which face each was made from");
+        assert_eq!(from.len(), 6);
+        for (f, k) in from.into_iter().enumerate() {
+            assert!(cube_normal(k).dot(body.planar_face(f).expect("a flat face").normal()) > 0.99, "face {f} from {k}");
+        }
+        for lapse in [1, 2] {
+            let e = sewn(lapse).expect_err("not told of each face").to_string();
+            assert!(e.contains("doesn't say what each face of a sewn solid was made from"), "{e}");
+        }
+        assert_eq!(sewn(3).expect("a solid").1, None);
     }
 }
