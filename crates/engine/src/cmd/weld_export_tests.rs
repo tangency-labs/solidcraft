@@ -143,9 +143,9 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
                   density_kg_m3,mass_kg,symbol_standard,field_weld,all_around,symbol_colour,symbol_line_width_pt,symbol_font,\
                   symbol_font_size_pt,bead_colour,finishing,three_sides";
     let rows = records(text);
-    // (the treatment's columns stand after all others)
-    let others = rows[0].len() - 3;
-    assert_eq!(rows[0][others..], ["preheat", "pwht", "low_hydrogen"]);
+    // (the treatment's columns stand after all others, with interpass appended at the end)
+    let others = rows[0].len() - 4;
+    assert_eq!(rows[0][others..], ["preheat", "pwht", "low_hydrogen", "interpass"]);
     assert_eq!(
         rows[0][..others],
         header.split(',').chain(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"]).chain(["root_insert"]).collect::<Vec<_>>()
@@ -230,16 +230,35 @@ fn a_gost_weld_names_the_text_it_lacks_and_lists_the_text_of_its_symbol() {
 #[test]
 fn the_treatment_is_listed() {
     let mut s = Session::default();
-    let treatment = solidcraft_doc::weld::WeldTreatment { preheat: Some("min 100 °C".into()), pwht: None, low_hydrogen: true };
+    let treatment = solidcraft_doc::weld::WeldTreatment {
+        preheat: Some("min 100 °C".into()),
+        interpass: Some("max 250 °C".into()),
+        pwht: None,
+        low_hydrogen: true,
+    };
     weld(&mut s, 1, 1, WeldSettings { treatment: Some(treatment), ..WeldSettings::default() });
     weld(&mut s, 2, 2, WeldSettings::default());
+    // interpass alone with low_hydrogen false, on both sides, with formula-like and UTF-8 text
+    let interpass_only = solidcraft_doc::weld::WeldTreatment { interpass: Some("=max 200 °C, 溶接".into()), ..Default::default() };
+    weld(&mut s, 3, 3, WeldSettings { both_sides: true, treatment: Some(interpass_only), ..WeldSettings::default() });
     let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
-    assert_eq!(list["welds"][0]["treatment"], json!({"preheat": "min 100 °C", "pwht": null, "low_hydrogen": true}));
+    assert_eq!(list["welds"][0]["treatment"], json!({"preheat": "min 100 °C", "pwht": null, "low_hydrogen": true, "interpass": "max 250 °C"}));
     assert!(list["welds"][1]["treatment"].is_null());
+    assert_eq!(list["welds"][2]["treatment"], json!({"preheat": null, "pwht": null, "low_hydrogen": false, "interpass": "=max 200 °C, 溶接"}));
     let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
-    // the row's last three columns
-    let last = |row: &[String]| row[row.len() - 3..].to_vec();
-    assert_eq!([last(&rows[0]), last(&rows[1]), last(&rows[2])], [["preheat", "pwht", "low_hydrogen"], ["min 100 °C", "", "true"], ["", "", ""]]);
+    // the row's last four columns (all 65 earlier columns stay in place; interpass is appended as column 66)
+    assert_eq!(rows[0].len(), 66);
+    let last = |row: &[String]| row[row.len() - 4..].to_vec();
+    assert_eq!(
+        [last(&rows[0]), last(&rows[1]), last(&rows[2]), last(&rows[3]), last(&rows[4])],
+        [
+            ["preheat", "pwht", "low_hydrogen", "interpass"],
+            ["min 100 °C", "", "true", "max 250 °C"],
+            ["", "", "", ""],
+            ["", "", "false", "'=max 200 °C, 溶接"],
+            ["", "", "false", "'=max 200 °C, 溶接"],
+        ]
+    );
 }
 
 /// Text goes out as entered: other scripts, separators and quotes stay in their field,

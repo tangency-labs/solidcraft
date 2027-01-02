@@ -563,7 +563,12 @@ mod weld_tests {
             ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
             tail_text: Some("see note 4".into()),
             filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
-            treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), pwht: Some("stress relief, see WPS".into()), low_hydrogen: true }),
+            treatment: Some(WeldTreatment {
+                preheat: Some("min 100 °C".into()),
+                interpass: Some("max 250 °C".into()),
+                pwht: Some("stress relief, see WPS".into()),
+                low_hydrogen: true,
+            }),
             ..Default::default()
         };
         full.validate().unwrap();
@@ -602,6 +607,9 @@ mod weld_tests {
         // a treatment needs one of its fields; its texts are plain lines (W39)
         assert!(bad(|s| s.treatment = Some(WeldTreatment::default())));
         assert!(bad(|s| s.treatment = Some(WeldTreatment { preheat: Some("x".repeat(65)), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { interpass: Some("x".repeat(65)), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { interpass: Some(" ".into()), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { interpass: Some("a\nb".into()), ..Default::default() })));
         assert!(bad(|s| s.treatment = Some(WeldTreatment {
             pwht: Some(
                 "two
@@ -610,9 +618,20 @@ lines"
             ),
             ..Default::default()
         })));
+        assert!(!bad(|s| s.treatment = Some(WeldTreatment { interpass: Some("max 250 °C".into()), ..Default::default() })));
         assert!(!bad(|s| s.treatment = Some(WeldTreatment { low_hydrogen: true, ..Default::default() })));
         let only = serde_json::to_value(WeldTreatment { low_hydrogen: true, ..Default::default() }).unwrap();
         assert_eq!(only, serde_json::json!({"low_hydrogen": true}), "unset fields are not saved");
+        let without_interpass = serde_json::to_value(WeldTreatment { preheat: Some("min 100 °C".into()), ..Default::default() }).unwrap();
+        assert_eq!(without_interpass, serde_json::json!({"preheat": "min 100 °C"}), "interpass is omitted when unset");
+        // older record without interpass (including a legacy combined preheat string) opens verbatim and stays without interpass
+        let legacy = serde_json::json!({"preheat": "min 100 °C, interpass max 250 °C", "low_hydrogen": true});
+        let opened: WeldTreatment = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(
+            opened,
+            WeldTreatment { preheat: Some("min 100 °C, interpass max 250 °C".into()), interpass: None, pwht: None, low_hydrogen: true }
+        );
+        assert_eq!(serde_json::to_value(&opened).unwrap(), legacy);
     }
     #[test]
     fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
@@ -717,7 +736,7 @@ lines"
         r#"{"tail_text":"Naht \"A\", 溶接"}"#,
         r#"{"filler":"ISO 14341-A G 42 4 M21 3Si1"}"#,
         r#"{"ndt":{"methods":{"RT":0.1,"VT":100},"note":"to ISO 17640"}}"#,
-        r#"{"treatment":{"preheat":"min 100 °C","pwht":"580 °C 2 h","low_hydrogen":true}}"#,
+        r#"{"treatment":{"preheat":"min 100 °C","interpass":"max 250 °C","pwht":"580 °C 2 h","low_hydrogen":true}}"#,
         r#"{"plain_texture":true}"#,
         r#"{"bead_colour":[0,128,255]}"#,
         r#"{"density":7850.1}"#,
@@ -913,7 +932,7 @@ lines"
                     "corners":"mitred"}],"other_side":{"weld_type":"fillet","size":{"a":4},"face2":"flat","blend_toes":true,"spans":{"count":2,"length_mm":15,
                     "pitch_mm":60}},"passes":[1,2],"pass_height":2.5,"passes_vertical":true,"extent":[5,20],"stretch":[0.1,0.7],
                     "contact":[1,3],"process":"135","position":"PB","quality":"ISO 5817-C","wps":"12","ndt":{"methods":{"VT":100},"note":"all"},
-                    "tail_text":"grind","joint_standard":"5264-80","weld_code":"T1","filler":"G 3Si1","treatment":{"preheat":"100 C","pwht":"580 C","low_hydrogen":true},
+                    "tail_text":"grind","joint_standard":"5264-80","weld_code":"T1","filler":"G 3Si1","treatment":{"preheat":"100 C","interpass":"250 C","pwht":"580 C","low_hydrogen":true},
                     "bead_colour":[0,128,255],"density":7850,"overlap":2,"tolerances":{"gap":0.1},"symbol_look":{"colour":[200,30,30],
                     "line_width":0.7,"font":{"named":"Arial"},"font_size":18.5,"tail_lines":true},"picks":{"line":[{"edge":[1,2,3],
                     "body":"Web","index":7,"name":"F1:+x"}],"area":[{"face":[1,2,3],"body":"Top","index":4,"from_edges":{"edges":["F1:+x",

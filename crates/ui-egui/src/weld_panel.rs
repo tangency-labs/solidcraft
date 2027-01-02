@@ -589,8 +589,9 @@ pub struct WeldPanelState {
     pub weld_code: String,
     /// How the face is finished after welding, by its saved name (`WeldSettings::finishing`); empty: none.
     pub finishing: String,
-    /// Pre-heat and post-weld heat treatment in the user's words; empty: none. Low hydrogen is asked for.
+    /// Pre-heat, interpass temperature and post-weld heat treatment in the user's words; empty: none. Low hydrogen is asked for.
     pub preheat: String,
+    pub interpass: String,
     pub pwht: String,
     pub low_hydrogen: bool,
     /// The treatment the weld opened here was saved with.
@@ -813,6 +814,7 @@ impl Default for WeldPanelState {
             weld_code: String::new(),
             finishing: String::new(),
             preheat: String::new(),
+            interpass: String::new(),
             pwht: String::new(),
             low_hydrogen: false,
             treatment_saved: None,
@@ -1319,9 +1321,19 @@ impl WeldPanelState {
 
     /// The treatment as its boxes have it; none where nothing is asked for.
     pub(crate) fn treatment(&self) -> Option<solidcraft_engine::doc::weld::WeldTreatment> {
-        let line = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
-        let asked =
-            solidcraft_engine::doc::weld::WeldTreatment { preheat: line(&self.preheat), pwht: line(&self.pwht), low_hydrogen: self.low_hydrogen };
+        let line = |text: &str, saved: Option<&str>| {
+            if saved == Some(text) {
+                return Some(text.to_owned());
+            }
+            Some(text.trim().to_owned()).filter(|text| !text.is_empty())
+        };
+        let saved = self.treatment_saved.as_ref();
+        let asked = solidcraft_engine::doc::weld::WeldTreatment {
+            preheat: line(&self.preheat, saved.and_then(|t| t.preheat.as_deref())),
+            interpass: line(&self.interpass, saved.and_then(|t| t.interpass.as_deref())),
+            pwht: line(&self.pwht, saved.and_then(|t| t.pwht.as_deref())),
+            low_hydrogen: self.low_hydrogen,
+        };
         (asked != Default::default()).then_some(asked)
     }
 
@@ -1336,6 +1348,7 @@ impl WeldPanelState {
         self.treatment_saved = saved.cloned();
         let saved = saved.cloned().unwrap_or_default();
         self.preheat = saved.preheat.unwrap_or_default();
+        self.interpass = saved.interpass.unwrap_or_default();
         self.pwht = saved.pwht.unwrap_or_default();
         self.low_hydrogen = saved.low_hydrogen;
     }

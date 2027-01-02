@@ -4743,9 +4743,18 @@ fn butt_welds_in_other_grooves_are_not_alike_w596b() {
 #[test]
 fn a_treatment_is_no_part_of_the_bead_but_of_the_weld_w688() {
     let treatment = Some(solidcraft_doc::weld::WeldTreatment { preheat: Some("min 100 °C".into()), ..Default::default() });
-    let (plain, treated) = (WeldSettings::default(), WeldSettings { treatment, ..WeldSettings::default() });
+    let interpass = Some(solidcraft_doc::weld::WeldTreatment { interpass: Some("max 250 °C".into()), ..Default::default() });
+    let (plain, treated, with_interpass) = (
+        WeldSettings::default(),
+        WeldSettings { treatment, ..WeldSettings::default() },
+        WeldSettings { treatment: interpass, ..WeldSettings::default() },
+    );
     assert!(shape_of(&plain) == shape_of(&treated) && same_weld(&plain, &treated));
+    assert!(shape_of(&plain) == shape_of(&with_interpass) && same_weld(&plain, &with_interpass));
     assert!(same_but_place(&treated, &treated) && !same_but_place(&plain, &treated));
+    assert!(
+        same_but_place(&with_interpass, &with_interpass) && !same_but_place(&plain, &with_interpass) && !same_but_place(&treated, &with_interpass)
+    );
 }
 
 /// W575: welds saved, opened and saved again are the same welds with the same beads, in a mm and in an inch design; so they

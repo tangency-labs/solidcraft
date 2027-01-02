@@ -44,6 +44,10 @@ pub struct WeldPapers {
     /// Of a number in both, the design's counts, unless that copy came from the user's own, which was
     /// changed since.
     pub procedures: Vec<ProcedureOffer>,
+    /// The design's own saved procedures as kept in the document, used to split a legacy combined
+    /// `preheat` string before switching procedures even after `wps` was cleared/retyped or the
+    /// library copy changed.
+    pub design_procedures: Vec<KeptProcedure>,
     /// How many were left out.
     pub left_out: usize,
     /// The settings in which the weld is not as the procedure it names gives them.
@@ -196,7 +200,15 @@ impl WeldPapersPlan {
             }
         }
 
-        WeldPapers { left_out: all - procedures.len(), procedures, differs, fillers: library.fillers, unread, settings: self.settings.clone() }
+        WeldPapers {
+            left_out: all - procedures.len(),
+            procedures,
+            design_procedures: doc.weld_procedures.clone(),
+            differs,
+            fillers: library.fillers,
+            unread,
+            settings: self.settings.clone(),
+        }
     }
 }
 

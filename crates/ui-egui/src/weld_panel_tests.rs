@@ -662,27 +662,32 @@ fn the_treatment_and_testing_note_are_folded_until_opened_w688() {
         }
     }
     crate::i18n::install();
-    let boxes = ["weld_preheat", "weld_pwht", "weld_low_hydrogen", "weld_test_note"];
+    let boxes = ["weld_preheat", "weld_interpass", "weld_pwht", "weld_low_hydrogen", "weld_test_note"];
     let mut state = WeldPanelState::default();
     let drawn = |state: &mut WeldPanelState| {
         let mut host = Host::default();
         super::sections::symbol_form::tail_block(&mut host, state);
         (host.0, boxes.map(|id| host.1.iter().any(|own| own == id)))
     };
-    assert_eq!(drawn(&mut state), (tr!("ui.weld.data.none").to_owned(), [false; 4]));
-    (state.preheat, state.low_hydrogen, state.ndt_note) = ("min 100 °C".into(), true, "at random".into());
-    assert_eq!(drawn(&mut state), ("Pre-heat: min 100 °C · Testing note: at random · Low hydrogen".to_owned(), [false; 4]));
+    assert_eq!(drawn(&mut state), (tr!("ui.weld.data.none").to_owned(), [false; 5]));
+    (state.preheat, state.interpass, state.low_hydrogen, state.ndt_note) = ("min 100 °C".into(), "max 250 °C".into(), true, "at random".into());
+    assert_eq!(
+        drawn(&mut state),
+        ("Pre-heat: min 100 °C · Interpass temperature: max 250 °C · Testing note: at random · Low hydrogen".to_owned(), [false; 5])
+    );
     state.data_open = true;
-    assert_eq!(drawn(&mut state).1, [true; 4]);
-    // a text pasted with a line break stays one line, within the 64 bytes the design takes
+    assert_eq!(drawn(&mut state).1, [true; 5]);
+    // a text pasted with a line break stays one line, within the 64 UTF-8 bytes the design takes
     state.preheat = format!("a\n{}", "b".repeat(80));
+    state.interpass = format!("{}°C", "c".repeat(63));
     drawn(&mut state);
     assert_eq!(state.preheat, format!("a {}", "b".repeat(62)));
+    assert_eq!(state.interpass, "c".repeat(63));
     // a spot weld by 21 has no consumable: low hydrogen is there only to be taken off
     (state.weld_type, state.process) = (WeldType::Spot, "21".into());
-    assert_eq!(drawn(&mut state).1, [true; 4]);
+    assert_eq!(drawn(&mut state).1, [true; 5]);
     state.low_hydrogen = false;
-    assert_eq!(drawn(&mut state).1, [true, true, false, true]);
+    assert_eq!(drawn(&mut state).1, [true, true, true, false, true]);
 }
 
 /// W550: "Items below each other" is offered for a tail of two items or more alone, a size typed or not.

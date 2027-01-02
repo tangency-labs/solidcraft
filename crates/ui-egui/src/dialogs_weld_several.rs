@@ -34,13 +34,14 @@ enum Of {
     Wps,
     Note,
     Preheat,
+    Interpass,
     Pwht,
     Hydrogen,
     TestNote,
 }
 
 impl Of {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Process,
         Self::Quality,
         Self::Position,
@@ -48,6 +49,7 @@ impl Of {
         Self::Wps,
         Self::Note,
         Self::Preheat,
+        Self::Interpass,
         Self::Pwht,
         Self::Hydrogen,
         Self::TestNote,
@@ -55,7 +57,7 @@ impl Of {
 
     /// It is one part of a field of `weld.edit`: see `Form::steps`.
     fn is_part(self) -> bool {
-        matches!(self, Self::Preheat | Self::Pwht | Self::Hydrogen | Self::TestNote)
+        matches!(self, Self::Preheat | Self::Interpass | Self::Pwht | Self::Hydrogen | Self::TestNote)
     }
 
     /// The row's id, for a whole field its name in `weld.edit`, and its label.
@@ -68,6 +70,7 @@ impl Of {
             Self::Wps => ("wps", "ui.weld.several.wps"),
             Self::Note => ("tail_text", "ui.weld.several.note"),
             Self::Preheat => ("preheat", "ui.weld.data.preheat"),
+            Self::Interpass => ("interpass", "ui.weld.library.interpass"),
             Self::Pwht => ("pwht", "ui.weld.data.pwht"),
             Self::Hydrogen => ("low_hydrogen", "ui.weld.data.low_hydrogen"),
             Self::TestNote => ("ndt", "ui.weld.several.test_note"),
@@ -85,6 +88,7 @@ impl Of {
             Self::Wps => &weld.wps,
             Self::Note => &weld.tail_text,
             Self::Preheat => return treatment.and_then(|t| t.preheat.clone()).unwrap_or_default(),
+            Self::Interpass => return treatment.and_then(|t| t.interpass.clone()).unwrap_or_default(),
             Self::Pwht => return treatment.and_then(|t| t.pwht.clone()).unwrap_or_default(),
             Self::Hydrogen => return if treatment.is_some_and(|t| t.low_hydrogen) { ASKED.to_owned() } else { String::new() },
             Self::TestNote => return weld.ndt.as_ref().and_then(|ndt| ndt.note.clone()).unwrap_or_default(),
@@ -292,11 +296,12 @@ impl Form {
         if !shape.is_empty() && !there.is_empty() {
             steps.push((EDIT, json!({"ids": there, "set": shape})));
         }
-        let (preheat, pwht, hydrogen) = (self.changed(Of::Preheat), self.changed(Of::Pwht), self.changed(Of::Hydrogen));
-        if preheat.is_some() || pwht.is_some() || hydrogen.is_some() {
+        let (preheat, interpass, pwht, hydrogen) =
+            (self.changed(Of::Preheat), self.changed(Of::Interpass), self.changed(Of::Pwht), self.changed(Of::Hydrogen));
+        if preheat.is_some() || interpass.is_some() || pwht.is_some() || hydrogen.is_some() {
             steps.extend(self.each(doc, "treatment", |weld| {
                 let mut treatment = weld.treatment.clone().unwrap_or_default();
-                for (own, new) in [(&mut treatment.preheat, preheat), (&mut treatment.pwht, pwht)] {
+                for (own, new) in [(&mut treatment.preheat, preheat), (&mut treatment.interpass, interpass), (&mut treatment.pwht, pwht)] {
                     if let Some(text) = new {
                         *own = (!text.is_empty()).then(|| text.to_owned());
                     }

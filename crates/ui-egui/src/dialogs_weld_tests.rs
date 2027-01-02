@@ -554,7 +554,7 @@ fn edit_weld_keeps_each_side_s_own_lengths_w478() {
 #[test]
 fn a_welds_treatment_and_testing_note_are_changed_and_taken_off_in_the_panel_w688() {
     let mut app = app();
-    let treatment = json!({"preheat":"min 100 °C","pwht":"580 °C 2 h","low_hydrogen":true});
+    let treatment = json!({"preheat":"min 100 °C","interpass":" max 250 °C ","pwht":"580 °C 2 h","low_hydrogen":true});
     let ndt = json!({"methods":{"VT":100.0},"note":"at random"});
     let id = saved_unplaced(&mut app.session, &json!({"weld_type":"spot","size":{"d":"7 mm"},"treatment":treatment,"ndt":ndt}));
     let saved = app.session.doc.welds[0].settings.clone();
@@ -563,7 +563,13 @@ fn a_welds_treatment_and_testing_note_are_changed_and_taken_off_in_the_panel_w68
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     // (the dialog sets this as it is drawn)
     state.panel.editing = true;
-    assert_eq!((state.panel.preheat.as_str(), state.panel.pwht.as_str(), state.panel.low_hydrogen), ("min 100 °C", "580 °C 2 h", true));
+    assert_eq!(
+        (state.panel.preheat.as_str(), state.panel.interpass.as_str(), state.panel.pwht.as_str(), state.panel.low_hydrogen),
+        ("min 100 °C", " max 250 °C ", "580 °C 2 h", true)
+    );
+    // untouched command-supplied interpass with surrounding spaces survives an unrelated edit verbatim
+    state.panel.tail_text = "site".into();
+    assert!(request(&d).unwrap().get("treatment").is_none());
     let kept = app.session.weld_settings(&request(&d).unwrap()).unwrap();
     assert_eq!((&kept.treatment, &kept.ndt), (&saved.treatment, &saved.ndt));
 
@@ -572,12 +578,18 @@ fn a_welds_treatment_and_testing_note_are_changed_and_taken_off_in_the_panel_w68
     state.panel.ndt_note.clear();
     let changed = app.session.weld_settings(&request(&d).unwrap()).unwrap();
     let asked = changed.treatment.unwrap();
-    assert_eq!((asked.preheat.as_deref(), asked.pwht, asked.low_hydrogen), (Some("min 150 °C"), None, true));
+    assert_eq!(
+        (asked.preheat.as_deref(), asked.interpass.as_deref(), asked.pwht, asked.low_hydrogen),
+        (Some("min 150 °C"), Some(" max 250 °C "), None, true)
+    );
     assert_eq!(changed.ndt.map(|ndt| (ndt.note, ndt.methods)), Some((None, saved.ndt.unwrap().methods)), "the methods stay");
 
-    // all of it emptied: the saved weld's goes; a new weld says nothing of it
+    // editing interpass trims it; clearing all removes treatment; a new weld says nothing of it
     let Kind::Weld(state) = &mut d.kind else { panic!() };
-    (state.panel.preheat, state.panel.low_hydrogen) = (String::new(), false);
+    state.panel.interpass = " max 200 °C ".into();
+    assert_eq!(app.session.weld_settings(&request(&d).unwrap()).unwrap().treatment.unwrap().interpass.as_deref(), Some("max 200 °C"));
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    (state.panel.preheat, state.panel.interpass, state.panel.low_hydrogen) = (String::new(), String::new(), false);
     assert_eq!(app.session.weld_settings(&request(&d).unwrap()).unwrap().treatment, None);
     let d = Dialog::for_command(&app, "weld.create").unwrap();
     assert!(request(&d).unwrap().get("treatment").is_none());
@@ -3229,9 +3241,9 @@ fn weld_presets_keep_the_settings_and_fill_in_the_panel() {
     let made = &app.session.doc.welds[0].settings;
     assert_eq!((made.size["a"], made.picks["line"][0].body.as_deref()), (5.0, Some("Web1")));
 
-    // on an edited weld with a pre-heat, a preset without one says so: left unsaid, the weld would keep it
+    // on an edited weld with a pre-heat and interpass, a preset without one says so: left unsaid, the weld would keep it
     let mut d = opened_on(&app, app.session.doc.welds[0].id).unwrap();
-    let hot = solidcraft_engine::doc::weld::WeldTreatment { preheat: Some("100".into()), ..Default::default() };
+    let hot = solidcraft_engine::doc::weld::WeldTreatment { preheat: Some("100".into()), interpass: Some("250".into()), ..Default::default() };
     panel(&mut d).set_treatment(Some(&hot));
     presets::choose(&app, &mut d, "Frame").unwrap();
     panel(&mut d).editing = true; // (each frame sets it)
@@ -7898,7 +7910,7 @@ fn an_edited_weld_keeps_the_settings_the_panel_does_not_show() {
         json!({"weld_type":"edge","process":"141","size":{"w":4,"h":2,"c":1},"corners":"rounded"}),
         json!({"weld_type":"butt","process":"135","size":{"h":1,"a":4},"face":"convex","groove":"bevel","add_fillet":true,"root_gap":1.5}),
         json!({"weld_type":"fillet","process":"135","size":{"a":3,"h":1,"s":5},"penetration_shown":true,"merge_crossing":false,
-            "treatment":{"preheat":"min 100 C","low_hydrogen":true}}),
+            "treatment":{"preheat":"min 100 C","interpass":"max 250 C","low_hydrogen":true}}),
     ] {
         let mut app = app();
         let id = saved_unplaced(&mut app.session, &weld);

@@ -152,11 +152,10 @@ pub struct WeldProcedureParams {
     /// Backing gas, at most 128 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing_gas: Option<String>,
-    /// Pre-heating temperature. A weld takes it with `interpass` as its treatment's pre-heat, "min
-    /// 100 °C, interpass max 250 °C": at most 64 bytes together.
+    /// Pre-heating temperature, at most 64 bytes, which a weld takes as its treatment's `preheat`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preheat: Option<String>,
-    /// Interpass temperature.
+    /// Interpass temperature, at most 64 bytes, which a weld takes as its treatment's `interpass`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpass: Option<String>,
     /// Pre-heat maintenance temperature, at most 128 bytes.

@@ -24,7 +24,7 @@ fn made_up() -> WeldProcedure {
 fn a_weld_takes_what_the_procedure_says_and_keeps_the_rest() {
     made_up().validate().unwrap();
     let procedure = kept(made_up());
-    let treatment = WeldTreatment { preheat: None, pwht: Some("580 °C 2 h".into()), low_hydrogen: true };
+    let treatment = WeldTreatment { preheat: None, interpass: None, pwht: Some("580 °C 2 h".into()), low_hydrogen: true };
     let weld = WeldSettings {
         process: Some("111".into()),
         density: Some(7850.0),
@@ -40,7 +40,7 @@ fn a_weld_takes_what_the_procedure_says_and_keeps_the_rest() {
         position: Some("PB".into()),
         quality: Some("ISO 5817-C".into()),
         filler: Some("ISO 14341-A G 3Si1".into()),
-        treatment: Some(WeldTreatment { preheat: Some("min 100 °C, interpass max 250 °C".into()), ..treatment }),
+        treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), interpass: Some("max 250 °C".into()), ..treatment }),
         ..weld
     };
     assert_eq!(given, expected);
@@ -128,7 +128,7 @@ fn several_processes_and_positions() {
 #[test]
 fn hostile_procedures_are_refused() {
     type Change = fn(&mut WeldProcedure);
-    let wrong: [(&str, Change); 14] = [
+    let wrong: [(&str, Change); 17] = [
         ("no number", |p| p.number.clear()),
         ("a space round it", |p| p.number = " WPS-017".into()),
         ("65 bytes", |p| p.number = "x".repeat(65)),
@@ -141,8 +141,10 @@ fn hostile_procedures_are_refused() {
         ("min over max", |p| p.cover.thickness_mm = Some(Limits { min: Some(10.0), max: Some(3.0) })),
         ("not a number", |p| p.cover.outside_diameter_mm = Some(Limits { min: Some(f64::NAN), max: None })),
         ("257 runs", |p| p.runs = vec![Run::default(); 257]),
-        // 40 + ", interpass " (12) + 40 bytes: each fits its field, together they do not fit a weld's 64
-        ("pre-heat too long for a weld", |p| (p.preheat, p.interpass) = (Some("p".repeat(40)), Some("i".repeat(40)))),
+        ("pre-heat 65 bytes", |p| p.preheat = Some("p".repeat(65))),
+        ("interpass 65 bytes", |p| p.interpass = Some("i".repeat(65))),
+        ("blank interpass", |p| p.interpass = Some("   ".into())),
+        ("interpass control char", |p| p.interpass = Some("max\n250 °C".into())),
         ("no quality", |p| p.quality = Some("ISO 5817-A".into())),
     ];
     for (what, change) in wrong {
@@ -150,6 +152,194 @@ fn hostile_procedures_are_refused() {
         change(&mut procedure);
         assert!(procedure.validate().is_err(), "{what}");
     }
+}
+
+#[test]
+fn preheat_and_interpass_stay_separate_up_to_64_bytes_each() {
+    // 40 + 40 and 64 + 64 UTF-8 bytes each fit independently
+    for (preheat, interpass) in [
+        ("p".repeat(40), "i".repeat(40)),
+        ("p".repeat(64), "i".repeat(64)),
+        // ° is 2 UTF-8 bytes: 62 ASCII + 1 ° = 64 bytes
+        (format!("{}°", "p".repeat(62)), format!("{}°", "i".repeat(62))),
+    ] {
+        let procedure = WeldProcedure { preheat: Some(preheat.clone()), interpass: Some(interpass.clone()), ..made_up() };
+        procedure.validate().unwrap();
+        let kept = kept(procedure);
+        let applied = kept.applied(&WeldSettings::default());
+        assert_eq!(applied.treatment, Some(WeldTreatment { preheat: Some(preheat), interpass: Some(interpass), pwht: None, low_hydrogen: false }));
+        assert!(kept.differs(&applied).is_empty());
+        assert_eq!(kept.applied(&applied), applied, "reapplying is idempotent");
+    }
+    // 63 ASCII + 2-byte ° = 65 bytes: refused individually
+    assert!(WeldProcedure { preheat: Some(format!("{}°", "p".repeat(63))), ..made_up() }.validate().is_err());
+    assert!(WeldProcedure { interpass: Some(format!("{}°", "i".repeat(63))), ..made_up() }.validate().is_err());
+
+    // interpass alone at 54, 55 and 64 bytes validates and never overwrites a weld's own preheat
+    for len in [54, 55, 64] {
+        let interpass = "i".repeat(len);
+        let procedure = WeldProcedure { preheat: None, interpass: Some(interpass.clone()), ..made_up() };
+        procedure.validate().unwrap();
+        let own = WeldSettings { treatment: Some(WeldTreatment { preheat: Some("shop note".into()), ..Default::default() }), ..Default::default() };
+        let given = kept(procedure).applied(&own);
+        assert_eq!(
+            given.treatment,
+            Some(WeldTreatment { preheat: Some("shop note".into()), interpass: Some(interpass), pwht: None, low_hydrogen: false })
+        );
+    }
+
+    // preheat alone preserves a weld's own interpass
+    let preheat_only = WeldProcedure { preheat: Some("min 100 °C".into()), interpass: None, ..made_up() };
+    let own = WeldSettings { treatment: Some(WeldTreatment { interpass: Some("own limit".into()), ..Default::default() }), ..Default::default() };
+    let given = kept(preheat_only).applied(&own);
+    assert_eq!(
+        given.treatment,
+        Some(WeldTreatment { preheat: Some("min 100 °C".into()), interpass: Some("own limit".into()), pwht: None, low_hydrogen: false })
+    );
+}
+
+#[test]
+fn preheat_and_interpass_are_removed_independently() {
+    let with = |preheat: Option<&str>, interpass: Option<&str>| WeldProcedure {
+        preheat: preheat.map(Into::into),
+        interpass: interpass.map(Into::into),
+        ..made_up()
+    };
+    let initial = kept(with(Some("min 100 °C"), Some("max 250 °C")));
+    let applied = initial.applied(&WeldSettings::default());
+    let custom_interpass = WeldSettings {
+        treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), interpass: Some("shop max 180 °C".into()), ..Default::default() }),
+        ..applied.clone()
+    };
+    let low_h = WeldSettings { treatment: Some(WeldTreatment { low_hydrogen: true, ..applied.treatment.clone().unwrap() }), ..applied.clone() };
+
+    // removing interpass alone clears only interpass on welds that took it, and leaves manual overrides
+    let no_interpass = initial.replaced_by(with(Some("min 100 °C"), None), [&applied, &custom_interpass, &low_h].into_iter());
+    assert_eq!(no_interpass.taken_out["interpass"].iter().collect::<Vec<_>>(), ["max 250 °C"]);
+    assert!(!no_interpass.taken_out.contains_key("preheat"));
+    assert_eq!(no_interpass.differs(&applied), ["treatment"]);
+    assert_eq!(no_interpass.applied(&applied).treatment, Some(WeldTreatment { preheat: Some("min 100 °C".into()), ..Default::default() }));
+    assert!(no_interpass.differs(&custom_interpass).is_empty());
+    assert_eq!(no_interpass.applied(&custom_interpass), custom_interpass);
+
+    // successive revision removing preheat as well keeps both in taken_out for an un-applied weld
+    let neither = no_interpass.replaced_by(with(None, None), [&applied, &low_h].into_iter());
+    assert_eq!(neither.taken_out["preheat"].iter().collect::<Vec<_>>(), ["min 100 °C"]);
+    assert_eq!(neither.taken_out["interpass"].iter().collect::<Vec<_>>(), ["max 250 °C"]);
+    assert_eq!(neither.applied(&applied).treatment, None);
+    assert_eq!(neither.applied(&low_h).treatment, Some(WeldTreatment { low_hydrogen: true, ..Default::default() }));
+}
+
+#[test]
+fn legacy_combined_preheat_is_matched_converted_on_apply_and_removed_on_revision() {
+    let both = kept(made_up());
+    let legacy_both = WeldSettings {
+        wps: Some("WPS-017".into()),
+        process: Some("135".into()),
+        position: Some("PB".into()),
+        quality: Some("ISO 5817-C".into()),
+        filler: Some("ISO 14341-A G 3Si1".into()),
+        treatment: Some(WeldTreatment { preheat: Some("min 100 °C, interpass max 250 °C".into()), low_hydrogen: true, ..Default::default() }),
+        ..Default::default()
+    };
+    // unchanged older weld is not spuriously marked different
+    assert!(both.differs(&legacy_both).is_empty());
+    // another treatment difference (pwht) is still reported
+    let with_pwht = kept(WeldProcedure { pwht: Some("580 °C 2 h".into()), ..made_up() });
+    assert_eq!(with_pwht.differs(&legacy_both), ["treatment"]);
+    // explicit apply converts cleanly to separate fields and is idempotent
+    let converted = both.applied(&legacy_both);
+    assert_eq!(
+        converted.treatment,
+        Some(WeldTreatment { preheat: Some("min 100 °C".into()), interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: true })
+    );
+    assert_eq!(both.applied(&converted), converted);
+
+    // interpass-only legacy string does not duplicate on explicit apply
+    let interpass_only = kept(WeldProcedure { preheat: None, ..made_up() });
+    let legacy_interpass = WeldSettings {
+        treatment: Some(WeldTreatment { preheat: Some("interpass max 250 °C".into()), ..Default::default() }),
+        ..legacy_both.clone()
+    };
+    assert!(interpass_only.differs(&legacy_interpass).is_empty());
+    let converted_interpass = interpass_only.applied(&legacy_interpass);
+    assert_eq!(
+        converted_interpass.treatment,
+        Some(WeldTreatment { preheat: None, interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: false })
+    );
+
+    // revising only a note leaves legacy match untouched and taken_out empty
+    let noted = both.replaced_by(WeldProcedure { note: Some("rev 2".into()), ..made_up() }, [&legacy_both].into_iter());
+    assert!(noted.taken_out.is_empty());
+    assert!(noted.differs(&legacy_both).is_empty());
+
+    // removing interpass (or both) records the legacy combined preheat in taken_out and cleans it up on apply
+    let removed_all = both.replaced_by(WeldProcedure { preheat: None, interpass: None, ..made_up() }, [&legacy_both].into_iter());
+    assert_eq!(removed_all.taken_out["preheat"].iter().collect::<Vec<_>>(), ["min 100 °C, interpass max 250 °C"]);
+    assert_eq!(removed_all.differs(&legacy_both), ["treatment"]);
+    assert_eq!(removed_all.applied(&legacy_both).treatment, Some(WeldTreatment { low_hydrogen: true, ..Default::default() }));
+
+    // revising interpass-only procedure to a new interpass clears the legacy preheat string
+    let changed_interpass = interpass_only
+        .replaced_by(WeldProcedure { preheat: None, interpass: Some("max 200 °C".into()), ..made_up() }, [&legacy_interpass].into_iter());
+    assert_eq!(changed_interpass.taken_out["preheat"].iter().collect::<Vec<_>>(), ["interpass max 250 °C"]);
+    assert_eq!(
+        changed_interpass.applied(&legacy_interpass).treatment,
+        Some(WeldTreatment { preheat: None, interpass: Some("max 200 °C".into()), pwht: None, low_hydrogen: false })
+    );
+
+    // a v0.80.0 weld where the user also typed into interpass: differs reports treatment (never hides the user's
+    // interpass), while applied and replaced_by still recognize and clear the legacy combined preheat
+    let legacy_with_own_interpass = WeldSettings {
+        treatment: Some(WeldTreatment { preheat: Some("interpass max 250 °C".into()), interpass: Some("max 180 °C".into()), ..Default::default() }),
+        ..legacy_both.clone()
+    };
+    assert_eq!(interpass_only.differs(&legacy_with_own_interpass), ["treatment"]);
+    assert_eq!(
+        interpass_only.applied(&legacy_with_own_interpass).treatment,
+        Some(WeldTreatment { preheat: None, interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: false })
+    );
+    let cleared_with_own =
+        interpass_only.replaced_by(WeldProcedure { preheat: None, interpass: None, ..made_up() }, [&legacy_with_own_interpass].into_iter());
+    assert_eq!(cleared_with_own.taken_out["preheat"].iter().collect::<Vec<_>>(), ["interpass max 250 °C"]);
+    assert_eq!(
+        cleared_with_own.applied(&legacy_with_own_interpass).treatment,
+        Some(WeldTreatment { preheat: None, interpass: Some("max 180 °C".into()), pwht: None, low_hydrogen: false })
+    );
+
+    // split_legacy_preheat_from splits via taken_out even after the procedure was revised or wps was cleared/retyped
+    let wps2 = kept(WeldProcedure { number: "WPS-2".into(), preheat: None, interpass: Some("max 200 °C".into()), ..Default::default() });
+    let mut after_revision = legacy_both.clone();
+    after_revision.wps = Some("WPS-2".into());
+    KeptProcedure::split_legacy_preheat_from(std::slice::from_ref(&removed_all), std::iter::empty(), &wps2, &mut after_revision);
+    assert_eq!(
+        after_revision.treatment,
+        Some(WeldTreatment { preheat: Some("min 100 °C".into()), interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: true })
+    );
+    let mut after_ip_revision = legacy_interpass.clone();
+    after_ip_revision.wps = None;
+    KeptProcedure::split_legacy_preheat_from(&[changed_interpass], std::iter::empty(), &wps2, &mut after_ip_revision);
+    assert_eq!(
+        after_ip_revision.treatment,
+        Some(WeldTreatment { preheat: None, interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: false })
+    );
+
+    // Case A: when another WPS in the design still has identical temperatures, re-applying a revised WPS that
+    // dropped them does NOT split via the sibling WPS — applying clears its own taken_out cleanly
+    let sibling = kept(WeldProcedure { number: "WPS-SIB".into(), ..made_up() });
+    let mut before_clear = legacy_both.clone();
+    KeptProcedure::split_legacy_preheat_from(&[sibling, removed_all.clone()], std::iter::empty(), &removed_all, &mut before_clear);
+    assert_eq!(before_clear.treatment, legacy_both.treatment, "not split when applying recognizes taken_out itself");
+    assert_eq!(removed_all.applied(&before_clear).treatment, Some(WeldTreatment { low_hydrogen: true, ..Default::default() }));
+
+    // non-matching manual text with ", interpass " is never treated as legacy
+    let manual = WeldSettings {
+        treatment: Some(WeldTreatment { preheat: Some("shop 120 °C, interpass max 200 °C".into()), ..Default::default() }),
+        ..legacy_both.clone()
+    };
+    let cleared = interpass_only.replaced_by(WeldProcedure { preheat: None, interpass: None, ..made_up() }, [&manual].into_iter());
+    assert!(cleared.taken_out.is_empty());
+    assert_eq!(cleared.applied(&manual).treatment, manual.treatment);
 }
 
 /// A field of a newer build is passed over; a procedure that cannot be read is told, never dropped.

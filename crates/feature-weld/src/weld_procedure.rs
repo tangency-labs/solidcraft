@@ -211,7 +211,7 @@ pub fn origin_valid(text: &str) -> bool {
 }
 
 /// The settings a procedure can give a weld, by name, and what `weld` has there, as text.
-fn held(weld: &WeldSettings) -> [(&'static str, Option<String>); 7] {
+fn held(weld: &WeldSettings) -> [(&'static str, Option<String>); 8] {
     let treatment = weld.treatment.as_ref();
     [
         ("process", weld.process.clone()),
@@ -220,6 +220,7 @@ fn held(weld: &WeldSettings) -> [(&'static str, Option<String>); 7] {
         ("filler", weld.filler.clone()),
         ("density", weld.density.map(|density| density.to_string())),
         ("preheat", treatment.and_then(|t| t.preheat.clone())),
+        ("interpass", treatment.and_then(|t| t.interpass.clone())),
         ("pwht", treatment.and_then(|t| t.pwht.clone())),
     ]
 }
@@ -233,6 +234,7 @@ fn clear(weld: &mut WeldSettings, name: &str) {
         "filler" => weld.filler = None,
         "density" => weld.density = None,
         "preheat" => weld.treatment.iter_mut().for_each(|t| t.preheat = None),
+        "interpass" => weld.treatment.iter_mut().for_each(|t| t.interpass = None),
         "pwht" => weld.treatment.iter_mut().for_each(|t| t.pwht = None),
         _ => {}
     }
@@ -353,8 +355,18 @@ impl WeldProcedure {
         for (n, run) in self.runs.iter().enumerate() {
             run.validate().map_err(|why| format!("run {}: {why}", n + 1))?;
         }
-        // the pre-heat with the interpass temperature must fit a weld's one line too
+        // everything it gives a weld must be valid weld settings
         self.applied(&WeldSettings::default()).validate()
+    }
+
+    /// The single combined `preheat` text an older SolidCraft wrote when `self` had an `interpass`
+    /// temperature; none when it has no `interpass`.
+    fn legacy_preheat(&self) -> Option<String> {
+        match (&self.preheat, &self.interpass) {
+            (Some(preheat), Some(interpass)) => Some(format!("{preheat}, interpass {interpass}")),
+            (None, Some(interpass)) => Some(format!("interpass {interpass}")),
+            _ => None,
+        }
     }
 
     /// `weld` as this procedure gives it: its `wps`, process, filler and density, treatment and quality,
@@ -379,14 +391,10 @@ impl WeldProcedure {
         if self.quality.is_some() {
             weld.quality.clone_from(&self.quality);
         }
-        let preheat = match (&self.preheat, &self.interpass) {
-            (Some(preheat), Some(interpass)) => Some(format!("{preheat}, interpass {interpass}")),
-            (None, Some(interpass)) => Some(format!("interpass {interpass}")),
-            (preheat, None) => preheat.clone(),
-        };
-        if preheat.is_some() || self.pwht.is_some() {
+        if self.preheat.is_some() || self.interpass.is_some() || self.pwht.is_some() {
             let treatment = weld.treatment.get_or_insert_default();
-            treatment.preheat = preheat.or(treatment.preheat.take());
+            treatment.preheat = self.preheat.clone().or(treatment.preheat.take());
+            treatment.interpass = self.interpass.clone().or(treatment.interpass.take());
             treatment.pwht = self.pwht.clone().or(treatment.pwht.take());
         }
         weld
@@ -394,6 +402,82 @@ impl WeldProcedure {
 }
 
 impl KeptProcedure {
+    /// Whether `weld` holds the single combined `preheat` text an older SolidCraft gave it from
+    /// this procedure.
+    fn has_legacy_preheat(&self, weld: &WeldSettings) -> bool {
+        weld.wps.as_ref() == Some(&self.procedure.number)
+            && weld.treatment.as_ref().is_some_and(|t| t.preheat.is_some() && t.preheat == self.procedure.legacy_preheat())
+    }
+
+    /// If `weld` holds a legacy combined `preheat` string from any procedure in `primary` (or, if
+    /// none there matches, `fallback`), splits it into separate `preheat` and `interpass` fields
+    /// while preserving any `interpass` already set on `weld`.
+    ///
+    /// When `weld` already names `applying` and `applying` itself recognizes `weld`'s `preheat`
+    /// (as its own legacy combined rendering or in its `taken_out["preheat"]`), nothing is split
+    /// here so [`KeptProcedure::applied`] can handle or clear it directly — even if another
+    /// procedure happens to share the same temperatures.
+    pub fn split_legacy_preheat_from<'a>(
+        primary: &[KeptProcedure],
+        fallback: impl IntoIterator<Item = &'a KeptProcedure>,
+        applying: &KeptProcedure,
+        weld: &mut WeldSettings,
+    ) {
+        let Some(preheat) = weld.treatment.as_ref().and_then(|t| t.preheat.as_deref()) else { return };
+        let wps = weld.wps.as_deref();
+        if wps == Some(applying.procedure.number.as_str())
+            && (applying.procedure.legacy_preheat().as_deref() == Some(preheat)
+                || applying.taken_out.get("preheat").is_some_and(|gone| gone.contains(preheat)))
+        {
+            return;
+        }
+        let find_in = |list: &[&KeptProcedure]| {
+            let mut ordered = list.to_vec();
+            ordered.sort_by_key(|kept| wps != Some(kept.procedure.number.as_str()));
+            ordered
+                .iter()
+                .find_map(|kept| {
+                    (kept.procedure.legacy_preheat().as_deref() == Some(preheat))
+                        .then(|| (kept.procedure.preheat.clone(), kept.procedure.interpass.clone()))
+                })
+                .or_else(|| {
+                    ordered.iter().find_map(|kept| {
+                        kept.taken_out
+                            .get("preheat")
+                            .is_some_and(|gone| gone.contains(preheat))
+                            .then(|| Self::parse_legacy_preheat(preheat))
+                            .flatten()
+                            .map(|(p, i)| (p, Some(i)))
+                    })
+                })
+        };
+        let primary_refs: Vec<&KeptProcedure> = primary.iter().collect();
+        let split = find_in(&primary_refs).or_else(|| {
+            let fallback_refs: Vec<&KeptProcedure> = fallback.into_iter().collect();
+            find_in(&fallback_refs)
+        });
+        let Some((new_preheat, new_interpass)) = split else { return };
+        if let Some(treatment) = &mut weld.treatment {
+            treatment.preheat = new_preheat;
+            if treatment.interpass.is_none() {
+                treatment.interpass = new_interpass;
+            }
+        }
+        weld.treatment = weld.treatment.take().filter(|t| *t != WeldTreatment::default());
+    }
+
+    /// Splits a legacy combined `preheat` string recorded in `taken_out["preheat"]` back into its
+    /// pre-heat and interpass parts.
+    fn parse_legacy_preheat(text: &str) -> Option<(Option<String>, String)> {
+        if let Some((preheat, interpass)) = text.rsplit_once(", interpass ")
+            && !preheat.trim().is_empty()
+            && !interpass.trim().is_empty()
+        {
+            return Some((Some(preheat.to_owned()), interpass.to_owned()));
+        }
+        text.strip_prefix("interpass ").filter(|interpass| !interpass.trim().is_empty()).map(|interpass| (None, interpass.to_owned()))
+    }
+
     /// This copy once `procedure` takes its place, where the design's welds are `welds`. What this one
     /// gave the welds that name it, and what an earlier form had given them, is remembered as long as
     /// they still have it: a weld not applied since keeps such a text over several changes. A value the
@@ -405,11 +489,15 @@ impl KeptProcedure {
         let bare = WeldSettings::default();
         let given = |p: &WeldProcedure| held(&p.applied(&bare)).map(|(_, value)| value);
         let (gave, gives) = (given(&self.procedure), given(&procedure));
+        let (legacy_gave, legacy_gives) = (self.procedure.legacy_preheat(), procedure.legacy_preheat());
         let mut taken_out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for weld in welds.filter(|w| w.wps.as_ref() == Some(&self.procedure.number)) {
             for (((name, value), gave), gives) in held(weld).into_iter().zip(&gave).zip(&gives) {
                 let earlier = |value: &String| self.taken_out.get(name).is_some_and(|gone| gone.contains(value));
-                if let Some(value) = value.filter(|value| (gave.as_ref() == Some(value) || earlier(value)) && gives.as_ref() != Some(value)) {
+                let was_given =
+                    |value: &String| gave.as_ref() == Some(value) || earlier(value) || (name == "preheat" && legacy_gave.as_ref() == Some(value));
+                let still_given = |value: &String| gives.as_ref() == Some(value) || (name == "preheat" && legacy_gives.as_ref() == Some(value));
+                if let Some(value) = value.filter(|value| was_given(value) && !still_given(value)) {
                     taken_out.entry(name.to_owned()).or_default().insert(value);
                 }
             }
@@ -423,6 +511,9 @@ impl KeptProcedure {
     pub fn applied(&self, weld: &WeldSettings) -> WeldSettings {
         let mut weld = weld.clone();
         if weld.wps.as_ref() == Some(&self.procedure.number) {
+            if self.has_legacy_preheat(&weld) {
+                clear(&mut weld, "preheat");
+            }
             // (of several processes or positions a weld keeps the one it is in)
             let cover = &self.procedure.cover;
             let listed = |name: &str, value: &String| match name {
@@ -445,13 +536,23 @@ impl KeptProcedure {
     /// The settings in which `weld` differs from what the procedure gives it, by their names.
     pub fn differs(&self, weld: &WeldSettings) -> Vec<&'static str> {
         let given = self.applied(weld);
+        let treatment_differs = if self.has_legacy_preheat(weld) && weld.treatment.as_ref().is_none_or(|t| t.interpass.is_none()) {
+            // An older design's combined `preheat` from this procedure is not a difference in
+            // pre-heat or interpass, though PWHT or low hydrogen can still differ.
+            let mut comparable = weld.treatment.clone().unwrap_or_default();
+            comparable.preheat.clone_from(&self.procedure.preheat);
+            comparable.interpass.clone_from(&self.procedure.interpass);
+            given.treatment != Some(comparable).filter(|t| *t != WeldTreatment::default())
+        } else {
+            given.treatment != weld.treatment
+        };
         [
             ("process", given.process != weld.process),
             ("position", given.position != weld.position),
             ("quality", given.quality != weld.quality),
             ("filler", given.filler != weld.filler),
             ("density", given.density != weld.density),
-            ("treatment", given.treatment != weld.treatment),
+            ("treatment", treatment_differs),
         ]
         .into_iter()
         .filter_map(|(name, differs)| differs.then_some(name))
