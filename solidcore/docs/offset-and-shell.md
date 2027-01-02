@@ -1108,9 +1108,10 @@ line, it is run again with such corners left on their lines, as at any other kep
 (`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`). Where the walls turn by 14 degrees and both
 halves are flat, the strip above is less than 0.0004 mm high then. Corners that open wider open in
 that run too. Which of these moves the checks refuse depends on Certify Geometry. It is off in a new
-design and on in the tests of `solidcore-ops`, so the tests of this run are the application's
-(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`,
-`a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`).
+design and on in the tests of `solidcore-ops`, so the test of this run is the application's
+(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`). Moves as small that pass the
+checks leave no strip
+(`a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`, beside it).
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as

@@ -118,11 +118,13 @@ fn a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved() {
 
 /// #46116: the second wall moved as little over a folded floor: out by less than a micron, or drafted
 /// about a height just above the corner at the top, where it goes out by 0.0005. The top falls 5 degrees
-/// up to x = 20 and 5.3 from there on, and the floor rises 2 degrees and then `bend` more. The corner at
-/// the top stays on its fold again. At a floor folded by more than the tangency tolerance (0.5 degrees)
-/// the corner opens, as it did before. At one folded by less it has to open too, while the one at the
-/// top stays: the last part came out with 3.505 too much before. The body has a face more than it had.
-/// The volumes are integrated apart from the kernel.
+/// up to x = 20 and 5.3 from there on, and the floor rises 2 degrees and then `bend` more, which is more
+/// or less than the tangency tolerance (0.5 degrees).
+///
+/// The corner opens at the top and at the floor, and the part keeps its 9 faces: five walls, two halves
+/// of the top and two of the floor. Before, a step stood in front of the wall at the top of all eight, a
+/// tenth face of a millionth of a square mm that the volume doesn't show. The last part had one at the
+/// floor too, 3.505 too much. The volumes are integrated apart from the kernel.
 #[test]
 fn a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor() {
     let said: Vec<String> = [
@@ -145,7 +147,7 @@ fn a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor() 
             [20.0, 32.0],
             [-16.0, 32.0 + rise(36.0, 5.0)],
         ];
-        wrong([0.0; 3], &section, -60.0, out, want, 10)
+        wrong([0.0; 3], &section, -60.0, out, want, 9)
     })
     .collect();
     assert!(said.is_empty(), "{}", said.join("\n"));
