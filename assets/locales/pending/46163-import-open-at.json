@@ -1,0 +1,128 @@
+{
+  "en": {
+    "import_report.open_at": "The first gap is at {x}, {y}, {z}. {patch}, {stitch} or {repair} can close the part."
+  },
+  "ar": {
+    "import_report.open_at": "تقع أول فجوة عند {x}، {y}، {z}. يمكن إغلاق الجزء بالأمر «{patch}»، «{stitch}» أو «{repair}»."
+  },
+  "bg": {
+    "import_report.open_at": "Първата празнина е на {x}, {y}, {z}. Детайлът може да се затвори с „{patch}“, „{stitch}“ или „{repair}“."
+  },
+  "bs": {
+    "import_report.open_at": "Prvi otvor je na {x}, {y}, {z}. Dio se može zatvoriti naredbom „{patch}“, „{stitch}“ ili „{repair}“."
+  },
+  "ca": {
+    "import_report.open_at": "La primera obertura és a {x}, {y}, {z}. «{patch}», «{stitch}» o «{repair}» poden tancar la peça."
+  },
+  "cs": {
+    "import_report.open_at": "První mezera je na {x}, {y}, {z}. Díl lze uzavřít příkazem „{patch}“, „{stitch}“ nebo „{repair}“."
+  },
+  "da": {
+    "import_report.open_at": "Det første mellemrum er ved {x}, {y}, {z}. »{patch}«, »{stitch}« eller »{repair}« kan lukke emnet."
+  },
+  "de": {
+    "import_report.open_at": "Die erste Lücke liegt bei {x}, {y}, {z}. „{patch}“, „{stitch}“ oder „{repair}“ kann das Teil schließen."
+  },
+  "el": {
+    "import_report.open_at": "Το πρώτο κενό βρίσκεται στο {x}, {y}, {z}. Το τεμάχιο μπορεί να κλείσει με την εντολή «{patch}», «{stitch}» ή «{repair}»."
+  },
+  "es": {
+    "import_report.open_at": "La primera abertura está en {x}, {y}, {z}. «{patch}», «{stitch}» o «{repair}» pueden cerrar la pieza."
+  },
+  "eu": {
+    "import_report.open_at": "Lehen hutsunea {x}, {y}, {z} puntuan dago. «{patch}», «{stitch}» edo «{repair}» aginduak pieza itxi dezake."
+  },
+  "fa": {
+    "import_report.open_at": "نخستین شکاف در {x}، {y}، {z} است. با «{patch}»، «{stitch}» یا «{repair}» می‌توان قطعه را بست."
+  },
+  "fi": {
+    "import_report.open_at": "Ensimmäinen rako on kohdassa {x}, {y}, {z}. Osan voi sulkea komennolla ”{patch}”, ”{stitch}” tai ”{repair}”."
+  },
+  "fr": {
+    "import_report.open_at": "La première ouverture se trouve en {x}, {y}, {z}. « {patch} », « {stitch} » ou « {repair} » peut fermer la pièce."
+  },
+  "gl": {
+    "import_report.open_at": "A primeira abertura está en {x}, {y}, {z}. «{patch}», «{stitch}» ou «{repair}» poden pechar a peza."
+  },
+  "he": {
+    "import_report.open_at": "הפער הראשון נמצא ב־{x}, {y}, {z}. אפשר לסגור את החלק בעזרת „{patch}”, „{stitch}” או „{repair}”."
+  },
+  "hi": {
+    "import_report.open_at": "पहला अंतराल {x}, {y}, {z} पर है। “{patch}”, “{stitch}” या “{repair}” से पार्ट को बंद किया जा सकता है।"
+  },
+  "hr": {
+    "import_report.open_at": "Prvi je otvor na {x}, {y}, {z}. Dio se može zatvoriti naredbom „{patch}”, „{stitch}” ili „{repair}”."
+  },
+  "hu": {
+    "import_report.open_at": "Az első rés helye: {x}, {y}, {z}. Az alkatrész a(z) „{patch}”, a(z) „{stitch}” vagy a(z) „{repair}” paranccsal zárható le."
+  },
+  "id": {
+    "import_report.open_at": "Celah pertama ada di {x}, {y}, {z}. “{patch}”, “{stitch}” atau “{repair}” dapat menutup komponen ini."
+  },
+  "it": {
+    "import_report.open_at": "La prima apertura è in {x}, {y}, {z}. «{patch}», «{stitch}» o «{repair}» possono chiudere la parte."
+  },
+  "ja": {
+    "import_report.open_at": "最初のすき間は {x}、{y}、{z} にあります。「{patch}」、「{stitch}」または「{repair}」でパーツを閉じられます。"
+  },
+  "ka": {
+    "import_report.open_at": "პირველი ღრეჩო მდებარეობს წერტილში {x}, {y}, {z}. დეტალის დახურვა შეიძლება ბრძანებით „{patch}“, „{stitch}“ ან „{repair}“."
+  },
+  "ko": {
+    "import_report.open_at": "첫 번째 틈은 {x}, {y}, {z}에 있습니다. ‘{patch}’, ‘{stitch}’ 또는 ‘{repair}’ 명령으로 부품을 닫을 수 있습니다."
+  },
+  "lo": {
+    "import_report.open_at": "ຊ່ອງຫວ່າງທຳອິດຢູ່ທີ່ {x}, {y}, {z}. ສາມາດປິດຊິ້ນສ່ວນດ້ວຍ “{patch}”, “{stitch}” ຫຼື “{repair}”."
+  },
+  "lv": {
+    "import_report.open_at": "Pirmā sprauga ir {x}, {y}, {z}. Detaļu var aizvērt ar komandu “{patch}”, “{stitch}” vai “{repair}”."
+  },
+  "ms": {
+    "import_report.open_at": "Jurang pertama berada di {x}, {y}, {z}. “{patch}”, “{stitch}” atau “{repair}” boleh menutup bahagian ini."
+  },
+  "nb": {
+    "import_report.open_at": "Det første gapet er ved {x}, {y}, {z}. «{patch}», «{stitch}» eller «{repair}» kan lukke delen."
+  },
+  "nl": {
+    "import_report.open_at": "De eerste opening zit op {x}, {y}, {z}. Met ‘{patch}’, ‘{stitch}’ of ‘{repair}’ kunt u het onderdeel sluiten."
+  },
+  "pl": {
+    "import_report.open_at": "Pierwsza szczelina jest w punkcie {x}, {y}, {z}. Część można zamknąć poleceniem „{patch}”, „{stitch}” lub „{repair}”."
+  },
+  "pt-BR": {
+    "import_report.open_at": "A primeira abertura está em {x}, {y}, {z}. “{patch}”, “{stitch}” ou “{repair}” podem fechar a peça."
+  },
+  "pt-PT": {
+    "import_report.open_at": "A primeira abertura está em {x}, {y}, {z}. «{patch}», «{stitch}» ou «{repair}» podem fechar a peça."
+  },
+  "ro": {
+    "import_report.open_at": "Primul gol este la {x}, {y}, {z}. Piesa se poate închide cu „{patch}”, „{stitch}” sau „{repair}”."
+  },
+  "ru": {
+    "import_report.open_at": "Первый зазор находится в точке {x}, {y}, {z}. Закрыть деталь можно командой «{patch}», «{stitch}» или «{repair}»."
+  },
+  "sk": {
+    "import_report.open_at": "Prvá medzera je na {x}, {y}, {z}. Súčiastku možno uzavrieť príkazom „{patch}“, „{stitch}“ alebo „{repair}“."
+  },
+  "sr": {
+    "import_report.open_at": "Први отвор је на {x}, {y}, {z}. Део се може затворити наредбом „{patch}“, „{stitch}“ или „{repair}“."
+  },
+  "sv": {
+    "import_report.open_at": "Den första öppningen finns vid {x}, {y}, {z}. ”{patch}”, ”{stitch}” eller ”{repair}” kan stänga delen."
+  },
+  "tr": {
+    "import_report.open_at": "İlk boşluk {x}, {y}, {z} konumunda. Parça “{patch}”, “{stitch}” veya “{repair}” ile kapatılabilir."
+  },
+  "uk": {
+    "import_report.open_at": "Перший зазор розташований у точці {x}, {y}, {z}. Закрити деталь можна командою «{patch}», «{stitch}» або «{repair}»."
+  },
+  "vi": {
+    "import_report.open_at": "Khe hở đầu tiên nằm tại {x}, {y}, {z}. Có thể đóng kín chi tiết bằng “{patch}”, “{stitch}” hoặc “{repair}”."
+  },
+  "zh": {
+    "import_report.open_at": "第一处缝隙位于 {x}、{y}、{z}。可以用“{patch}”、“{stitch}”或“{repair}”封闭该零件。"
+  },
+  "zh-TW": {
+    "import_report.open_at": "第一處縫隙位於 {x}、{y}、{z}。可以用「{patch}」、「{stitch}」或「{repair}」封閉該零件。"
+  }
+}

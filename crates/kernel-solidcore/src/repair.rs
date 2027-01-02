@@ -613,7 +613,7 @@ struct Pair {
 }
 
 /// An edge's points, evenly in its parameter (ends included).
-fn points(r: &Brep, e: u32, n: usize) -> Vec<Vec3> {
+pub(crate) fn points(r: &Brep, e: u32, n: usize) -> Vec<Vec3> {
     let Some(edge) = r.edges.get(e as usize) else { return Vec::new() };
     let Ok(c) = ExactCurve::read(edge.parameters()) else { return Vec::new() };
     let [t0, t1] = edge.interval;

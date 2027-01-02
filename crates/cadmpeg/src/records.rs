@@ -58,6 +58,7 @@ pub(crate) fn records_of(
     if shown {
         records = meshes_for_refused(&ir, records, &origins, &mut refused);
     }
+    records = with_faces_joined(&ir, records, &origins);
     // The file's own figures for its parts, checked against the bodies (built once: the
     // design's evaluation finds them in the recent imports). A part that differs is a warning
     // about the file kept with its records, so the import's report (the History tooltip, the
@@ -71,6 +72,26 @@ pub(crate) fn records_of(
         }
     }
     Ok((records, warnings, refused))
+}
+
+/// `records` with each FreeCAD object that is a group of faces as one body of them, joined where
+/// they meet, as its STEP form is read, and what there is to say of it. `origins` says which
+/// neutral-model body each record is. A copy is its first placement's record, so it follows it.
+fn with_faces_joined(ir: &CadIr, mut records: solidcraft_kernel::ImportRecords, origins: &[Origin]) -> solidcraft_kernel::ImportRecords {
+    let grouped = decode::grouped_faces(ir);
+    if grouped.is_empty() {
+        return records;
+    }
+    let mut notes = Vec::new();
+    for (k, (record, origin)) in records.bodies.iter_mut().zip(origins).enumerate() {
+        let Some(accuracy) = grouped.get(&origin.body).filter(|_| record.sheet && record.copy_of.is_none()) else { continue };
+        for (kind, detail) in solidcraft_kernel::record_faces_joined(record, accuracy.unwrap_or(0.0)) {
+            notes.push(solidcraft_kernel::record_note(u64::try_from(k + 1).ok(), "", kind, 0, &detail));
+        }
+    }
+    records.warnings.extend(notes);
+    records.invalidate_digest();
+    records
 }
 
 /// [`traced_records_with`], with no Creo assembly's files to read.

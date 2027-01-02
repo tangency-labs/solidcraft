@@ -1285,7 +1285,8 @@ fn feature_row_body(
         let doc = &app.session.doc;
         let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
         let label = doc.feature(id).map(|f| crate::timeline::type_label(f.kind.default_name_kind())).unwrap_or_default();
-        crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let tip = crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer);
+        crate::timeline::with_import_gap(app, id, tip).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);

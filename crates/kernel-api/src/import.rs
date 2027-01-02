@@ -83,6 +83,46 @@ impl StepMetadata {
     }
 }
 
+/// A sheet an import made of the faces of one object that its file writes one by one, and the
+/// openings its edges of one face make: what a kernel finds, for [`OpenSheet::is_unfinished`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenSheet {
+    /// How many faces it has.
+    pub faces: usize,
+    /// Its faces all lie in one plane.
+    pub flat: bool,
+    /// How far it reaches along x, y and z (mm).
+    pub size: [f64; 3],
+    pub openings: Vec<Opening>,
+}
+
+/// One opening of an [`OpenSheet`]: open edges that follow each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opening {
+    /// Its edges lie in one plane, so a flat face would close it.
+    pub flat: bool,
+    /// How far it reaches along x, y and z (mm).
+    pub size: [f64; 3],
+}
+
+impl OpenSheet {
+    /// Whether the sheet looks like a body with a face missing rather than a surface that is meant
+    /// to be open, so an import says that it is open. A surface's own outline runs around all of it:
+    /// it reaches as far as the surface does, and does not lie in one plane unless the surface does.
+    /// Nothing in a file tells a box without its lid from a tray, so a tray written face by face
+    /// counts as unfinished too.
+    #[must_use]
+    pub fn is_unfinished(&self) -> bool {
+        /// How much of the sheet's reach its outline spans at least, along each axis.
+        const OUTLINE: f64 = 0.9;
+        if self.faces < 2 || self.flat || self.openings.is_empty() {
+            return false;
+        }
+        let outline = |o: &Opening| !o.flat && o.size.iter().zip(self.size).all(|(opening, sheet)| *opening >= OUTLINE * sheet);
+        !self.openings.iter().any(outline)
+    }
+}
+
 /// What an import warning is about, so a window can word a summary of them (the warning's
 /// text is the detail).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -483,4 +523,26 @@ pub trait ImportStore: Send + Sync {
     fn read(&self, key: &str) -> Option<Vec<u8>>;
     /// Keep `bytes` under `key`; a failure is only an import read again next time.
     fn write(&self, key: &str, bytes: &[u8]);
+}
+
+#[cfg(test)]
+mod open_sheet_tests {
+    use super::*;
+
+    fn sheet(faces: usize, flat: bool, size: [f64; 3], openings: &[(bool, [f64; 3])]) -> OpenSheet {
+        OpenSheet { faces, flat, size, openings: openings.iter().map(|&(flat, size)| Opening { flat, size }).collect() }
+    }
+
+    /// #46163: an import says that a body with a face missing is open, and nothing of a surface.
+    #[test]
+    fn a_body_with_a_face_missing_is_told_from_a_surface() {
+        let block = [60.0, 40.0, 20.0];
+        assert!(sheet(5, false, block, &[(true, [60.0, 40.0, 0.0])]).is_unfinished(), "no lid");
+        assert!(sheet(20, false, block, &[(false, [6.0, 6.0, 3.0])]).is_unfinished(), "a small gap in a curved side");
+        assert!(!sheet(3, false, block, &[(false, block)]).is_unfinished(), "a channel: its outline runs round all of it");
+        assert!(!sheet(4, false, block, &[(false, block), (true, [6.0, 6.0, 0.0])]).is_unfinished(), "a channel with a hole");
+        assert!(!sheet(4, true, [60.0, 40.0, 0.0], &[(true, [60.0, 40.0, 0.0])]).is_unfinished(), "a flat sheet in pieces");
+        assert!(!sheet(1, false, block, &[(true, [60.0, 40.0, 0.0])]).is_unfinished(), "one face");
+        assert!(!sheet(6, false, block, &[]).is_unfinished(), "closed");
+    }
 }

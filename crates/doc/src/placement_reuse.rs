@@ -1634,6 +1634,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         sheet_walls,
         closed_surface_models,
         complex_unit_factors,
+        join_faces,
         pattern_names_in_order,
         pattern_names_by_place,
         names_by_pick,
@@ -1688,6 +1689,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && *complex_unit_factors == b.complex_unit_factors
+        && *join_faces == b.join_faces
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *names_by_pick == b.names_by_pick

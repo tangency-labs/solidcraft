@@ -1645,3 +1645,108 @@ fn a_torus_face_trimmed_a_hair_outside_its_curve_is_imported() {
     assert!((area - 24.693).abs() < 1e-2, "{reply} {m}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A design with the STEP file `name` of `tests/step-regressions` inserted.
+fn regression_file_inserted(name: &str) -> Session {
+    let mut s = Session::default();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-regressions").join(name);
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    s
+}
+
+/// Each body's faces and volume (`None` for an open one), and how many parts the import says came
+/// in open.
+fn shapes_and_open_parts(s: &mut Session) -> (Vec<(u64, Option<f64>)>, usize) {
+    let m = run(s, "inspect.measure", json!({}));
+    let shape = |b: &Value| (b["faces"].as_u64().unwrap(), b["volume_mm3"].as_f64());
+    let reports = s.model.results.iter().filter_map(|r| r.import_report.as_deref());
+    let open = reports.flat_map(|r| &r.issues).filter(|i| i.kind == solidcraft_kernel::IssueKind::OpenBody).count();
+    (m["bodies"].as_array().unwrap().iter().map(shape).collect(), open)
+}
+
+/// A 60 x 40 x 20 mm block with a half ball of radius 6 mm sunk into its top.
+const SUNK_BLOCK: f64 = 48000.0 - 2.0 / 3.0 * std::f64::consts::PI * 216.0;
+
+/// #46163: a part another system writes as a surface, each face with edges of its own, is a solid
+/// that takes the next step. Parts that touch stay two; faces that do not close are one open body
+/// the import names, with the place it is open at; a surface that is meant to be open is not named.
+#[test]
+fn a_part_written_face_by_face_is_one_body() {
+    let mut s = regression_file_inserted("faces_apart_block.step");
+    let (shapes, open) = shapes_and_open_parts(&mut s);
+    assert!(matches!(shapes[..], [(7, Some(v))] if (v - SUNK_BLOCK).abs() < 1e-6) && open == 0, "{shapes:?} {open}");
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -5], "length": 70, "width": 50, "height": 10, "operation": "cut", "targets": ["block"]}));
+    let (shapes, _) = shapes_and_open_parts(&mut s);
+    assert!(matches!(shapes[..], [(7, Some(v))] if (v - (SUNK_BLOCK - 12000.0)).abs() < 1e-6), "cut: {shapes:?}");
+
+    let (shapes, open) = shapes_and_open_parts(&mut regression_file_inserted("faces_apart_two_cubes.step"));
+    assert!(matches!(shapes[..], [(6, Some(a)), (6, Some(b))] if (a - 8000.0).abs() < 1e-6 && (b - 8000.0).abs() < 1e-6) && open == 0, "{shapes:?}");
+
+    let mut s = regression_file_inserted("faces_apart_block_side_missing.step");
+    assert_eq!(shapes_and_open_parts(&mut s), (vec![(6, None)], 1));
+    let import = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap().id;
+    let gap = solidcraft_doc::import_defects::import_gap(&s.model, import).expect("where it is open");
+    // The face missing is the one at x = 60, 40 x 20 mm: the middle of one of its sides.
+    assert!((gap.x - 60.0).abs() < 1e-6 && ([0.0, 40.0].contains(&gap.y) != [0.0, 20.0].contains(&gap.z)), "{gap:?}");
+
+    let mut s = regression_file_inserted("faces_apart_channel.step");
+    assert_eq!(shapes_and_open_parts(&mut s), (vec![(3, None)], 0));
+    assert_eq!(solidcraft_doc::import_defects::import_gap(&s.model, s.doc.features[0].id), None);
+}
+
+/// #35269, #46163: a closed surface body SolidCraft wrote comes back as the surface it is, as does
+/// one whose faces are not stitched; the same file under another writer's name is a solid.
+#[test]
+fn a_closed_surface_written_by_solidcraft_stays_a_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ring.step");
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "body_name": "R"}));
+    run(&mut s, "file.export_step", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("SHELL_BASED_SURFACE_MODEL("));
+    let other = text.replace("'SolidCraft','SolidCraft'", "'other','other'");
+    assert_ne!(other, text);
+    for (text, surface) in [(text, true), (other, false)] {
+        std::fs::write(&path, text).unwrap();
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path}));
+        let bodies = &back.model.state().bodies;
+        assert!(matches!(&bodies[..], [b] if b.is_surface() == surface), "surface: {surface}");
+    }
+}
+
+/// `step-faces-apart-before-46163.sc`, saved by SolidCraft 0.79.0 before #46163, holds
+/// `faces_apart_block.step` as it came in then, a surface of 7 loose faces, which a Stitch at
+/// 0.01 mm makes a solid and a Scale twice the size. It opens and rebuilds as it was, and reads a
+/// changed file the way it read the first.
+#[test]
+fn a_design_that_stitched_the_loose_faces_itself_opens_as_it_was() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-faces-apart-before-46163.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("design.sc");
+    std::fs::copy(fixture, &path).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    let as_it_was = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let (shapes, _) = shapes_and_open_parts(s);
+        assert!(matches!(shapes[..], [(7, Some(v))] if (v - 8.0 * SUNK_BLOCK).abs() < 1e-5), "{when}: {shapes:?}");
+        assert!(s.doc.features.iter().all(|f| !f.join_faces), "{when}");
+    };
+    as_it_was(&mut s, "opened");
+    // The same file, changed in its name only, beside the design.
+    let file = include_str!("../../../../tests/step-regressions/faces_apart_block.step");
+    std::fs::write(dir.path().join("block.step"), file.replace("faces_apart_block.step", "changed.step")).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    as_it_was(&mut s, "after Update Links");
+    run(&mut s, "file.save_as", json!({"path": path, "cache": false}));
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": path}));
+    as_it_was(&mut again, "saved and opened again");
+}

@@ -11,6 +11,10 @@ impl Exchange for Solidcore {
         solidcore_step::write::string(text)
     }
 
+    fn step_with_joining_accuracy(&self, step: String, mm: f64) -> String {
+        solidcore_step::units::state_joining_accuracy(step, mm)
+    }
+
     fn step_brep_with_forms(&self, record: &Brep, name: &str, use_form: fn(&Surface) -> bool) -> Result<String, StepRefused> {
         use solidcore_step::write::{GeomWriter, Writer, topology};
         let mut writer = Writer::new();

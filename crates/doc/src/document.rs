@@ -8340,6 +8340,12 @@ pub struct Feature {
     /// hand since is not scaled twice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub complex_unit_factors: bool,
+    /// Join the faces of a surface in an `Import` feature's STEP text where they meet, though the
+    /// file writes each of them with edges of its own (`format/pending/import-join-faces.rs`,
+    /// #46163). Set on new STEP imports; absent (`false`) in designs saved before it, whose parts
+    /// keep the loose faces their later steps name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join_faces: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -8563,7 +8569,11 @@ impl Feature {
 
     /// How an `Import` feature reads its STEP text: as it did when it was made.
     pub fn step_read_mode(&self) -> solidcraft_kernel::StepReadMode {
-        solidcraft_kernel::StepReadMode { closed_surface_models: self.closed_surface_models, complex_unit_factors: self.complex_unit_factors }
+        solidcraft_kernel::StepReadMode {
+            closed_surface_models: self.closed_surface_models,
+            complex_unit_factors: self.complex_unit_factors,
+            join_faces: self.join_faces,
+        }
     }
 
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
@@ -12286,6 +12296,7 @@ impl Document {
             geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
+            join_faces: reads_step,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             names_by_pick: false,

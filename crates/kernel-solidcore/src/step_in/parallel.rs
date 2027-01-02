@@ -23,6 +23,9 @@ pub(super) enum Source {
     Item {
         item: u64,
         units: Units,
+        /// Faces written apart are joined where they meet ([`super::apart`]); off for a design saved
+        /// before that (#46163).
+        join_faces: bool,
     },
     /// Same as [`Self::Item`], keeping `0.69.0`'s solid reading of closed-shell
     /// `SHELL_BASED_SURFACE_MODEL` entities for designs saved before #35269.
@@ -84,6 +87,8 @@ pub(super) enum Note {
     NeedsRepair(String),
     /// A face the sewing left out of a body it made of the others, a solid too (#41762).
     NotSewn(String),
+    /// The faces of a surface do not close, where the file gives every sign of a body: why.
+    Open(String),
 }
 
 /// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
@@ -97,7 +102,7 @@ fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
     let mut left = read.iter().filter_map(|n| match n {
         Note::NotSewn(why) => Some(why),
         Note::LeftOut(why) if !part.closed => Some(why),
-        Note::LeftOut(_) | Note::Repaired(_) | Note::NeedsRepair(_) => None,
+        Note::LeftOut(_) | Note::Repaired(_) | Note::NeedsRepair(_) | Note::Open(_) => None,
     });
     let first = left.next()?;
     Some(match left.count() {
@@ -373,8 +378,9 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
     };
     let (part, read) = match &job.source {
         Source::Oriented(part) => (part.clone(), None),
-        Source::Item { item, units } | Source::LegacyItem { item, units } => {
+        Source::Item { item, units, .. } | Source::LegacyItem { item, units } => {
             let closed_surface_models = matches!(job.source, Source::Item { .. });
+            let join_faces = matches!(job.source, Source::Item { join_faces: true, .. });
             // AP242 triangles (#3924): a mesh body, as STL and 3MF bring in.
             if ex.get(*item).is_some_and(tessellated::is_item) {
                 let tessellated::Tessellation { positions, triangles, left_out } =
@@ -389,11 +395,21 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                 (Arc::new(part), Some(read))
             } else {
                 let read = || {
-                    smlib_part_mode(ex, *item, *units, closed_surface_models, job.alone).or_else(|refused| {
+                    let apart = join_faces.then(|| super::apart::part(ex, *item, *units)).flatten();
+                    let said = match apart {
+                        Some(super::apart::Sewn { part: Some(part), notes }) => return Ok((part, notes)),
+                        Some(super::apart::Sewn { part: None, notes }) => notes,
+                        None => Vec::new(),
+                    };
+                    let whole = smlib_part_mode(ex, *item, *units, closed_surface_models, job.alone).or_else(|refused| {
                         if solidcore_ops::cancel::is_cancelled() {
                             return Err(refused);
                         }
                         surface_part(ex, *item, *units, refused)
+                    });
+                    whole.map(|(part, mut notes)| {
+                        notes.extend(said);
+                        (part, notes)
                     })
                 };
                 let (mut part, read) = match solidcraft_smlib::stop::token() {
@@ -1148,6 +1164,13 @@ pub(super) fn refused_part(ex: &Exchange, item: u64, refused: &str) -> std::resu
 /// surface body, where their edges coincide within ten times the pieces' tolerance, and what to
 /// note when SMLib's check fails that body.
 fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> crate::Result<(Part, Option<Note>)> {
+    let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
+    stitched_at(pieces, file_faces, Some(refused), tol)
+}
+
+/// [`stitched_part`] of faces whose edges coincide within `tol`, of a solid that was refused or
+/// (`None`) of faces there is nothing wrong with.
+pub(super) fn stitched_at(pieces: &[(u64, Body)], file_faces: usize, refused: Option<&str>, tol: f64) -> crate::Result<(Part, Option<Note>)> {
     if pieces.is_empty() {
         return Err(KernelError::Failed("no face read".into()));
     }
@@ -1159,12 +1182,11 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
             file_faces,
             face_origin: vec![*face],
             face_numbers: None,
-            refused: Some(refused.to_string()),
+            refused: refused.map(str::to_string),
             split_edges: 0,
         };
         return Ok((part, None));
     }
-    let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
     let bodies: Vec<&Body> = pieces.iter().map(|(_, b)| b).collect();
     let (body, fails) = crate::surfaces::stitch_as_read(&bodies, tol)?;
     let fails = fails.map(|check| {
@@ -1184,7 +1206,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
         .filter(|o| o.len() == body.face_count())
         .ok_or_else(|| KernelError::Failed("a stitched face from no one face".into()))?;
     let closed = !body.is_surface();
-    Ok((Part { body, closed, file_faces, face_origin, face_numbers: None, refused: Some(refused.to_string()), split_edges: 0 }, fails))
+    Ok((Part { body, closed, file_faces, face_origin, face_numbers: None, refused: refused.map(str::to_string), split_edges: 0 }, fails))
 }
 
 /// Distinct parts each thread weighing an assembly's parts on its first fill is given at least.
@@ -1277,11 +1299,7 @@ impl Queue {
         }
         let weight = self.weights.get(&p.item).copied().unwrap_or_else(|| item_weight(&reader.ex, p.item));
         let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
-        let source = if reader.closed_surface_models {
-            Source::Item { item: p.item, units: p.units }
-        } else {
-            Source::LegacyItem { item: p.item, units: p.units }
-        };
+        let source = reader.source(p.item, p.units);
         let job = Job { source, placement, check_mesh: true, alone: false };
         let (send, receive) = std::sync::mpsc::channel();
         self.pending.insert(p.item, receive);

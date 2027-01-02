@@ -7,6 +7,7 @@
 //! untrusted: every count and nesting depth is capped, and what cannot be read becomes a
 //! warning rather than a failure wherever the rest of the file is still usable.
 
+mod apart;
 mod checks;
 mod flat;
 mod free_curves;
@@ -539,6 +540,8 @@ struct Reader {
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
     /// rather than legacy solids (`false`, for designs saved before #35269).
     pub(super) closed_surface_models: bool,
+    /// Join the faces another system wrote apart where they meet ([`apart`]).
+    join_faces: bool,
 }
 
 /// Whether a file of `solid_items` solids read by `workers` workers has one solid with workers
@@ -621,6 +624,7 @@ impl Reader {
             read_parts: Vec::new(),
             bodies_cut: false,
             closed_surface_models: true,
+            join_faces: true,
         }
     }
 
@@ -1820,6 +1824,15 @@ impl Reader {
         }
     }
 
+    /// How `item` is read for the first time: a new import's way, or an older design's.
+    fn source(&self, item: u64, units: Units) -> parallel::Source {
+        if self.closed_surface_models {
+            parallel::Source::Item { item, units, join_faces: self.join_faces }
+        } else {
+            parallel::Source::LegacyItem { item, units }
+        }
+    }
+
     fn convert_window(&mut self, single: bool, mut queue: Option<&mut parallel::Queue>) -> bool {
         if self.converted >= self.plan.len() && !self.plan_fallbacks() {
             return false;
@@ -1859,7 +1872,7 @@ impl Reader {
                 Some(part) => parallel::Source::Oriented(part.clone()),
                 None => {
                     reading.insert(item);
-                    if self.closed_surface_models { parallel::Source::Item { item, units } } else { parallel::Source::LegacyItem { item, units } }
+                    self.source(item, units)
                 }
             };
             sources.push((i, item, placement, Some(jobs.len())));
@@ -1893,8 +1906,7 @@ impl Reader {
                     let source = match self.oriented.get(&item) {
                         Some(part) => parallel::Source::Oriented(part.clone()),
                         None => match self.plan.get(i) {
-                            Some(p) if self.closed_surface_models => parallel::Source::Item { item, units: p.units },
-                            Some(p) => parallel::Source::LegacyItem { item, units: p.units },
+                            Some(p) => self.source(item, p.units),
                             None => continue,
                         },
                     };
@@ -1923,6 +1935,7 @@ impl Reader {
                                 parallel::Note::LeftOut(f) | parallel::Note::NotSewn(f) => (IssueKind::FaceLeftOut, 1, f),
                                 parallel::Note::Repaired(f) => (IssueKind::Repaired, 0, f),
                                 parallel::Note::NeedsRepair(f) => (IssueKind::NeedsRepair, 0, f),
+                                parallel::Note::Open(f) => (IssueKind::OpenBody, 0, f),
                             };
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
@@ -2902,7 +2915,9 @@ fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
 fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>, mode: ReadMode) -> Result<std::sync::Arc<StepImport>> {
     // Text with no such factor reads the same either way: one read serves old and new imports.
     let complex_unit_factors = mode.read.complex_unit_factors || !solidcraft_geom::step_text::complex_measures(text);
-    let mode = ReadMode { read: StepReadMode { complex_unit_factors, ..mode.read }, ..mode };
+    // Nor does text with no open shell: only a surface's faces are left apart.
+    let join_faces = mode.read.join_faces || !solidcraft_geom::step_text::open_shells(text);
+    let mode = ReadMode { read: StepReadMode { complex_unit_factors, join_faces, ..mode.read }, ..mode };
     let pinned = pinned_text(text);
     let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, mode), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
@@ -2948,6 +2963,9 @@ fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> Impor
     }
     if !mode.read.complex_unit_factors {
         "first-record-unit-factors".hash(&mut h);
+    }
+    if !mode.read.join_faces {
+        "faces-apart".hash(&mut h);
     }
     if let Some(saved) = mode.saved {
         ("shapes-as-saved", outline(saved)).hash(&mut h);
@@ -3230,6 +3248,7 @@ impl LiveReading {
             Vec::new()
         };
         rd.closed_surface_models = mode.read.closed_surface_models;
+        rd.join_faces = mode.read.join_faces;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         rd.note_uncertainties(uncertainty);

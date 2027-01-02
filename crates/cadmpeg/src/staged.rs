@@ -56,7 +56,13 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| e.to_string())?;
     let step = String::from_utf8(out).map_err(|e| e.to_string())?;
-    Ok((name_unnamed_products(step, name), warnings))
+    let step = name_unnamed_products(step, name);
+    // STEP's edges and vertices have no tolerance of their own: how closely the faces of a part
+    // written as a group of them meet goes with the text.
+    Ok(match crate::decode::grouped_faces(&ir).into_values().flatten().reduce(f64::max) {
+        Some(accuracy) => (solidcraft_kernel::step_with_joining_accuracy(step, accuracy), warnings),
+        None => (step, warnings),
+    })
 }
 
 /// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the

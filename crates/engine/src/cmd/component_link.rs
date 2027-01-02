@@ -351,6 +351,11 @@ struct StepImportMode {
     /// ([`solidcraft_doc::Feature::complex_unit_factors`]): opening the design keeps the part's size.
     #[serde(default)]
     first_record_units: bool,
+    /// Faces the file writes apart are left so, as the import was saved with before #46163
+    /// ([`solidcraft_doc::Feature::join_faces`]). Update Links keeps it too: the design's later
+    /// steps name the loose faces.
+    #[serde(default)]
+    faces_apart: bool,
 }
 
 /// Whether Update Links gives the STEP import of `link` another size or shape though its file is the
@@ -383,7 +388,8 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
         _ => (None, false),
     };
     let first_record_units = !cadmpeg && doc.feature(link.feature).is_some_and(|f| !f.complex_unit_factors);
-    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, first_record_units }
+    let faces_apart = !cadmpeg && doc.feature(link.feature).is_some_and(|f| !f.join_faces);
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, first_record_units, faces_apart }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -1479,6 +1485,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                     // reads them anew. A design's bodies are this build's own text.
                     if !step_file {
                         f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
+                        f.join_faces = f.complex_unit_factors;
                     }
                     f.link_faces = faces.into();
                     // The version these numbers were for is not at hand to match the faces to.
@@ -2917,8 +2924,9 @@ fn source_bodies(
     STEP_READS.with(|n| n.set(n.get() + 1));
     // Only some files read otherwise: the rest share one kept read.
     let first_record_units = mode.first_record_units && solidcraft_geom::step_text::complex_measures(&String::from_utf8_lossy(bytes));
-    let mode = StepImportMode { first_record_units, ..mode };
-    let read_mode = solidcraft_kernel::StepReadMode { complex_unit_factors: !first_record_units, ..Default::default() };
+    let faces_apart = mode.faces_apart && solidcraft_geom::step_text::open_shells(&String::from_utf8_lossy(bytes));
+    let mode = StepImportMode { first_record_units, faces_apart, ..mode };
+    let read_mode = solidcraft_kernel::StepReadMode { complex_unit_factors: !first_record_units, join_faces: !faces_apart, ..Default::default() };
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
@@ -9710,6 +9718,7 @@ fn take_design(
         }
         f.kind = sf.kind;
         f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
+        f.join_faces = f.complex_unit_factors;
         f.link_faces = faces.into();
         if geometry_changed {
             // Another design's faces: the numbers were for the ones before.
