@@ -8689,6 +8689,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
+        } else if slot.touching == solidcraft_doc::Touching::EachRegion && !solidcraft_doc::can_part_regions(&slot.kind) {
+            // Only a new body is made per region (#14126): switched to another operation, it isn't.
+            slot.touching = solidcraft_doc::Touching::Separate;
         }
     }
     if matches!(old.kind, FeatureKind::BoundaryFill { .. })

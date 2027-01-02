@@ -58,7 +58,7 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         // `edge_path_segments` reads the path's body (#31386).
         let profile = sketch_in_feature_frame(doc, ss, f.component)?;
         let ss = &profile;
-        let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+        let regions = body_regions(f, &select_profiles(ss, profiles)?);
         let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
         let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
         let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
@@ -85,7 +85,7 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
     let profile_owner = doc.feature(sketch.0).map(|g| g.component).unwrap_or(0);
     let profile = profile_with_transform(ss, &frames.relative(doc, profile_owner)?)?;
     let ss = &profile;
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    let regions = body_regions(f, &select_profiles(ss, profiles)?);
     let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
     let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
     let points = path_points(&curves, start)?;
