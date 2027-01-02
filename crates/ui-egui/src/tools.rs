@@ -234,6 +234,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.clear",
+            reason: "it clears the timeline in one call with no parameters or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "drawing.sketch.line_weight",
             reason: "takes the sketch, its curves and the line as parameters",
         })

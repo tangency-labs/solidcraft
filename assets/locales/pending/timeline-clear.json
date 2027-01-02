@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.timeline.clear": "Clear Timeline"
+  },
+  "ar": {
+    "cmd.timeline.clear": "مسح الجدول الزمني"
+  },
+  "de": {
+    "cmd.timeline.clear": "Zeitachse leeren"
+  },
+  "he": {
+    "cmd.timeline.clear": "נקה ציר זמן"
+  },
+  "ja": {
+    "cmd.timeline.clear": "タイムラインをクリア"
+  },
+  "ko": {
+    "cmd.timeline.clear": "타임라인 지우기"
+  },
+  "vi": {
+    "cmd.timeline.clear": "Xóa dòng thời gian"
+  },
+  "zh": {
+    "cmd.timeline.clear": "清空时间线"
+  }
+}

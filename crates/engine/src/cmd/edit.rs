@@ -16,13 +16,13 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_, string_list_or_default};
 use crate::schema::edit::{
     BlendTarget, BrokenFeature, ConvertBlendParams, ConvertBlendResult, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures,
-    Inspected, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
-    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
-    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
-    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
-    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
-    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
-    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    Inspected, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineClearParams, TimelineClearResult,
+    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
+    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
+    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
+    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
+    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
+    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
@@ -161,6 +161,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
         .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) ; to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; unchecked?: [names of the features after the marker, not checked]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
+    CommandSpec::new("timeline.clear", "Clear Timeline", crate::checked!("timeline.clear", clear))
+        .icon("delete")
+        .contract(&CLEAR_CONTRACT)
+        .output(crate::schema::output_schema_for::<TimelineClearResult>)
+        .params("no parameters → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids] (removes every feature, timeline folder and joint in one undoable rebuild)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -441,6 +446,7 @@ const EDGE_LOOP_CONTRACT: TypedContract<EdgeLoopParams> = TypedContract::new();
 const PARALLEL_EDGES_CONTRACT: TypedContract<ParallelEdgesParams> = TypedContract::new();
 const COMPUTE_ALL_CONTRACT: TypedContract<TimelineComputeAllParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<TimelineDeleteParams> = TypedContract::new();
+const CLEAR_CONTRACT: TypedContract<TimelineClearParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<TimelineRenameParams> = TypedContract::new();
 const ROLLBACK_CONTRACT: TypedContract<TimelineRollbackParams> = TypedContract::new();
 const ROLL_TO_CONTRACT: TypedContract<TimelineRollToParams> = TypedContract::new();
@@ -1118,6 +1124,61 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: Vec::new(),
         failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
         unchecked,
+        param_warnings: Vec::new(),
+    };
+    reply(cmd, out)
+}
+
+/// `timeline.clear`: removes every feature, timeline folder and joint in one undoable rebuild.
+fn clear(s: &mut Session, _p: &Value) -> Result<Value> {
+    let cmd = "timeline.clear";
+    if s.doc.marker.is_some() || s.deferred_dirty() {
+        s.flush_deferred_edits_checked()?;
+    }
+    let joints: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+    let groups: Vec<ObjectId> = s.doc.timeline_groups.iter().map(|g| g.id).collect();
+    if s.doc.features.is_empty() && joints.is_empty() && groups.is_empty() {
+        return reply(cmd, TimelineClearResult { deleted: Vec::new(), joints: None, groups: None, param_warnings: Vec::new() });
+    }
+    if let Some(why) =
+        joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint, super::component_link::LinkedJointAsk::Delete))
+    {
+        return Err(bad(cmd, why));
+    }
+    let made = s.made_bodies();
+    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
+    let feature_bodies = super::browser::held_body_names(s);
+    let gone_inputs: Vec<String> = s.doc.features.iter().flat_map(|f| f.param_names.clone()).collect();
+    super::joints::delete_joints(s.doc_mut(), &joints);
+    s.visibility.hidden_joints.clear();
+    s.pending_joint_bases.clear();
+    let mut gone = Vec::new();
+    while let Some(id) = s.doc.features.last().map(|f| f.id) {
+        gone.extend(s.doc_mut().delete_feature(id)?);
+    }
+    s.doc_mut().forget_input_marks(&gone_inputs);
+    let gone_bodies: Vec<(u64, String)> = feature_bodies.into_iter().flat_map(|(id, names)| names.into_iter().map(move |name| (id, name))).collect();
+    let deleted_bodies: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
+    if !deleted_bodies.is_empty() {
+        s.doc_mut().forget_bodies(&deleted_bodies);
+    }
+    if !groups.is_empty() {
+        s.doc_mut().timeline_groups.clear();
+        s.doc_mut().remove_configuration_folders(&groups);
+    }
+    s.doc_mut().marker = None;
+    s.active_sketch = None;
+    s.sketching_view = None;
+    s.active_component = 0;
+    s.clear_selection();
+    let mut forgotten: std::collections::BTreeSet<String> = deleted_bodies.into_iter().chain(made.into_iter().map(|(_, name)| name)).collect();
+    s.finish_deferred_edits(None)?;
+    forgotten.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
+    s.forget_deleted_bodies(forgotten);
+    let out = TimelineClearResult {
+        deleted: gone,
+        joints: (!joints.is_empty()).then_some(joints),
+        groups: (!groups.is_empty()).then_some(groups),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)

@@ -676,6 +676,28 @@ pub struct TimelineDeleteResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Remove every feature, timeline folder and joint from the design in one undoable rebuild.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TimelineClearParams {}
+
+/// What `timeline.clear` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineClearResult {
+    /// The features deleted, by id.
+    pub deleted: Vec<u64>,
+    /// The joints deleted, by id. Absent when there were none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints: Option<Vec<u64>>,
+    /// The timeline folders deleted, by id. Absent when there were none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<u64>>")]
+    pub groups: Option<Vec<ObjectId>>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Show bodies kept as they were saved as this version of SolidCraft rebuilds them. When a design
 /// opens and a body comes out differently from the saved one, the saved one is kept by two features
 /// (`Remove <body>` and `<body> Saved Model`), and edits of earlier features do not show in it. This
