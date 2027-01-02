@@ -56,7 +56,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     if add_imports {
         return add_missing_imports(root, &base);
     }
-    let changed = changed_rust_files(root, &base);
+    let changed = changed_rust_files(root, &base)?;
     let scanned = crate::parallel::map(&changed, |path| {
         let Ok(now) = std::fs::read_to_string(root.join(path)) else {
             return None;
@@ -149,39 +149,44 @@ fn utc_seconds(when: &str) -> Option<i64> {
 
 /// The Rust files under [`ROOTS`] that differ from `base` (committed, unstaged, or untracked).
 /// An unchanged file has identical `now` and `before` contents, so `new_lines` is always empty.
-fn changed_rust_files(root: &Path, base: &str) -> Vec<String> {
+fn changed_rust_files(root: &Path, base: &str) -> Result<Vec<String>, String> {
     let mut files: Vec<String> = Vec::new();
     let globs: Vec<String> = ROOTS.iter().map(|r| format!(":(glob){r}/**/*.rs")).collect();
-    if let Ok(out) =
-        Command::new("git").arg("-C").arg(root).args(["diff", "--name-only", "-z", base, "--"]).args(&globs).stderr(Stdio::null()).output()
-        && out.status.success()
-    {
-        for p in out.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()) {
-            let s = String::from_utf8_lossy(p).into_owned();
-            if !SKIPPED.iter().any(|sk| s.starts_with(sk)) {
-                files.push(s);
-            }
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--name-only", "-z", base, "--"])
+        .args(&globs)
+        .output()
+        .map_err(|e| format!("ui-text-ids: git diff: {e}"))?;
+    if !diff.status.success() {
+        return Err(format!("ui-text-ids: git diff {base} failed: {}", String::from_utf8_lossy(&diff.stderr).trim()));
+    }
+    for p in diff.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+        let s = String::from_utf8_lossy(p).into_owned();
+        if !SKIPPED.iter().any(|sk| s.starts_with(sk)) {
+            files.push(s);
         }
     }
-    if let Ok(out) = Command::new("git")
+    let untracked = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
         .args(&globs)
-        .stderr(Stdio::null())
         .output()
-        && out.status.success()
-    {
-        for p in out.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()) {
-            let s = String::from_utf8_lossy(p).into_owned();
-            if !SKIPPED.iter().any(|sk| s.starts_with(sk)) {
-                files.push(s);
-            }
+        .map_err(|e| format!("ui-text-ids: git ls-files: {e}"))?;
+    if !untracked.status.success() {
+        return Err(format!("ui-text-ids: git ls-files failed: {}", String::from_utf8_lossy(&untracked.stderr).trim()));
+    }
+    for p in untracked.stdout.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+        let s = String::from_utf8_lossy(p).into_owned();
+        if !SKIPPED.iter().any(|sk| s.starts_with(sk)) {
+            files.push(s);
         }
     }
     files.sort();
     files.dedup();
-    files
+    Ok(files)
 }
 
 /// Reads base-revision contents for `candidates` in one `git cat-file --batch` call.
@@ -406,6 +411,13 @@ mod tests {
         assert_eq!(with_imports("fn tr(id: &str) -> &str { id }\nfn f() { tr(\"ui.a\"); }\n"), None, "a local helper");
         assert_eq!(with_imports("fn f(app: &App) { app.tr(\"ui.a\"); solidcraft_ui_text::tr(\"ui.b\"); tr!(\"ui.c\"); }\n"), None);
         assert_eq!(with_imports("fn f() {\n    tr(\"ui.a\");\n}\n").unwrap(), "use solidcraft_ui_text::tr;\nfn f() {\n    tr(\"ui.a\");\n}\n");
+    }
+
+    #[test]
+    fn failed_git_diff_is_an_error_not_an_empty_check() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let err = changed_rust_files(root, "not-a-real-git-revision-0000000").unwrap_err();
+        assert!(err.contains("git diff"), "{err}");
     }
 
     #[test]

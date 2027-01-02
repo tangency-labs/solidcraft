@@ -668,21 +668,29 @@ pub(crate) fn may_contain_ident_path(source: &str, idents: &std::collections::Ha
                     i += 1;
                 }
             }
+            if depth != 0 {
+                return true;
+            }
             continue;
         }
-        // Skip normal string literals `"..."`.
-        if c == b'"' {
+        // Skip normal / byte / c string literals `"..."`, `b"..."`, `c"..."`.
+        if c == b'"' || ((c == b'b' || c == b'c') && b.get(i + 1) == Some(&b'"')) {
             prev_use_or_crate_or_colons = false;
-            i += 1;
+            i += if c == b'"' { 1 } else { 2 };
+            let mut closed = false;
             while i < b.len() {
                 if b[i] == b'\\' {
                     i += 2;
                 } else if b[i] == b'"' {
                     i += 1;
+                    closed = true;
                     break;
                 } else {
                     i += 1;
                 }
+            }
+            if !closed {
+                return true;
             }
             continue;
         }
@@ -715,6 +723,42 @@ pub(crate) fn may_contain_ident_path(source: &str, idents: &std::collections::Ha
                 if !closed {
                     return true;
                 }
+                continue;
+            }
+        }
+        // Skip char and byte literals (`'"'`, `b'"'`, `'\''`, `'\u{22}'`, `'a'`) without
+        // confusing `'a` lifetimes or letting `'"'` start a string literal.
+        if c == b'\'' || (c == b'b' && b.get(i + 1) == Some(&b'\'')) {
+            let tick = if c == b'\'' { i } else { i + 1 };
+            if tick + 1 < b.len() && b[tick + 1] == b'\\' {
+                let mut p = tick + 3;
+                let mut closed = false;
+                while p < b.len() && p <= tick + 12 {
+                    if b[p] == b'\'' {
+                        i = p + 1;
+                        closed = true;
+                        break;
+                    }
+                    p += 1;
+                }
+                if closed {
+                    prev_use_or_crate_or_colons = false;
+                    continue;
+                }
+            } else if tick + 1 < b.len() {
+                let Some(ch) = source[tick + 1..].chars().next() else {
+                    return true;
+                };
+                let end = tick + 1 + ch.len_utf8();
+                if b.get(end) == Some(&b'\'') {
+                    i = end + 1;
+                    prev_use_or_crate_or_colons = false;
+                    continue;
+                }
+            }
+            if c == b'\'' {
+                prev_use_or_crate_or_colons = false;
+                i += 1;
                 continue;
             }
         }
@@ -940,6 +984,16 @@ mod tests {
         assert_eq!(e.len(), 2, "{e:?}");
         assert!(e.iter().any(|m| m.contains("`crates/smlib 360`")));
         assert!(e.iter().any(|m| m.contains("crates/geom no longer") && m.contains("remove its line")));
+    }
+
+    #[test]
+    fn quote_char_and_byte_literals_do_not_hide_following_paths() {
+        let id_list = idents();
+        let id_set: std::collections::HashSet<&[u8]> = id_list.iter().map(|s| s.as_bytes()).collect();
+        for src in ["fn f(c: char) { if c == '\"' { solidcore::x(); } }", "fn f(c: u8) { if c == b'\"' { solidcore::x(); } }"] {
+            assert!(may_contain_ident_path(src, &id_set), "pre-filter missed path after quote literal: {src}");
+            assert_eq!(file_paths(src, &id_list, &[]).unwrap(), [(1, "solidcore::x".to_owned())], "{src}");
+        }
     }
 
     #[test]

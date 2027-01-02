@@ -156,55 +156,8 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
 }
 
-/// Lossless pre-filter: `Scanner` only reports `include_str!`/`include_bytes!`/`include!` macros
-/// and `#[path = ...]` / `#![path = ...]` attributes.
-fn may_have_include_or_path_attr(source: &str) -> bool {
-    if source.contains("include_str") || source.contains("include_bytes") || source.contains("include!") {
-        return true;
-    }
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    let mut prev_non_ws = 0u8;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let tok = &bytes[start..i];
-            if tok == b"include" || (tok == b"path" && (prev_non_ws == b'[' || prev_non_ws == b'/')) {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if (tok == b"include" && bytes.get(j) == Some(&b'!')) || (tok == b"path" && bytes.get(j) == Some(&b'=')) {
-                    return true;
-                }
-            }
-            prev_non_ws = bytes[i - 1];
-        } else {
-            prev_non_ws = b;
-            i += 1;
-        }
-    }
-    false
-}
-
 pub(super) fn scan(package: &Path, file: &Path, source: &str) -> Result<Vec<String>, String> {
-    if !may_have_include_or_path_attr(source) {
-        return Ok(Vec::new());
-    }
-    let stripped = crate::mesh_decisions::strip_cfg_test_mods(source);
-    if !may_have_include_or_path_attr(&stripped) {
-        return Ok(Vec::new());
-    }
-    let syntax = crate::mesh_decisions::parse_stripped_or_full(&stripped, source).map_err(|e| format!("{}: {e}", file.display()))?;
+    let syntax = syn::parse_file(source).map_err(|e| format!("{}: {e}", file.display()))?;
     let module_dir = file.parent().unwrap_or(package).to_owned();
     let inline_root = match file.file_stem().and_then(|s| s.to_str()) {
         Some("lib" | "main" | "mod") | None => module_dir.clone(),

@@ -431,13 +431,46 @@ impl<'ast> syn::visit::Visit<'ast> for ArrayGuard {
     }
 }
 
-/// Conservative lossless pre-filter for [`ArrayGuard`]: true only if `source` contains a whole-word
-/// `const` or `static` declaration whose type annotation starts with `[` (e.g. `const X: [T; N]`)
-/// and whose initializer spans at least 10 newlines before its terminating `;` (a violation requires
-/// `> 10` lines of entries, so an initializer with `< 10` newlines can never violate).
+/// Conservative lossless pre-filter for [`ArrayGuard`]: true if `source` contains a whole-word
+/// `const` or `static` declaration whose type annotation starts with `[` (e.g. `const X: [T; N]`),
+/// skipping whitespace and comments between those tokens. Never inspects the initializer, so
+/// comments or strings inside the list (such as `// a) first; b) second`) can never hide a violation.
 fn may_have_array_const_or_static(source: &str) -> bool {
     let b = source.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // Returns `None` on an unterminated block comment so the caller falls back to full parsing.
+    let skip_ws_comments = |mut j: usize| -> Option<usize> {
+        loop {
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'/') && b.get(j + 1) == Some(&b'/') {
+                j += 2;
+                while j < b.len() && b[j] != b'\n' {
+                    j += 1;
+                }
+            } else if b.get(j) == Some(&b'/') && b.get(j + 1) == Some(&b'*') {
+                j += 2;
+                let mut depth = 1usize;
+                while j + 1 < b.len() && depth > 0 {
+                    if b[j] == b'/' && b[j + 1] == b'*' {
+                        depth += 1;
+                        j += 2;
+                    } else if b[j] == b'*' && b[j + 1] == b'/' {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+            } else {
+                return Some(j);
+            }
+        }
+    };
     for kw in ["const", "static"] {
         let kw_len = kw.len();
         let mut search = 0;
@@ -447,16 +480,19 @@ fn may_have_array_const_or_static(source: &str) -> bool {
             if (i > 0 && is_id(b[i - 1])) || b.get(i + kw_len).is_some_and(|&c| is_id(c)) {
                 continue;
             }
-            let mut j = i + kw_len;
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            let Some(mut j) = skip_ws_comments(i + kw_len) else {
+                return true;
+            };
             // Optional `mut` after `static`.
             if kw_len == 6 && b[j..].starts_with(b"mut") && b.get(j + 3).is_none_or(|&c| !is_id(c)) {
-                j += 3;
-                while j < b.len() && b[j].is_ascii_whitespace() {
-                    j += 1;
-                }
+                let Some(next) = skip_ws_comments(j + 3) else {
+                    return true;
+                };
+                j = next;
+            }
+            // Optional `r#` raw identifier prefix for the item name.
+            if b.get(j) == Some(&b'r') && b.get(j + 1) == Some(&b'#') {
+                j += 2;
             }
             // Item name identifier (rules out `const fn`, `const {`, `const unsafe`, etc.).
             let name_start = j;
@@ -466,57 +502,15 @@ fn may_have_array_const_or_static(source: &str) -> bool {
             if j == name_start || matches!(&b[name_start..j], b"fn" | b"unsafe" | b"extern" | b"impl" | b"trait") {
                 continue;
             }
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            let Some(j) = skip_ws_comments(j) else {
+                return true;
+            };
             if b.get(j) == Some(&b':') {
-                j += 1;
-                while j < b.len() && b[j].is_ascii_whitespace() {
-                    j += 1;
-                }
+                let Some(j) = skip_ws_comments(j + 1) else {
+                    return true;
+                };
                 if b.get(j) == Some(&b'[') {
-                    // Skip past the balanced `[T; N]` type annotation to `=`, then count newlines
-                    // until the top-level `;` terminating the initializer (counting inside strings/
-                    // comments too is strictly conservative — it can only overcount newlines).
-                    let mut depth = 0usize;
-                    let mut k = j;
-                    while k < b.len() {
-                        match b[k] {
-                            b'[' | b'(' | b'{' => depth += 1,
-                            b']' | b')' | b'}' => {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    k += 1;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    while k < b.len() && b[k] != b'=' && b[k] != b';' {
-                        k += 1;
-                    }
-                    if b.get(k) == Some(&b'=') {
-                        k += 1;
-                        let mut newlines = 0usize;
-                        let mut init_depth = 0usize;
-                        while k < b.len() {
-                            match b[k] {
-                                b'\n' => {
-                                    newlines += 1;
-                                    if newlines >= 10 {
-                                        return true;
-                                    }
-                                }
-                                b'[' | b'(' | b'{' => init_depth += 1,
-                                b']' | b')' | b'}' => init_depth = init_depth.saturating_sub(1),
-                                b';' if init_depth == 0 => break,
-                                _ => {}
-                            }
-                            k += 1;
-                        }
-                    }
+                    return true;
                 }
             }
         }
@@ -627,6 +621,9 @@ mod tests {
         assert!(array_violations("const SHORT: [u8; 100] = [0; 100];").unwrap().is_empty());
         assert!(array_violations(&format!("const TEN: [u8; 10] = [\n{}];", "0,\n".repeat(10))).unwrap().is_empty());
         assert!(array_violations(&format!("const TEXT: &str = {array:?};")).unwrap().is_empty());
+        // Comments with unmatched brackets and semicolons inside an array never bypass the check (#45935).
+        let commented = format!("const COMMENTED: [u8; 14] = [\n    // a) first; b) second\n{}];", "    0,\n".repeat(14));
+        assert_eq!(array_violations(&commented).unwrap(), ["COMMENTED"]);
     }
 
     #[test]

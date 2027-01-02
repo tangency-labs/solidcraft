@@ -52,9 +52,35 @@ fn has_rustfmt_skip(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Out-of-line module files declared anywhere in `items` (including `#[cfg(test)]`), skipping
-/// `#[rustfmt::skip]` modules. Returns `None` if an inline `#[path = ...]` cannot be resolved
-/// literally, so the caller can fall back to checking the root unsplit.
+/// Collects every literal `path = "..."` inside a `#[cfg_attr(pred, ...)]` meta list (including
+/// nested `cfg_attr`). Returns `None` if a `path` attribute has a non-literal value so the caller
+/// can fall back to checking the root unsplit.
+fn collect_cfg_attr_paths(meta: &syn::Meta, out: &mut Vec<String>) -> Option<()> {
+    let syn::Meta::List(list) = meta else { return Some(()) };
+    if !list.path.is_ident("cfg_attr") {
+        return Some(());
+    }
+    let items = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?;
+    for item in items.iter().skip(1) {
+        if item.path().is_ident("path") {
+            if let syn::Meta::NameValue(nv) = item
+                && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value
+            {
+                out.push(s.value());
+            } else {
+                return None;
+            }
+        } else if item.path().is_ident("cfg_attr") {
+            collect_cfg_attr_paths(item, out)?;
+        }
+    }
+    Some(())
+}
+
+/// Out-of-line module files declared anywhere in `items` (including `#[cfg(test)]` and
+/// `#[cfg_attr(..., path = "...")]`), skipping `#[rustfmt::skip]` modules. Returns `None` if a
+/// `#[path = ...]` cannot be resolved literally, so the caller can fall back to checking the root
+/// unsplit.
 fn declared_all_mods(items: &[syn::Item], here: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) -> Option<()> {
     for item in items {
         let syn::Item::Mod(m) = item else { continue };
@@ -62,6 +88,7 @@ fn declared_all_mods(items: &[syn::Item], here: &Path, dir: &Path, out: &mut Vec
             continue;
         }
         let mut custom_path: Option<String> = None;
+        let mut cfg_paths: Vec<String> = Vec::new();
         for a in &m.attrs {
             if a.path().is_ident("path") {
                 if let syn::Meta::NameValue(nv) = &a.meta
@@ -71,11 +98,16 @@ fn declared_all_mods(items: &[syn::Item], here: &Path, dir: &Path, out: &mut Vec
                 } else {
                     return None;
                 }
+            } else if a.path().is_ident("cfg_attr") {
+                collect_cfg_attr_paths(&a.meta, &mut cfg_paths)?;
             }
         }
         let name = m.ident.to_string();
         match &m.content {
             Some((_, inner)) => {
+                if !cfg_paths.is_empty() {
+                    return None;
+                }
                 let base = match &custom_path {
                     Some(p) => here.join(p),
                     None => dir.join(&name),
@@ -83,12 +115,15 @@ fn declared_all_mods(items: &[syn::Item], here: &Path, dir: &Path, out: &mut Vec
                 declared_all_mods(inner, &base, &base, out)?;
             }
             None => {
-                if let Some(p) = custom_path {
+                let push_path = |out: &mut Vec<(PathBuf, bool)>, p: &str| {
                     let file = here.join(p);
                     let owns = matches!(file.file_name().and_then(|n| n.to_str()), Some("mod.rs" | "lib.rs" | "main.rs"));
                     if file.is_file() {
                         out.push((file, owns));
                     }
+                };
+                if let Some(p) = &custom_path {
+                    push_path(out, p);
                 } else {
                     let flat = dir.join(format!("{name}.rs"));
                     let nested = dir.join(&name).join("mod.rs");
@@ -97,6 +132,9 @@ fn declared_all_mods(items: &[syn::Item], here: &Path, dir: &Path, out: &mut Vec
                     } else if nested.is_file() {
                         out.push((nested, true));
                     }
+                }
+                for p in &cfg_paths {
+                    push_path(out, p);
                 }
             }
         }
@@ -594,8 +632,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-xtask-rustfmt-split-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src/sub")).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), "mod a;\nmod sub;\n#[rustfmt::skip]\nmod skipped;\n#[cfg(test)]\nmod t;\n").unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[cfg_attr(target_arch = \"wasm32\", path = \"a_wasm.rs\")]\nmod a;\nmod sub;\n#[rustfmt::skip]\nmod skipped;\n#[cfg(test)]\nmod t;\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.join("src/a_wasm.rs"), "pub fn a() {}\n").unwrap();
         std::fs::write(dir.join("src/sub/mod.rs"), "mod leaf;\n").unwrap();
         std::fs::write(dir.join("src/sub/leaf.rs"), "pub fn leaf() {}\n").unwrap();
         std::fs::write(dir.join("src/skipped.rs"), "pub fn   ugly( ) {}\n").unwrap();
@@ -605,15 +648,15 @@ mod tests {
             n.sort();
             n
         };
-        // Full split (`split_bytes = 0`): splits `sub/mod.rs` too.
+        // Full split (`split_bytes = 0`): splits `sub/mod.rs` too, and keeps `cfg_attr(..., path = "a_wasm.rs")`.
         let mut cache = HashMap::new();
         let (leaves, branches) = split_large_root(&dir.join("src/lib.rs"), 0, &mut cache).unwrap();
         assert_eq!(names(&branches), ["lib.rs", "mod.rs"]);
-        assert_eq!(names(&leaves), ["a.rs", "leaf.rs", "t.rs"]);
+        assert_eq!(names(&leaves), ["a.rs", "a_wasm.rs", "leaf.rs", "t.rs"]);
         // Threshold split: keeps `sub/mod.rs` whole as a subtree leaf rather than spawning stdin checks.
         let (subtrees, branches) = split_large_root(&dir.join("src/lib.rs"), 10_000, &mut cache).unwrap();
         assert_eq!(names(&branches), ["lib.rs"]);
-        assert_eq!(names(&subtrees), ["a.rs", "mod.rs", "t.rs"]);
+        assert_eq!(names(&subtrees), ["a.rs", "a_wasm.rs", "mod.rs", "t.rs"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
