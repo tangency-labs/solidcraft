@@ -8,7 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-mod deflate;
+pub(crate) mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
@@ -1453,6 +1453,11 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::ENTRIES.iter().all(|entry| self.reader.has_part(entry))
     }
 
+    /// Whether the display meshes were included, by the container directory alone.
+    pub fn has_preview(&self) -> bool {
+        self.reader.has_part("cache/preview.bin")
+    }
+
     /// The saved model, when this build wrote it for exactly this document.
     pub fn geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
         let document = self.reader.document(16 << 20).ok()?;
@@ -2156,6 +2161,17 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
         serde_json::from_slice(&bytes).map_err(invalid)?
     };
     Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
+}
+
+/// What [`read_design_link_paths`] answers for `path` depends on: the file's version
+/// ([`crate::vfs::version`]) and the design and STEP/import size limits it is read under. Two
+/// reads with the same one find the same links, so a scan can keep what it read. `None` when the
+/// file would be refused before it is opened (outside the scope, not a regular file, over the
+/// limit) or the system keeps no times: read it then.
+pub fn design_link_paths_version(path: &str) -> Option<(crate::vfs::FileVersion, usize, usize)> {
+    let version = crate::vfs::version(path)?;
+    crate::limits::check(crate::limits::Kind::Design, version.size()).ok()?;
+    Some((version, max_design(), max_step_part()))
 }
 
 /// The model cache another build wrote for a design ([`DesignFile::stale`]), as
@@ -4762,7 +4778,14 @@ mod tests {
     fn a_bead_that_cannot_be_stored_encodes_nothing_twice_w558() -> Result<()> {
         use solidcraft_doc::weld_beads::SavedBeads;
         let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
-        let bead = |weld, body| SavedBeads { weld, bodies: vec![body], notices: Vec::new(), region: Vec::new(), touches: Default::default() };
+        let bead = |weld, body| SavedBeads {
+            weld,
+            bodies: vec![body],
+            notices: Vec::new(),
+            region: Vec::new(),
+            touches: Default::default(),
+            as_saved: false,
+        };
         let model = saved_model(vec![cube(10.)?]).with_weld_beads(vec![bead(1, unencodable_box()), bead(2, cube(5.)?)]);
         take_last_cache_partial();
         let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
@@ -4796,6 +4819,7 @@ mod tests {
             notices: Vec::new(),
             region: Vec::new(),
             touches: Default::default(),
+            as_saved: false,
         };
         let model = saved_model(vec![part.clone()]).with_weld_beads(vec![beads]);
         let (first, written) = saved(&model)?;

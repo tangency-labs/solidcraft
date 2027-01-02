@@ -2848,6 +2848,140 @@ fn a_symmetric_rib_saved_by_0_64_0_opens_as_rebuilt_with_other_faces() {
     assert!(rel(volume(&mut opened), 9684.3) < 1e-9, "{}", volume(&mut opened));
 }
 
+/// A floor `long` x 22 and 8 high with the sketch `Rib` in the plane y = 0, for a rib 2 thick to
+/// `side` of it, and in that a line from x = 5 to 35, 12 above the floor. With `plate`, a plate 40
+/// long, 4 thick and 60 high is joined to the floor, its front in the plane of the rib's back.
+fn floor_with_a_plate(long: u32, side: &str, plate: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": long, "width": 22, "height": 8, "corner": [0, -11, 0], "body_name": "Part"}));
+    if plate {
+        // The sketch's normal is -Y, and side 1 is along it.
+        let y = match side {
+            "side1" => 0,
+            "side2" => -4,
+            _ => -5,
+        };
+        run(&mut s, "solid.box", json!({"length": 40, "width": 4, "height": 60, "corner": [0, y, 0], "operation": "join"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Rib"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 20], [35, 20]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The parameters of a rib or web 2 thick on the line `top` of the sketch `Rib`, with `more`.
+fn rib_on_top(more: &Value) -> Value {
+    let mut params = json!({"sketch": "Rib", "curves": ["top"], "thickness": 2});
+    for (key, value) in more.as_object().unwrap() {
+        params[key.as_str()] = value.clone();
+    }
+    params
+}
+
+/// A plate that a rib only stands against with one face is not the body it runs to: the rib is the
+/// same as without the plate. It stopped 1 mm from its line on every side where nothing else was
+/// ahead within the depth.
+#[test]
+fn a_rib_standing_against_a_plate_is_as_high_as_without_it() {
+    // The rib is 30 long and 2 thick; `high` is its height, up and down from the line together.
+    for (more, high) in [
+        (json!({}), 12.0),
+        (json!({"symmetric": true}), 12.0),
+        (json!({"depth": 5}), 5.0),
+        (json!({"depth": 5, "flip": true}), 5.0),
+        (json!({"depth": 5, "symmetric": true}), 10.0),
+        (json!({"depth": 15}), 12.0),
+    ] {
+        for (command, side) in [("solid.rib", "center"), ("solid.rib", "side1"), ("solid.rib", "side2"), ("solid.web", "center")] {
+            for plate in [false, true] {
+                let mut s = floor_with_a_plate(40, side, plate);
+                let before = volume(&mut s);
+                let mut params = rib_on_top(&more);
+                params["thickness_side"] = json!(side);
+                run(&mut s, command, params);
+                let added = volume(&mut s) - before;
+                assert!((added - 60.0 * high).abs() < 1e-3, "{command} {side} {more}, plate {plate}: {added} against {}", 60.0 * high);
+            }
+        }
+    }
+}
+
+/// With no depth and nothing ahead, such a rib is refused as without the plate, and nothing is
+/// added: turned away from the floor, or drawn on past the floor's end.
+#[test]
+fn a_rib_standing_against_a_plate_with_nothing_ahead_is_refused() {
+    for (more, floor) in [(json!({"flip": true}), 40), (json!({}), 30)] {
+        for plate in [false, true] {
+            let mut s = floor_with_a_plate(floor, "center", plate);
+            let before = s.doc.to_json();
+            let said = s.execute("solid.rib", &rib_on_top(&more)).unwrap_err().to_string();
+            assert!(said.contains("the rib curves do not face a body"), "{more}, plate {plate}: {said}");
+            assert_eq!(s.doc.to_json(), before, "{more}, plate {plate}");
+        }
+    }
+}
+
+/// Between two walls and against a plate behind them, a symmetric rib fills down to the floor and
+/// adds nothing above its line: 2 thick, from 52 to 18 high over 40 mm.
+#[test]
+fn a_symmetric_rib_between_walls_and_against_a_plate_fills_to_the_floor() {
+    for plate in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 22, "height": 8, "corner": [-20, -11, 0], "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 22, "height": 62, "corner": [-20, -11, 8], "operation": "join"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 22, "height": 18, "corner": [40, -11, 8], "operation": "join"}));
+        if plate {
+            run(&mut s, "solid.box", json!({"length": 80, "width": 4, "height": 70, "corner": [-20, -5, 0], "operation": "join"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Rib"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 60], [40, 26]], "ids": ["top"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.rib", rib_on_top(&json!({"symmetric": true})));
+        let added = volume(&mut s) - before;
+        assert!((added - 2.0 * 40.0 * (52.0 + 18.0) / 2.0).abs() < 0.01, "plate {plate}: {added}");
+    }
+}
+
+/// A fin far thinner than the rib, flush with the rib's back, is a body ahead, also before a plate:
+/// the rib comes down on it and goes on 1 mm beside it, as it does into any material it meets.
+#[test]
+fn a_rib_standing_against_a_plate_still_comes_down_on_a_thin_fin() {
+    for plate in [false, true] {
+        for more in [json!({"flip": true}), json!({"flip": true, "depth": 18})] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 0.3, "height": 8, "corner": [0, -1, 0], "body_name": "Part"}));
+            if plate {
+                run(&mut s, "solid.box", json!({"length": 40, "width": 4, "height": 60, "corner": [0, -5, 0], "operation": "join"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Rib"}));
+            run(&mut s, "sketch.line", json!({"points": [[5, 20], [35, 20]], "ids": ["top"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = volume(&mut s);
+            run(&mut s, "solid.rib", rib_on_top(&more));
+            let added = volume(&mut s) - before;
+            assert!((added - 30.0 * (2.0 * 12.0 + 1.7)).abs() < 1e-3, "{more}, plate {plate}: {added}");
+        }
+    }
+}
+
+/// `rib-against-a-plate-0.79.0.sc` was saved by SolidCraft 0.79.0: a floor with a plate, and against
+/// the plate a rib 30 long and 2 thick with a depth of 5, which came out 1 deep. Opened now it keeps
+/// that shape and says it came out differently; Undo shows it 5 deep.
+#[test]
+fn a_rib_against_a_plate_saved_by_0_79_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-against-a-plate-0.79.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let deeper = volume(&mut opened) - saved;
+    assert!((deeper - 30.0 * 2.0 * 4.0).abs() < 1e-3, "{deeper}");
+}
+
 /// A 30 x 10 x 5 bar with two 2 x 2 x 1 bosses at `at` along it, and, with `split`, its top
 /// divided across the middle.
 fn bar_with_bosses(at: [f64; 2], split: bool) -> Session {
@@ -10184,6 +10318,87 @@ fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
     assert!(rel(volume(&mut s), expected) < 1e-9);
 }
 
+/// A Deboss with no Target Face is sunk from its sketch's plane. Where the sketch lies inside the
+/// material the cut reaches no face: it is a closed cavity that nothing shows, and it used to be
+/// made with no warning. It now says so, as a Cut does, with what it took. A 10 x 10 profile sunk
+/// 2 mm from z = 10 in a 40 x 40 x 20 block takes 200 mm³ and leaves 32000 - 200, in two shells.
+/// With the top face as the Target Face the same sketch sinks a recess from that face, and so
+/// does a sketch on the top face with no face picked: each takes the same 200 mm³, is open, and
+/// is not warned of.
+#[test]
+fn a_deboss_closed_inside_the_body_says_so() {
+    let sunk = |offset: i32, face: Option<[i32; 3]>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": "Mark"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut deboss = json!({"sketch": "Mark", "depth": 2, "mode": "deboss", "targets": ["Block"]});
+        if let Some(face) = face {
+            deboss["face"] = json!(face);
+        }
+        let reply = run(&mut s, "solid.emboss", deboss);
+        assert!(rel(volume(&mut s), 32000.0 - 200.0) < 1e-9, "offset {offset}, face {face:?}: {}", volume(&mut s));
+        (reply["warning"].clone(), s.model.state().body("Block").unwrap().body.shell_count())
+    };
+    let (warning, shells) = sunk(10, None);
+    assert_eq!(shells, 2, "the cut is closed inside the block");
+    assert_eq!(
+        warning,
+        "the deboss leaves a closed cavity inside `Block` that opens on no face, taking 200 mm³: its sketch lies inside the material \
+         (draw the sketch on the face, or pick a Target Face to sink it from)"
+    );
+    for (offset, face) in [(10, Some([15, 15, 20])), (20, None)] {
+        let (warning, shells) = sunk(offset, face);
+        assert!(warning.is_null() && shells == 1, "offset {offset}, face {face:?}: {warning}, {shells} shells");
+    }
+}
+
+/// The warning of a Deboss closed inside the body ends when a later cut opens the cavity, as a
+/// Cut's does, and is back when that cut is suppressed. A bore of radius 2 from the top of the
+/// block down to z = 9 reaches the cavity between z = 8 and z = 10.
+#[test]
+fn a_deboss_closed_cavity_warning_ends_when_a_later_cut_opens_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Mark"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Mark", "depth": 2, "mode": "deboss", "targets": ["Block"], "name": "Sunk"}));
+    let id = s.doc.features.iter().find(|f| f.name == "Sunk").unwrap().id;
+    let warning = |s: &Session| s.model.result(id).unwrap().warning.clone();
+    let sealed = warning(&s);
+    assert!(sealed.as_deref().is_some_and(|w| w.starts_with("the deboss leaves a closed cavity inside `Block`")), "{sealed:?}");
+    let bore = json!({"base": [15, 15, 9], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut", "targets": ["Block"], "name": "Bore"});
+    run(&mut s, "solid.cylinder", bore);
+    assert_eq!(s.model.state().body("Block").unwrap().body.shell_count(), 1, "the bore opens the cavity");
+    assert_eq!(warning(&s), None);
+    run(&mut s, "timeline.suppress", json!({"feature": "Bore", "suppressed": true}));
+    assert_eq!(warning(&s), sealed, "the bore is suppressed");
+}
+
+/// A Deboss that leaves closed cavities and cuts the body in two gives no figure of what it took:
+/// the piece that keeps the body's name is not all that is left of it. Two 10 x 10 x 20 blocks
+/// stand 10 apart, joined by a 2 x 2 bridge; one profile cuts the bridge, one lies in each block.
+#[test]
+fn a_deboss_closed_inside_a_body_it_cuts_in_two_gives_no_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Pair"}));
+    for (corner, size) in [([20, 0, 0], [10, 10, 20]), ([10, 4, 8], [10, 2, 2])] {
+        let part = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "join", "targets": ["Pair"]});
+        run(&mut s, "solid.box", part);
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 11, "name": "Mark"}));
+    for (p0, p1) in [([14, 3], [16, 7]), ([3, 3], [7, 7]), ([23, 3], [27, 7])] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Mark", "depth": 4, "mode": "deboss", "targets": ["Pair"]}));
+    assert_eq!(s.model.state().bodies.len(), 2, "the bridge is cut");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("closed cavity inside `Pair` that opens on no face: its sketch lies inside the material"), "{reply}");
+}
+
 #[test]
 fn an_emboss_plane_crossing_the_cylinder_axis_still_builds_on_a_target_face() {
     let mut s = Session::default();
@@ -11263,9 +11478,9 @@ fn a_dome_on_a_box_top_adds_two_thirds_of_its_base_times_its_height_and_survives
 /// off the arc's middle, so `a = 2 (r² p - x d + f² (π/2 - p))`. With the dome, two thirds of
 /// `a h`, that is `a (2 + 2h/3)`, and the cut leaves half of it by symmetry.
 ///
-/// The design opens as saved, and the rebuild that follows shows the right one. No note says so:
-/// the saved lens's edges have a tolerance of 0.058 mm, which times its area of 88 mm² allows more
-/// than the 0.19 mm³ between the two, so the open takes them for the same shape.
+/// The design opens as saved, and the rebuild that follows has the right one. The lens's edges moved
+/// by less than the 0.058 mm the saved ones state, so only its volume says it came out differently:
+/// the saved one is kept, and Undo shows the rebuilt one.
 #[test]
 fn a_dome_on_a_rounded_lens_saved_by_0_69_0_gets_its_volume_and_keeps_the_cut_after_it() {
     let (c, s, f, h) = (4.8493239593574735_f64, 1.8356183921335658_f64, 0.64_f64, 4.139_f64);
@@ -11282,7 +11497,10 @@ fn a_dome_on_a_rounded_lens_saved_by_0_69_0_gets_its_volume_and_keeps_the_cut_af
     let saved = 57.10958015106798;
     assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true);
-    assert!(said.is_empty(), "{said:?}");
+    let [line] = said.as_slice() else { panic!("one line: {said:?}") };
+    assert!(line.starts_with("A came out differently") && line.contains("volume 57.110 mm³ saved, 57.298 mm³ rebuilt"), "{line}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
     let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(errors.is_empty(), "the dome and the cut after it build: {errors:?}");
     let now = volume(&mut opened);

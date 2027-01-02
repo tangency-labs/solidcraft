@@ -8133,6 +8133,108 @@ fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
     follows(&s, 86.0);
 }
 
+/// A rectangle drawn 40 by 30 with its outline offset 3 outward: a corner or the sides of the
+/// offset go on the origin and the axes, or are dimensioned to it, and the rectangle goes along,
+/// its size kept (#45177). The offset's lines are held in place while a sketch solves, so with
+/// two freedoms left every one of them was refused as fully constrained.
+#[test]
+fn an_offsets_corner_and_sides_are_placed_by_the_origin_and_the_outline_follows() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [45, 35]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [0, 0]}));
+        assert_eq!(o["sketch"]["dof"], 2, "{o}");
+        s
+    };
+    // The lower left corners of the rectangle (`p1`) and of its offset (`p5`).
+    let placed = |s: &Session, outer: Vec2| {
+        let sk = sketch(s);
+        let at = |id: &str| sk.point(sk.point_index(id).unwrap()).unwrap();
+        for (id, want) in [("p5", (0.0, 0.0)), ("p1", (3.0, 3.0)), ("p3", (43.0, 33.0)), ("p7", (46.0, 36.0))] {
+            let want = outer + Vec2::new(want.0, want.1);
+            assert!(at(id).dist(want) < 1e-6, "{id} at {:?}, not {want:?}", at(id));
+        }
+    };
+    for (a, b) in [("p5", "origin"), ("origin", "p5")] {
+        let mut s = start();
+        let c = run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+        assert_eq!(c["sketch"]["dof"], 0, "{c}");
+        placed(&s, Vec2::ZERO);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = s.active_sketch;
+        placed(&reopened, Vec2::ZERO);
+        // The rectangle has its place by its offset now.
+        assert!(s.execute("sketch.constraint.coincident", &json!({"a": "p1", "b": "origin"})).is_err());
+        // Without the constraint it is free again.
+        let gone = run(&mut s, "sketch.delete", json!({"entities": [c["constraint"]]}));
+        assert_eq!(gone["sketch"]["dof"], 2, "{gone}");
+        placed(&s, Vec2::ZERO);
+    }
+    // The two sides on the axes.
+    let mut s = start();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "origin", "b": "l5"}));
+    let c = run(&mut s, "sketch.constraint.coincident", json!({"a": "l8", "b": "origin"}));
+    assert_eq!(c["sketch"]["dof"], 0, "{c}");
+    placed(&s, Vec2::ZERO);
+    // Dimensioned to the origin.
+    let mut s = start();
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p5"], "type": "distance_x", "value": 10}));
+    let c = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p5"], "type": "distance_y", "value": 20}));
+    assert_eq!(c["sketch"]["dof"], 0, "{c}");
+    placed(&s, Vec2::new(10.0, 20.0));
+}
+
+/// A triangle's offset side made horizontal turns the triangle's side with it. A free point put
+/// on an offset corner still goes to the corner, and the triangle stays as drawn.
+#[test]
+fn an_offset_side_takes_a_constraint_only_it_can_meet() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [45, 12], [40, 40]], "closed": true, "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
+        s
+    };
+    let ends = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+        (sk.point(a).unwrap(), sk.point(b).unwrap())
+    };
+    let mut s = start();
+    let outer = sketch(&s).offsets[0].outputs[0].clone();
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": outer, "mode": "horizontal"}));
+    for id in [outer.as_str(), "l1"] {
+        let (a, b) = ends(&s, id);
+        assert!((a.y - b.y).abs() < 1e-6 && a.dist(b) > 30.0, "{id}: {a:?} {b:?}");
+    }
+    let mut s = start();
+    let drawn = ["l1", "l2", "l3"].map(|id| ends(&s, id));
+    let corner = ends(&s, &outer).0;
+    let p = run(&mut s, "sketch.point", json!({"point": [-30, -20]}))["point"].as_str().unwrap().to_owned();
+    let sk = sketch(&s);
+    let id = sk.points.iter().find(|q| q.pos.dist(corner) < 1e-9).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": id, "b": p}));
+    assert_eq!(["l1", "l2", "l3"].map(|id| ends(&s, id)), drawn);
+    // A fixed corner of the triangle doesn't fix the offset's corner beside it: it goes round the
+    // fixed one as the triangle turns, here onto the X axis.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 2], [40, 9], [35, 37]], "closed": true, "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1.start"]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
+    let sk = sketch(&s);
+    let fixed = Vec2::new(0.0, 2.0);
+    let corner =
+        sk.points.iter().filter(|q| q.pos.dist(fixed) > 1e-6).min_by(|a, b| a.pos.dist(fixed).total_cmp(&b.pos.dist(fixed))).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": "x"}));
+    let sk = sketch(&s);
+    assert!(sk.point(sk.point_index(&corner).unwrap()).unwrap().y.abs() < 1e-6, "the offset's corner is on the axis");
+    assert!(ends(&s, "l1").0.dist(fixed) < 1e-9, "the fixed corner stays");
+}
+
 #[test]
 fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();
@@ -15647,4 +15749,92 @@ fn projections_of_a_cut_curve_take_in_every_piece() {
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((drawn_length(&reopened, c) - left).abs() < 0.1, "{name}: reopened {}", drawn_length(&reopened, c));
     }
+}
+
+/// A dimension that Trim or Break takes away takes its parameter along, as Delete does: it stayed
+/// in the parameter list, used by nothing, and kept its name from the next dimension.
+#[test]
+fn trim_and_break_drop_the_parameter_of_a_dimension_they_remove() {
+    let names = |s: &Session| s.doc.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let line = json!({"points": [[0, 0], [20, 0]], "infer": false});
+    let crossing = json!({"points": [[10, -5], [10, 5]], "infer": false});
+    let circle = json!({"center": [20, 0], "radius": 2});
+    let arc = json!({"center": [0, 0], "start": [5, 0], "end": [0, 5]});
+    let cases = [
+        ("sketch.circle.center", circle.clone(), json!({"value": 4}), "sketch.trim", json!({"at": [22, 0]})),
+        ("sketch.circle.center", circle, json!({"value": 4}), "sketch.trim.path", json!({"points": [[21, 0], [25, 0]]})),
+        ("sketch.line", line, json!({"value": 20}), "sketch.trim", json!({"at": [15, 0]})),
+        ("sketch.arc.center_point", arc, json!({"value": 8, "type": "arc_length"}), "sketch.break", json!({"points": [[3.6, 3.6]]})),
+    ];
+    for (draw, shape, dimension, command, mut params) in cases {
+        let mut s = new_sketch();
+        let curve = ids(&run(&mut s, draw, shape)["curves"])[0].clone();
+        run(&mut s, "sketch.line", crossing.clone());
+        let mut size = dimension;
+        size["entities"] = json!([curve]);
+        run(&mut s, "sketch.dimension", size);
+        // A parameter the user made stays, used or not.
+        run(&mut s, "parameters.add", json!({"name": "Mine", "expression": "7 mm"}));
+        assert_eq!(names(&s), ["d1", "Mine"], "{command} of {draw}");
+        let before = s.doc.to_json();
+        if command != "sketch.trim.path" {
+            params["curve"] = json!(curve);
+        }
+        run(&mut s, command, params);
+        assert_eq!(names(&s), ["Mine"], "{command} of {draw}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{command} of {draw}: Undo brings both back");
+    }
+}
+
+/// A dimension that Trim leaves in place, or whose parameter another one uses, keeps its parameter.
+#[test]
+fn trim_keeps_the_parameters_that_are_still_used() {
+    let mut s = new_sketch();
+    let cut = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"])[0].clone();
+    let other = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [20, 30]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": [cut], "value": "20"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [other], "value": "d1"}));
+    run(&mut s, "sketch.trim", json!({"curve": cut, "at": [15, 0]}));
+    let names: Vec<_> = s.doc.params.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names, ["d1", "d2"]);
+}
+
+/// A parameter that a saved section or a part's quantity uses stays when Trim takes its dimension.
+#[test]
+fn trim_keeps_a_parameter_used_outside_the_sketches() {
+    let section = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 1, "name": "Datum"}));
+        run(s, "inspect.section", json!({"plane": "Datum", "offset": "d1 / 10", "follow": true, "save": "Cut"}));
+    };
+    let quantity = |s: &mut Session| {
+        run(s, "component.create", json!({"name": "Lid", "activate": false, "bom_quantity": "d1 / 1 mm"}));
+    };
+    let uses: [&dyn Fn(&mut Session); 2] = [&section, &quantity];
+    for (k, make) in uses.iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+        let cut = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "infer": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": [cut], "value": "20"}));
+        run(&mut s, "sketch.finish", json!({}));
+        make(&mut s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+        run(&mut s, "sketch.trim", json!({"curve": cut, "at": [15, 0]}));
+        assert!(s.doc.params.iter().any(|p| p.name == "d1"), "use {k}: {:?}", s.doc.params);
+    }
+}
+
+/// The same for a line of a 3D sketch.
+#[test]
+fn trimming_a_3d_line_away_drops_the_parameter_of_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [20, 0, 0]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["w1"], "value": "20"}));
+    assert_eq!(s.doc.params.len(), 1);
+    run(&mut s, "sketch.trim", json!({"curve": "w1", "at": [10, 0]}));
+    assert!(s.doc.params.is_empty(), "{:?}", s.doc.params);
 }

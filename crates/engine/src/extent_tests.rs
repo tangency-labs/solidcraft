@@ -1435,6 +1435,35 @@ fn cut_to_a_round_from_the_far_side_ends_at_the_round() {
     }
 }
 
+/// #4911: a Cut To Object up to the wall of a round hole ends there from every side. The hole's
+/// circle starts at (10, 0), so a profile centred on y = 0 has the middle of its end on the seam of
+/// the wall: it was refused ("nothing lies between the profile and the To object") where the same cut
+/// from another side built. A 40 by 40 by 30 block with a hole of radius 10, through or 25 deep; the cut
+/// is 6 by 6 and runs 20 - sqrt(100 - u^2) over u in [-3, 3].
+#[test]
+fn a_cut_to_a_round_hole_ends_at_its_wall_from_every_side() {
+    let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).det_asin();
+    let want = 6.0 * (120.0 - 2.0 * primitive(3.0));
+    for depth in [30, 25] {
+        for (x, y) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 30, "body_name": "Block"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 20}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": depth, "operation": "cut"}));
+            let before = body(&mut s, "Block")["volume_mm3"].as_f64().unwrap_or(0.0);
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [20 * x, 20 * y, 15], "x_dir": [-y, x, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, -3], "p1": [3, 3]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [10 * x, 10 * y, 14], "operation": "cut"}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "from ({x}, {y}), {depth} deep: {:?}", s.model.results);
+            let removed = before - body(&mut s, "Block")["volume_mm3"].as_f64().unwrap_or(0.0);
+            assert!((removed - want).abs() < want * 1e-6, "from ({x}, {y}), {depth} deep: removed {removed}, want {want}");
+        }
+    }
+}
+
 /// #20389: a New Body To Object up to a round from the far side of the part is one body, not
 /// the piece up to the back of the round's cylinder and the piece beyond it, apart at a seam on
 /// that cylinder. The plate and profile of `cut_to_a_round_from_the_far_side_ends_at_the_round`,
