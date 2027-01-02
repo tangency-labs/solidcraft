@@ -1,0 +1,1 @@
+offset: Thicken builds a wall on a patch that turns very slightly across one of its own knot lines, where it was refused as creased (#41656)
