@@ -16,9 +16,166 @@ pub(super) enum Rails {
     LeftOut,
 }
 
+/// A planar path and a circular section, both taken from the same solved inputs the
+/// feature will read again. Only the raw kernel call is reused. The main thread
+/// still builds the lineage from the actual profile, under the feature's own names.
+pub(super) struct Input {
+    plane: Plane,
+    region: Region2,
+    path: Vec<kernel::PathSeg>,
+    options: kernel::SweepOptions,
+}
+
+impl Input {
+    pub(super) fn build(&self) -> kernel::Result<Body> {
+        kernel::sweep_with(&self.plane, &self.region, &self.path, &self.options)
+    }
+
+    // Equality of floating point coordinates alone would accept opposite signed zeros.
+    // Unknown segment types or non-default controls are always rebuilt in line.
+    pub(super) fn matches(&self, plane: &Plane, region: &Region2, path: &[kernel::PathSeg], options: &kernel::SweepOptions) -> bool {
+        use cad_values::Seg2;
+        let v2 = |p: Vec2| [p.x.to_bits(), p.y.to_bits()];
+        let v3 = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let frame = |p: &Plane| [v3(p.origin), v3(p.x), v3(p.y)];
+        let circle = |r: &Region2| {
+            let [Seg2::Arc { center, radius, start, sweep }] = r.outer.segs.as_slice() else { return None };
+            r.holes.is_empty().then_some((v2(*center), radius.to_bits(), start.to_bits(), sweep.to_bits()))
+        };
+        let cubic = |s: &kernel::PathSeg| match s {
+            kernel::PathSeg::Curve { plane, seg: Seg2::Cubic { p0, p1, p2, p3 } } => Some((frame(plane), [*p0, *p1, *p2, *p3].map(v2))),
+            _ => None,
+        };
+        frame(&self.plane) == frame(plane)
+            && circle(&self.region).is_some_and(|c| Some(c) == circle(region))
+            && !path.is_empty()
+            && path.len() == self.path.len()
+            && self.path.iter().zip(path).all(|(a, b)| cubic(a).is_some_and(|s| Some(s) == cubic(b)))
+            && self.options == kernel::SweepOptions::default()
+            && options == &self.options
+            && options.lean.to_bits() == self.options.lean.to_bits()
+            && options.twist.to_bits() == self.options.twist.to_bits()
+            && options.scale.to_bits() == self.options.scale.to_bits()
+    }
+}
+
+/// Limit speculative solves to two small local sketches immediately before a plain
+/// new-body sweep. Even if a later edit changes their interpretation in the real
+/// state, only identical final kernel arguments can take the prepared solid.
+pub(super) fn candidate(doc: &Document, index: usize) -> bool {
+    let Some(f) = doc.features.get(index) else { return false };
+    let FeatureKind::Sweep {
+        sketch,
+        profiles: crate::ProfileSel::All,
+        path_sketch,
+        path,
+        path_body: None,
+        path_edges,
+        orientation: crate::SweepOrientation::Perpendicular,
+        twist: None,
+        scale: None,
+        rails,
+        operation: Operation::NewBody,
+        targets,
+        target_features,
+        whole_curves: false,
+        ..
+    } = &f.kind
+    else {
+        return false;
+    };
+    if f.suppressed || !path_edges.is_empty() || !rails.is_empty() || !targets.is_empty() || !target_features.is_empty() {
+        return false;
+    }
+    let [crate::PathEntry::OfPathSketch(curve)] = path.as_slice() else { return false };
+    let Some([a, b]) = doc.features.get(index.saturating_sub(2)..index) else { return false };
+    if a.id != path_sketch.0 || b.id != sketch.0 || a.id == b.id {
+        return false;
+    }
+    for source in [a, b] {
+        let FeatureKind::Sketch { plane: PlaneRef::Custom { .. } | PlaneRef::Origin { .. }, sketch: sk } = &source.kind else { return false };
+        if source.suppressed
+            || source.component != f.component
+            || sk.points.len() > 64
+            || sk.curves.len() != 1
+            || !sk.links.is_empty()
+            || !sk.wires.is_empty()
+            || !sk.wire_constraints.is_empty()
+            || !sk.equations.is_empty()
+            || !sk.patterns.is_empty()
+            || !sk.groups.is_empty()
+            || !sk.offsets.is_empty()
+            || !sk.freeform_offsets.is_empty()
+            || !sk.freeform_chain_offsets.is_empty()
+        {
+            return false;
+        }
+        let Some(c) = sk.curves.first() else { return false };
+        if c.construction {
+            return false;
+        }
+        if source.id == a.id {
+            if !sk.constraints.is_empty()
+                || c.id != *curve
+                || !matches!(&c.kind, CurveKind::Spline { pts, control: false, periodic: false, handles, nurbs: None, .. } if pts.len() <= 64 && handles.is_empty())
+            {
+                return false;
+            }
+        } else if !matches!(c.kind, CurveKind::Circle { .. })
+            || sk.constraints.len() > 1
+            || sk.constraints.iter().any(|c| !matches!(c.kind, solidcraft_sketch::ConstraintKind::Coincident { .. }))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, index: usize) -> Option<Input> {
+    let mut state = ModelState::default();
+    for source in doc.features.get(index.checked_sub(2)?..index)? {
+        let FeatureKind::Sketch { plane, sketch } = &source.kind else { return None };
+        let mut warning = None;
+        eval_sketch(doc, vals, source, plane, sketch, &mut state, &mut warning, crate::project::LostNames::Fail).ok()?;
+        if warning.is_some() || kernel::watch::cancelled() || crate::progress::cancelled() {
+            return None;
+        }
+    }
+    let mut input = None;
+    let _ = tools_via(doc, vals, doc.features.get(index)?, &state, Rails::Followed, Build::Capture(&mut input)).ok()??;
+    input
+}
+
+enum Build<'a> {
+    Inline,
+    Capture(&'a mut Option<Input>),
+    Prepared(&'a parallel::PreparedSolid),
+}
+
+pub(super) fn prepared_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    solid: &parallel::PreparedSolid,
+) -> Result<Vec<Traced>> {
+    Ok(tools_via(doc, vals, f, st, Rails::Followed, Build::Prepared(solid))?.unwrap_or_default())
+}
+
 /// The bodies the sweep `f` makes, one per profile region. `None` with [`Rails::LeftOut`] where a
 /// rail does not run beside the path all along it, and for another feature.
 pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, with: Rails) -> Result<Option<Vec<Traced>>> {
+    tools_via(doc, vals, f, st, with, Build::Inline)
+}
+
+fn tools_via(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    with: Rails,
+    mut build: Build<'_>,
+) -> Result<Option<Vec<Traced>>> {
     let FeatureKind::Sweep {
         sketch,
         profiles,
@@ -103,6 +260,28 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
     let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), on)?;
     along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
         let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
+        if let Build::Capture(slot) = &mut build {
+            if let [r] = regions.as_slice()
+                && !*whole_curves
+                && points.is_none()
+                && !segs.is_empty()
+                && segs.len() <= 64
+            {
+                let input = Input { plane: ss.plane, region: r.clone(), path: segs.clone(), options: ctl.clone() };
+                if input.matches(&ss.plane, r, &segs, &ctl) {
+                    **slot = Some(input);
+                }
+            }
+            return Ok(Vec::new());
+        }
+        if let Build::Prepared(solid) = &build
+            && let [r] = regions.as_slice()
+            && !*whole_curves
+            && points.is_none()
+            && let Some(body) = solid.take_sweep(&ss.plane, r, &segs, &ctl)
+        {
+            return Ok(vec![tool(r, body)]);
+        }
         // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
         if let Some(path) = &points {
             return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
@@ -171,6 +350,24 @@ fn cut_short(e: &DocError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_reuse_rejects_signed_zero_and_changed_path() {
+        let curve = |x| kernel::PathSeg::Curve {
+            plane: Plane::XY,
+            seg: cad_values::Seg2::Cubic { p0: Vec2::new(x, 0.0), p1: Vec2::new(1.0, 0.0), p2: Vec2::new(1.0, 1.0), p3: Vec2::new(2.0, 1.0) },
+        };
+        let input = Input {
+            plane: Plane::XY,
+            region: Region2 { outer: Loop2::circle(Vec2::ZERO, 1.0), holes: Vec::new() },
+            path: vec![curve(0.0)],
+            options: kernel::SweepOptions::default(),
+        };
+        let same = |x| input.matches(&input.plane, &input.region, &[curve(x)], &input.options);
+        assert!(same(0.0));
+        assert!(!same(-0.0));
+        assert!(!same(f64::from_bits(1)));
+    }
 
     /// The first refusal keeps its words and its code when the second try fails in another way.
     #[test]
