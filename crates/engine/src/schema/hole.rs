@@ -151,6 +151,12 @@ pub struct HoleParams {
     /// starts (e.g. 1 mm), 0 or more.
     #[serde(default)]
     pub head_clearance: Option<LengthExpr>,
+    /// The least material the hole must leave beside it, under a blind one and between its own
+    /// holes, more than 0 (e.g. 1.6 mm for a heat-set insert). Measured from the drilled wall on
+    /// every rebuild: the hole warns when there is less, and is cut all the same. Default: not
+    /// measured.
+    #[serde(default)]
+    pub min_wall: Option<LengthExpr>,
     #[serde(default, deserialize_with = "far_seat")]
     #[schemars(schema_with = "far_seat_schema")]
     pub far: Option<Value>,

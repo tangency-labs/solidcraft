@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/cut-beside-a-wide-bend-relief-0.77.0.sc | SolidCraft contributors | Original synthetic sheet with one flange and a box cut beside its wide obround bend relief, made from its numbers in the test and saved by the SolidCraft 0.77.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

@@ -632,8 +632,9 @@ fn an_edit_a_kept_body_ignores_says_so() {
     crate::wait_for_kept_designs();
 }
 
-/// The same after a save and an open, with nothing to undo. What the user put on the kept body
-/// (a new name, a material, a hole drilled in it) stays with the rebuilt one.
+/// The same after a save and an open, with nothing to undo: the open says the body is still kept
+/// (#44924). What the user put on the kept body (a new name, a material, a hole drilled in it) stays
+/// with the rebuilt one.
 #[test]
 fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched() {
     let dir = tempfile::tempdir().unwrap();
@@ -652,7 +653,8 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
 
     let mut s = Session::default();
     let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(warnings(&reply).is_empty(), "this build's own model: {reply}");
+    let said = warnings(&reply);
+    assert!(!said.contains("came out differently") && said.contains("Plate is shown as it was saved"), "this build's own model: {reply}");
     assert!(s.undo.is_empty());
     let kept = s.kept_as_saved();
     assert_eq!((kept.len(), kept[0].base, kept[0].body.as_str(), kept[0].rebuilt.as_str()), (1, base, "Plate", "Block"));
@@ -670,6 +672,81 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
     assert!((volume(&s, "Plate") - (12.0 * 20.0 * 30.0 - hole)).abs() < 1e-3, "{:?}", volumes(&s));
     assert_eq!(s.doc.materials.get("Plate").map(String::as_str), Some("Steel"));
     assert!(s.kept_as_saved().is_empty());
+    crate::wait_for_kept_designs();
+}
+
+/// `s` saved as `file` in `dir` and opened again, and what that open says.
+fn saved_and_opened(s: &mut Session, dir: &std::path::Path, file: &str) -> (Session, String) {
+    let path = dir.join(file);
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut again = Session::default();
+    let said = warnings(&again.execute("doc.open", &json!({"path": path})).unwrap());
+    (again, said)
+}
+
+/// A kept body a later step removes is not shown: opened again, the design says nothing of it.
+#[test]
+fn the_open_says_nothing_of_a_kept_body_a_later_step_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    s.execute("solid.remove", &json!({"bodies": ["Block"]})).unwrap();
+    let (again, said) = saved_and_opened(&mut s, dir.path(), "removed.sc");
+    assert_eq!(again.kept_as_saved().len(), 1, "still kept before the Remove");
+    assert!(volumes(&again).iter().all(|(name, _)| name != "Block") && !said.contains("shown as it was saved"), "{said}");
+    crate::wait_for_kept_designs();
+}
+
+/// With the box that makes it suppressed, the features before a kept body build no rebuilt one: the
+/// body shown is the saved one, 10 x 20 x 40, and the open offers no rebuilt body. Use Rebuilt Body
+/// shows none either.
+#[test]
+fn the_open_offers_no_rebuilt_body_where_the_steps_before_build_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    let block = s.doc.features.iter().find(|f| f.name == "Box1").unwrap().id;
+    s.execute("timeline.suppress", &json!({"feature": block, "suppressed": true})).unwrap();
+    let (mut again, said) = saved_and_opened(&mut s, dir.path(), "unbuilt.sc");
+    assert!((volume(&again, "Block") - 8000.0).abs() < 1e-6 && !said.contains("Use Rebuilt Body"), "{said}");
+    let used = again.execute("timeline.use_rebuilt", &json!({}));
+    assert!(used.as_ref().ok().is_none_or(|reply| reply["bodies"] == json!([])), "{used:?}");
+    crate::wait_for_kept_designs();
+}
+
+/// A body kept twice (as in `a_body_kept_twice_switches_with_what_is_on_it`), saved with the history
+/// rolled back to the first saved body: that one is shown, 10 x 20 x 40, and the open says so, naming
+/// its own base feature. The second pair is behind the marker and hides nothing.
+#[test]
+fn the_open_says_a_body_kept_twice_and_rolled_back_is_shown_as_first_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let design = |r: u32| {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+        let min = s.model.state().body("Block").unwrap().measure().unwrap().bbox.min;
+        s.execute("solid.hole", &json!({"position": [min.x + 5.0, min.y + 5.0, min.z], "diameter": r, "through": true})).unwrap();
+        s
+    };
+    let (this_build, older) = (design(2), design(4));
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    let path = with_stale_model(dir.path(), "twice.sc", &this_build.doc, &saved);
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let kept = s.kept_as_saved();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    s.execute("timeline.roll_to", &json!({"feature": kept[0].base})).unwrap();
+    let first = s.doc.feature(kept[0].base).unwrap().name.clone();
+    let (again, said) = saved_and_opened(&mut s, dir.path(), "rolled.sc");
+    assert!((volume(&again, "Block") - 8000.0).abs() < 1e-6, "{:?}", volumes(&again));
+    assert!(said.contains(&format!("Block is shown as it was saved. The body as it was saved is kept, as the base feature {first},")), "{said}");
     crate::wait_for_kept_designs();
 }
 
