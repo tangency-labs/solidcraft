@@ -915,10 +915,12 @@ mod tests {
         assert_eq!(built(&mut model, &doc), both);
         assert_eq!(said(&doc, &model, moved), None);
 
+        // The cut is 1 mm wider than the slot on each side. Between the slot's own walls it makes no
+        // face of its own, and then the largest piece need not be the one that keeps the name.
         let (mut doc, _, part, moved) = moved_bar(5.0, None);
-        let id = cut(&mut doc, "Through", box_kind([30.0, -5.0, 100.0], [10.0, 30.0, 10.0], "cut"), "Bar");
+        let id = cut(&mut doc, "Through", box_kind([29.0, -5.0, 100.0], [12.0, 30.0, 10.0], "cut"), "Bar");
         doc.feature_mut(id).unwrap().component = part;
-        assert_eq!(built(&mut model, &doc), both);
+        assert_eq!(built(&mut model, &doc), ["Bar (1) in Part at z 100: 3800", "Bar in Part at z 100: 5800"]);
         assert_eq!(said(&doc, &model, moved), None);
     }
 
