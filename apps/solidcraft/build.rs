@@ -3,13 +3,32 @@
 #[path = "build/windows_res.rs"]
 mod windows_res;
 
+/// True only for Cargo's `release` profile (not `profiling`, which also sets `PROFILE=release`).
+fn is_release_profile() -> bool {
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else { return false };
+    let components: Vec<_> = std::path::Path::new(&out_dir).components().collect();
+    components
+        .iter()
+        .rposition(|c| c.as_os_str() == "build")
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| components.get(i))
+        .is_some_and(|c| c.as_os_str() == "release")
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/app/windows/exports/solidcraft-executable.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build/windows_res.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
-    if std::env::var("CARGO_CFG_TARGET_OS")? != "windows" {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS")?;
+    if target_os == "macos" && is_release_profile() {
+        // An executable exports nothing beyond `_main`; restricting the Mach-O export trie
+        // (`LC_DYLD_INFO_ONLY`) removes unstrippable export entries while keeping local symbols
+        // in `LC_SYMTAB` intact for `cargo xtask symbols`.
+        println!("cargo:rustc-link-arg-bin=solidcraft=-Wl,-exported_symbol,_main");
+    }
+    if target_os != "windows" {
         return Ok(());
     }
     // Design changes run on the window thread, and Windows gives a main thread 1 MiB of stack unless
