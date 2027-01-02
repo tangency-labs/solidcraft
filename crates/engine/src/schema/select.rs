@@ -1,7 +1,7 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs` (`select.set`,
 //! `select.filter`, `select.clear`, `select.same_look`, `select.same_surface`, `select.edge_loop`,
-//! `select.sharp_edges`, `select.parallel_edges`, `select.tangent_faces` and `select.region`) and
-//! for `select.components` in `cmd/component_select.rs`.
+//! `select.sharp_edges`, `select.parallel_edges`, `select.tangent_faces`, `select.region` and
+//! `select.hole_faces`) and for `select.components` in `cmd/component_select.rs`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -542,6 +542,44 @@ pub struct TangentFacesResult {
     /// closely enough there: the run may go on past them. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undecided_edges: Vec<usize>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Select every face of the holes a set of faces is of (#18102): a round hole or a straight slot,
+/// through or blind, with its counterbore and the step under it, its countersink, its floor or drill
+/// point, a modelled thread, a keyway, and the rounds and chamfers at its floor and its mouth. Any face
+/// of a hole will do to name it. The face the hole starts on is not part of it, and neither is a pocket
+/// of another shape. Where a hole opens into a larger one or a hollow it ends; what goes on
+/// behind that is another hole. Holes are found on the faces' exact surfaces, never on the mesh. `body`
+/// and `faces` name the set together; without them, the selected faces, which must be of one body. A
+/// face that is part of no such hole is refused, and so is a mesh body. A face already selected stays as
+/// it was picked. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct HoleFacesParams {
+    /// The name of a body in the design. Given with `faces`, or alone with `all`; default: the body of
+    /// the selected faces.
+    pub body: Option<String>,
+    /// Face indices of that body, each of a hole. Given with `body`; default: the selected faces.
+    pub faces: Option<Vec<usize>>,
+    /// Select every hole of the body; `faces` is not read then. Default: false.
+    pub all: Option<bool>,
+    /// Add the faces to the current selection instead of replacing it. Default: false.
+    pub add: Option<bool>,
+}
+
+/// What `select.hole_faces` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HoleFacesResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// The body whose faces were selected.
+    pub body: String,
+    /// The selected holes, each as its faces.
+    pub holes: Vec<Vec<usize>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

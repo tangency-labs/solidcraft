@@ -42,6 +42,15 @@ pub fn off_line(p: Vec3, origin: Vec3, axis: Vec3) -> Vec3 {
     v - axis * v.dot(axis)
 }
 
+/// The way to `p` from the nearest line along `axis` through a point of the row that runs `half` to
+/// either side of `middle` along the unit vector `row`, square to the axis: the lines the middle of a
+/// straight slot is made of. With `half` 0 it is the way from the one line through `middle`.
+#[must_use]
+pub fn off_row(p: Vec3, (middle, axis): (Vec3, Vec3), (row, half): (Vec3, f64)) -> Vec3 {
+    let way = off_line(p, middle, axis);
+    way - row * way.dot(row).max(-half).min(half)
+}
+
 /// Whether two lines, each a point and a unit direction, are one: their directions within `lean`
 /// (the sine of the angle between them, either way round) and the one's point within `off` of the
 /// other.
@@ -239,6 +248,25 @@ mod tests {
 
     fn near(a: Vec3, b: Vec3) -> bool {
         (a - b).len() < 1e-12
+    }
+
+    /// A slot along x with its round ends about x = 1 - 3 and 1 + 3: a point beside its straight part is
+    /// square off the row, one past an end is off that end's line, wherever it lies along the axis.
+    #[test]
+    fn the_way_off_a_slots_middle_is_from_its_nearest_line() {
+        let v = Vec3::new;
+        let (middle, x, z) = (v(1.0, 2.0, 5.0), v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        for axis in [z, -z] {
+            for (p, slot, hole) in [
+                (v(3.0, 6.0, -7.0), v(0.0, 4.0, 0.0), v(2.0, 4.0, 0.0)),
+                (v(8.0, 5.0, 9.0), v(4.0, 3.0, 0.0), v(7.0, 3.0, 0.0)),
+                (v(-6.0, -1.0, 5.0), v(-4.0, -3.0, 0.0), v(-7.0, -3.0, 0.0)),
+                (v(2.0, 2.0, 0.0), Vec3::ZERO, v(1.0, 0.0, 0.0)),
+            ] {
+                assert_eq!(off_row(p, (middle, axis), (x, 3.0)), slot, "{p:?}");
+                assert_eq!(off_row(p, (middle, axis), (x, 0.0)), hole, "{p:?}");
+            }
+        }
     }
 
     #[test]

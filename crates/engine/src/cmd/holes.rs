@@ -95,6 +95,8 @@ struct Bore {
     depth: f64,
     /// A surviving thread crest face. A midpoint probe can land in a groove.
     crest: Option<usize>,
+    /// A modelled thread's faces: its flanks, and the strips and seats beside them.
+    thread: Vec<usize>,
 }
 
 /// A coaxial-capable cone face of a body.
@@ -330,31 +332,38 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
 /// The hole stacks among `bodies` of the state `st`, as the kernel reads them, with the bore of
 /// each modelled internal thread whole: its groove leaves the faces only strips of the wall.
 pub(super) fn stacks_of(doc: &Document, st: &ModelState, bodies: &[&ModelBody], o: &Options) -> std::result::Result<Stacks, HoleStacksRefused> {
+    let whole = whole_bores(doc, st, bodies);
+    let solids: Vec<&Body> = bodies.iter().map(|b| &b.body).collect();
+    solidcraft_feature_holes::hole_stacks_route::hole_stacks_with(&solids, &whole, o)
+}
+
+/// The bores of the modelled internal threads on each of `bodies`, whole.
+fn whole_bores(doc: &Document, st: &ModelState, bodies: &[&ModelBody]) -> Vec<Vec<hole_stacks::Bore>> {
     let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
     for t in st.modelled_threads.values().flatten().filter(|t| t.internal) {
         body_threads.entry(t.body.as_str()).or_default().push((t, true));
     }
-    let whole: Vec<Vec<hole_stacks::Bore>> = bodies
+    bodies
         .iter()
         .map(|b| {
             let Some(threads) = body_threads.get(b.name.as_str()) else { return Vec::new() };
             threaded_bores(doc, b, threads, &mut Sources::default())
                 .bores
                 .into_iter()
-                .map(|t| hole_stacks::Bore {
-                    point: t.at,
-                    axis: t.axis,
-                    d: t.d,
-                    t: [0.0, t.depth],
-                    slot: None,
-                    faces: t.crest.into_iter().collect(),
-                    rims: Vec::new(),
-                })
+                .map(|t| hole_stacks::Bore { point: t.at, axis: t.axis, d: t.d, t: [0.0, t.depth], slot: None, faces: t.thread, rims: Vec::new() })
                 .collect()
         })
-        .collect();
-    let solids: Vec<&Body> = bodies.iter().map(|b| &b.body).collect();
-    solidcraft_feature_holes::hole_stacks_route::hole_stacks_with(&solids, &whole, o)
+        .collect()
+}
+
+/// The faces of every round hole and slot of `b`, a body of the state `st`, hole by hole
+/// ([`solidcraft_feature_holes::hole_faces::hole_faces`]).
+pub(super) fn faces_by_hole(doc: &Document, st: &ModelState, b: &ModelBody) -> std::result::Result<Vec<Vec<usize>>, HoleStacksRefused> {
+    let mut bores = solidcraft_feature_holes::hole_stacks_route::hole_bores(&b.body)?;
+    for whole in whole_bores(doc, st, &[b]) {
+        bores = hole_stacks::with_whole(bores, &whole);
+    }
+    Ok(solidcraft_feature_holes::hole_faces::hole_faces(&b.body, &bores))
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
@@ -370,7 +379,7 @@ fn body_holes<'a>(
     // One body makes no stack: every bore is a lone one.
     let mut sources = Sources { starts, ..Sources::default() };
     let ThreadedBores { mut bores, seats } = threaded_bores(doc, b, threads, &mut sources);
-    bores.extend(read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth, crest: None }));
+    bores.extend(read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth, crest: None, thread: Vec::new() }));
     if bores.is_empty() {
         return Ok(Vec::new());
     }
@@ -456,8 +465,10 @@ fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)]
     let mut found = ThreadedBores::default();
     while let Some((first, id)) = flanks.pop_first() {
         let mut pending = vec![first];
+        let mut flank = Vec::new();
         let mut neighbours = BTreeSet::new();
         while let Some(face) = pending.pop() {
+            flank.push(face);
             for next in solidcraft_kernel::face_neighbours(&b.body, face) {
                 if flanks.get(&next) == Some(&id) {
                     flanks.remove(&next);
@@ -474,7 +485,9 @@ fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)]
                 Some((face, origin, axis.vec(), radius))
             })
             .collect();
-        if let Some(bore) = by_feature.get(&id).into_iter().flatten().find_map(|t| threaded_bore(&b.body, &cylinders, t, &mut found.seats)) {
+        if let Some(mut bore) = by_feature.get(&id).into_iter().flatten().find_map(|t| threaded_bore(&b.body, &cylinders, t, &mut found.seats)) {
+            bore.thread.extend(flank);
+            bore.thread.sort_unstable();
             found.bores.push(bore);
             if found.bores.len() > MAX_BORES {
                 break;
@@ -532,6 +545,7 @@ fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &Threa
     if high.0 <= low.0 || high.0 <= t.start || low.0 >= t.end {
         return None;
     }
+    let mut thread: Vec<usize> = cylinders.iter().map(|(face, _)| *face).collect();
     // Like a plain bore, run through a countersink to its wide rim. The groove
     // can split the cone across its seam and leave just arcs of the shared
     // crest circle. Follow only connected faces opening out from that circle.
@@ -551,6 +565,7 @@ fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &Threa
             {
                 continue;
             }
+            thread.push(face);
             pending.extend(solidcraft_kernel::face_neighbours(body, face));
             if let Some(outer) = cone_end(body, face, out)
                 && along(end.1, out, outer) > 0.0
@@ -567,7 +582,7 @@ fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &Threa
     // Use the round-hole reader's entry convention even when the thread runs the other way.
     let into = -Vec3::from(affine::canonical_axis_direction(arr(axis)));
     let at = if cosine(into, axis) < 0.0 { high.1 } else { low.1 };
-    Some(Bore { at, axis: into, d: radius * 2.0, depth: high.0 - low.0, crest: Some(crest) })
+    Some(Bore { at, axis: into, d: radius * 2.0, depth: high.0 - low.0, crest: Some(crest), thread })
 }
 
 /// The cell of bore `b`'s line in the plane square to axis `k`, where it crosses: lines that

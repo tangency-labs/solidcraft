@@ -682,6 +682,7 @@ select.components                 the selection; crates/engine/src/cmd/occurrenc
 select.dimensions_on_click        a view setting, no geometry; crates/engine/src/schema/edit.rs::dimensions_on_click_echoes_the_request_without_editing_the_design
 select.edge_loop                  the selection; crates/engine/src/cmd/edit_tests.rs::select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge
 select.filter                     the selection
+select.hole_faces                 the selection; crates/engine/tests/unit/cmd/hole_faces_tests.rs
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs

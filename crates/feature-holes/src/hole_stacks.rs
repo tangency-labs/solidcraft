@@ -37,6 +37,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::about_line::off_row;
 use cad_geom::det::DetMath;
 use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
@@ -1359,26 +1360,16 @@ fn parallel(a: Vec3, b: Vec3) -> bool {
     a.dot(b).abs() > PARALLEL
 }
 
-/// The distance, across `axis`, from the axis line through `p` to a bore's centre line (a
-/// point for a round hole, a segment for a slot).
-fn offset(p: Vec3, axis: Vec3, h: &Bore) -> f64 {
-    let flat = |v: Vec3| v - axis * v.dot(axis);
-    let w = flat(h.point - p);
-    match h.slot {
-        None => w.len(),
-        Some(s) => {
-            let half = ((s.length - h.d) / 2.0).max(0.0);
-            let along = w.dot(s.along);
-            let along = if along < -half {
-                -half
-            } else if along > half {
-                half
-            } else {
-                along
-            };
-            (w - s.along * along).len()
-        }
-    }
+/// The way, square to `axis`, to the axis line through `p` from the middle of a bore (a point for a
+/// round hole, a segment for a slot).
+pub(crate) fn way_out(p: Vec3, axis: Vec3, h: &Bore) -> Vec3 {
+    let row = h.slot.map_or((Vec3::ZERO, 0.0), |s| (s.along, ((s.length - h.d) / 2.0).max(0.0)));
+    off_row(p, (h.point, axis), row)
+}
+
+/// The length of [`way_out`].
+pub(crate) fn offset(p: Vec3, axis: Vec3, h: &Bore) -> f64 {
+    way_out(p, axis, h).len()
 }
 
 /// A bore's extent along `axis`, measured from `p`: its own extent, turned round when its axis
@@ -1405,16 +1396,21 @@ fn apart(a: &Bore, b: &Bore) -> f64 {
     at(a.t[0]).max(at(a.t[1])).max(at(b0)).max(at(b1))
 }
 
+/// Whether two bores lie on one line.
+pub(crate) fn in_line(a: &Bore, b: &Bore) -> bool {
+    parallel(a.axis, b.axis) && apart(a, b) <= COAXIAL
+}
+
 /// `bores` with each of `whole` in place of the pieces of it: a bore the faces give only in
 /// part (a modelled thread's groove breaks its wall into strips) is given by the caller whole.
 /// The round bores of its diameter on its line that meet it are those pieces; their extent
-/// joins its own.
+/// and faces join its own.
 #[must_use]
 pub fn with_whole(mut bores: Vec<Bore>, whole: &[Bore]) -> Vec<Bore> {
     for w in whole {
         let mut w = w.clone();
         bores.retain(|b| {
-            if b.slot.is_some() || (b.d - w.d).abs() > NEAR || !parallel(b.axis, w.axis) || apart(&w, b) > COAXIAL {
+            if b.slot.is_some() || (b.d - w.d).abs() > NEAR || !in_line(&w, b) {
                 return true;
             }
             let (lo, hi) = extent(b, w.point, w.axis);
@@ -1422,6 +1418,7 @@ pub fn with_whole(mut bores: Vec<Bore>, whole: &[Bore]) -> Vec<Bore> {
                 return true;
             }
             w.t = [w.t[0].min(lo), w.t[1].max(hi)];
+            w.faces = union(&w.faces, &b.faces);
             false
         });
         bores.push(w);

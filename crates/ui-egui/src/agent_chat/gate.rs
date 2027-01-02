@@ -1440,6 +1440,7 @@ mod tests {
             "select.components",
             "select.edge_loop",
             "select.filter",
+            "select.hole_faces",
             "select.invert",
             "select.mode",
             "select.parallel_edges",

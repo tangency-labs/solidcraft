@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.select.hole_faces": "Select Hole Faces",
+    "ui.select_all_hole_faces": "Select All Hole Faces"
+  },
+  "ar": {
+    "cmd.select.hole_faces": "تحديد أوجه الثقب",
+    "ui.select_all_hole_faces": "تحديد أوجه كل الثقوب"
+  },
+  "de": {
+    "cmd.select.hole_faces": "Bohrungsflächen auswählen",
+    "ui.select_all_hole_faces": "Alle Bohrungsflächen auswählen"
+  },
+  "he": {
+    "cmd.select.hole_faces": "בחירת פאות החור",
+    "ui.select_all_hole_faces": "בחירת פאות כל החורים"
+  },
+  "ja": {
+    "cmd.select.hole_faces": "穴の面を選択",
+    "ui.select_all_hole_faces": "すべての穴の面を選択"
+  },
+  "ko": {
+    "cmd.select.hole_faces": "구멍 면 선택",
+    "ui.select_all_hole_faces": "모든 구멍 면 선택"
+  },
+  "vi": {
+    "cmd.select.hole_faces": "Chọn các bề mặt của lỗ",
+    "ui.select_all_hole_faces": "Chọn các bề mặt của mọi lỗ"
+  },
+  "zh": {
+    "cmd.select.hole_faces": "选择孔的面",
+    "ui.select_all_hole_faces": "选择所有孔的面"
+  }
+}
