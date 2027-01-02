@@ -33,6 +33,8 @@ pub struct Recovery {
     pub inputs: Inputs,
     /// Devices lost this session.
     pub losses: u32,
+    /// The last one came from a lack of memory, not from the driver.
+    pub out_of_memory: bool,
     /// The lost device's watch, kept until its replacement is up: with no replacement, the app
     /// closes and starts again through it as before.
     pub lost: Option<crate::LostWatch>,
@@ -72,10 +74,16 @@ impl Recovery {
 
     /// What the user is told once a new device draws.
     pub fn message(&self, software: bool) -> String {
-        let mut text = solidcraft_ui_egui::tr!("graphics.device_replaced").to_string();
+        let mut text = if self.out_of_memory {
+            solidcraft_ui_egui::tr!("graphics.device_replaced_memory")
+        } else {
+            solidcraft_ui_egui::tr!("graphics.device_replaced")
+        }
+        .to_string();
         if software {
             text.push(' ');
-            text.push_str(if self.software_after_losses() {
+            // ("It kept stopping" is said of the driver.)
+            text.push_str(if self.software_after_losses() && !self.out_of_memory {
                 solidcraft_ui_egui::tr!("graphics.device_replaced_software")
             } else {
                 solidcraft_ui_egui::tr!("graphics.device_replaced_fallback")
@@ -135,6 +143,21 @@ mod tests {
         assert!(graphics.software);
         assert_eq!(graphics.replaced, SOFTWARE_AFTER);
         assert!(message.ends_with(solidcraft_ui_egui::tr!("graphics.device_replaced_software")));
+    }
+
+    /// A loss from lack of memory isn't laid on the driver (#42766), nor is the software renderer
+    /// that follows several; a driver's loss after it is again.
+    #[test]
+    fn a_loss_from_lack_of_memory_is_said_as_that() {
+        use solidcraft_ui_egui::tr;
+        let mut recovery = Recovery { losses: 1, out_of_memory: true, ..Default::default() };
+        let memory = tr!("graphics.device_replaced_memory");
+        assert_ne!(memory, tr!("graphics.device_replaced"));
+        assert_eq!(recovery.message(false), memory);
+        recovery.losses = SOFTWARE_AFTER;
+        assert_eq!(recovery.message(true), format!("{memory} {}", tr!("graphics.device_replaced_fallback")));
+        recovery.out_of_memory = false;
+        assert_eq!(recovery.message(false), tr!("graphics.device_replaced"));
     }
 
     #[test]
