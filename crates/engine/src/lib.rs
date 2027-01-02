@@ -4087,6 +4087,9 @@ impl Session {
         self.ids = ids;
         self.redo_watch = redo_watch;
         self.note_redo_changes(&previous_doc, hidden, false);
+        // The design that comes in counts on from the one that left. What is on screen is
+        // remembered by revision, which would otherwise start over and repeat the old one's.
+        self.invalidate_view(old.revision);
         old
     }
 

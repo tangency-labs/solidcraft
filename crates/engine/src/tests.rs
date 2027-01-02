@@ -29590,3 +29590,18 @@ fn a_flag_that_is_neither_true_nor_false_is_refused_not_read_as_on() {
     assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": null}))["enabled"], true);
     assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": false}))["enabled"], false);
 }
+
+/// Faces, maps and sizes are remembered by revision, so a design that takes another's place in the
+/// session (`doc.open` or `file.new` sent to a running app) may not start the count over.
+#[test]
+fn a_design_that_takes_anothers_place_is_at_a_later_revision() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let fresh = Session::default();
+    let before = s.revision;
+    assert!(fresh.revision < before, "the design that comes in has fewer changes behind it");
+    let authoring = fresh.authoring_revision();
+    s.replace_design(fresh);
+    assert_eq!(s.revision, before + 1);
+    assert_eq!(s.authoring_revision(), authoring, "only the view moved on");
+}

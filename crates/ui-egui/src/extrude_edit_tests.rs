@@ -3900,3 +3900,35 @@ fn an_extrude_can_follow_what_is_drawn_in_its_sketch_later() {
         assert!((volume(&h) - 3000.0).abs() < 1e-7, "{}", volume(&h));
     }
 }
+
+/// A face traced to its feature in one design says nothing about the same face of the design a
+/// command opens in its place.
+#[test]
+fn a_face_of_a_design_opened_in_place_is_traced_in_that_design() {
+    let mut h = Harness::new();
+    // The second design has a sketch before its box, so its box is a different feature.
+    let paths = [("first", false), ("second", true)].map(|(name, sketch_first)| {
+        let path = h.dir.join(format!("{name}.{}", solidcraft_engine::io::DESIGN_EXT)).to_string_lossy().into_owned();
+        let mut s = solidcraft_engine::Session::default();
+        if sketch_first {
+            s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        path
+    });
+    for path in &paths {
+        let reply = h.call("engine.execute", json!({"command": "doc.open", "params": {"path": path}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let (body, point) = {
+            let world = h.app.session.world_state().unwrap();
+            let body = &world.bodies[0];
+            let mesh = body.mesh();
+            let [a, b, c] = mesh.tri(&mesh.triangles[0]).unwrap();
+            (body.name.clone(), (a + b + c) * (1.0 / 3.0))
+        };
+        let made_by = h.app.session.doc.features.last().unwrap().id;
+        assert_eq!(crate::dialogs::feature_of_face(&h.app.session, &body, 0, point), Some(made_by), "{path}");
+    }
+}

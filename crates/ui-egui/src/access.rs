@@ -39,9 +39,10 @@ mod tests {
     use crate::scenario::Harness;
     use serde_json::json;
 
-    /// Two designs opened from files are at the same revision; each is coloured by its own height map.
+    /// A design opened by a command sent to the running app takes the place of the one shown; it is
+    /// coloured by its own height map.
     #[test]
-    fn accessibility_in_another_tab_is_measured_on_that_design() {
+    fn accessibility_of_a_design_opened_in_place_is_measured_on_that_design() {
         let mut h = Harness::new();
         let paths = [("slab", json!({"length": 40, "width": 5, "height": 2})), ("cube", json!({"length": 10, "width": 10, "height": 10}))].map(
             |(name, size)| {
@@ -54,14 +55,14 @@ mod tests {
         );
         let mut seen = Vec::new();
         for path in &paths {
-            h.app.open_path(path);
+            let reply = h.call("engine.execute", json!({"command": "doc.open", "params": {"path": path}}));
+            assert_eq!(reply["ok"], true, "{reply}");
             h.settle();
             h.app.run("inspect.accessibility", json!({})).unwrap();
             let map = super::map(&h.app).expect("the design's map");
-            seen.push((h.app.session.revision, map));
+            seen.push(map);
         }
-        let [(first_revision, first), (second_revision, second)] = &seen[..] else { panic!("two designs") };
-        assert_eq!(first_revision, second_revision, "both designs are at the same revision");
+        let [first, second] = &seen[..] else { panic!("two designs") };
         assert_ne!((second.version, second.scale), (first.version, first.scale), "the second design has a map of its own");
         assert_ne!(second.depth, first.depth);
     }
