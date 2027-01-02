@@ -6048,6 +6048,28 @@ impl Session {
         }
     }
 
+    /// The release of a held drag built what reads the named joint values: as after a command, welds
+    /// go to the new copies of their parts, and weld-on parts go along with the face they stand on,
+    /// in the drag's one undo step. `before` is the design with the values held, `was` its model,
+    /// `copies` the copies it had.
+    fn follow_released_values(&mut self, before: &Arc<Document>, was: &Arc<ModelState>, copies: &cmd::weld_along::CopiesBefore) {
+        if !self.doc.welds.is_empty() {
+            let patterned = has_component_pattern(before) || has_component_pattern(&self.doc);
+            cmd::weld_along::follow_copies(self, before, copies, patterned);
+        }
+        if !self.doc.weld_parts.is_empty()
+            && let Err(why) = cmd::weld_on::keep::trim(self, before)
+        {
+            log::warn!("weld-on parts after a joint drag: {why}");
+        }
+        if let Some((doc, was)) = cmd::weld_on::keep::since(self, before, Some(was))
+            && !Arc::ptr_eq(&was, &self.model.state())
+            && let Err(why) = cmd::weld_on::keep::follow(self, &doc, &was)
+        {
+            log::warn!("weld-on parts after a joint drag: {why}");
+        }
+    }
+
     /// Start or end the hold of [`Session::joint_value_hold`] for command `id` with `params`: a
     /// `joint.drive` or `joint.reach` with `frame: true` is a frame of a drag on the design, which
     /// takes the named values as they are now unless they are held already. Any command without
@@ -6079,6 +6101,11 @@ impl Session {
         // is still held: what the build below adds is new.
         self.note_pattern_pieces();
         let copies = self.snapshot_copy_bodies();
+        // The design and model of the last frame, its values still held: what welds and weld-on parts
+        // are followed from.
+        cmd::weld_along::look_at_copies(self);
+        let welded = !self.doc.welds.is_empty() || !self.doc.weld_parts.is_empty();
+        let held = welded.then(|| (self.held_design().unwrap_or_else(|| self.doc.clone()), self.model.state()));
         let Some(hold) = self.joint_value_hold.take() else { return Ok(()) };
         self.joint_hold_pushed = false;
         let superseded = std::mem::take(&mut self.joint_hold_superseded);
@@ -6116,6 +6143,9 @@ impl Session {
                 self.pin_body_names();
                 self.pin_dropped_link_names();
                 self.settle_cap_names();
+                if let Some((before, was)) = held {
+                    self.follow_released_values(&before, &was, &copies);
+                }
                 if !Arc::ptr_eq(&built, &self.doc) && *built != *self.doc {
                     self.commit_design_token();
                 }

@@ -486,7 +486,9 @@ fn spread_steps(s: &Session, before: &Document, known: bool, seen: bool, f: &Fea
     let none = (Vec::new(), false);
     let Some((features, bodies)) = copied_from(f) else { return none };
     let was = before.feature(f.id).and_then(|was| Some((was, copied_from(was)?)));
-    let same = was.is_some_and(|(was, _)| was.kind == f.kind) && before.params == s.doc.params;
+    // (a named joint value is none of the parameters; what reads one is not built for it while a drag holds it)
+    let values_stood = s.joint_value_hold.is_some() || s.doc.joint_values_moved_since(before).is_empty();
+    let same = was.is_some_and(|(was, _)| was.kind == f.kind) && before.params == s.doc.params && values_stood;
     let (had, has) = (was.map_or(0, |(was, _)| names_of(was)), names_of(f));
     let repaired = !known && was.is_some() && had == 0 && has > 0;
     let unsure = !known && seen && was.is_some() && !repaired && (has == 0 || (same && has > had));

@@ -440,9 +440,8 @@ fn slider(s: &mut Session, name: &str, a: &str, b: &str, values: serde_json::Val
     run(s, "joint.create", json!({"type": "slider", "a": at(a), "b": at(b), "flip": true, "name": name, "values": values}));
 }
 
-/// A grounded part, a part on a slider, and a reader: a 4 x 4 box in its own component, as tall
-/// as `reads`.
-fn slider_and_reader(reads: &str) -> Session {
+/// A grounded part and a part on a slider at 3 mm, its value named `slide`; the root is active.
+fn named_slider() -> Session {
     let mut s = Session::default();
     super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
     super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
@@ -451,9 +450,84 @@ fn slider_and_reader(reads: &str) -> Session {
     slider(&mut s, "Rail", "Base", "Carriage", json!([3]));
     run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// [`named_slider`] and a reader: a 4 x 4 box in its own component, as tall as `reads`.
+fn slider_and_reader(reads: &str) -> Session {
+    let mut s = named_slider();
     run(&mut s, "component.create", json!({"name": "Reader"}));
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": reads, "corner": [100, 0, 0]}));
     s
+}
+
+/// The slider to `to` in two frames of a drag, which leave `still` as it is, and its release.
+fn drag_rail(s: &mut Session, to: f64, still: impl Fn(&Session)) {
+    for v in [to - 0.5, to] {
+        run(s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
+        assert!(s.joint_value_hold.is_some(), "the drag holds the value");
+        still(s);
+    }
+    // Any command without `frame` is the release.
+    run(s, "joint.list", json!({"quiet": true}));
+    assert!(s.joint_value_hold.is_none(), "the release ended the hold");
+}
+
+/// A plate and a stem welded on it, patterned by their features, `slide` times 200 apart. One more by a
+/// drive, and one more by the release of a drag, each has its weld, and one undo takes each back.
+#[test]
+fn joint_value_that_counts_a_pattern_of_features_takes_the_weld_along() {
+    let mut s = named_slider();
+    let boxes = [("Plate", [-50, 470, -8], [100, 60, 8]), ("Stem", [-50, 496, 0], [100, 8, 40])];
+    for (name, corner, [length, width, height]) in boxes {
+        let p = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", p);
+    }
+    let world = s.world_state().unwrap();
+    let face = |name: &str, p: [f64; 3]| {
+        let index = world.body(name).unwrap().body.face_within(p.into(), 1e-6).unwrap().unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face("Plate", [0.0, 480.0, 0.0]), face("Stem", [0.0, 496.0, 20.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}}));
+    let features: Vec<String> = s.doc.features.iter().filter(|f| f.component == 0).map(|f| f.name.clone()).collect();
+    assert_eq!(features.len(), 2, "{features:?}");
+    let count = "round(slide / 1 mm)";
+    run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [0, 1, 0], "count1": count, "spacing1": 200}));
+    assert_eq!(s.doc.welds.len(), 3);
+    let undo = s.undo.len();
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 4}));
+    assert_eq!((s.doc.welds.len(), s.undo.len()), (4, undo + 1), "a drive");
+    drag_rail(&mut s, 5.0, |s| assert_eq!(s.doc.welds.len(), 4, "a frame makes no copy"));
+    assert_eq!((s.doc.welds.len(), s.undo.len()), (5, undo + 2), "a drag");
+    for left in [4, 3] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.welds.len(), left);
+    }
+}
+
+/// A stud welded on a plate `slide` + 5 mm high, its foot at z = -8: on top of it at 8 - 8 = 0, after the release of
+/// a drag to 8 at 13 - 8 = 5, and after an undo at 0 again.
+#[test]
+fn joint_value_that_raises_a_plate_takes_its_stud_along_at_the_release() {
+    let mut s = named_slider();
+    let plate = json!({"length": 200, "width": 60, "height": "slide + 5 mm", "corner": [-100, 470, -8], "operation": "new", "body_name": "Plate"});
+    run(&mut s, "solid.box", plate);
+    let made = run(&mut s, "weld.part.place", json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[-80, 500, 0]]}));
+    let stud = made["component"].as_u64().unwrap();
+    let foot = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let frames = s.placed_document().body_frames_with_source(&s.model.state());
+        let name = frames.iter().find(|(_, _, owner, ..)| *owner == stud).map(|(name, ..)| name.clone()).unwrap();
+        world.body(&name).unwrap().body.exact_bounds().unwrap().min.z
+    };
+    assert!(foot(&s).abs() < 1e-6, "{}", foot(&s));
+    let undo = s.undo.len();
+    drag_rail(&mut s, 8.0, |s| assert!(foot(s).abs() < 1e-6, "a frame leaves the plate: {}", foot(s)));
+    assert!((foot(&s) - 5.0).abs() < 1e-6, "{}", foot(&s));
+    assert_eq!(s.undo.len(), undo + 1, "one undo step for the drag");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(foot(&s).abs() < 1e-6, "{}", foot(&s));
 }
 
 fn joint_value_of(s: &mut Session, joint: &str) -> f64 {
