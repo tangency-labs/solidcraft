@@ -284,6 +284,7 @@ pub mod weld_library;
 pub mod weld_on;
 pub mod weld_procedure;
 pub mod where_used;
+pub mod workshop;
 
 pub use check::Contract;
 pub use check::Issue;

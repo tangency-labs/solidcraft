@@ -706,6 +706,8 @@ pub fn command_group(id: &str) -> Option<&'static str> {
         // The library places are app settings, so a plugin never adds a folder it was granted.
         // The weld library is the user's own, kept with the app's settings.
         _ if id.starts_with("library.places.") || id.starts_with("weld.library.") => Some("app"),
+        // Installing a parts library writes it into the person's libraries from the internet.
+        _ if id == "workshop.library.install" => Some("app"),
         "plugin" => Some("plugin"),
         "doc" => Some("doc"),
         // Markups are a file beside the design, with their pictures.
