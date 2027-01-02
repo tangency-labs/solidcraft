@@ -1,0 +1,1 @@
+boolean: a sheet metal cut whose corner only touches the end of a bend no longer takes the bend beyond the corner with it (#39997)
