@@ -13,6 +13,7 @@ use solidcraft_sketch::{
     solve_with, turns_a_corner,
 };
 
+use super::optional_flag;
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
@@ -1229,7 +1230,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.favorite";
     let name = param_name(cmd, p)?.to_string();
-    let favorite = bool_(p, "favorite").unwrap_or(true);
+    let favorite = optional_flag(p, "favorite", true, cmd)?;
     s.doc_mut().set_favorite(&name, favorite)?;
     reply(cmd, ParamFavorited { name, favorite, param_warnings: Vec::new() })
 }

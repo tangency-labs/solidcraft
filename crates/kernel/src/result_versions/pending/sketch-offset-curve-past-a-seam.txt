@@ -1,0 +1,1 @@
+sketch: an Offset Curve that ends just past the seam of a closed face, by up to 0.0001 of the surface's parameter (0.001 mm on a cylinder of radius 10, 0.1 mm on a tube 2400 mm across), is made there, where it was left on the seam (#34042)

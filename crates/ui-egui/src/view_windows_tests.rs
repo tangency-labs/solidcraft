@@ -332,12 +332,22 @@ fn child_camera(h: &Harness) -> solidcraft_viewport::Camera {
 fn a_popped_out_browser_and_the_main_window_each_keep_their_own_keys() {
     let (mut h, browser) = popped_out_browser();
     h.app.preferences.navigation.look_at_anim = false;
+    h.app.tree.expanded.insert("origin".into());
     h.call("ui.prefs", json!({"open": "General"}));
     for _ in 0..3 {
         frame(&mut h, Vec::new());
     }
-    let on_xy = |h: &Harness| h.app.tree.content.keyboard_in(browser).is_some() && format!("{:?}", h.app.session.selection).contains("XY");
-    assert!(click_a_row(&mut h, browser, 80.0, on_xy), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    // One click on the plane's row where it is drawn: "Precision" above it closes Preferences.
+    let rows = crate::semantic_content::output(crate::semantic_content::ContentOwner::BROWSER).rows;
+    let xy = rows.into_iter().find(|(name, ..)| name == "XY").expect("the popped-out Browser shows the XY plane's row").1.center();
+    for events in [click(xy, egui::PointerButton::Primary), release(xy, egui::PointerButton::Primary), Vec::new()] {
+        send(browser, events);
+        frame(&mut h, Vec::new());
+    }
+    assert!(h.app.tree.content.keyboard_in(browser).is_some(), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    let selected = format!("{:?}", h.app.session.selection);
+    assert!(selected.contains("XY"), "and selects the plane: {selected}");
+    assert!(h.app.prefs_window.shell.open, "and leaves Preferences open");
     let before = h.app.cam;
     arrow_in(&mut h, browser, egui::Key::ArrowDown, egui::Modifiers::NONE);
     assert!(h.app.prefs_window.shell.open);
@@ -910,4 +920,27 @@ fn the_search_key_opens_the_box_in_its_own_window_only() {
     h.app.run("tab.window.close", json!({"window": id})).unwrap();
     frame(&mut h, Vec::new());
     assert!(!h.app.ui.palette_open, "it closes with its window: {:?} of {:?}", h.app.sbox.window, crate::documents::view_window_ids(&h.app));
+}
+
+/// #41133: with the design in a second window too, a click in the main window on the value of the
+/// edited sketch's dimension selects it, though the other window drew its own values last.
+#[test]
+fn a_sketchs_value_is_picked_beside_a_second_window() {
+    let (mut h, _) = windows(1);
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sides = h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]})).unwrap()["created"]["curves"].clone();
+    let made = h.app.run("sketch.dimension", json!({"entities": [sides[0]], "text_at": [30, 15]})).unwrap();
+    let id = made["created"]["dimensions"][0].as_str().unwrap().to_string();
+    for _ in 0..90 {
+        frame(&mut h, Vec::new());
+    }
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = proj.to_screen(Vec3::new(30.0, 15.0, 0.0)).unwrap();
+    assert!(!crate::shell::covered(&h.app, at), "no panel lies over the value: {at:?}");
+    assert!(crate::dim_view::hit_text(at).is_none(), "the other window has drawn its own values since");
+    frame(&mut h, click(at, egui::PointerButton::Primary));
+    frame(&mut h, release(at, egui::PointerButton::Primary));
+    frame(&mut h, Vec::new());
+    assert_eq!(h.app.session.selection, [Sel::SketchConstraint { id }]);
 }

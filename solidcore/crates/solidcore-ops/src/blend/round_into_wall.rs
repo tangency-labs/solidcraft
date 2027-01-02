@@ -85,7 +85,7 @@ use solidcore::{EntityRef, Vec3};
 
 use super::{
     blend_expect, blend_impl_in, done, edge_point, left_sharp_before, Blend, BlendOptions, Corners,
-    InTurn, SplitEnds,
+    InTurn,
 };
 use crate::body::Expect;
 use crate::session::{read_body, with_body};
@@ -433,7 +433,6 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         kind,
         size,
         options,
-        split,
         in_turn,
         ..
     } = steps;
@@ -449,7 +448,6 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         Corners::Filled,
         options,
         in_turn,
-        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -508,9 +506,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// planned wall leaves none at any size ([`WallColumn::leaves_no_room`]: one leaning over its
 /// face, T-7242, or one whose foot is left open, ending on the picked edge,
 /// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
-/// walls square to the face on feet that close into loops stands. `split`: the End split along
-/// a notch's line the blends are built with ([`SplitEnds`]). `last`: the walls planned too as the
-/// last answer to the refusal ([`LastWalls`]); `None` where none of them is planned. `pieces`:
+/// walls square to the face on feet that close into loops stands. `last`: the walls planned too as the last answer to the refusal ([`LastWalls`]); `None` where none of them is planned. `pieces`:
 /// which edges are blended where the cut parts a picked one ([`Pieces`]).
 ///
 /// # Errors
@@ -524,7 +520,6 @@ pub(super) fn blend_into_walls(
     each: &[f64],
     options: BlendOptions,
     no_room: bool,
-    split: SplitEnds,
     last: LastWalls,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
@@ -547,9 +542,7 @@ pub(super) fn blend_into_walls(
         order: copied_order.as_ref(),
         seen,
     };
-    let answer = into_planned_walls(
-        part, kind, edges, size, options, no_room, split, last, pieces,
-    )?;
+    let answer = into_planned_walls(part, kind, edges, size, options, no_room, last, pieces)?;
     // (solidcraft#22150) no wall on a flat face is in the way, or carrying those on does not
     // build it: a groove's side is planned from its distance to the edge, and the round can stay
     // clear of it and run into the bore's floor. A round's only: a chamfer past the face it runs
@@ -561,7 +554,7 @@ pub(super) fn blend_into_walls(
     if answer.is_some() || kind != Blend::Round || no_room || last_answer || keep_edges {
         return Ok(answer);
     }
-    past_bores(part, edges, size, options, split, pieces)
+    past_bores(part, edges, size, options, pieces)
 }
 
 /// The part a blend into walls is made on.
@@ -631,7 +624,6 @@ fn past_bores(
     edges: &[usize],
     size: f64,
     options: BlendOptions,
-    split: SplitEnds,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
     let planned = with_body("blend_into_walls", part.snapshot, |k, b| {
@@ -671,7 +663,6 @@ fn past_bores(
         kind: Blend::Round,
         size,
         options,
-        split,
         square_only: false,
         pieces,
         in_turn: InTurn::Yes,
@@ -708,7 +699,6 @@ fn into_planned_walls(
     size: f64,
     options: BlendOptions,
     no_room: bool,
-    split: SplitEnds,
     last: LastWalls,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
@@ -865,7 +855,6 @@ fn into_planned_walls(
                 judge: None,
                 ..options
             },
-            split,
             square_only,
             pieces,
             in_turn: InTurn::Yes,
@@ -884,7 +873,7 @@ fn into_planned_walls(
         let at: Vec<usize> = found.at.into_iter().chain(found.missed).collect();
         let sizes = vec![size; at.len()];
         return match blend_into_walls(
-            &out, None, kind, &at, &sizes, options, no_room, split, last, pieces,
+            &out, None, kind, &at, &sizes, options, no_room, last, pieces,
         )? {
             Some(IntoWalls::Made(made)) => take(&out, made),
             other => Ok(other),
@@ -900,7 +889,6 @@ fn into_planned_walls(
         kind,
         size,
         options,
-        split,
         square_only,
         pieces,
         in_turn: InTurn::Yes,
@@ -1170,8 +1158,6 @@ struct Steps<'a> {
     size: f64,
     /// Its options.
     options: BlendOptions,
-    /// The End split along a notch's line ([`SplitEnds`]).
-    split: SplitEnds,
     /// With the open runs of square walls alone ([`blend_into_walls`]): the blend must end by
     /// itself without the walls. Not built where its edge runs on smoothly there (it would be
     /// capped square to the edge, not on the walls) or it cuts the material under them. No foot

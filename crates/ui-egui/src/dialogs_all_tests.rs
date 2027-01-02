@@ -2207,6 +2207,25 @@ fn a_new_rib_starts_with_extend_ends_off() {
     }
 }
 
+/// Extend ends ticked In plane is not sent once the rib's direction hides the switch: along the normal
+/// nothing runs on, and the reply would warn about a switch that isn't shown (#30938). It is kept, so
+/// going back to In plane sends it again.
+#[test]
+fn a_rib_sends_extend_ends_only_where_its_switch_is_shown() {
+    for command in ["solid.rib", "solid.web"] {
+        let h = fixture();
+        let mut d = representative(&h, command);
+        for (now, sent) in [(0, true), (1, false), (0, true)] {
+            if let Kind::Rib { direction, extend, .. } = &mut d.kind {
+                *direction = now;
+                *extend = now == 0 || *extend;
+            }
+            let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+            assert_eq!(p["extend"], sent, "{command}, direction {now}: {p}");
+        }
+    }
+}
+
 #[test]
 fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
     for command in ["solid.rib", "solid.web"] {
@@ -3325,6 +3344,7 @@ fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
         "parts.insert",
         "joint.drive",
         "inspect.interference",
+        "inspect.check_body",
         "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
@@ -3367,6 +3387,7 @@ fn top_dialog_buttons_keep_every_cards_states_handles_and_close() {
         "parts.insert",
         "joint.drive",
         "inspect.interference",
+        "inspect.check_body",
         "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
@@ -9520,6 +9541,84 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     .unwrap_or_else(|missing| panic!("{missing}"));
     for note in report {
         eprintln!("Viewport registration: {note}");
+    }
+}
+
+/// A plane given with a parameter lies on no pick, so Edit Feature left the plane's slot empty
+/// and OK stayed waiting for it: no edit of such a feature could be saved.
+#[test]
+fn edit_ok_keeps_a_plane_given_with_a_parameter() {
+    for moved in [false, true] {
+        let mut h = Harness::new();
+        if moved {
+            h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        }
+        h.app.run("parameters.add", json!({"name":"s","expression":"15 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":200,"width":80,"height":10,"corner":[0,0,0]})).unwrap();
+        h.app.run("solid.hole", json!({"position":[10,20,10],"diameter":4,"depth":6,"name":"H"})).unwrap();
+        let plane = json!({"origin":["s",0,0],"normal":[1,0,0]});
+        let id = h.app.run("solid.mirror", json!({"features":["H"],"plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        if moved {
+            let occurrence = h.app.session.doc.occurrences[0].id;
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[30,0,0],"capture":false})).unwrap();
+        }
+        let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let before = volume(&mut h);
+        h.app.edit_feature(id);
+        h.frames(6);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "moved {moved}: OK closes the window");
+        assert!((volume(&mut h) - before).abs() < 1e-6, "moved {moved}: nothing was changed");
+        // The plane goes on following the parameter: at x = 10, where the hole is, it mirrors the
+        // hole onto itself.
+        h.app.run("parameters.change", json!({"name":"s","expression":"10 mm"})).unwrap();
+        let one_hole = 160000.0 - std::f64::consts::PI * 4.0 * 6.0;
+        assert!((volume(&mut h) - one_hole).abs() < 1e-3, "moved {moved}: {}", volume(&mut h));
+    }
+}
+
+/// The same for the other windows with a plane slot: a Draft's neutral plane and Replace Face's
+/// target, each given with a parameter.
+#[test]
+fn edit_ok_keeps_a_drafts_and_a_replaced_faces_plane_given_with_a_parameter() {
+    for moved in [false, true] {
+        for command in ["solid.draft", "solid.replace_face"] {
+            let mut h = Harness::new();
+            if moved {
+                h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+            }
+            h.app.run("parameters.add", json!({"name":"s","expression":"2 mm"})).unwrap();
+            h.app.run("solid.box", json!({"length":200,"width":80,"height":10,"corner":[0,0,0]})).unwrap();
+            let plane = json!({"origin":[0,0,"s"],"normal":[0,0,1]});
+            let params = if command == "solid.draft" {
+                json!({"faces":[[200,40,5]],"neutral":plane,"angle":"3 deg"})
+            } else {
+                json!({"faces":[[100,40,10]],"target":plane})
+            };
+            let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+            if moved {
+                let occurrence = h.app.session.doc.occurrences[0].id;
+                h.app.run("component.activate", json!({"component":0})).unwrap();
+                h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+                h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[30,0,0],"capture":true})).unwrap();
+            }
+            let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+            let before = volume(&mut h);
+            h.app.edit_feature(id);
+            h.frames(6);
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(6);
+            assert!(h.app.dialog.is_none(), "{command}, moved {moved}: OK closes the window");
+            assert!((volume(&mut h) - before).abs() < 1e-6, "{command}, moved {moved}: nothing was changed");
+            h.app.run("parameters.change", json!({"name":"s","expression":"8 mm"})).unwrap();
+            // The draft tilts the 80 mm face about the neutral height, so 8 mm adds what 2 mm took
+            // away (or the other way round); the replaced top face goes to the height.
+            let want = if command == "solid.draft" { 320000.0 - before } else { 200.0 * 80.0 * 8.0 };
+            assert!((volume(&mut h) - want).abs() < 1e-3, "{command}, moved {moved}: {} from {before}", volume(&mut h));
+        }
     }
 }
 

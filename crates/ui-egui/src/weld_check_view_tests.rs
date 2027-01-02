@@ -109,7 +109,7 @@ fn the_panel_tells_a_level_below_the_design_s_class_w69() {
     assert_eq!(told(&app), None);
 }
 
-/// The Weld panel tells lengths of 20 mm, under the 30 mm of EN 1993-1-8:2005 4.5.1(2), and none of 40.
+/// The Weld panel tells lengths of 20 mm, under the 30 mm of EN 1993-1-8:2005 4.5.1(2) and 2024 6.5.1(2), and none of 40.
 #[test]
 fn the_panel_tells_lengths_too_short_t253() {
     let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());

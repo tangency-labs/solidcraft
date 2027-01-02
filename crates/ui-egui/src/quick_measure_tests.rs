@@ -477,3 +477,109 @@ fn the_measurement_computes_off_the_window_thread() {
     crate::quick_measure::poll(&mut h.app, &h.ctx);
     assert!(!readout(&mut h).is_empty(), "then in");
 }
+
+/// A measurement is told to stop as soon as the selection changes, and the next one starts only once
+/// it has ended, for what is selected by then (#46269).
+#[test]
+fn a_changed_selection_stops_the_measurement_before_the_next_starts() {
+    let mut h = block();
+    let (ten, thirty) = (edge(&h, Vec3::new(5.0, 0.0, 0.0)), edge(&h, Vec3::new(0.0, 0.0, 15.0)));
+    h.app.session.selection = vec![face_at_height(&h, 30.0)];
+    assert!(!readout(&mut h).is_empty());
+    let (slow, ends) = crate::quick_measure::hold(&mut h.app);
+    h.frames(2);
+    assert!(!slow.is_cancelled(), "the same selection: it goes on");
+
+    for selection in [ten, thirty] {
+        h.app.session.selection = vec![selection];
+        h.frames(2);
+        assert!(slow.is_cancelled(), "told to stop");
+        assert!(!crate::quick_measure::computes(&h.app), "nothing starts beside it");
+        assert!(h.app.quick_measure.lines(&h.app).is_empty(), "nor is anything shown");
+    }
+    drop(ends);
+    assert_eq!(readout(&mut h), vec![row("Length", crate::prefs::show_mm(&h.app, 30.0, 1))]);
+}
+
+/// Nothing selected, the preference off, the Measure tool open or the window gone: a measurement
+/// that still computes is told to stop (#46269).
+#[test]
+fn a_measurement_nobody_waits_for_is_told_to_stop() {
+    let mut h = block();
+    let e = edge(&h, Vec3::new(5.0, 0.0, 0.0));
+    let held = |h: &mut Harness| {
+        h.app.session.selection = vec![e.clone()];
+        assert!(!readout(h).is_empty());
+        crate::quick_measure::hold(&mut h.app)
+    };
+    let (signal, ends) = held(&mut h);
+    h.app.session.selection.clear();
+    h.frames(2);
+    assert!(signal.is_cancelled(), "nothing selected");
+    drop(ends);
+
+    let (signal, ends) = held(&mut h);
+    h.call("ui.prefs", json!({"quick_measure": false}));
+    h.frames(2);
+    assert!(signal.is_cancelled(), "preference off");
+    drop(ends);
+    h.call("ui.prefs", json!({"quick_measure": true}));
+
+    let (signal, ends) = held(&mut h);
+    h.app.start("inspect.measure");
+    h.frames(2);
+    assert!(signal.is_cancelled(), "the Measure tool is open");
+    drop(ends);
+    h.app.dialog = None;
+
+    let (signal, _ends) = held(&mut h);
+    drop(h);
+    assert!(signal.is_cancelled(), "the window is gone");
+}
+
+/// A measurement that was stopped leaves nothing behind on the body it shares with the window,
+/// which has no display mesh yet: the next one gives the exact sizes, and the body is drawn
+/// (#46269). A spline's side and edge have to be integrated.
+#[test]
+fn a_stopped_measurement_leaves_the_next_one_exact() {
+    use solidcraft_engine::doc::progress::Progress;
+    // No frame draws it, so nothing but the measurement asks for its mesh.
+    let wall = || {
+        let mut h = harness();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, -4], [30, 5]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[30, 5], [30, 40], [0, 40], [0, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h
+    };
+    let body = |h: &Harness| h.app.session.model.state().body("Body1").unwrap().clone();
+    let running = || std::sync::Arc::new(Progress::default());
+    let size = |v: Option<serde_json::Value>, key: &str| v.and_then(|v| v["items"][0][key].as_f64());
+    // The picks, from a wall of its own: finding them makes its mesh.
+    let fresh = wall();
+    let shown = body(&fresh);
+    let m = shown.mesh();
+    let side = solidcraft_kernel::face_kinds(&shown.body).iter().position(|f| !matches!(f, solidcraft_kernel::FaceKind::Plane)).expect("the side");
+    let (t, _) = m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == side).unwrap();
+    let ps = m.tri(t).unwrap();
+    let face = Sel::Face { body: "Body1".into(), index: side, point: (ps[0] + ps[1] + ps[2]) * (1.0 / 3.0) };
+    let index = m.edges.iter().position(|e| e.len() > 2).expect("the spline's edge");
+    let edge = Sel::Edge { body: "Body1".into(), index, point: m.edges[index][1] };
+
+    for (pick, key) in [(face, "area_mm2"), (edge, "length_mm")] {
+        let pick = [pick];
+        let want = size(crate::quick_measure::measured(&fresh.app, &pick, running()), key).expect("measured");
+        let h = wall();
+        assert!(body(&h).cached_mesh().is_none(), "{key}: no mesh yet, or this test shows nothing");
+        let stopped = running();
+        stopped.cancel();
+        let cut_short = size(crate::quick_measure::measured(&h.app, &pick, stopped), key);
+        if key == "area_mm2" {
+            assert_ne!(cut_short.map(f64::to_bits), Some(want.to_bits()), "the face was integrated to its end: it doesn't read the signal");
+        }
+        assert!(!body(&h).mesh().triangles.is_empty(), "{key}: the body is drawn");
+        let after = size(crate::quick_measure::measured(&h.app, &pick, running()), key).expect("measured");
+        assert_eq!(after.to_bits(), want.to_bits(), "{key}: {after} after a stop, {want} without");
+    }
+}

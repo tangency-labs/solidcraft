@@ -648,6 +648,35 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
     }
 }
 
+/// W238: two stiffeners 50 long at a right angle on a plate, corner to corner or a little apart, one fillet of throat 3 picked on
+/// the bottom edges of both. It lies on those edges, each its stiffener's joint with the plate, and not up the corner between the two
+/// (450 mm3 up to z 50 it was). By hand 450 along each edge, less what the two share at the corner, (3 √2)³ / 3 with no gap. With
+/// no plate under them the same edges are the corner's.
+#[test]
+fn a_fillet_on_the_edges_of_two_stiffeners_lies_on_them_w238() {
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    for gap in [0.0, 0.01, 0.5, 1.3, 3.0] {
+        let one = block([4.0 + gap, -4.0, 0.0], [54.0 + gap, 4.0, 50.0]);
+        let two = block([-4.0, 4.0 + gap, 0.0], [4.0, 54.0 + gap, 50.0]);
+        let (p, q) = ([30.0, 4.0, 0.0], [4.0, 30.0, 0.0]);
+        let edge = |body: &Body, at: [f64; 3]| body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0;
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("one", edge(&one, p), p), edge_pick("two", edge(&two, q), q)])], |s| {
+            s.face = "flat".into();
+        });
+        let high = |beads: &[Body]| beads.iter().map(|b| b.exact_bounds().unwrap().max.z).fold(0.0, f64::max);
+        let beads = built(&s, &[("plate", &plate), ("one", &one), ("two", &two)]);
+        let shared = (3.0 * std::f64::consts::SQRT_2).det_powi(3) / 3.0;
+        let volume = volume_of(&beads);
+        assert!((high(&beads) - 3.0 * std::f64::consts::SQRT_2).abs() < 1e-6, "gap {gap}: up to {}", high(&beads));
+        assert!(volume > 900.0 - shared - 1e-3 && volume < 900.0 + 1e-3, "gap {gap}: {volume}");
+        assert!(gap > 0.0 || (volume - (900.0 - shared)).abs() < 1e-3, "corner to corner: {volume}");
+        if gap < 1.0 {
+            let beads = built(&s, &[("one", &one), ("two", &two)]);
+            assert!((high(&beads) - 50.0).abs() < 1e-6 && (volume_of(&beads) - 450.0).abs() < 1e-3, "gap {gap}, no plate: {}", volume_of(&beads));
+        }
+    }
+}
+
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.
@@ -11181,7 +11210,7 @@ fn a_slot_under_the_web_is_no_hole_under_its_toe_w393() {
     }
 }
 
-/// The least throat of 3 mm (EN 1993-1-8:2005 4.5.2(2)) all around a foot. Legs 4 make 4 / √2 = 2.83,
+/// The least throat of 3 mm (EN 1993-1-8:2005 4.5.2(2), 2024 6.5.2(2)) all around a foot. Legs 4 make 4 / √2 = 2.83,
 /// told once for the four sides (B8-12); legs 4.2, a 3 mm throat's 4.243 to the tenth, are not told. Nor
 /// is a wall 2 thick, thinner than the 4 mm the clause starts at (4.1(1)), at its two ends either, where
 /// it is 60 long and 40 high (B32-11).
@@ -11256,7 +11285,7 @@ fn a_penetration_deeper_than_the_parts_stops_inside_them_w393() {
     assert!(!build(8.0).notices.iter().any(any), "8 lies inside them");
 }
 
-/// Every fillet is told outside the fusion faces' 60 to 120 degrees (EN 1993-1-8 4.3.2.1), a T outside
+/// Every fillet is told outside the fusion faces' 60 to 120 degrees (EN 1993-1-8:2005 4.3.2.1, 2024 6.3.2.1), a T outside
 /// 70 to 100 as well (ISO 9692-1): one plain bead in the 50 degree corner of a leaning web is told
 /// each once, the same bead on an upright web neither.
 #[test]
@@ -15960,7 +15989,7 @@ fn a_t_s_fillet_is_as_large_as_worked_out_whatever_is_set_w572() {
 /// W572: a web leaning 1 to 45 degrees, its foot cut to stand flat, by its side and the plate or by its foot's edge: a
 /// throat a in a corner of c degrees has legs a / cos(c / 2) and the section a² tan(c / 2), here 90 - lean in front and
 /// 90 + lean behind, 100 long. Nothing stops the build (design rules, Fit): every fillet is told outside 60 to 120
-/// degrees (EN 1993-1-8 4.3.2.1) and a T welded from one side outside 70 to 100 (ISO 9692-1), once each.
+/// degrees (EN 1993-1-8:2005 4.3.2.1, 2024 6.3.2.1) and a T welded from one side outside 70 to 100 (ISO 9692-1), once each.
 #[test]
 fn a_fillet_beside_a_web_leaning_1_to_45_degrees_keeps_its_throat_w572() {
     use crate::weld_fillet::FilletNotice as N;
@@ -20190,6 +20219,35 @@ fn slanted_box_section() -> [Body; 2] {
 /// The edges of `tube` nearest `at`, each picked there.
 fn foot_edges_w442(tube: &Body, at: &[[f64; 3]]) -> Vec<WeldPick> {
     at.iter().map(|&p| edge_pick("tube", tube.nearest_edge(p.into(), 1e-2).unwrap().unwrap().0, p)).collect()
+}
+
+/// W239: with both sides picked at the outer edge of a tube that leans on a plate the inner bead is there, and it is the one that is laid
+/// when the bore is picked, as it is for a tube that stands square. Before, a notice told that there is no corner in there.
+#[test]
+fn both_sides_of_a_leaning_tube_are_welded_w239() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    for (degrees, outer) in [(0.0_f64, 30.0), (1.0, 30.0), (15.0, 40.0), (45.0, 30.0)] {
+        let a = degrees.to_radians();
+        let (way, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+        let round = |r: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, 260.0).unwrap();
+        let tube = cut(&cut(&round(outer), &round(outer - 4.0)), &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]));
+        let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+        let parts = [("plate", &plate), ("tube", &tube)];
+        // (picked 45 degrees round the foot, which is `r / cos` long the way it leans and `r` across)
+        let weld = |r: f64, both: bool| {
+            let at = [r * std::f64::consts::FRAC_1_SQRT_2 / a.det_cos(), r * std::f64::consts::FRAC_1_SQRT_2, 8.0];
+            let edge = tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0;
+            let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| {
+                (s.face, s.all_around, s.both_sides) = ("flat".into(), true, both);
+            });
+            build_weld(&s, &parts).unwrap_or_else(|e| panic!("{degrees} degrees, radius {outer}: {e}"))
+        };
+        let [outside, inside] = [outer, outer - 4.0].map(|r| volume_of(&weld(r, false).bodies));
+        let both = weld(outer, true);
+        assert_eq!(both.bodies.len(), 2, "{degrees} degrees, radius {outer}: {:?}", both.notices);
+        let sum = volume_of(&both.bodies);
+        assert!((sum - outside - inside).abs() < 1e-2, "{degrees} degrees, radius {outer}: {sum} of {outside} and {inside}");
+    }
 }
 
 /// W442 (B17-12): the eight foot edges of a leaning rounded box section, a Tangent Chain's, make the bead All
@@ -40258,6 +40316,25 @@ fn a_resistance_seam_is_marked_on_both_outer_faces() {
     }
 }
 
+/// W230: the reply of a fillet angle names the sentence on the two editions only under 60 degrees, not at 60, 120 or 121.
+#[test]
+fn an_angle_under_60_says_both_editions_in_the_reply_w230() {
+    let sentence = crate::weld_fillet::ANGLE_UNDER_EDITIONS;
+    for (degrees, under) in [(59.0, true), (60.0, false), (120.0, false), (121.0, false)] {
+        let n = WeldNotice::Fillet(crate::weld_fillet::FilletNotice::AngleOutsideStandard {
+            joint: 1,
+            degrees,
+            band: [60.0, 120.0],
+            source: crate::weld_fillet::FUSION_FACES,
+            zone: None,
+        });
+        let said = n.to_string();
+        assert_eq!(said.ends_with(sentence), under, "{degrees}°: {said}");
+        assert_eq!(said.contains(sentence), under, "{degrees}°: {said}");
+        assert!(said.contains("EN 1993-1-8:2024 6.3.2.1"), "{degrees}°: {said}");
+    }
+}
+
 /// W83: the builder's words — [`WeldNotice`]'s Display is the one source of what a weld's builder
 /// had to say: `weld.status` reports them, the Weld panel's notices section shows them. Every
 /// family's wording is pinned here: sizes in mm to two decimals, angles in degrees, a seam's corner
@@ -48678,4 +48755,27 @@ fn a_size_key_of_another_type_is_named() {
     let s = WeldSettings { weld_type: "plug".into(), size: [("z".to_owned(), 5.0)].into_iter().collect(), ..WeldSettings::default() };
     let why = s.validate().unwrap_err();
     assert!(why.starts_with("`size.z` is not a size of a plug weld: give "), "{why}");
+}
+
+/// A row of 40 holes of radius 2, 8 apart, on the joint's own line (#44336): the bead stops at each and
+/// goes on after it, 41 stretches of about 4 mm, as one body.
+#[test]
+fn a_fillet_along_a_long_row_of_holes_stops_at_each_and_goes_on() {
+    use crate::weld_fillet::FilletNotice::StopsAtGap;
+    let web = block([0.0, 10.0, 0.0], [340.0, 16.0, 20.0]);
+    let mut plate = block([0.0, 0.0, -6.0], [340.0, 25.0, 0.0]);
+    for i in 0..40 {
+        let hole = solidcraft_kernel::cylinder([14.0 + f64::from(i) * 8.0, 10.0, -7.0].into(), UP.into(), 2.0, 8.0).unwrap();
+        plate = solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+    }
+    let (wall, top) = ([6.0, 10.0, 10.0], [6.0, 5.0, 0.0]);
+    let line = vec![face("Base", face_at(&plate, UP, top), top), face("Web", face_at(&web, [0.0, -1.0, 0.0], wall), wall)];
+    let s = saved("fillet", &[("z", 6.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+    let got = build_weld(&s, &[("Base", &plate), ("Web", &web)]).unwrap();
+    // (each hole takes its width where a leg counts as off the plate, a little under 4 mm)
+    let laid = 340.0 - 40.0 * 3.995;
+    assert!((volume_of(&got.bodies) - 0.5 * 36.0 * laid).abs() < 0.5 * 36.0, "{}", volume_of(&got.bodies));
+    assert_eq!((got.bodies.len(), got.bodies[0].lumps().unwrap().len()), (1, 41));
+    let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: 41, length, .. }) if (length - laid).abs() < 1.0);
+    assert!(got.notices.iter().any(told), "{:?}", got.notices);
 }
