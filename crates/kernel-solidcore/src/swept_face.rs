@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::affine::directions_parallel;
 use cad_geom::axis_geom::is_square_to;
-use solidcore_record::brep::{Curve, Loop, Shell};
+use cad_geom::facing::{none_behind, opposed, ring_reach};
+use solidcore_record::brep::{Curve, Loop, Shell, Surface};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
@@ -67,9 +68,26 @@ pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// has them right.
 ///
 /// # Errors
-/// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
-/// ([`loses_a_piece`]), and the space the face swept cannot be trimmed, or a stop.
+/// A face ran through another face of `body`, or a piece of `body` or a hollow in it is lost in
+/// `moved` ([`loses_a_piece`], [`loses_a_hollow`]), and the space the face swept cannot be trimmed,
+/// or a stop.
 pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
+    settled_onto(op, body, faces, along, |plane| along.map_or(*plane, |along| plane.offset(along)), moved)
+}
+
+/// [`settled`] for faces that may be turned: `onto` gives the plane each comes to lie on from the one
+/// it lies on.
+///
+/// # Errors
+/// [`settled`]'s.
+pub(crate) fn settled_onto(
+    op: &str,
+    body: &Body,
+    faces: &[usize],
+    along: Option<f64>,
+    onto: impl Fn(&Plane) -> Plane,
+    moved: &Body,
+) -> Result<Option<Body>> {
     let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
     // A move of a body of separate pieces or with a hollow can lose the face it moves (#38145): where
     // the faces beside it run along the move, the way it should have gone counts too.
@@ -80,7 +98,9 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
     let swept: Vec<Option<Aabb3>> =
         flat.iter().map(|(f, plane)| swept_box(*f, before.as_deref()?, after.as_deref()?, moved, ways(*f, plane))).collect();
     let space = swept.iter().copied().collect::<Option<Vec<Aabb3>>>().map(|all| all.iter().fold(Aabb3::EMPTY, |space, one| space.union(one)));
-    let lost = several && loses_a_piece(body, faces, space.as_ref(), moved)?;
+    let moves = || flat.iter().map(|(f, plane)| (*f, *plane, onto(plane))).collect::<Vec<Move>>();
+    let hollow_lost = several && loses_a_hollow(body, &moves(), space.as_ref(), moved);
+    let lost = hollow_lost || several && loses_a_piece(body, faces, space.as_ref(), moved)?;
     let mut met: Vec<BTreeSet<usize>> =
         faces.iter().zip(&swept).map(|(&f, swept)| met_by(body, f, faces, before.as_deref(), swept.as_ref())).collect();
     if !lost && met.iter().all(BTreeSet::is_empty) {
@@ -106,6 +126,9 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
             Swept::Trimmed(made) => told = Some(*made),
             Swept::Untold => {}
         }
+    }
+    if hollow_lost {
+        return Err(KernelError::Invalid(format!("{op}: a hollow inside the body would be filled; try another distance or angle")));
     }
     if lost {
         return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; try another distance or angle")));
@@ -490,12 +513,219 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
     if body.shell_count() > 1 {
         let boxes: Option<Vec<Vec<Aabb3>>> = spaces.iter().map(|(swept, _)| swept.face_boxes()).collect();
         let space = boxes.map(|all| all.iter().flatten().fold(Aabb3::EMPTY, |space, one| space.union(one)));
-        if loses_a_piece(body, &faces, space.as_ref(), &made)? {
+        let moves: Vec<Move> = flat.iter().map(|(face, plane)| (*face, *plane, plane.offset(along))).collect();
+        if loses_a_hollow(body, &moves, space.as_ref(), &made) || loses_a_piece(body, &faces, space.as_ref(), &made)? {
             return Ok(Swept::Untold);
         }
     }
     let history = made.history().cloned();
     Ok(Swept::Trimmed(Box::new(crate::offset_backend::moved_faces(made, history, body, &faces))))
+}
+
+/// For each face of the body `result` was made from that is left in it, one face that is a piece of
+/// it. `None` without a history.
+fn faces_left(result: &Body) -> Option<BTreeMap<usize, usize>> {
+    let mut now = BTreeMap::new();
+    for (g, face) in result.history()?.faces.iter().enumerate() {
+        for origin in &face.origins {
+            if let FaceOrigin::Face { operand: 0, face } = origin {
+                now.entry(*face).or_insert(g);
+            }
+        }
+    }
+    Some(now)
+}
+
+/// A flat face that moves, the plane it lies on and the one it comes to lie on.
+type Move = (usize, Plane, Plane);
+
+/// Whether a closed hollow in `body` is lost in `result`, `body` with faces moved as `moves` says
+/// through `space`, the box round what they swept: no face of the hollow is left, though walls of
+/// it that moved did not close it ([`closes`]), or, where none of its walls moved, it reaches out of
+/// `space`. The body is then filled where it was empty. A hollow the move opens keeps the walls away
+/// from the opening. A `result` without a history counts as having it.
+fn loses_a_hollow(body: &Body, moves: &[Move], space: Option<&Aabb3>, result: &Body) -> bool {
+    let record = body.record();
+    // a region's shells after its first are the hollows in it
+    let hollows: Vec<Vec<usize>> = record
+        .material_regions()
+        .into_iter()
+        .filter_map(|region| record.regions.get(region))
+        .flat_map(|region| region.shells.iter().skip(1))
+        .filter_map(|&s| match record.shells.get(s as usize)? {
+            Shell::Faces { faces: skin, .. } => Some(skin.iter().map(|f| f.face as usize).collect()),
+            _ => None,
+        })
+        .collect();
+    if hollows.is_empty() {
+        return false;
+    }
+    let Some(now) = faces_left(result) else { return false };
+    let boxes = OnceCell::new();
+    hollows.iter().filter(|skin| !skin.is_empty() && !skin.iter().any(|f| now.contains_key(f))).any(|skin| {
+        let boxes = boxes.get_or_init(|| body.face_boxes()).as_deref();
+        let own: Vec<Move> = moves.iter().filter(|(f, ..)| skin.contains(f)).copied().collect();
+        if own.is_empty() { reaches_out_of(boxes, skin, space, body.tolerance()) } else { !closes(body, skin, &own, boxes) }
+    })
+}
+
+/// A wall of a hollow that is round more than one way, or free-form, by two bodies it lies in.
+struct CurvedWall {
+    /// The corners of its box, which reaches past it where it stands askew.
+    corners: Vec<Vec3>,
+    within: Within,
+}
+
+enum Within {
+    /// A ring ([`ring_reach`]), or a ball: a ring of radius 0.
+    Ring { center: Vec3, axis: Vec3, ring: f64, tube: f64 },
+    /// The hull of the points that control a free-form wall.
+    Hull(Vec<Vec3>),
+}
+
+/// The points that control a free-form `surface`, which lies in their hull. `None` for another one.
+fn control_hull(surface: &Surface) -> Option<Vec<Vec3>> {
+    match surface {
+        Surface::Spline { points, .. } => Some(points.iter().flatten().map(|&p| Vec3::from(p)).collect()),
+        Surface::RationalSpline { homogeneous, .. } => {
+            homogeneous.iter().flatten().map(|&[x, y, z, w]| (w > 0.0).then(|| Vec3::new(x, y, z) / w)).collect()
+        }
+        _ => None,
+    }
+}
+
+/// Whether the walls `moves` of the hollow with the faces `skin` close all of it: one of them, or
+/// two that meet, take the whole hollow behind them, and it is convex or lies in the space they
+/// sweep straight on. `false` where that can't be told. `boxes` are the boxes of the body's faces.
+fn closes(body: &Body, skin: &[usize], moves: &[Move], boxes: Option<&[Aabb3]>) -> bool {
+    let tol = body.tolerance();
+    let flat: Vec<Option<Plane>> = skin.iter().map(|&f| body.planar_face(f)).collect();
+    let mut points: Vec<Vec3> = Vec::new();
+    let mut curved: Vec<CurvedWall> = Vec::new();
+    for (&f, plane) in skin.iter().zip(&flat) {
+        if plane.is_some() {
+            points.extend(corners_of(body, f));
+            continue;
+        }
+        // (a wall that is straight one way reaches no farther than its edges, which are exact where
+        // its box may be wider than it is)
+        if body.record().faces.get(f).is_some_and(|face| matches!(face.surface, Surface::Cylinder { .. } | Surface::Cone { .. })) {
+            let Some(along) = edges_of(body, f).map(|e| edge_points(body, e, RIM_SAG)).collect::<Option<Vec<_>>>() else { return false };
+            points.extend(along.into_iter().flatten());
+            continue;
+        }
+        let Some(b) = boxes.and_then(|boxes| boxes.get(f)) else { return false };
+        let ends = [b.min, b.max];
+        let corners: Vec<Vec3> = ends.iter().flat_map(|x| ends.map(|y| (x, y))).flat_map(|(x, y)| ends.map(|z| Vec3::new(x.x, y.y, z.z))).collect();
+        let within = match crate::face_surface(body, f) {
+            Some(crate::FaceSurface::Sphere { center, radius }) => Some(Within::Ring { center, axis: Vec3::Z, ring: 0.0, tube: radius }),
+            Some(crate::FaceSurface::Torus { center, axis, major, minor }) => {
+                Some(Within::Ring { center, axis: axis.vec(), ring: major, tube: minor })
+            }
+            _ => body.record().faces.get(f).and_then(|face| control_hull(&face.surface)).map(Within::Hull),
+        };
+        match within {
+            Some(within) => curved.push(CurvedWall { corners, within }),
+            None => points.extend(corners),
+        }
+    }
+    // how far the point farthest ahead of two walls is, where the one counts `share` and the other
+    // the rest: a hollow between the two is closed where that is nothing for some share. With the
+    // curved walls by their boxes, by what else they lie in, and each by the nearer of the two
+    let ahead = |one: &Plane, two: &Plane, share: f64| {
+        let height = |p: &Vec3| one.height(*p) * share + two.height(*p) * (1.0 - share);
+        let farthest = |points: &[Vec3]| points.iter().map(height).fold(f64::NEG_INFINITY, f64::max);
+        let way = one.normal() * share + two.normal() * (1.0 - share);
+        let flat = farthest(&points);
+        curved.iter().fold([flat; 3], |[boxed, other, nearer], wall| {
+            let b = farthest(&wall.corners);
+            let o = match &wall.within {
+                Within::Ring { center, axis, ring, tube } => height(center) + ring_reach(way, *axis, *ring, *tube),
+                Within::Hull(points) => farthest(points),
+            };
+            [boxed.max(b), other.max(o), nearer.max(b.min(o))]
+        })
+    };
+    let behind = moves.iter().enumerate().any(|(i, (_, _, one))| {
+        let [.., alone] = ahead(one, one, 1.0);
+        alone <= tol
+            || moves.iter().skip(i + 1).filter(|(_, _, two)| opposed(one.normal(), two.normal())).any(|(_, _, two)| {
+                // (the first two are convex in the share, so the least value of each is found by
+                // narrowing; the third need not be)
+                (0..2).any(|by: usize| {
+                    let (mut low, mut high) = (0.0, 1.0);
+                    for _ in 0..HALVINGS {
+                        let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+                        if ahead(one, two, a)[by] <= ahead(one, two, b)[by] { high = b } else { low = a }
+                    }
+                    let [.., nearer] = ahead(one, two, f64::midpoint(low, high));
+                    nearer <= tol
+                })
+            })
+    });
+    if !behind {
+        return false;
+    }
+    is_convex(body, skin)
+        || boxes.is_some_and(|boxes| {
+            let swept = moves.iter().filter_map(|(f, from, to)| {
+                let (mut all, way) = (*boxes.get(*f)?, from.normal() * to.height(from.origin));
+                let (min, max) = (all.min - way, all.max - way);
+                all.add(min);
+                all.add(max);
+                Some(all)
+            });
+            let swept = swept.fold(Aabb3::EMPTY, |all, one| all.union(&one)).inflated(tol);
+            points.iter().chain(curved.iter().flat_map(|wall| &wall.corners)).all(|p| swept.contains(*p))
+        })
+}
+
+/// Whether the hollow of `body` with the faces `skin` is convex: seen from each point of its edges,
+/// all of them lie on the empty side of the wall there. `false` where a wall can't be asked at any
+/// point of its edges: at a ball's pole it can't, but beside it.
+fn is_convex(body: &Body, skin: &[usize]) -> bool {
+    let tol = body.tolerance();
+    let along = |e: usize| Some((e, edge_points(body, e, EDGE_SAG)?));
+    let Some(edges) = skin.iter().flat_map(|&f| edges_of(body, f)).map(along).collect::<Option<BTreeMap<usize, Vec<Vec3>>>>() else {
+        return false;
+    };
+    skin.iter().all(|&f| {
+        let at: Vec<(usize, Vec3)> = edges_of(body, f).filter_map(|e| edges.get(&e)).flatten().map(|&p| (f, p)).collect();
+        let Ok(normals) = body.face_normals_at(&at) else { return false };
+        // (a normal points out of the material, which is into the hollow)
+        let mut asked = at.iter().zip(&normals).filter_map(|((_, p), normal)| Some((*p, (*normal)?))).peekable();
+        asked.peek().is_some() && asked.all(|(p, n)| none_behind(p, n, edges.values().flatten(), tol))
+    })
+}
+
+/// Points along the edge `e` of `body`, which lies within `sag` of the chords between them.
+fn edge_points(body: &Body, e: usize, sag: f64) -> Option<Vec<Vec3>> {
+    crate::body::edge_points(body.record().edges.get(e)?, sag).ok()
+}
+
+/// How far a curved edge may lie off the chords between the points [`is_convex`] looks at, in mm.
+const EDGE_SAG: f64 = 0.1;
+
+/// The same where [`closes`] asks how far a wall reaches, in mm.
+const RIM_SAG: f64 = 1e-4;
+
+/// How often [`closes`] narrows the shares of two walls: to 1e-7 of them.
+const HALVINGS: usize = 40;
+
+/// The edges round the face `f` of `body`.
+fn edges_of(body: &Body, f: usize) -> impl Iterator<Item = usize> + '_ {
+    let loops = body.record().faces.get(f).into_iter().flat_map(|face| &face.loops);
+    let edges = loops.flat_map(|lp| match lp {
+        Loop::Edges { edges } => edges.as_slice(),
+        Loop::Vertex { .. } => &[],
+    });
+    edges.map(|e| e.edge as usize)
+}
+
+/// The corners of the face `f` of `body`, once for each edge that ends there.
+fn corners_of(body: &Body, f: usize) -> impl Iterator<Item = Vec3> + '_ {
+    let ends = edges_of(body, f).filter_map(|e| body.record().edges.get(e)).flat_map(|e| e.vertices);
+    ends.filter_map(|v| body.vertex_point(v as usize))
 }
 
 /// Whether a piece of `body` (a region of material, with the hollows in it) is lost in `result`,
@@ -508,16 +738,7 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
 /// # Errors
 /// A stop.
 pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>, result: &Body) -> Result<bool> {
-    let Some(history) = result.history() else { return Ok(false) };
-    // for each face of `body` left in `result`, one that is a piece of it
-    let mut now: BTreeMap<usize, usize> = BTreeMap::new();
-    for (g, face) in history.faces.iter().enumerate() {
-        for origin in &face.origins {
-            if let FaceOrigin::Face { operand: 0, face } = origin {
-                now.entry(*face).or_insert(g);
-            }
-        }
-    }
+    let Some(now) = faces_left(result) else { return Ok(false) };
     let record = body.record();
     let boxes = OnceCell::new();
     // for each piece, its faces that are left and did not move, each with what is left of it

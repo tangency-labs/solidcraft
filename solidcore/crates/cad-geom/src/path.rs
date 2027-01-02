@@ -210,6 +210,24 @@ pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
     center + v * c + cross3(k, v) * s + k * (crate::vector::dot(k.into(), v.into()) * (1.0 - c))
 }
 
+/// `plane` turned by `angle` about the line through `center` along `axis` (any length). `None` for an
+/// axis of no length, or numbers that are not finite.
+#[must_use]
+pub fn plane_turned(plane: &Plane, center: Vec3, axis: Vec3, angle: f64) -> Option<Plane> {
+    let axis = Vec3::from(crate::vector::unit(axis.into())?);
+    let turned = Plane {
+        origin: rotate_about(plane.origin, center, axis, angle),
+        x: rotate_about(plane.x, Vec3::ZERO, axis, angle),
+        y: rotate_about(plane.y, Vec3::ZERO, axis, angle),
+    };
+    let numbers = [turned.origin, turned.x, turned.y].map(<[f64; 3]>::from);
+    numbers
+        .iter()
+        .flatten()
+        .all(|x| x.is_finite())
+        .then_some(turned)
+}
+
 impl PathSpan {
     /// The segment made longer along its own curve by `before` mm at its start and `after` mm at
     /// its end: an arc turned further about its axis, a free-form span carried on past its
@@ -1830,6 +1848,26 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// The plane x = 2, looking along X, turned a quarter about the upright line through (0, 1)
+    /// looks along Y from y = 3; an axis of no length turns nothing.
+    #[test]
+    fn a_plane_turns_about_a_line() {
+        use crate::vec_geom::Vec3Geom as _;
+
+        let side = Plane {
+            origin: Vec3::new(2.0, 1.0, 5.0),
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let center = Vec3::new(0.0, 1.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 7.0);
+        let turned = plane_turned(&side, center, up, std::f64::consts::FRAC_PI_2).unwrap();
+        assert!((turned.origin - Vec3::new(0.0, 3.0, 5.0)).len() < 1e-12);
+        assert!((turned.x + Vec3::X).len() < 1e-12);
+        assert!((turned.y - Vec3::Z).len() < 1e-12);
+        assert!(plane_turned(&side, center, Vec3::ZERO, 1.0).is_none());
+    }
 
     /// A square of side 20 closes with a corner where it starts at a corner; drawn to start 0.5
     /// along a side it closes running straight on, and a half circle and its diameter closed at

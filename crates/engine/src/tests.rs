@@ -8158,6 +8158,7 @@ mod torus_junction_saved;
 mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod touching_holes_saved;
+mod transform_face_keeps_a_hollow_saved;
 mod transform_face_through_saved;
 mod trim_further_side;
 mod trim_past_a_sharp_corner_saved;
