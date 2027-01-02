@@ -6537,6 +6537,38 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #46277: on a busy machine an import's parts may be measured before their check gets a core to
+    /// run on, as `solidcraft-cli eval` measures them beside it. The check finds the corner off its
+    /// edges all the same, and the import names the part. Holding the check until the measure is done
+    /// makes that order certain.
+    #[test]
+    fn an_imported_part_measured_before_its_check_runs_is_still_named() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-46277-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bent.step");
+        // A name of its own, so no other test's ended check is taken.
+        let step = include_str!("../tests/fixtures/bent-wall-one-corner-off.step");
+        assert_eq!(step.matches("'Wall'").count(), 1);
+        std::fs::write(&path, step.replace("'Wall'", "'WallMeasured'")).unwrap();
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut s = Session::default();
+        s.set_answers_import_checks(false);
+        let id = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))["feature"].as_u64().unwrap();
+        for b in &s.model.state().bodies {
+            solidcraft_kernel::measure(&b.body).unwrap();
+        }
+        let checks = s.model.result(id).and_then(|r| r.import_report.as_ref()).expect("the import's report").checks.clone();
+        assert!(checks.is_running(), "the check waits");
+        drop(open);
+        assert!(checks.wait().is_some(), "the check ends");
+        s.settle_import_checks();
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains("solid 'WallMeasured': needs repair before it can be modelled: SMLib's check fails it: "), "{warning}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #36200: SMLib's check of the parts can end after one was repaired. What it finds of that part
     /// as it was read is not said any more; what it finds of the others is.
     #[test]

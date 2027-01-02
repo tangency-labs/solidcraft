@@ -49,6 +49,25 @@ fn box_end_to_end() {
     assert!((c.volume(1e-7).unwrap() - 6000.0).abs() < 1e-6);
 }
 
+/// A copy as made is given of a body its record gave, until something raises a tolerance of it, and
+/// of no body made another way, a copy among them (#46277).
+#[test]
+fn a_copy_as_made_is_given_only_of_a_body_still_as_its_record_gave_it() {
+    let cylinder = Brep::make_cylinder([0.0; 3], 4.0, 10.0).unwrap();
+    assert!(cylinder.copy_as_made().unwrap().is_none(), "no record gave it");
+    let record = cylinder.to_native().unwrap();
+    for made in [Brep::from_record(&record, true), Brep::from_record_enclosing_first(&record, true), Brep::from_proven_shell_order(&record)] {
+        let made = made.unwrap();
+        let copy = made.copy_as_made().unwrap().expect("as made");
+        assert_eq!(copy.counts().unwrap(), made.counts().unwrap());
+        assert!(copy.copy_as_made().unwrap().is_none(), "no record gave the copy");
+        assert!(made.copy_as_made().unwrap().is_some(), "copying writes nothing");
+        let edge = made.core().own_order().edges[0];
+        made.core().lock().edge_mut(edge).unwrap().tolerance *= 2.0;
+        assert!(made.copy_as_made().unwrap().is_none(), "written to");
+    }
+}
+
 #[test]
 fn bad_arguments_are_errors() {
     assert_eq!(Brep::make_box([0.0; 3], [1.0, -1.0, 1.0]).unwrap_err(), Error::Argument);
@@ -193,6 +212,7 @@ const ANSWERING: &[&str] = &[
     "read",
     "write",
     "try_clone",
+    "copy_as_made",
     "transformed",
     "turned_ball",
     "volume",
@@ -407,6 +427,7 @@ fn every_entry_point_answers() {
     says("write", a.write(&path, false));
     says("read", Brep::read(&path, false));
     says("try_clone", a.try_clone());
+    says("copy_as_made", a.copy_as_made());
     says("transformed", a.transformed(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
     says("turned_ball", a.turned_ball(solidcore_ops::session::BallTurn::First));
     let ball = says("make_sphere", Brep::make_sphere([0.0; 3], 5.0));

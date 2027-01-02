@@ -1257,7 +1257,9 @@ pub(crate) fn with_check_refused<T>(f: impl FnOnce() -> T) -> T {
 ///
 /// The check runs on a copy of the body's SMLib form, which it owns, so the token over this
 /// thread's work stops it ([`solidcraft_smlib::Brep::check_owned`]), as it stops a feature's
-/// detached check ([`KeptCheck`]): an import stopped part way stops in the check too.
+/// detached check ([`KeptCheck`]): an import stopped part way stops in the check too. The copy is
+/// of the form as the body's record gives it ([`Body::smlib_as_read`]): an import's parts may be
+/// measured while their check waits for a core, and the check still finds what it would have.
 ///
 /// A body its design's own kernel holds is checked by that kernel, where it has a check
 /// ([`Body::its_kernels_alone`]).
@@ -1282,8 +1284,7 @@ pub fn failing_check(body: &Body) -> Result<Checked> {
     {
         return Ok(ran(check_failure_of(&known)));
     }
-    let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
-    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
+    let check = body.smlib_as_read()?.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     let failure = check_failure_of(&check);
     know(body, |k| k.check = Some(check));
     Ok(ran(failure))

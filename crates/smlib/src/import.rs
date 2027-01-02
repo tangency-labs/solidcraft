@@ -872,8 +872,10 @@ impl crate::Brep {
     pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::Result<Self> {
         let arrays = arrays(record, true).map_err(crate::Error::Record)?;
         let (body, proven, written_cylinders) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
-        let rebuilt =
-            Self { enclosing_shell_order_proven: proven, written_cylinders, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
+        let rebuilt = Self { enclosing_shell_order_proven: proven, written_cylinders, ..Self::made_core(body) }
+            .adopt(record)
+            .and_then(|b| b.sided(&arrays))
+            .map(Self::noted_as_made);
         crate::trace::imported(&rebuilt, record, true, false);
         rebuilt
     }
@@ -889,7 +891,8 @@ impl crate::Brep {
     pub fn from_record_unchecked(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<crate::Brep> {
         let r = arrays(brep, trusted)
             .map_err(crate::Error::Record)
-            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
+            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)))
+            .map(Self::noted_as_made);
         crate::trace::imported(&r, brep, trusted, false);
         r
     }
@@ -916,7 +919,8 @@ impl crate::Brep {
     pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
         let r = arrays(brep, trusted)
             .map_err(crate::Error::Record)
-            .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+            .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)))
+            .map(Self::noted_as_made);
         crate::trace::imported(&r, brep, trusted, false);
         r
     }

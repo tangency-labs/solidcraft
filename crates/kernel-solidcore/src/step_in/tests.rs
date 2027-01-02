@@ -12256,6 +12256,100 @@ fn a_waiter_stopped_by_its_own_token_leaves_the_deferred_checks() {
     assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
 }
 
+/// A run of the checks that fails in the kernel outside any one check keeps what it found, and says
+/// of the parts it has not checked that it could not, never that they are sound (#46277).
+#[test]
+fn checks_that_fail_as_a_whole_say_so_of_the_parts_left() {
+    let part = box_solid(Vec3::ZERO, Vec3::new(4.0, 5.0, 6.0)).unwrap();
+    let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let _defer = DeferredHere::on();
+    let (jobs, heals) = part_jobs(&part, &[IDENTITY, stretch]);
+    let [_, left] = &jobs[..] else { panic!("two parts to check") };
+    let want = format!("{}: needs repair before it can be modelled: SMLib's check could not run: it failed in the kernel", left.what);
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    let ImportCheckWait::Finished(issues) = fail_after_one_part(&checks) else { panic!("the run ends") };
+    let said: Vec<(IssueKind, &str)> = issues.iter().map(|i| (i.kind, i.detail.as_str())).collect();
+    assert_eq!(said, [(IssueKind::NeedsRepair, want.as_str())], "the first part passed its check");
+}
+
+/// Waits for deferred checks as a command does, and fails once the first part is checked.
+fn fail_after_one_part(checks: &ImportChecks) -> ImportCheckWait {
+    let mut asked = 0;
+    checks.wait_until(|| {
+        asked += 1;
+        assert!(asked < 2, "a failure between two parts' checks (made by the test)");
+        false
+    })
+}
+
+/// An import whose checks failed as a whole is not kept in the store: kept, it would come back with
+/// that for good, and its parts would never be checked (#46277). The next read checks them.
+#[test]
+fn an_import_whose_checks_failed_as_a_whole_is_checked_again_when_read_again() {
+    let text = boxes_step(2, "failed as a whole");
+    let store = Arc::new(MemoryStore::default());
+    let read = || {
+        super::forget_recent_step_imports();
+        super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap()
+    };
+    let _defer = DeferredHere::on();
+    let first = read();
+    let ImportCheckWait::Finished(issues) = fail_after_one_part(&first.report.checks) else { panic!("the run ends") };
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    super::wait_for_kept_imports();
+    assert!(store.entries.lock().unwrap().is_empty(), "the failed run is not kept");
+    drop(first);
+    let again = read();
+    assert_eq!(again.report.checks.wait().as_deref(), Some(&Vec::new()), "both parts pass");
+    store.wait_for(1);
+}
+
+/// An import whose checks were cancelled, or failed as a whole, is not taken from the recent reads
+/// again, which would leave its parts unchecked for as long as they hold it: the next read of the
+/// text checks them.
+#[test]
+fn an_import_whose_checks_were_cancelled_or_failed_is_not_a_recent_read() {
+    // what the cache holds is asserted below: no other test's read pushes ours out meanwhile
+    let _cache = super::recent_for_tests::hold();
+    let _defer = DeferredHere::on();
+    for what in ["cancelled", "failed"] {
+        let text = boxes_step(2, &format!("{what}, then read again"));
+        let first = step_import_shared(&text).unwrap();
+        assert!(Arc::ptr_eq(&first, &step_import_shared(&text).unwrap()), "{what}: one read while its checks wait");
+        if what == "cancelled" {
+            first.report.checks.cancel();
+        } else {
+            fail_after_one_part(&first.report.checks);
+        }
+        let again = step_import_shared(&text).unwrap();
+        assert!(!Arc::ptr_eq(&first, &again), "{what}: read again");
+        assert_eq!(again.report.checks.wait().as_deref(), Some(&Vec::new()), "{what}: both parts pass");
+        assert!(Arc::ptr_eq(&again, &step_import_shared(&text).unwrap()), "{what}: the checked read is the one held now");
+    }
+}
+
+/// The wall's faces lack trims and one corner of it lies off its edges. A measure makes the trims
+/// on the form every use of the body shares, and raises tolerances over that gap with them, so a
+/// check of that form passes. The part's check finds what it finds of a part nothing was asked of:
+/// an import's parts may be measured before their check gets a core to run on (#46277).
+#[test]
+fn a_part_measured_before_its_check_fails_it_all_the_same() {
+    use crate::validation::{Checked, failing_check};
+    let read = step_import(include_str!("../../../engine/src/tests/fixtures/bent-wall-one-corner-off.step")).unwrap();
+    let record = read.bodies[0].body.record().clone();
+    let part = || Body::from_record(record.clone()).unwrap();
+    let first = failing_check(&part()).unwrap();
+    assert!(matches!(first, Checked::Failed(_)), "{first:?}");
+
+    let measured = part();
+    crate::measure_mass(&measured).unwrap();
+    let shared = measured.smlib().unwrap();
+    let hidden = shared.try_clone().unwrap().check_owned(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(hidden.is_valid(), "the measure covers the gap on the shared form: {hidden}");
+    assert_eq!(failing_check(&measured).unwrap(), first);
+    assert!(Arc::ptr_eq(&shared, &measured.smlib().unwrap()), "the check's own form is not kept");
+}
+
 /// The model that shows an import may let its bodies' kernel forms go before their deferred
 /// checks run (#19629). The checks and the heal run on the forms the read left, as they would
 /// have in the read, not on forms made again from the record, which are not always the same

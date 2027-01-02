@@ -108,6 +108,11 @@ const REBUILD_FACES: &str =
     "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
 
 impl Outcome {
+    /// A check that ended in a panic.
+    fn failed_in_the_kernel() -> Outcome {
+        Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())
+    }
+
     /// Why the part needs repair, worded for the warning; `None` when it passes or was stopped.
     /// The advice on edges too far off their faces comes from the check's own verdict, never from
     /// the gaps the reader notes (#37379).
@@ -353,6 +358,10 @@ struct Settled {
     stopped: bool,
     /// The bodies whose parts were healed (none when stopped).
     heals: Option<Arc<ImportHeals>>,
+    /// The run failed in the kernel outside any one check ([`gave_up`]): it is told of, and kept
+    /// neither in the import store ([`Ended::of`]) nor in a design's saved model
+    /// ([`ImportChecks::gave_up`]), so the parts are checked when the file is read next.
+    gave_up: bool,
 }
 
 /// Heal what the checks of `jobs` fail ([`heal_parts`]) and say what they found: the issues of
@@ -398,7 +407,15 @@ fn settled_as(
         }
     }
     let heals = if stopped { None } else { healed };
-    Settled { issues: Arc::new(issues), stopped, heals }
+    Settled { issues: Arc::new(issues), stopped, heals, gave_up: false }
+}
+
+/// What a run of `jobs` that failed in the kernel outside any one check found: what the checks that
+/// had ended say (`found`, in job order), and of every other part that its check could not run, as
+/// it is not known to be sound (#46277). Nothing is healed.
+fn gave_up(jobs: &[Job], found: &[Outcome]) -> Settled {
+    let outcomes: Vec<Outcome> = (0..jobs.len()).map(|k| found.get(k).cloned().unwrap_or_else(Outcome::failed_in_the_kernel)).collect();
+    Settled { gave_up: true, ..settled_as(jobs, &outcomes, HashMap::new(), None, false) }
 }
 
 /// Check `jobs` on up to `workers` threads, under the validation mode `scope`, under `over` too
@@ -415,8 +432,10 @@ fn run(
     // A test that holds the runs open ([`ImportChecks::hold_open_for_tests`]) lets this one end.
     drop(HOLD_OPEN.read().unwrap_or_else(PoisonError::into_inner));
     shared.begin(ImportCheckStage::Checking, jobs.len());
+    // What the checks found, for a run that fails after them, in the heal.
+    let found: Mutex<Vec<Outcome>> = Mutex::default();
     // Whatever happens here, a waiter is woken: a panic outside the per-check guard ends the run
-    // as stopped (its list incomplete) instead of leaving `wait` blocked.
+    // saying so of the parts ([`gave_up`]) instead of leaving `wait` blocked.
     let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         solidcraft_smlib::stop::scoped(over, || {
             own.within(|| {
@@ -428,7 +447,7 @@ fn run(
                             outcome
                         })
                         .into_iter()
-                        .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
+                        .map(|o| o.unwrap_or_else(Outcome::failed_in_the_kernel))
                         .collect::<Vec<_>>()
                     };
                     let ahead = Ahead::default();
@@ -457,12 +476,13 @@ fn run(
                         }
                         None => checked(),
                     };
+                    found.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&outcomes);
                     settle(jobs, outcomes, heals, workers, Some(shared), &ahead)
                 })
             })
         })
     }));
-    let mut settled = settled.unwrap_or_else(|_| Settled { issues: Arc::default(), stopped: true, heals: None });
+    let mut settled = settled.unwrap_or_else(|_| gave_up(jobs, &found.lock().unwrap_or_else(PoisonError::into_inner)));
     // A Cancel can arrive after the last check returned but before this settlement: the run is
     // stopped, and nothing it found is kept.
     if shared.stop.is_stopped() {
@@ -550,8 +570,7 @@ impl Deferred {
                     // As `run`'s `map_on_threads` checks it: guarded, under the caller's scopes.
                     Some(job) => {
                         let outcome = crate::par::map_on_threads(std::slice::from_ref(job), 1, check).pop().flatten();
-                        self.outcomes
-                            .push(outcome.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())));
+                        self.outcomes.push(outcome.unwrap_or_else(Outcome::failed_in_the_kernel));
                         shared.item_finished();
                     }
                     // Every job checked: what `settle` does next, a part at a time.
@@ -580,8 +599,10 @@ impl Deferred {
                         shared.item_finished();
                     }
                     None => {
-                        let (notes, healed, stopped) = healed_parts(&self.jobs, &mut self.outcomes, items, std::mem::take(done));
-                        return Some(settled_as(&self.jobs, &self.outcomes, notes, healed, stopped));
+                        // A copy: a part passes once healed, which a run that fails here has not done.
+                        let mut outcomes = self.outcomes.clone();
+                        let (notes, healed, stopped) = healed_parts(&self.jobs, &mut outcomes, items, std::mem::take(done));
+                        return Some(settled_as(&self.jobs, &outcomes, notes, healed, stopped));
                     }
                 },
             }
@@ -625,13 +646,17 @@ fn keep_deferred(runs: &mut Vec<(u64, std::sync::Weak<Shared>)>) {
 pub(super) enum Ended {
     /// It ran to the end: what it found, and the parts it healed.
     Found { issues: Arc<Vec<ImportIssue>>, heals: Option<Arc<ImportHeals>> },
-    /// A token stopped it: what it found is not complete.
+    /// A token stopped it, or it failed in the kernel: what it found is not complete.
     Stopped,
 }
 
 impl Ended {
     fn of(settled: &Settled) -> Ended {
-        if settled.stopped { Ended::Stopped } else { Ended::Found { issues: settled.issues.clone(), heals: settled.heals.clone() } }
+        if settled.stopped || settled.gave_up {
+            Ended::Stopped
+        } else {
+            Ended::Found { issues: settled.issues.clone(), heals: settled.heals.clone() }
+        }
     }
 }
 
@@ -748,8 +773,8 @@ impl Shared {
 
     /// Run the deferred checks a part at a time while `more` says so (one part at least), as
     /// [`run`] runs them: under the caller's token given when they started, the run's own, and the
-    /// validation mode and rigor they started under, a panic ending the run as stopped. Whether
-    /// they have ended (also when none were deferred).
+    /// validation mode and rigor they started under, a panic ending the run as one that gave up
+    /// ([`gave_up`]). Whether they have ended (also when none were deferred).
     fn run_deferred(&self, more: &mut dyn FnMut() -> bool) -> bool {
         let taken = self.deferred.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(mut deferred) = taken else { return true };
@@ -769,7 +794,7 @@ impl Shared {
                 *self.deferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(deferred);
                 return false;
             }
-            Err(_) => Settled { issues: Arc::default(), stopped: true, heals: None },
+            Err(_) => gave_up(&deferred.jobs, &deferred.outcomes),
         };
         // As in `run`: a Cancel after the last part is a stopped run, nothing it found kept.
         if self.stop.is_stopped() {
@@ -892,7 +917,7 @@ impl ImportChecks {
     /// an import kept with what its check found ([`super::store`]).
     pub(super) fn ended(issues: Vec<ImportIssue>, bodies: Vec<HealedBody>) -> ImportChecks {
         let heals = (!bodies.is_empty()).then(|| Arc::new(heals_of(bodies)));
-        ImportChecks::shared(Some(Settled { issues: Arc::new(issues), stopped: false, heals })).0
+        ImportChecks::shared(Some(Settled { issues: Arc::new(issues), stopped: false, heals, gave_up: false })).0
     }
 
     /// Checks still running until the returned function ends them, finding `issues`: for
@@ -903,7 +928,7 @@ impl ImportChecks {
         (checks, move |issues: Vec<ImportIssue>| {
             // Cancelled is cancelled, as a real run's token leaves it: its findings are not kept.
             let stopped = shared.stop.is_stopped();
-            shared.finish(Settled { issues: Arc::new(issues), stopped, heals: None })
+            shared.finish(Settled { issues: Arc::new(issues), stopped, heals: None, gave_up: false })
         })
     }
 
@@ -1014,6 +1039,12 @@ impl ImportChecks {
     /// The checks ended stopped by a token: their list is not complete.
     pub fn stopped(&self) -> bool {
         self.0.as_ref().and_then(|h| h.0.settled()).is_some_and(|s| s.stopped)
+    }
+
+    /// The run failed in the kernel part way, outside any one check: what it found says so of the
+    /// parts it had not checked, none was healed, and a later run may find more.
+    pub fn gave_up(&self) -> bool {
+        self.0.as_ref().and_then(|h| h.0.settled()).is_some_and(|s| s.gave_up)
     }
 
     /// No part was checked (none to check, or the report was read from a saved design).
@@ -1159,7 +1190,7 @@ mod tests {
         assert!(checks.cancelling());
         assert_eq!(checks.progress().map(|p| p.cancelled), Some(true));
         assert!(checks.is_running(), "the worker finishes its step first");
-        shared.finish(Settled { issues: Arc::default(), stopped: true, heals: None });
+        shared.finish(Settled { issues: Arc::default(), stopped: true, heals: None, gave_up: false });
         assert!(!checks.is_running());
         assert_eq!(checks.progress(), None, "an ended run has no progress");
     }

@@ -513,6 +513,9 @@ pub struct Brep {
     enclosing_shell_order_proven: bool,
     /// A face was read on its written cylinder over a found one ([`Brep::reads_written_cylinders`]).
     written_cylinders: bool,
+    /// solidcore's body as the record it was made from gave it ([`Brep::copy_as_made`]); `None` for
+    /// a body made another way, a copy among them. Boxed, as few bodies have one.
+    as_made: Option<Box<solidcore_ops::body::BodyStamp>>,
     /// The body's number in a trace ([`trace`]).
     id: u64,
 }
@@ -526,7 +529,7 @@ impl std::fmt::Debug for Brep {
 impl Brep {
     /// A body solidcore made.
     fn made_core(body: core::Body) -> Brep {
-        Brep { body, enclosing_shell_order_proven: false, written_cylinders: false, id: trace::next_id() }
+        Brep { body, enclosing_shell_order_proven: false, written_cylinders: false, as_made: None, id: trace::next_id() }
     }
 
     /// solidcore's body.
@@ -556,6 +559,26 @@ impl Brep {
         let r = core::transform::copy(self.core()).map(Brep::made_core);
         trace::made("copy", &[self], &r, || serde_json::json!({}));
         r
+    }
+
+    /// This body, just made from a record, noted as it is now for [`Brep::copy_as_made`]. Called
+    /// last: a write after it would make the body look written to.
+    fn noted_as_made(mut self) -> Brep {
+        self.as_made = Some(Box::new(self.core().stamp()));
+        self
+    }
+
+    /// [`Brep::try_clone`] of a body made from a record ([`Brep::from_record`]), as the record
+    /// gave it: `None` when something was written to it since (a measure makes the UV trims a face
+    /// lacks, and raises tolerances with them), or when it was made another way.
+    pub fn copy_as_made(&self) -> Result<Option<Brep>> {
+        let unwritten = || self.as_made.as_ref().is_some_and(|made| **made == self.core().stamp());
+        if !unwritten() {
+            return Ok(None);
+        }
+        let copy = self.try_clone()?;
+        // Asked again: another thread may have written to the body before the copy was made.
+        Ok(unwritten().then_some(copy))
     }
 
     /// Runs `f` with this body, as it is now, told checked: SMLib's whole check of it passed

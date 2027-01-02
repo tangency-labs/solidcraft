@@ -1064,7 +1064,8 @@ impl Model {
     ///
     /// An import whose SMLib check of its parts is still running is saved with what the check
     /// found: this waits for it ([`Self::saved_now`] does not). `None` when the check healed a
-    /// part: the states are of the import as first shown ([`PendingChecks::settle`]).
+    /// part: the states are of the import as first shown. Nor is there one when it was cancelled or
+    /// failed part way ([`PendingChecks::settle`]).
     pub fn saved(&self, doc: &Document) -> Option<SavedModel> {
         let (mut saved, pending) = self.saved_now(doc)?;
         pending.settle(&mut saved).then_some(saved)
@@ -1345,16 +1346,20 @@ impl PendingChecks {
     }
 
     /// Wait for the checks and write what they found into `saved`'s feature records: each
-    /// import's report and warning as an import that waited for its check has them. A check a
-    /// token stopped leaves its record as it was.
+    /// import's report and warning as an import that waited for its check has them.
     ///
     /// Returns whether `saved` stands: not when a check healed a part that the saved states do
     /// not yet carry ([`kernel::ImportChecks::heals`]), since its states hold the import as it
     /// was first shown, and the model evaluates it again as its healed bodies (with other
-    /// fingerprints). `saved` is then left as it was.
+    /// fingerprints). Nor when a check was cancelled, or failed in the kernel part way
+    /// ([`kernel::ImportChecks::gave_up`]): a design opened with that model would never check the
+    /// parts left. `saved` is then left as it was.
     #[must_use]
     pub fn settle(self, saved: &mut SavedModel) -> bool {
-        if self.0.iter().any(|(_, known, report)| report.settled().is_some() && report.checks.heals().is_some_and(|h| *known != Some(h.digest()))) {
+        let complete = |known: &Option<u64>, checks: &kernel::ImportChecks| {
+            checks.wait().is_some() && !checks.gave_up() && checks.heals().is_none_or(|h| *known == Some(h.digest()))
+        };
+        if !self.0.iter().all(|(_, known, report)| complete(known, &report.checks)) {
             return false;
         }
         for (k, _, report) in self.0 {

@@ -2483,6 +2483,21 @@ impl Body {
         }
     }
 
+    /// The SMLib form as the record gives it, the caller's own: for a check, whose answer must not
+    /// depend on what was asked of the body before. A question asked of the shared form
+    /// ([`Body::smlib`]) may make the trims a face lacks there, and raise tolerances with them
+    /// over the gaps the check is to find (#46277). So this is a copy of the shared form while
+    /// nothing wrote to it, else one of a form made from the record again, as
+    /// [`Body::ops_body_as_read`] is of the solidcore-ops form. A copy of either: a check names
+    /// the edges by their numbers in the copy it runs on.
+    pub(crate) fn smlib_as_read(&self) -> Result<solidcraft_smlib::Brep> {
+        if let Some(own) = self.own() {
+            return own.smlib_as_read();
+        }
+        let again = || solidcraft_smlib::stop::unstoppable(|| self.smlib_import()).and_then(|form| form.try_clone());
+        self.smlib()?.copy_as_made().and_then(|copy| copy.map_or_else(again, Ok)).map_err(|e| crate::smlib_error("SMLib copy", e))
+    }
+
     /// Lets go of the body's kernel forms, its SMLib form ([`Body::smlib`]) and its
     /// solidcore-ops form ([`Body::ops_body`]): the kernel's own topology of it and everything
     /// its operations kept there (curve and surface caches, analyses), several times the

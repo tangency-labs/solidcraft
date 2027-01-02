@@ -8618,7 +8618,7 @@ fn a_save_while_an_import_is_checked_keeps_no_model_and_does_not_wait() {
 }
 
 /// The operations panel's Cancel of an import's check: its run ends stopped, nothing it found
-/// is kept (the import stays as read, and is checked again when it is evaluated), and it is not
+/// is kept (the import stays as read, and is checked again when its file is read), and it is not
 /// shown as a warning or a repair.
 #[test]
 fn a_cancelled_import_check_keeps_nothing_it_found() {
@@ -8643,12 +8643,46 @@ fn a_cancelled_import_check_keeps_nothing_it_found() {
     };
     end(vec![issue]);
     assert!(!model.checking_imports());
+    assert!(model.saved(&doc).is_none(), "a save that waited for the check keeps no model");
     model.settle_import_checks();
     let r = model.result(import).expect("the import is still there");
     assert!(r.import_report.as_ref().is_none_or(|i| i.issues.is_empty()), "nothing it found is kept: {:?}", r.import_report);
     assert!(r.warning.as_deref().is_none_or(|w| !w.contains("would need repair")), "{:?}", r.warning);
-    assert!(r.stale, "the import is evaluated again, so a replacement check runs");
+    assert!(r.stale, "the import is not current until it is checked");
     assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+}
+
+/// An import's check that fails in the kernel between two parts says so of the part it has not
+/// checked, and no model is saved with that: a design opened with it would never check the part.
+#[test]
+fn a_model_whose_import_check_failed_part_way_is_not_saved() {
+    let doc = placed_imports(1);
+    let import = doc.features[0].id;
+    let FeatureKind::Import { step, .. } = &doc.features[0].kind else { panic!("an import") };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.saved(&doc).is_some(), "saved once its parts are checked");
+    // The import's text read anew (the line after its end makes it another text), its check failing
+    // after one part.
+    let deferred = kernel::ImportChecks::defer_on_this_thread(true);
+    let read = kernel::step_import_shared(&format!("{step}\n"));
+    kernel::ImportChecks::defer_on_this_thread(deferred);
+    let read = read.unwrap();
+    let mut asked = 0;
+    read.report.checks.wait_until(|| {
+        asked += 1;
+        assert!(asked < 2, "a failure between two parts' checks (made by the test)");
+        false
+    });
+    assert!(read.report.checks.gave_up());
+    let at = model.results.iter().position(|r| r.id == import).unwrap();
+    model.results[at].import_report = Some(Arc::new(read.report.clone()));
+    assert!(model.saved(&doc).is_none(), "a save that waited for the check keeps no model");
+    model.settle_import_checks();
+    let r = &model.results[at];
+    assert!(r.warning.as_deref().is_some_and(|w| w.contains("SMLib's check could not run")), "{:?}", r.warning);
+    assert_eq!(model.take_import_notices(), [import]);
+    assert!(model.saved_if_checked(&doc).is_none(), "nor does a save after it");
 }
 
 /// A feature-check batch that ends within a second never shows an operations row, so a short

@@ -2929,9 +2929,15 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     })
 }
 
-/// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
+/// The import the recent imports still hold for `key`, read healing its parts or not (`heal`). Not
+/// one whose checks were cancelled or failed as a whole: the next read checks the parts.
 fn recent(key: ImportKey, heal: bool) -> Option<Arc<StepImport>> {
-    RECENT.lock().ok()?.iter().filter(|r| r.key == key && r.heal == heal).find_map(|r| r.import.upgrade())
+    let imp = RECENT.lock().ok()?.iter().filter(|r| r.key == key && r.heal == heal).find_map(|r| r.import.upgrade())?;
+    let checks = &imp.report.checks;
+    if checks.cancelling() || checks.stopped() || checks.gave_up() {
+        return None;
+    }
+    Some(imp)
 }
 
 /// The cache key of a STEP text and selection: a whole read and a selected one are apart.
@@ -2989,8 +2995,8 @@ fn remember(key: ImportKey, heal: bool, imp: &Arc<StepImport>, small: bool) {
 /// Tests that assert what the cache of recent reads holds: under `cargo test` the tests of
 /// this crate run as threads of one process and share [`RECENT`], which lets go of the oldest
 /// small import when a fifth comes. While a test holds [`recent_for_tests::hold`], reads on other threads wait to
-/// be remembered, so nothing the test remembered is pushed out; its own reads (remembered on its
-/// own thread) go on. Under nextest each test is its own process.
+/// be remembered, and [`forget_recent_step_imports`] there waits too, so nothing the test remembered is pushed out;
+/// its own reads (remembered on its own thread) go on. Under nextest each test is its own process.
 #[cfg(test)]
 pub(crate) mod recent_for_tests {
     use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -3032,6 +3038,8 @@ pub(crate) mod recent_for_tests {
 /// does not find it there: for tests of what a read finds elsewhere.
 #[doc(hidden)]
 pub fn forget_recent_step_imports() {
+    #[cfg(test)]
+    let _others = recent_for_tests::wait();
     if let Ok(mut cache) = RECENT.lock() {
         cache.clear();
     }
