@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-past-a-step-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a low step, its top edge chamfered past the step's foot, saved with SolidCraft 0.79.0 | MIT OR Apache-2.0 |

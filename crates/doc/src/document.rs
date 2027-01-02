@@ -5759,9 +5759,8 @@ impl FilletOverflow {
         Self::MISSING
     }
 
-    /// What a new chamfer gets: it cuts past the far edge, as every chamfer did before the option
-    /// (#36390).
-    pub const NEW_CHAMFER: FilletOverflow = FilletOverflow::RollPast;
+    /// What a new chamfer gets: it keeps the far edge, as a new fillet does (#36390).
+    pub const NEW_CHAMFER: FilletOverflow = FilletOverflow::KeepEdges;
 
     /// What a chamfer saved without the field reads as, for serde: chamfers cut past the far edge
     /// before the option, so those designs rebuild as they were.
