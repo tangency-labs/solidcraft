@@ -34155,9 +34155,9 @@ fn upright_prism(
     crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
 }
 
-/// The column over [`FOLDED_PLAN`] between `bottom` and `top`.
-fn folded_part(bottom: &Fold, top: &Fold) -> Body {
-    let column = upright_prism(&solidcore_record::Plane::XY, &FOLDED_PLAN, -480.0, 480.0);
+/// The column over `plan` between `bottom` and `top`.
+fn folded_part(bottom: &Fold, top: &Fold, plan: &[[f64; 2]]) -> Body {
+    let column = upright_prism(&solidcore_record::Plane::XY, plan, -480.0, 480.0);
     let under = crate::boolean::boolean(column, top.beyond(-500.0), crate::BooleanOp::Intersect)
         .unwrap()
         .unwrap();
@@ -34166,14 +34166,25 @@ fn folded_part(bottom: &Fold, top: &Fold) -> Body {
         .unwrap()
 }
 
-/// Moves the wall from corner `wall` of [`FOLDED_PLAN`] to the next one by `out` and compares the
-/// volume with the one over `plan`, the plan after the move.
-fn folded_wall_moves(bottom: &Fold, top: &Fold, wall: usize, out: f64, plan: &[[f64; 2]; 5]) {
-    let b = folded_part(bottom, top);
-    let start = top.volume_over(&FOLDED_PLAN) - bottom.volume_over(&FOLDED_PLAN);
-    assert!((b.volume(1e-10).unwrap() - start).abs() < 1e-6, "the part");
+/// Moves the wall of the part over `before` from corner `wall` to the next one by `out` and
+/// compares the volume with the one over `plan`, the plan after the move.
+fn folded_wall_moves<const N: usize>(
+    bottom: &Fold,
+    top: &Fold,
+    before: &[[f64; 2]; N],
+    wall: usize,
+    out: f64,
+    plan: &[[f64; 2]; N],
+) {
+    let b = folded_part(bottom, top, before);
+    let start = top.volume_over(before) - bottom.volume_over(before);
+    let drawn = b.volume(1e-10).unwrap();
+    assert!(
+        (drawn - start).abs() < 1e-6,
+        "the part: {drawn}, by hand {start}"
+    );
     let order = b.to_record().unwrap().1;
-    let (p, q) = (FOLDED_PLAN[wall], FOLDED_PLAN[wall + 1]);
+    let (p, q) = (before[wall], before[wall + 1]);
     let on_wall = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 30.0];
     let f = b.face_at(&order, on_wall, 1e-3).unwrap().unwrap();
     offset_faces(&b, &order, &[f], out).unwrap_or_else(|e| panic!("moved by {out}: {e:?}"));
@@ -34208,7 +34219,47 @@ fn a_wall_beside_an_angled_fold_moves_out() {
         let mut plan = FOLDED_PLAN;
         plan[0] = [0.0, -d];
         plan[1] = [20.0 + 0.4 * d, -d];
-        folded_wall_moves(&bottom, &top, 0, d, &plan);
+        folded_wall_moves(&bottom, &top, &FOLDED_PLAN, 0, d, &plan);
+    }
+}
+
+/// An L-shaped plan whose inside corner (20, 0) the bottom's fold runs through, at atan(1/12) to
+/// the wall x = 20 below it. That wall moves 10 into the solid, to x = 30. The fold then meets the
+/// moved wall's line past the wall's upper end, so the cut with that wall lies farther from the
+/// edge's middle than the other one, but still comes first towards the corner.
+#[test]
+fn a_wall_at_an_inside_corner_on_a_fold_moves_in() {
+    let before = [
+        [-40.0, 0.0],
+        [20.0, 0.0],
+        [20.0, -60.0],
+        [80.0, -60.0],
+        [80.0, 50.0],
+        [-40.0, 50.0],
+    ];
+    let mut plan = before;
+    plan[1] = [30.0, 0.0];
+    plan[2] = [30.0, -60.0];
+    let top = Fold {
+        across: [1.0, 0.0],
+        height: 60.0,
+        before: 0.0,
+        after: 0.0,
+    };
+    for (near, far) in [
+        (0.0, 0.25),
+        (0.0, 0.5),
+        (0.0, 0.75),
+        (-0.25, 0.0),
+        (-0.2, 0.2),
+    ] {
+        let bottom = Fold {
+            across: [12.0, -1.0],
+            height: 0.0,
+            before: near,
+            after: far,
+        };
+        folded_wall_moves(&bottom, &top, &before, 1, -10.0, &plan);
     }
 }
 

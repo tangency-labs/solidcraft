@@ -1,0 +1,1 @@
+offset: a wall moved in past the middle of an edge beside an inside corner on a fold builds instead of being refused

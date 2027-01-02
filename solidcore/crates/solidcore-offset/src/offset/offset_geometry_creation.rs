@@ -9212,6 +9212,7 @@ impl OffsetGeometryCreation {
                     &solutions,
                     &face_solutions,
                     tan_tol_deg,
+                    executive.is_local_operation(),
                 )? {
                     found_param = param;
                     found_twin = false;
@@ -10048,9 +10049,10 @@ impl OffsetGeometryCreation {
     /// the two adjacent faces (`face_solutions`, ranges of `solutions`) has a cut nearest
     /// the vertex (not the start already chosen, nor, on an open edge's second end, the
     /// first trim point again round a closed curve, [`is_first_point_again`]), and the two
-    /// cuts are apart, the one nearer along the
-    /// curve to where the base edge's middle drops onto it; for the edge across the vertex
-    /// from the unlike one, the other. `None` keeps the nearest.
+    /// cuts are apart, the first cut towards this vertex in a local operation (`moves`) on an
+    /// open curve (else the one nearer along the curve to where the base edge's middle drops onto
+    /// it); for the edge across the vertex from the unlike one, the other. `None` keeps the
+    /// nearest.
     #[allow(clippy::too_many_arguments)]
     fn first_cut_from_far_end<O: ClassObject + SolutionObject>(
         &self,
@@ -10065,6 +10067,7 @@ impl OffsetGeometryCreation {
         solutions: &SolutionArray<O>,
         face_solutions: &[(usize, usize)],
         tan_tol_deg: f64,
+        moves: bool,
     ) -> Result<Option<f64>> {
         // an open edge's second trim point is never the first one again reached round a
         // closed 3D curve (WR-673, [`is_first_point_again`], as in `trim_extended_edge_ends`)
@@ -10134,8 +10137,7 @@ impl OffsetGeometryCreation {
             None
         };
 
-        // Each face's cut nearest the vertex, and which comes first from the edge's other
-        // end: the cut nearer, along the curve, to the base edge's middle.
+        // Each face's cut nearest the vertex.
         let mut face_param = [0.0, 0.0];
         let mut face_found = [false, false];
         let base_point = brep.vertex_point(base_vertex)?;
@@ -10198,7 +10200,23 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         let d_mid = first_sol.start.param(0)?;
-        let p0_first = (p0 - d_mid).abs() <= (p1 - d_mid).abs();
+        // Moving a wall can carry a cut past the edge's other end, even at an outside
+        // corner. It still comes first towards this vertex, however far it lies from the
+        // middle. Round a closed curve there is no such order.
+        let curve = curve_of(brep, curve_3d)?;
+        let mut order = 0.0;
+        if moves && !curve.is_closed(k, &curve.natural_interval(), same_tol)? {
+            let at_mid = curve.evaluate(k, d_mid, 1, true, true)?;
+            let tangent = at_mid.get(1).copied().ok_or(dangling("tangent missing"))?;
+            order = tangent.dot(base_point - mid);
+        }
+        let p0_first = if order > 0.0 {
+            p0 <= p1
+        } else if order < 0.0 {
+            p0 >= p1
+        } else {
+            (p0 - d_mid).abs() <= (p1 - d_mid).abs()
+        };
         Ok(Some(if p0_first == (last == Some(true)) {
             p1
         } else {
