@@ -2,6 +2,7 @@
 //! the background, a section cut and a surface analysis. The GPU draws it with the viewport's
 //! pipelines (`solidcraft_viewport_gpu::capture`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cad_mesh::Mesh;
@@ -31,6 +32,9 @@ pub struct SceneMesh {
     /// with, if its look has one). A face without a look of its own takes the body's colour and
     /// finish.
     pub face_colors: Vec<(u32, Rgb, Option<OpaqueSurface>)>,
+    /// Faces with an opacity of their own, which counts instead of the body's: (B-rep face index,
+    /// how opaque its look is, as [`SceneMesh::opacity`]).
+    pub face_opacity: Vec<(u32, f32)>,
     /// The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
     /// shades the body with it, as the modelling viewport does.
     pub finish: Option<OpaqueSurface>,
@@ -85,6 +89,7 @@ impl SceneMesh {
             mesh,
             color,
             face_colors: Vec::new(),
+            face_opacity: Vec::new(),
             finish: None,
             turns: Vec::new(),
             cones: Vec::new(),
@@ -103,14 +108,34 @@ impl SceneMesh {
     }
 
     /// Is the body drawn see-through? (What it shows of its opacity is below [`SEE_THROUGH`].)
+    /// A face with an opacity of its own may differ ([`SceneMesh::face_alphas`]).
     pub fn glass(&self) -> bool {
-        self.opacity * self.shown < SEE_THROUGH
+        self.is_glass(self.opacity)
     }
 
     /// The alpha the body is blended with: its opacity, never so low that it vanishes
     /// altogether ([`glass_alpha`]), and 1 when it is solid.
     pub fn alpha(&self) -> f64 {
-        if self.glass() { glass_alpha(f64::from(self.opacity), f64::from(self.shown)) } else { 1.0 }
+        self.alpha_at(self.opacity)
+    }
+
+    fn is_glass(&self, opacity: f32) -> bool {
+        opacity * self.shown < SEE_THROUGH
+    }
+
+    fn alpha_at(&self, opacity: f32) -> f64 {
+        if self.is_glass(opacity) { glass_alpha(f64::from(opacity), f64::from(self.shown)) } else { 1.0 }
+    }
+
+    /// The faces with an opacity of their own: whether each is drawn see-through, and its alpha.
+    /// Every other face is as the body ([`SceneMesh::glass`], [`SceneMesh::alpha`]).
+    pub fn face_alphas(&self) -> HashMap<u32, (bool, f64)> {
+        self.face_opacity.iter().map(|(f, o)| (*f, (self.is_glass(*o), self.alpha_at(*o)))).collect()
+    }
+
+    /// Is anything of the body drawn see-through (`true`), or solid (`false`)?
+    pub(crate) fn has(&self, glass: bool) -> bool {
+        self.glass() == glass || self.face_opacity.iter().any(|(_, o)| self.is_glass(*o) == glass)
     }
 }
 

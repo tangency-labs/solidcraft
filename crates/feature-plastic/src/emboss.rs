@@ -340,6 +340,9 @@ pub struct ProjectedPiece {
     /// the one a little past the picked face on its other side. `None` where the kernel gives no
     /// history.
     pub from_slab: Option<Vec<bool>>,
+    /// The profile runs past the edge of the side of the body the pick is on, while it crosses
+    /// another side whole: `body` then holds both sides (#34357).
+    pub past_picked_side: bool,
 }
 
 /// The faces of `body` with an origin that `from` takes; `None` without a history.
@@ -655,18 +658,19 @@ fn fitted_piece(
     let lost = || Err(KernelError::Internal("emboss: a profile's piece was not made".into()));
     let Some(piece) = made.next().flatten().unwrap_or_else(lost)? else { return Ok(None) };
     let from_slab = faces_from(&piece, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }));
-    let Some((start, end)) = prism_heights else { return Ok(Some(ProjectedPiece { body: piece, from_slab })) };
+    let Some((start, end)) = prism_heights else { return Ok(Some(ProjectedPiece { body: piece, from_slab, past_picked_side: false })) };
     // A face can cross the prism more than once: both sides of a tube or of a closed body. Where
     // the crossing nearest the pick alone separates the prism's ends, it is the one raised; the
     // others are the far side, which the profile only reaches through the body (#34357). `None`
     // for an intersection in one patch.
-    if let Some((patch, others)) = nearest_projected_patch(body, face, at, piece.lumps()?)?
-        && patch_separates_ends(prism, region, &patch, &others, slab, plane, start, end)?
+    let nearest = nearest_projected_patch(body, face, at, piece.lumps()?)?;
+    if let Some((patch, others)) = &nearest
+        && patch_separates_ends(prism, region, patch, others, slab, plane, start, end)?
     {
         // The history of a patch is over the whole intersection, not over prism and slab (#42753).
         let from_slab =
-            from_slab.and_then(|whole| faces_from(&patch, |o| matches!(o, FaceOrigin::Face { operand: 0, face } if whole.get(*face) == Some(&true))));
-        return Ok(Some(ProjectedPiece { body: patch, from_slab }));
+            from_slab.and_then(|whole| faces_from(patch, |o| matches!(o, FaceOrigin::Face { operand: 0, face } if whole.get(*face) == Some(&true))));
+        return Ok(Some(ProjectedPiece { body: patch.clone(), from_slab, past_picked_side: false }));
     }
     // Otherwise keep the whole intersection where cutting the whole slab leaves exactly two parts,
     // including when it has several patches.
@@ -675,7 +679,8 @@ fn fitted_piece(
         None => solidcraft_kernel::boolean(prism, slab, Cut)?,
     };
     let whole_slab_fits = rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2));
-    Ok(whole_slab_fits.then_some(ProjectedPiece { body: piece, from_slab }))
+    // Where it fits only so, it fits by another crossing: the one picked does not separate the ends.
+    Ok(whole_slab_fits.then_some(ProjectedPiece { body: piece, from_slab, past_picked_side: nearest.is_some() }))
 }
 
 /// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a

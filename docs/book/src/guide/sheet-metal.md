@@ -372,7 +372,11 @@ opposite ways, ends that would overlap in the flat pattern) stays open, and the 
 reports a warning saying where. A flange added by a later feature closes the corner with the
 flange already there in the same way: the earlier flange runs on to meet it. To keep a flange
 off a corner instead, give it a `start_setback` or `end_setback` (see above) at that end: it
-stops that far short of the corner, and the flange already there keeps its end as it was.
+stops that far short of the corner, and the flange already there keeps its end as it was. That
+takes a feature of its own for each flange: where two edges of one feature meet, neither
+applies, and when that leaves a feature's set-backs unused, its warning says so. Look at the
+corner afterwards: where the bend reliefs of two set-back flanges cross, they part the corner
+from the base, and a longer set-back keeps them clear of each other.
 
 The flanges of one edge flange feature can each have an angle and a height of their own. An
 entry of `edges` is a point `[x, y, z]`, which takes the feature's `height` and `angle`, or an

@@ -1183,7 +1183,8 @@ pub(crate) fn add_design(s: &mut Session, design: &solidcraft_io::NativeDesign, 
 }
 
 /// Add a design rebuilt from a file (as [`add_design`] does) inside component `top`, which
-/// already exists. Evaluates the design. Returns the features made.
+/// already exists. Evaluates the design. A sketch the file hides starts hidden; one that a feature
+/// uses is not drawn anyway. Returns the features made.
 pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesign, top: u64) -> Result<Vec<u64>> {
     let source = &design.doc;
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
@@ -1266,6 +1267,11 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
     s.refresh();
     if let Some(e) = made.iter().find_map(|id| s.model.result(*id).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
+    }
+    for id in design.hidden_sketches.iter().filter_map(|id| sketches.get(id)) {
+        if !crate::view::sketch_consumed(s, *id) && !s.visibility.hidden_sketches.contains(id) {
+            s.visibility.hidden_sketches.push(*id);
+        }
     }
     Ok(made)
 }

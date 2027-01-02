@@ -81,7 +81,7 @@ pub(crate) fn choose_listed(h: &mut Harness, row: &str, choice: &str) {
     panic!("{target} could not be brought into the {row} list's view (the list's visible part and the option's middle at each turn: {seen:?})");
 }
 
-fn type_in(h: &mut Harness, row: &str, text: &str) {
+pub(crate) fn type_in(h: &mut Harness, row: &str, text: &str) {
     click(h, &[&format!("dialog:{row}")]);
     h.step(&json!({"key":"A","cmd":true})).unwrap();
     h.step(&json!({"text":text})).unwrap();

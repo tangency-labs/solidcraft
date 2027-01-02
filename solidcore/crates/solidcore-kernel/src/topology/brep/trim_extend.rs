@@ -30,6 +30,7 @@
 pub mod corner;
 pub mod curved;
 mod ends;
+pub mod shrink;
 mod together;
 pub mod turn;
 
@@ -89,9 +90,9 @@ pub struct TrimExtension {
     pub edges: Vec<(EdgeId, EdgeId)>,
     /// The straight edges added along a curved neighbour's tangent, or the moved edge's.
     pub added: Vec<EdgeId>,
-    /// Those of `added` that carry the moved edge on past its own ends: the picked edge moved out,
-    /// as much as its entry in `edges` is.
-    pub run_on: Vec<EdgeId>,
+    /// Those of `added` that carry a moved edge on past its own ends, each after the picked edge it
+    /// carries on: that edge moved, as much as its entry in `edges` is.
+    pub run_on: Vec<(EdgeId, EdgeId)>,
 }
 
 /// One use of an edge in a loop, as the loop runs: its edge, a copy of its curve over the edge's
@@ -483,8 +484,7 @@ pub fn extend_trim(
 }
 
 /// [`extend_trim`] with the edges `picked` of the face's outer loop all moved at once, each
-/// `distance` outward: the order they are named in, and naming one twice, make no difference. With
-/// the new body, each of its [`TrimExtension::run_on`] after the picked edge it carries on.
+/// `distance` outward: the order they are named in, and naming one twice, make no difference.
 ///
 /// # Errors
 ///
@@ -495,21 +495,15 @@ pub fn extend_trim_together(
     f: FaceId,
     picked: &[EdgeId],
     distance: f64,
-) -> Result<(TrimExtension, Vec<(EdgeId, EdgeId)>)> {
+) -> Result<TrimExtension> {
     let several: BTreeSet<EdgeId> = picked.iter().copied().collect();
-    let (made, of) = match picked.first() {
-        Some(&e) if several.len() == 1 => {
-            let made = extend_trim(k, b, f, e, distance)?;
-            let of = vec![e; made.run_on.len()];
-            (made, of)
-        }
+    match picked.first() {
+        Some(&e) if several.len() == 1 => extend_trim(k, b, f, e, distance),
         _ => {
-            let (g, of) = together::grown(k, b, f, &several, distance)?;
-            (checked(k, g)?, of)
+            let g = together::grown(k, b, f, &several, distance)?;
+            checked(k, g)
         }
-    };
-    let run_on = of.into_iter().zip(made.run_on.iter().copied()).collect();
-    Ok((made, run_on))
+    }
 }
 
 /// The grown face `g` as a new one-face body, checked valid.
@@ -689,8 +683,9 @@ pub(crate) struct Grown {
     domain: Extent2d,
     counts: Vec<usize>,
     curves: Vec<NewCurve>,
-    /// Which of `curves` carry the moved edge on ([`TrimExtension::run_on`]).
-    run_on: Vec<usize>,
+    /// Which of `curves` carry a moved edge on, each after the picked edge
+    /// ([`TrimExtension::run_on`]).
+    run_on: Vec<(EdgeId, usize)>,
     /// The tolerance of the body the face came from.
     pub(crate) tol: f64,
 }
@@ -870,7 +865,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
 
     let mut new_outer: Vec<NewCurve> = Vec::new();
     let mut corners: Vec<Point3> = Vec::new();
-    let mut run_on: Vec<usize> = Vec::new();
+    let mut run_on: Vec<(EdgeId, usize)> = Vec::new();
     if n == 1 {
         // a closed edge: no neighbours, the offset alone
         if straight {
@@ -991,7 +986,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             let mut ivl = Extent1d::from_raw(t0.min(t1), t0.max(t1));
             c.trim(k, &mut ivl, TrimMode::Silent)?;
             if let Some(end) = first.carried_from {
-                run_on.push(new_outer.len());
+                run_on.push((e, new_outer.len()));
                 new_outer.push(segment(w0, end)?);
             }
             new_outer.push(NewCurve {
@@ -1000,7 +995,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                 orientation: picked.orientation(),
             });
             if let Some(end) = second.carried_from {
-                run_on.push(new_outer.len());
+                run_on.push((e, new_outer.len()));
                 new_outer.push(segment(end, w1)?);
             }
         }
@@ -1035,8 +1030,9 @@ struct Outline {
     curves: Vec<NewCurve>,
     /// The moved edge's ends, which the plane has to hold.
     corners: Vec<Point3>,
-    /// Which of `curves` carry the moved edge on ([`TrimExtension::run_on`]).
-    run_on: Vec<usize>,
+    /// Which of `curves` carry a moved edge on, each after the picked edge
+    /// ([`TrimExtension::run_on`]).
+    run_on: Vec<(EdgeId, usize)>,
 }
 
 /// The grown trim: the new `outline` and the original `holes`, on the plane `surface`
@@ -1109,8 +1105,8 @@ pub(crate) struct Built {
     pub(crate) edges: Vec<(EdgeId, EdgeId)>,
     /// The edges added along a curved neighbour's tangent, or the moved edge's.
     pub(crate) added: Vec<EdgeId>,
-    /// Those of `added` that carry the moved edge on.
-    pub(crate) run_on: Vec<EdgeId>,
+    /// Those of `added` that carry a moved edge on, each after the picked edge.
+    pub(crate) run_on: Vec<(EdgeId, EdgeId)>,
 }
 
 /// Whether `curve` passes within `tol` of `p` (its foot on the curve there): a drop that finds no
@@ -1234,8 +1230,8 @@ pub(crate) fn build_into(k: &mut Kernel, nb: &mut Brep, g: Grown) -> Result<Buil
                 Some(old) => edges.push((old, ne)),
                 None => added.push(ne),
             }
-            if carrying.contains(&i) {
-                run_on.push(ne);
+            if let Some((of, _)) = carrying.iter().find(|(_, at)| *at == i) {
+                run_on.push((*of, ne));
             }
         } else if matching(&taken, (a, z, &curve))?.is_none() {
             // not the second use of an edge the loop runs along twice (a seam: the

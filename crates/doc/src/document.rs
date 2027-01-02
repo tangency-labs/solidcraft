@@ -1610,6 +1610,22 @@ impl FlangeEdge {
     }
 }
 
+/// Where an edge flange's set-back is measured from on an edge part of which an earlier flange
+/// stands on. With either of the last two, the flange takes the free part of the edge it was
+/// picked on and never starts inside the other flange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum SetbackFrom {
+    /// As the edge was read before this was saved (#46502): from the end of the whole edge where
+    /// the earlier flange leaves it one line, from that of the free part where it parts it.
+    #[default]
+    AsSaved,
+    /// The end of the whole edge, past the earlier flange.
+    WholeEdge,
+    /// The end of the free part the flange is on.
+    FreePart,
+}
+
 /// One segment of an edge flange's edge: a stretch of the edge as fractions of the stretch the
 /// sheet still has (`from`, `to`, 0…1), with its own angle, height and side where given (the
 /// edge's, then the feature's, where left out). See `eval_more::segment_runs`.
@@ -4097,6 +4113,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
+        /// For each of `edges`, by place, where its start's and its end's set-back are measured
+        /// from when an earlier flange stands on part of the same edge (#46502). Empty, or twice
+        /// `as_saved`: the edge is read as designs saved before had it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setback_from: Vec<[SetbackFrom; 2]>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -4559,6 +4580,12 @@ pub enum FeatureKind {
         /// Designs saved before it have none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spatial_loops: Vec<Vec<String>>,
+        /// What the face on each 3D loop is named after, those of `profiles_3d` first and then those
+        /// of `spatial_loops`: the curves the loop had when it was first picked. Unlike the lists it
+        /// is found by, these never change while it is the same loop, so its face keeps its name.
+        /// Empty in a patch made before, whose faces are all `face:0`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        facets: Vec<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4688,17 +4715,24 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
     },
-    /// The face at `face` restored towards its surface: the inner loops at the `holes` points
-    /// taken away (every one when `None`; none when empty), and with `outer` its outer boundary
-    /// back at the surface's natural bounds (an analytic surface's: the face's own span; with
-    /// `full` too, a surface of revolution grown to its full turn and poles where it closes). A
-    /// new surface body; with `in_place`, a surface body's face is untrimmed where it is.
+    /// The face at `face`, and each of `additional_faces`, restored towards its surface: the
+    /// inner loops at the `holes` points taken away (every one when `None`; none when empty), and
+    /// with `outer` its outer boundary back at the surface's natural bounds (an analytic
+    /// surface's: the face's own span; with `full` too, a surface of revolution grown to its full
+    /// turn and poles where it closes). A new surface body per face; with `in_place`, a surface
+    /// body's faces are untrimmed where they are. One feature: a face that can't be untrimmed
+    /// fails it whole (#34052).
     SurfaceUntrim {
         // The face is picked (and named); the holes are picked by points on their edges.
         #[walk(picks_faces)]
         face: FaceAt,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holes: Option<Vec<Position>>,
+        /// More faces untrimmed alike, in pick order, each on its own body (#34052). Empty in
+        /// features saved before and in one-face Untrims, which save as before.
+        #[walk(picks_faces)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_faces: Vec<UntrimFace>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
         /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features
@@ -4707,12 +4741,14 @@ pub enum FeatureKind {
         full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
-        /// The picks are where the source sheet, in another, moved component, is shown
-        /// from this feature's component. Features saved before pick it where it is modelled.
+        /// `face` and its holes are picked where the source sheet, in another, moved component, is
+        /// shown from this feature's component; each of `additional_faces` says so for itself.
+        /// Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
-        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
-        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        /// With `shown_pick`: `face` and its holes are kept in the source body's own frame, so they
+        /// stay on it when its part moves (#41126); each of `additional_faces` says so for itself.
+        /// Features saved before keep them in this feature's component.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
     },
@@ -4830,11 +4866,18 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
-        /// A centerline the walls follow between the sections, as a solid loft's does (#7754;
-        /// `format/pending/surface-loft-centerline.rs`): the walls of the solid loft along it,
-        /// without its two ends. None: the loft runs from section to section as it always did.
+        /// Adapt a guide copy to the planar supports at its conditioned ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adapt_guide: bool,
+        /// Match the guide's derivatives at the selected supports, in section order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide_alignment: Option<[bool; 2]>,
+        /// The walls follow this centerline as in a solid loft (format/v100/surface-loft-centerline.rs).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         centerline: Option<SweepRail>,
+        /// Join tangent runs made from separately drawn section curves.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merge_tangent: bool,
         /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
         /// planes) face the side Surface Extrude's would at the first section: out of the region
         /// closed sections bound, as a solid loft's faces do,
@@ -6160,6 +6203,22 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// One face of an Untrim: a [`FaceAt`] that says which model it is picked in. Each pick has its
+/// own frame, as if it were the only one of its Untrim, so moving one body changes nothing about
+/// the picks on the others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct UntrimFace {
+    pub body: BodyName,
+    pub point: Position,
+    /// Picked where the body is shown from the feature's component; else where it is modelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_pick: bool,
+    /// With `shown_pick`: the point is kept in the body's own frame, so it stays on the face when
+    /// the body's part moves (#41126); else in the frame of the feature's component.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picks_on_bodies: bool,
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two
@@ -9819,6 +9878,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// The notes and annotations on the model, and [`Document::next_id`], which a new one takes its id from.
+    Callouts,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -11111,8 +11172,8 @@ impl Document {
         (leave(DesignPart::Drawings) || same_drawings())
             && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
             && (leave(DesignPart::Appearances) || (*appearances == other.appearances && *identification == other.identification))
-            && (leave(DesignPart::Browser)
-                || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && (leave(DesignPart::Browser) || (*browser_groups == other.browser_groups && *browser_order == other.browser_order))
+            && (leave(DesignPart::Browser) || leave(DesignPart::Callouts) || *next_id == other.next_id)
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
             && *placed_after == other.placed_after
@@ -11124,8 +11185,7 @@ impl Document {
             && *saved_sections == other.saved_sections
             && *measurements == other.measurements
             && *plane_extents == other.plane_extents
-            && *notes == other.notes
-            && *annotations == other.annotations
+            && (leave(DesignPart::Callouts) || (*notes == other.notes && *annotations == other.annotations))
             && *welds == other.welds
             && *beads_rebuilt == other.beads_rebuilt
             && *weld_standard == other.weld_standard
@@ -11254,6 +11314,24 @@ impl Document {
             return false;
         }
         self.same_apart_from(previous, &[DesignPart::Appearances])
+    }
+
+    /// Only what is written on the model changed (a note, an annotation plane, a frame or a datum
+    /// added, edited, hidden or removed): evaluation never reads it, so the model and its placed
+    /// world stay valid. The sketches of the annotation planes are not among it: a plane whose
+    /// sketch changed, or one added or removed with a sketch, answers no. The same whole-Document
+    /// proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_callouts(&self, previous: &Document) -> bool {
+        if self.notes == previous.notes && self.annotations == previous.annotations {
+            return false;
+        }
+        let same_sketch = |a: &Document, b: &Document| {
+            a.annotations.planes.iter().all(|p| match b.annotations.plane(p.id) {
+                Some(other) => p.sketch == other.sketch,
+                None => p.sketch == solidcraft_sketch::Sketch::new(),
+            })
+        };
+        same_sketch(self, previous) && same_sketch(previous, self) && self.same_apart_from(previous, &[DesignPart::Callouts])
     }
 
     /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
@@ -11629,6 +11707,11 @@ impl Document {
         if let Some(m) = self.materials.get(body) {
             return Some((MaterialSource::Own, m.as_str()));
         }
+        self.followed_material_entry(body, creators)
+    }
+
+    /// [`Self::resolved_material_entry`], but for the body's own entry.
+    pub(crate) fn followed_material_entry<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> Option<(MaterialSource<'a>, &'a str)> {
         let mut visited: Vec<&str> = Vec::new();
         let mut budget = self.features.len().saturating_mul(8).max(64);
         self.resolved_inherited_material(body, body, creators, &mut visited, &mut budget)

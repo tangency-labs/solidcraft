@@ -191,7 +191,7 @@ fn in_lengths(s: &WeldSettings) -> bool {
 }
 
 /// Whether `s` asks for shaped ends.
-fn shaped(s: &WeldSettings) -> bool {
+pub(super) fn shaped(s: &WeldSettings) -> bool {
     end_shapes(s).map(edge_end_of) != [EdgeEnd::Square; 2]
 }
 
@@ -206,10 +206,18 @@ fn ends_told(whole: &Body, made: &Body) -> WeldNotice {
     WeldNotice::Curved(if made.solid_id() == whole.solid_id() { NO_END_AT_THE_FOOT } else { AT_THE_RIM }.to_owned())
 }
 
+/// Tells in `notices` that a weld in the corner alone has no end to shape, where `s` asks for one: it runs on into the open seam.
+pub(super) fn no_end_told(s: &WeldSettings, notices: &mut Vec<WeldNotice>) {
+    let told = WeldNotice::Curved(NO_END_AT_THE_FOOT.to_owned());
+    if shaped(s) && !notices.contains(&told) {
+        notices.push(told);
+    }
+}
+
 /// Whether the corner between `arms` has an open seam over it and is laid with that seam's face, clicked alone too.
 pub(super) fn is_under_one(s: &WeldSettings, body: &Body, edges: &Edges, arms: [&Arm; 2]) -> bool {
     match any_over(body, edges, arms, &[]) {
-        Some(Ok(_)) => in_one(s) && !in_lengths(s) && !shaped(s),
+        Some(Ok(_)) => in_one(s) && !in_lengths(s),
         Some(Err(Some(_))) => lean::takes(s, false),
         _ => false,
     }
@@ -801,7 +809,7 @@ fn laid_at(
     let up = seam.as_ref().map_or(true, |seam| seam.up);
     // shortcut: passes shown are the seam's own weld's; upgrade when a corner is welded so.
     // (Lengths are cut from the one weld whole ([`one_run`]); here they are only asked where that is not cut)
-    let one = (s.weld_type == "fillet" && up) || (in_one(s) && !in_lengths(s) && (!shaped(s) || (up && s.weld_type == "edge")));
+    let one = (s.weld_type == "fillet" && up) || (in_one(s) && !in_lengths(s) && (!shaped(s) || !up || s.weld_type == "edge"));
     // (flat faces do not run into each other either: the seam's own weld fills the sharp corner)
     let refused = one && seam.is_ok();
     let laid = match seam {
