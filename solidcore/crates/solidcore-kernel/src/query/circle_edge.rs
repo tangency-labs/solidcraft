@@ -8,6 +8,7 @@
 //! | [`edge_circle`]          | (none)   |
 //! | [`axis_out_of_material`] | (none)   |
 //! | [`flat_support`]         | (none)   |
+//! | [`joined_support_rim`]   | (none)   |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -116,6 +117,39 @@ pub fn whole_support_rim(
         point: start,
         center,
         radius,
+    })
+}
+
+/// One of the boundary edges a rim is cut into, measured as an arc of a circle.
+#[derive(Clone, Copy, Debug)]
+pub struct SupportArc {
+    /// Where the edge starts.
+    pub start: Point3,
+    /// The circle's centre.
+    pub center: Point3,
+    /// The circle's radius.
+    pub radius: f64,
+    /// The angle the edge spans, radians.
+    pub angle: f64,
+}
+
+/// The rim that `arcs`, edges that follow on from each other, make together: a bore and a cone
+/// whose seams end at different places on the rim they share cut it in two. The rim is whole when
+/// the arcs lie on one circle and their angles add up to a full turn, both within `tolerance` (the
+/// turn measured along the circle). It is named by `edge`, and its point is the first arc's start.
+/// `None` for no arcs, arcs of different circles and a rim with a gap in it.
+pub fn joined_support_rim(edge: usize, arcs: &[SupportArc], tolerance: f64) -> Option<SupportRim> {
+    let first = arcs.first()?;
+    let one_circle = arcs.iter().all(|a| {
+        a.center.distance(first.center) <= tolerance && (a.radius - first.radius).abs() <= tolerance
+    });
+    let turn: f64 = arcs.iter().map(|a| a.angle).sum();
+    let gap = (std::f64::consts::TAU - turn).abs() * first.radius;
+    (one_circle && gap <= tolerance).then_some(SupportRim {
+        edge,
+        point: first.start,
+        center: first.center,
+        radius: first.radius,
     })
 }
 
@@ -261,6 +295,49 @@ mod tests {
         assert_eq!(plain.rim.center.z, 28.0);
         assert!(!plain.widened);
         assert!(whole_support_rim(1, near, near + up, near, 3.3, 1e-6).is_none());
+    }
+
+    /// The rim r=3.3 at z=3 in two halves, and in a third and two thirds, is whole. With a tenth of
+    /// a radian missing it has a gap of 0.33 mm; half of it with half of another circle (wider, or
+    /// at z=2) is no rim.
+    #[test]
+    fn arcs_make_a_whole_rim_when_they_go_once_round_one_circle() {
+        use std::f64::consts::{PI, TAU};
+        let arc = |radius: f64, z: f64, [x, y]: [f64; 2], angle: f64| {
+            let center = Point3::new(20.0, 15.0, z);
+            let start = center + Vec3::new(x, y, 0.0) * radius;
+            SupportArc {
+                start,
+                center,
+                radius,
+                angle,
+            }
+        };
+        // Unit directions from the centre, 0, 120 and 180 degrees round.
+        let (at_0, at_120, at_180) = ([1.0, 0.0], [-0.5, 0.75_f64.sqrt()], [-1.0, 0.0]);
+        let half = arc(3.3, 3.0, at_0, PI);
+        let whole = [
+            [half, arc(3.3, 3.0, at_180, PI)],
+            [
+                arc(3.3, 3.0, at_0, TAU / 3.0),
+                arc(3.3, 3.0, at_120, 2.0 * TAU / 3.0),
+            ],
+        ];
+        for arcs in whole {
+            let rim = joined_support_rim(7, &arcs, 1e-6).unwrap();
+            assert_eq!((rim.edge, rim.radius), (7, 3.3));
+            assert_eq!(rim.center, Point3::new(20.0, 15.0, 3.0));
+            assert!(rim.point.distance(Point3::new(23.3, 15.0, 3.0)) < 1e-12);
+        }
+        for other in [
+            arc(3.3, 3.0, at_180, PI - 0.1),
+            arc(3.4, 3.0, at_180, PI),
+            arc(3.3, 2.0, at_180, PI),
+        ] {
+            assert!(joined_support_rim(7, &[half, other], 1e-6).is_none());
+        }
+        assert!(joined_support_rim(7, &[half], 1e-6).is_none());
+        assert!(joined_support_rim(7, &[], 1e-6).is_none());
     }
 
     /// A cylinder r 5, h 10 about +z from the origin: its two rims are circles of radius 5 about

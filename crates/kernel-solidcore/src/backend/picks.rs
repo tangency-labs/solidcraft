@@ -22,22 +22,36 @@ impl FacePicks for Solidcore {
     }
 
     fn flat_hole_support(&self, body: &Body, face: usize, near: Vec3) -> Option<solidcraft_kernel_api::picks::FlatHoleSupport> {
-        use solidcore_ops::hole_support::{HoleSide, flat_support, whole_rim};
+        use solidcore_ops::hole_support::{HoleSide, RimArc, flat_support, joined_rim, whole_rim};
         let array = |p: Vec3| [p.x, p.y, p.z];
         let value = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
         let topology = body.topology();
         let tolerance = body.tolerance().max(1e-6);
+        // A rim cut where the seams of its two faces end is one rim, read once for a face, at the
+        // first of its edges that bounds the face: a wall in two halves has a piece of it on each.
+        let in_pieces = |edge: usize, edges: &[usize]| {
+            let pieces = crate::topo::whole_edge(body, edge);
+            if pieces.len() < 2 || pieces.iter().find(|piece| edges.contains(piece)) != Some(&edge) {
+                return None;
+            }
+            let arc = |&piece: &usize| {
+                let c = crate::surface_kind::edge_circle(body, piece)?;
+                Some(RimArc { start: array(c.start), center: array(c.center), radius: c.radius, angle: c.angle })
+            };
+            joined_rim(edge, &pieces.iter().map(arc).collect::<Option<Vec<_>>>()?, tolerance)
+        };
         let support = flat_support(
             face,
             array(near),
             tolerance,
             |f| {
-                crate::surface_kind::face_edge_indices(body, f)
-                    .into_iter()
-                    .filter_map(|edge| {
+                let edges = crate::surface_kind::face_edge_indices(body, f);
+                edges
+                    .iter()
+                    .filter_map(|&edge| {
                         let c = crate::surface_kind::edge_circle(body, edge)?;
-                        // Read only whole circular boundary edges.
-                        whole_rim(edge, [array(c.start), array(c.end)], array(c.center), c.radius, tolerance)
+                        // Read only whole circular rims: one closed edge, or the pieces of one.
+                        whole_rim(edge, [array(c.start), array(c.end)], array(c.center), c.radius, tolerance).or_else(|| in_pieces(edge, &edges))
                     })
                     .collect()
             },

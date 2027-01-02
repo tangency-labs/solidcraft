@@ -2,7 +2,7 @@
 //! it, to the face a screw head or a washer sits on. The walk and its geometry are the kernel's
 //! ([`solidcore::query::circle_edge::flat_support`]); ops converts.
 
-use solidcore::query::circle_edge::{self, SupportRim, SupportSurface};
+use solidcore::query::circle_edge::{self, SupportArc, SupportRim, SupportSurface};
 use solidcore::{Point3, Vec3};
 
 /// A whole circular rim of a face.
@@ -53,6 +53,34 @@ pub fn whole_rim(
 ) -> Option<HoleRim> {
     let [start, end] = ends.map(vector);
     circle_edge::whole_support_rim(edge, start, end, vector(center), radius, tolerance).map(HoleRim)
+}
+
+/// One of the edges a rim is cut into: an arc of a circle.
+#[derive(Clone, Copy, Debug)]
+pub struct RimArc {
+    /// Where the edge starts.
+    pub start: [f64; 3],
+    /// The circle's centre.
+    pub center: [f64; 3],
+    /// The circle's radius.
+    pub radius: f64,
+    /// The angle the edge spans, radians.
+    pub angle: f64,
+}
+
+/// The rim the edges in `arcs` make together, named by `edge`: they go once round one circle,
+/// within `tolerance` ([`circle_edge::joined_support_rim`]).
+pub fn joined_rim(edge: usize, arcs: &[RimArc], tolerance: f64) -> Option<HoleRim> {
+    let arcs: Vec<_> = arcs
+        .iter()
+        .map(|a| SupportArc {
+            start: vector(a.start),
+            center: vector(a.center),
+            radius: a.radius,
+            angle: a.angle,
+        })
+        .collect();
+    circle_edge::joined_support_rim(edge, &arcs, tolerance).map(HoleRim)
 }
 
 /// The flat face reached from the whole rim of face `wall` nearest `near`, over internal cones
