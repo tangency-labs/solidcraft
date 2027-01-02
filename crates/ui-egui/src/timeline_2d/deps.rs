@@ -103,8 +103,8 @@ impl DependencyGraph {
                 }
             }
 
-            // Upstream features referenced dynamically as body, tool, or target inputs.
-            for feat_id in f.feature_body_ids() {
+            // Upstream features referenced dynamically as body, tool, target, or edge inputs.
+            for feat_id in f.feature_body_ids().into_iter().chain(f.feature_edge_ids()) {
                 if feat_id.0 != f.id && id_to_index.contains_key(&feat_id.0) {
                     prereqs.insert(feat_id.0);
                 }

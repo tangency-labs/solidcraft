@@ -1126,6 +1126,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.guessed_side_names = f.guessed_side_names;
             nf.participant_features =
                 f.participant_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
+            nf.edge_features = f.edge_features.iter().map(|fid| solidcraft_doc::FeatureId(sketches.get(&fid.0).copied().unwrap_or(fid.0))).collect();
+            nf.edge_filter = f.edge_filter;
             nf.participants = participants;
             nf.continuous_pipe_seat = f.continuous_pipe_seat;
             nf.exact_box_pick = false;

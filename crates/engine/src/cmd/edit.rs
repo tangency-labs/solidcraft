@@ -7975,6 +7975,48 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     {
         parameters.entry("target_features").or_insert_with(|| json!(old.participant_features));
     }
+    if !old.edge_features.is_empty()
+        && params.get("edges").is_none()
+        && params.get("edge_features").is_none()
+        && params.get("faces").is_none()
+        && params.get("between_faces").is_none()
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("edge_features").or_insert_with(|| json!(old.edge_features));
+        if !old.edge_filter.is_all() {
+            parameters.entry("edge_filter").or_insert_with(|| json!(old.edge_filter.word()));
+        }
+        match &old.kind {
+            FeatureKind::Fillet { edges, faces, body, .. } => {
+                if !edges.is_empty() {
+                    parameters.entry("edges").or_insert_with(|| json!(edges.iter().map(|p| [p.0.x, p.0.y, p.0.z]).collect::<Vec<_>>()));
+                }
+                if !faces.is_empty() {
+                    parameters.entry("faces").or_insert_with(|| json!(faces.iter().map(|p| [p.0.x, p.0.y, p.0.z]).collect::<Vec<_>>()));
+                }
+                if let Some(b) = body {
+                    parameters.entry("body").or_insert_with(|| json!(b.0));
+                }
+            }
+            FeatureKind::Chamfer { edges, body, .. } => {
+                if !edges.is_empty() {
+                    parameters.entry("edges").or_insert_with(|| json!(edges.iter().map(|p| [p.0.x, p.0.y, p.0.z]).collect::<Vec<_>>()));
+                }
+                if let Some(b) = body {
+                    parameters.entry("body").or_insert_with(|| json!(b.0));
+                }
+            }
+            _ => {}
+        }
+    } else if !old.edge_features.is_empty()
+        && params.get("body").is_none()
+        && params.get("edge_features").is_some()
+        && let FeatureKind::Fillet { body: Some(b), .. } | FeatureKind::Chamfer { body: Some(b), .. } = &old.kind
+        && super::features::feature_body_refs(s, &params, "edge_features", cmd).is_ok_and(|given| given == old.edge_features)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("body").or_insert_with(|| json!(b.0));
+    }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
         && params.get("type").and_then(Value::as_str).map_or_else(|| params.get("edges").is_some(), |t| t.eq_ignore_ascii_case("edge"))
@@ -8655,6 +8697,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
+        slot.edge_features = new.edge_features;
+        slot.edge_filter = new.edge_filter;
         slot.face_names = new.face_names;
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;

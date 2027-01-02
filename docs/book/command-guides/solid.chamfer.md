@@ -10,7 +10,8 @@ Cut a flat bevel along edges of a solid: the "break all edges" or "0.03 × 45°"
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Edges | The edges to chamfer. Click edges one by one, or click a face to take all of its edges. | The four top edges of a block, or the top face. |
+| Edges | The edges to chamfer. Click edges one by one, click a face to take all of its edges, or pick an upstream feature in the timeline so its edges are followed automatically on rebuild. | The four top edges of a block, the top face, or a Pattern of holes. |
+| Feature Edges | Shown when an upstream feature is picked in Edges. All bevels every non-seam edge touching the feature's faces; Boundary bevels only edges where the feature meets another feature (such as the rim of a hole or pocket); Internal bevels only edges between two faces made by the feature. | Boundary to chamfer only the rims of patterned holes. |
 | Chamfer Type | Equal Distance: the same leg on both faces. That is a 45° chamfer only where the faces meet at 90°. Two Distances: a different leg on each face. Distance and Angle: one leg and an angle. | Equal Distance for a standard edge break on a square corner. Distance and Angle whenever the print gives an angle, like 0.06 × 30°, and for any chamfer on a sloped face. |
 | Distance (Equal Distance) | The leg length on both faces. | 0.03 in for a typical edge break. |
 | Distance 1 and Distance 2 (Two Distances) | The leg on each face. | 0.06 in by 0.03 in. |

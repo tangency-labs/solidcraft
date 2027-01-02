@@ -11340,3 +11340,215 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// `Feature::edge_features` and `Feature::edge_filter` let `solid.fillet` and `solid.chamfer`
+/// dynamically resolve exact B-rep edges owned by upstream features (`all`, `boundary`, `internal`)
+/// so downstream blends track pattern count changes, preserve settings across `timeline.redefine`
+/// and save/reload, and report suppressed/missing upstream features cleanly.
+#[test]
+fn feature_edge_selection_fillet_and_chamfer_track_upstream_features() {
+    use solidcraft_doc::{FeatureEdgeFilter, FeatureId};
+
+    // 1. Fillet edge_filter modes (Boundary = 4 foot edges, Internal = 8 boss edges, All = 12) +
+    //    timeline.redefine + save/reload round-trip.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+        let boss_id = s
+            .execute(
+                "solid.box",
+                &json!({"corner": [10, 10, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Plate"]}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+        let st = s.model.state();
+        assert_eq!(st.feature_edge_picks(boss_id, FeatureEdgeFilter::Boundary, None).unwrap().len(), 4);
+        assert_eq!(st.feature_edge_picks(boss_id, FeatureEdgeFilter::Internal, None).unwrap().len(), 8);
+        assert_eq!(st.feature_edge_picks(boss_id, FeatureEdgeFilter::All, None).unwrap().len(), 12);
+        let faces_before = st.body("Plate").unwrap().body.face_count();
+
+        let fillet_id = s.execute("solid.fillet", &json!({"edge_features": [boss_id], "edge_filter": "boundary", "radius": 1.0})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_features, vec![FeatureId(boss_id)]);
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_filter, FeatureEdgeFilter::Boundary);
+        let faces_after = s.model.state().body("Plate").unwrap().body.face_count();
+        assert_eq!(faces_after, faces_before + 4, "4 boundary foot edges should each add 1 fillet face");
+
+        // `timeline.redefine` changing only radius preserves `edge_features` and `edge_filter`.
+        s.execute("timeline.redefine", &json!({"feature": fillet_id, "command": "solid.fillet", "params": {"radius": 1.5}})).unwrap();
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_features, vec![FeatureId(boss_id)]);
+        assert_eq!(s.doc.feature(fillet_id).unwrap().edge_filter, FeatureEdgeFilter::Boundary);
+
+        // Save/reload round-trip preserves `edge_features` and `edge_filter`.
+        let saved = serde_json::to_string(&s.doc).unwrap();
+        let reloaded: solidcraft_doc::Document = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.feature(fillet_id).unwrap().edge_features, vec![FeatureId(boss_id)]);
+        assert_eq!(reloaded.feature(fillet_id).unwrap().edge_filter, FeatureEdgeFilter::Boundary);
+    }
+
+    // 2. Chamfer tracking a patterned Hole: growing pattern count 2 -> 4 dynamically chamfers all
+    //    new holes; suppressing one upstream feature warns and continues; suppressing all errors.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+        let hole_id =
+            s.execute("solid.hole", &json!({"position": [15, 20, 10], "diameter": 6, "through": true, "name": "SeedHole"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let pat_id = s
+            .execute(
+                "solid.pattern.rectangular",
+                &json!({"features": ["SeedHole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "HolePat"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+        let faces_before_2 = s.model.state().body("Plate").unwrap().body.face_count();
+        let chamfer_id =
+            s.execute("solid.chamfer", &json!({"edge_features": [hole_id, pat_id], "edge_filter": "boundary", "distance": 0.5})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let faces_after_2 = s.model.state().body("Plate").unwrap().body.face_count();
+        assert_eq!(faces_after_2, faces_before_2 + 4, "2 through-holes have 4 circular rims");
+
+        // Growing pattern count from 2 -> 4 adds 2 more holes (2 walls + 4 chamfer faces = +6 faces).
+        s.execute("timeline.edit", &json!({"feature": pat_id, "set": {"pattern.count1": 4}})).unwrap();
+        let faces_after_4 = s.model.state().body("Plate").unwrap().body.face_count();
+        assert_eq!(faces_after_4, faces_after_2 + 6, "2 new patterned holes + 4 new chamfered rims");
+
+        // Suppressing the pattern warns and still chamfers SeedHole's 2 rims.
+        s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+        let res = s.model.result(chamfer_id).unwrap();
+        assert!(res.error.is_none(), "chamfer must still succeed on remaining SeedHole: {:?}", res.error);
+        assert!(res.warning.as_deref().is_some_and(|w| w.contains("HolePat") && w.contains("suppressed")), "warning: {:?}", res.warning);
+
+        // Suppressing SeedHole too leaves 0 edges and reports a clear suppressed error.
+        s.execute("timeline.suppress", &json!({"feature": hole_id, "suppressed": true})).unwrap();
+        let err = s.model.result(chamfer_id).unwrap().error.as_deref().unwrap_or("");
+        assert!(err.contains("suppressed"), "expected suppressed error, got: {err}");
+    }
+
+    // 3. `timeline.redefine` changing only distance keeps the saved `body` scope so a chamfer
+    //    scoped to plate A does not spread to plate B.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "A"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 10], "length": 40, "width": 40, "height": 10, "body_name": "B"})).unwrap();
+        let bore_id = s
+            .execute("solid.cylinder", &json!({"base": [20, 20, -1], "radius": 5, "height": 22, "operation": "cut", "targets": ["A", "B"]}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let faces_a0 = s.model.state().body("A").unwrap().body.face_count();
+        let faces_b0 = s.model.state().body("B").unwrap().body.face_count();
+        let ch_id = s
+            .execute("solid.chamfer", &json!({"edge_features": [bore_id], "edge_filter": "boundary", "body": "A", "distance": 0.5}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 2);
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0);
+
+        s.execute("timeline.redefine", &json!({"feature": ch_id, "command": "solid.chamfer", "params": {"distance": 1.0}})).unwrap();
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 2, "A remains chamfered");
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0, "B must stay unchamfered after redefine");
+    }
+
+    // 4. Mixing a static edge pick on body A with `edge_features` on body B (without explicit
+    //    `body`) must blend both A and B instead of scoping the feature to A.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 10, "body_name": "A"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [60, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "B"})).unwrap();
+        let boss_b = s
+            .execute(
+                "solid.box",
+                &json!({"corner": [70, 10, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["B"], "name": "BossB"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let faces_a0 = s.model.state().body("A").unwrap().body.face_count();
+        let faces_b0 = s.model.state().body("B").unwrap().body.face_count();
+        let f_id = s
+            .execute(
+                "solid.fillet",
+                &json!({"edges": [[15, 0, 10]], "edge_features": [boss_b], "edge_filter": "boundary", "radius": 1.0, "tangent_chain": false}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let res = s.model.result(f_id).unwrap();
+        assert!(res.error.is_none(), "{:?}", res.error);
+        assert!(res.warning.is_none(), "BossB should not be skipped: {:?}", res.warning);
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 1, "static edge on A rounded");
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0 + 4, "4 boundary edges on BossB rounded");
+    }
+
+    // 5. `timeline.redefine` changing only radius on a fillet with a hand-picked edge +
+    //    `edge_features` preserves both the hand-picked edge and the feature's edges.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+        let boss_id = s
+            .execute(
+                "solid.box",
+                &json!({"corner": [20, 15, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Plate"], "name": "Boss"}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let faces_0 = s.model.state().body("Plate").unwrap().body.face_count();
+        let f_id = s
+            .execute(
+                "solid.fillet",
+                &json!({"edges": [[30, 0, 10]], "edge_features": [boss_id], "edge_filter": "boundary", "radius": 1.0, "tangent_chain": false}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.model.state().body("Plate").unwrap().body.face_count(), faces_0 + 5, "1 static edge + 4 boss foot edges");
+
+        s.execute("timeline.redefine", &json!({"feature": f_id, "command": "solid.fillet", "params": {"radius": 2.0, "tangent_chain": false}}))
+            .unwrap();
+        assert_eq!(
+            s.model.state().body("Plate").unwrap().body.face_count(),
+            faces_0 + 5,
+            "redefine changing only radius must keep both the picked edge and Boss's boundary edges"
+        );
+    }
+
+    // 6. Editing a body-scoped feature chamfer the way the window sends it (`edge_features` +
+    //    `edge_filter` + new `distance`, without `body`) keeps the saved `body` scope on plate A.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "A"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 10], "length": 40, "width": 40, "height": 10, "body_name": "B"})).unwrap();
+        let bore_id = s
+            .execute("solid.cylinder", &json!({"base": [20, 20, -1], "radius": 5, "height": 22, "operation": "cut", "targets": ["A", "B"]}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let faces_a0 = s.model.state().body("A").unwrap().body.face_count();
+        let faces_b0 = s.model.state().body("B").unwrap().body.face_count();
+        let ch_id = s
+            .execute("solid.chamfer", &json!({"edge_features": [bore_id], "edge_filter": "boundary", "body": "A", "distance": 0.5}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 2);
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0);
+
+        s.execute(
+            "timeline.redefine",
+            &json!({"feature": ch_id, "command": "solid.chamfer", "params": {"edge_features": [bore_id], "edge_filter": "boundary", "distance": 1.0}}),
+        )
+        .unwrap();
+        assert_eq!(s.model.state().body("A").unwrap().body.face_count(), faces_a0 + 2, "A remains chamfered");
+        assert_eq!(s.model.state().body("B").unwrap().body.face_count(), faces_b0, "B stays unchamfered when dialog omits body");
+    }
+}

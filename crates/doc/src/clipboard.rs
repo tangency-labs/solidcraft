@@ -1081,6 +1081,11 @@ impl crate::Feature {
                 fid.0 = mapped;
             }
         }
+        for fid in &mut self.edge_features {
+            if let Some(&mapped) = ids.get(&fid.0) {
+                fid.0 = mapped;
+            }
+        }
         if matches!(placements, PlacementRemap::InPlace) {
             // A source that takes the id of one kept only in the places leaves its own to that one, so
             // the two stay apart. An id given up in the same design is below its counter: no later
