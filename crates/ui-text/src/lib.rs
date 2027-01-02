@@ -34,6 +34,7 @@ pub const SHARED_ENGLISH: &str = include_str!("../locales/en.json");
 /// the kit's words in every language the kit has them without reading files at build time. An id
 /// is in a host's catalogue or here, never both. Only what a host names is linked into it.
 pub const SHARED: &[(&str, &str)] = &[
+    ("af", include_str!("../locales/af.json")),
     ("ar", include_str!("../locales/ar.json")),
     ("bg", include_str!("../locales/bg.json")),
     ("bs", include_str!("../locales/bs.json")),

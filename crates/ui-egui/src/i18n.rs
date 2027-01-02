@@ -30,6 +30,7 @@ static ENGLISH: Catalog = Catalog::numbered(
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
+static AFRIKAANS: Catalog = Catalog::numbered("af", "Afrikaans", json!("af"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/af.tbl.z")));
 static ARABIC: Catalog = Catalog::numbered("ar", "العربية", json!("ar"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")))
     .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.reading.tbl.z")));
 static BULGARIAN: Catalog = Catalog::numbered("bg", "Български", json!("bg"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/bg.tbl.z")));
@@ -88,6 +89,7 @@ static CHINESE_TRADITIONAL: Catalog =
 #[rustfmt::skip]
 pub const LOCALES: &[&Catalog] = &[
     &ENGLISH,
+    &AFRIKAANS,
     &ARABIC,
     &BULGARIAN,
     &BOSNIAN,
@@ -4001,6 +4003,7 @@ mod tests {
     fn new_languages_translate_keys_labels_and_default_names() {
         install();
         for (id, name, preferences, extrude, sketch1, save) in [
+            ("af", "Afrikaans", "Voorkeure", "Ekstrudeer", "Skets1", "Stoor wysigings aan My {design}?"),
             ("bs", "Bosanski", "Postavke", "Ekstrudiraj", "Skica1", "Sačuvati promjene u My {design}?"),
             ("hr", "Hrvatski", "Postavke", "Ekstrudiraj", "Skica1", "Spremiti promjene u My {design}?"),
             ("sr", "Српски", "Подешавања", "Екструдирај", "Скица1", "Сачувати промене у My {design}?"),
