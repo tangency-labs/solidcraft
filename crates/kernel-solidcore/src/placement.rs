@@ -569,10 +569,35 @@ fn compose(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
 /// rather than a bound its reader might refuse (logged).
 pub fn moved(brep: &Brep, motion: &Rigid) -> Option<Brep> {
     let mut out = moved_record(brep, motion)?;
+    let _ = reprove_offset_bounds(&mut out, false);
+    Some(out)
+}
+
+/// [`moved`] for serialization: fails only if a Stop cancels re-proving an offset face's bound,
+/// instead of silently dropping the offset definition and keeping only its NURBS net. Any other
+/// proof error falls back to keeping the net alone (logged), as [`moved`] does.
+pub(crate) fn moved_strict(brep: &Brep, motion: &Rigid) -> Option<crate::Result<Brep>> {
+    let mut out = moved_record(brep, motion)?;
+    match reprove_offset_bounds(&mut out, true) {
+        Ok(()) => Some(Ok(out)),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+fn reprove_offset_bounds(out: &mut Brep, strict_stop: bool) -> crate::Result<()> {
     for (i, f) in out.faces.iter_mut().enumerate() {
         let proved = match (&f.surface, &f.nurbs) {
             (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
-                BlendDefinition::Offset(o) => solidcore_ops::blend_definition::offset_bound(o, net),
+                BlendDefinition::Offset(o) => {
+                    if strict_stop {
+                        if crate::watch::stopped() {
+                            return Err(crate::KernelError::Stopped(format!("face {i} of a moved record offset bound: cancelled")));
+                        }
+                        crate::watch::under_stop(|| solidcore_ops::blend_definition::offset_bound(o, net))
+                    } else {
+                        solidcore_ops::blend_definition::offset_bound(o, net)
+                    }
+                }
                 _ => continue,
             },
             _ => continue,
@@ -586,14 +611,22 @@ pub fn moved(brep: &Brep, motion: &Rigid) -> Option<Brep> {
                 }
             }
             Err(e) => {
-                log::warn!("face {i} of a moved record keeps its net alone: its offset's bound was not proved again ({e})");
+                if strict_stop {
+                    let err = crate::body::ops_failure(&format!("face {i} of a moved record offset bound"), e);
+                    if matches!(err, crate::KernelError::Stopped(_)) {
+                        return Err(err);
+                    }
+                    log::warn!("face {i} of a moved record keeps its net alone: its offset's bound was not proved again ({err})");
+                } else {
+                    log::warn!("face {i} of a moved record keeps its net alone: its offset's bound was not proved again ({e})");
+                }
                 if let Some(net) = f.nurbs.take() {
                     f.surface = net.into_inner();
                 }
             }
         }
     }
-    Some(out)
+    Ok(())
 }
 
 /// [`moved`] with each offset face's bound as it was, not proved for the moved numbers: whether

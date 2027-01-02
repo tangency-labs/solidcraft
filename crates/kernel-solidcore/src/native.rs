@@ -43,7 +43,7 @@ pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
             return encode_held(body, &stored);
         }
         let runtime = Runtime { size: body.size, coarse_missing: None };
-        let saved = Saved { solid: body.record().clone(), metadata: metadata::encode(body)?, runtime };
+        let saved = Saved { solid: body.try_record_uncached()?.into_owned(), metadata: metadata::encode(body)?, runtime };
         // The record's own checks: no geometric reconstruction.
         check(&saved)?;
         file::encode(&saved).map_err(refused)
@@ -1020,6 +1020,115 @@ mod tests {
         body.regularization_protected = true;
         let restored = decode_native_body(&encode_native_body(&body).unwrap()).unwrap();
         equal(&body, &restored);
+    }
+
+    #[test]
+    fn encode_native_body_does_not_materialize_lazy_move() {
+        let base = crate::box_solid(Vec3::ZERO, Vec3::new(40., 30., 10.)).unwrap();
+        let source = Body::from_record_unheld(base.record().clone()).unwrap();
+        let placed = crate::transform(&source, Vec3::new(100.0, -50.0, 25.0), Vec3::ZERO, Vec3::Z, 0.7).unwrap();
+        assert!(placed.record.pending() && !placed.lazy_move_made(), "precondition: lazy placement starts unmaterialized");
+        assert!(matches!(placed.try_record_uncached().unwrap(), std::borrow::Cow::Owned(_)));
+        assert!(placed.record.pending() && !placed.lazy_move_made(), "try_record_uncached must leave LazyMove::made empty");
+
+        let uncached_bytes = encode_native_body(&placed).unwrap();
+        assert!(placed.record.pending() && !placed.lazy_move_made(), "encode_native_body must not materialize LazyMove::made");
+
+        let materialized = placed.record();
+        assert!(!placed.record.pending() && placed.lazy_move_made(), "record() materializes LazyMove::made");
+        let cached_cow = placed.try_record_uncached().unwrap();
+        assert!(matches!(cached_cow, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(cached_cow.as_ref(), materialized), "try_record_uncached borrows an already-materialized LazyMove");
+
+        let cached_bytes = encode_native_body(&placed).unwrap();
+        assert_eq!(uncached_bytes, cached_bytes, "uncached and materialized encodings must be bit-for-bit identical");
+
+        let decoded = decode_native_body(&uncached_bytes).unwrap();
+        assert_eq!(decoded.record(), materialized);
+    }
+
+    #[test]
+    fn encode_native_body_refuses_cancelled_offset_proof_on_lazy_move() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let (a, b, k) = (20.0, 14.0, 0.5523);
+        let q = |x: f64, y: f64| Vec2::new(x, y);
+        let segs = vec![
+            Seg2::Cubic { p0: q(a, 0.0), p1: q(a, b * k), p2: q(a * k, b), p3: q(0.0, b) },
+            Seg2::Cubic { p0: q(0.0, b), p1: q(-a * k, b), p2: q(-a, b * k), p3: q(-a, 0.0) },
+            Seg2::Cubic { p0: q(-a, 0.0), p1: q(-a, -b * k), p2: q(-a * k, -b), p3: q(0.0, -b) },
+            Seg2::Cubic { p0: q(0.0, -b), p1: q(a * k, -b), p2: q(a, -b * k), p3: q(a, 0.0) },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let oval = crate::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+        let body = crate::shell(&oval, &[Vec3::new(0.0, 0.0, 10.0)], 1.0).unwrap();
+        let (c, s) = (17f64.to_radians().det_cos(), 17f64.to_radians().det_sin());
+        let turn = [[1., 0., 0., 0.], [0., c, s, 0.], [0., -s, c, 0.], [0., 0., 0., 1.]];
+        let placed = crate::transform_matrix(&body, turn).unwrap();
+        assert!(placed.record.pending() && !placed.lazy_move_made());
+
+        let stop = crate::Stop::new();
+        stop.stop();
+        let stopped = stop.within(|| encode_native_body(&placed));
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+        assert!(placed.record.pending() && !placed.lazy_move_made(), "cancelled encode must leave LazyMove::made empty");
+
+        let uncached_bytes = encode_native_body(&placed).unwrap();
+        assert!(placed.record.pending() && !placed.lazy_move_made());
+        let _ = placed.record();
+        let cached_bytes = encode_native_body(&placed).unwrap();
+        assert_eq!(uncached_bytes, cached_bytes, "uncached and materialized offset encodings must match bit-for-bit");
+
+        // A Stop pressed when `LazyMove::record()` is first called must not strip offset
+        // definitions from the cached record (`made`): encoding afterwards must match a clean
+        // placement bit-for-bit.
+        let placed_after_stop = crate::transform_matrix(&body, turn).unwrap();
+        let placed_clean = crate::transform_matrix(&body, turn).unwrap();
+        let _ = stop.within(|| placed_after_stop.record());
+        let bytes_after_stop = encode_native_body(&placed_after_stop).unwrap();
+        let bytes_clean = encode_native_body(&placed_clean).unwrap();
+        assert_eq!(bytes_after_stop, bytes_clean, "stopped LazyMove::record() must keep offset definitions");
+
+        // A non-Stop offset-bound proof error in `moved_strict` falls back to keeping the face's
+        // net alone (just like `moved`) rather than refusing to save the body.
+        let mut bad = body.record().clone();
+        let mut corrupted = false;
+        for f in &mut bad.faces {
+            if let solidcore_record::brep::Surface::Blend { definition } = &f.surface
+                && matches!(definition.as_ref(), solidcore_record::brep::blend::BlendDefinition::Offset(_))
+                && f.nurbs.is_some()
+            {
+                f.nurbs = Some(solidcore_record::brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] }.into());
+                corrupted = true;
+                break;
+            }
+        }
+        assert!(corrupted, "oval shell should have an offset face with a NURBS net");
+        let motion = crate::placement::Rigid::of_matrix(&turn).unwrap();
+        let strict = crate::placement::moved_strict(&bad, &motion).expect("rigid move succeeds").expect("non-Stop proof error falls back to net");
+        let plain = crate::placement::moved(&bad, &motion).expect("plain rigid move succeeds");
+        assert_eq!(strict, plain, "moved_strict must match moved on non-Stop offset-bound proof errors");
+    }
+
+    #[test]
+    fn record_uncached_borrows_ready_and_preserves_chained_lazy_moves() {
+        let base = crate::cylinder(Vec3::ZERO, Vec3::Z, 8.0, 24.0).unwrap();
+        let ready = Body::from_record_unheld(base.record().clone()).unwrap();
+        let ready_cow = ready.try_record_uncached().unwrap();
+        assert!(matches!(ready_cow, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(ready_cow.as_ref(), ready.record()), "ready record must be borrowed without cloning");
+
+        let once = crate::transform(&ready, Vec3::new(15.0, 20.0, -5.0), Vec3::ZERO, Vec3::X, 0.4).unwrap();
+        let twice = crate::transform(&once, Vec3::new(-30.0, 10.0, 40.0), Vec3::ZERO, Vec3::Y, -0.9).unwrap();
+        assert!(once.record.pending() && twice.record.pending());
+
+        let uncached_bytes = encode_native_body(&twice).unwrap();
+        assert!(once.record.pending() && !once.lazy_move_made(), "encoding a chained placement must not materialize the intermediate placement");
+        assert!(twice.record.pending() && !twice.lazy_move_made(), "encoding a chained placement must not materialize the final placement");
+
+        let _ = twice.record();
+        assert!(twice.lazy_move_made() && !once.lazy_move_made());
+        let cached_bytes = encode_native_body(&twice).unwrap();
+        assert_eq!(uncached_bytes, cached_bytes, "chained lazy placement must encode bit-for-bit identically");
     }
 
     /// #28645: the queries that only read a body's record borrow it ([`Body::try_record`]) where

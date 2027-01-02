@@ -145,19 +145,44 @@ impl LazyMove {
         LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
     }
 
+    fn compute_moved(&self) -> Option<Brep> {
+        // The record was checked to move exactly before it was placed this way; should that
+        // fail after all, it is mapped, and as a last resort kept where it is (logged).
+        crate::placement::moved(&self.source, &self.motion).or_else(|| crate::placement::mapped(&self.source, &self.matrix))
+    }
+
     fn record(&self) -> &std::sync::Arc<Brep> {
-        self.made.get_or_init(|| {
-            // The record was checked to move exactly before it was placed this way; should that
-            // fail after all, it is mapped, and as a last resort kept where it is (logged).
-            let moved = crate::placement::moved(&self.source, &self.motion).or_else(|| crate::placement::mapped(&self.source, &self.matrix));
-            match moved {
-                Some(r) => std::sync::Arc::new(r),
-                None => {
-                    log::error!("a lazily placed record could not be moved; it is drawn where its part is");
-                    self.source.clone()
-                }
+        // Run with no stop active over it: this record is made once and kept for every later
+        // caller, so a Stop in the first caller must not poison the cached offset definitions.
+        self.made.get_or_init(|| match crate::held::run_unstopped(|| self.compute_moved()) {
+            Some(r) => std::sync::Arc::new(r),
+            None => {
+                log::error!("a lazily placed record could not be moved; it is drawn where its part is");
+                self.source.clone()
             }
         })
+    }
+
+    /// The moved record without populating [`Self::made`]: borrows the cached record if it was
+    /// already materialized, or computes a temporary moved [`Brep`] for one-shot callers (such as
+    /// native serialization) so saving or caching does not permanently retain a copy per placed
+    /// instance. Propagates a Stop during offset-bound proof instead of serializing a degraded
+    /// NURBS-only face, while falling back to the net on non-Stop proof failures like [`moved`].
+    pub(crate) fn try_record_uncached(&self) -> Result<std::borrow::Cow<'_, Brep>> {
+        if let Some(made) = self.made.get() {
+            return Ok(std::borrow::Cow::Borrowed(made.as_ref()));
+        }
+        match crate::placement::moved_strict(&self.source, &self.motion) {
+            Some(Ok(r)) => Ok(std::borrow::Cow::Owned(r)),
+            Some(Err(e)) => Err(e),
+            None => match crate::placement::mapped(&self.source, &self.matrix) {
+                Some(r) => Ok(std::borrow::Cow::Owned(r)),
+                None => {
+                    log::error!("a lazily placed record could not be moved; it is drawn where its part is");
+                    Ok(std::borrow::Cow::Borrowed(self.source.as_ref()))
+                }
+            },
+        }
     }
 
     /// The record it moves (the part's), for what a rigid motion leaves as it is: its topology,
@@ -188,6 +213,16 @@ impl RecordCell {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.record(),
             RecordCell::Held(h) => h.record(std::panic::Location::caller()),
+        }
+    }
+
+    /// The record without permanently materializing a pending [`RecordCell::Moved`] cache.
+    #[track_caller]
+    pub(crate) fn try_record_uncached(&self) -> Result<std::borrow::Cow<'_, Brep>> {
+        match self {
+            RecordCell::Ready(r) => Ok(std::borrow::Cow::Borrowed(r.as_ref())),
+            RecordCell::Moved(m) => m.try_record_uncached(),
+            RecordCell::Held(h) => Ok(std::borrow::Cow::Borrowed(h.record(std::panic::Location::caller()).as_ref())),
         }
     }
 
@@ -1555,6 +1590,15 @@ impl Body {
     #[track_caller]
     pub fn record(&self) -> &Brep {
         self.record.arc()
+    }
+
+    /// The body's record ([`Body::record`]) without permanently materializing a pending
+    /// [`LazyMove`] cache: borrows when already ready or materialized, and computes a temporary
+    /// moved [`Brep`] otherwise. Propagates offset-bound proof failures (cancellation or exhausted
+    /// fuel) instead of silently accepting a degraded face.
+    #[track_caller]
+    pub(crate) fn try_record_uncached(&self) -> Result<std::borrow::Cow<'_, Brep>> {
+        self.record.try_record_uncached()
     }
 
     /// The body's record ([`Body::record`]), read the same way and counted where it was asked,
