@@ -794,6 +794,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             PluginPick {
                 dialog: u64,
             },
+            /// The pick the Properties window's moment of inertia is about (`inertia_about_row`),
+            /// whose row draws the field: no panel is drawn for it and nothing runs from it.
+            InertiaAbout,
             /// Joints and components (`dialogs_assembly`).
             Assembly(crate::dialogs_assembly::Asm),
             /// Sheet metal (`dialogs_sheet`).
@@ -979,8 +982,9 @@ pub struct HoleOpts {
     pub head_filled: Option<(usize, String)>,
     /// Edit Hole's record of the near recess (#36051): the bolt size, head and recess diameter it
     /// opened with, and whether the head sized that recess, which an OK with all three unchanged
-    /// keeps. None in a new hole, and for a hole whose record does not say.
-    pub recess_record: Option<(String, usize, String, bool)>,
+    /// keeps. None in a new hole, and for a hole whose record does not say. Boxed, as
+    /// [`HoleOpts::custom_rows`] is.
+    pub recess_record: Option<Box<(String, usize, String, bool)>>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<Box<crate::dialogs_thread::HoleThreadDraft>>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
@@ -1010,6 +1014,8 @@ pub struct HoleOpts {
     pub bridge: String,
     /// Countersink: cylindrical access pocket depth above the cone; empty for none.
     pub head_clearance: String,
+    /// The least wall the hole must leave round it (#12378); empty: not checked.
+    pub min_wall: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
     /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
     pub far: usize,
@@ -1065,6 +1071,7 @@ impl Default for HoleOpts {
             drill_overrides: Default::default(),
             bridge: String::new(),
             head_clearance: String::new(),
+            min_wall: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
@@ -1550,8 +1557,22 @@ impl Drop for Applying {
     }
 }
 
+/// What [`Dialog::for_command`] starts from.
+enum Opening {
+    /// A construction tool's window: its picks choose its method ([`auto::start`]).
+    Construct,
+    /// A dialog that takes nothing more from the selection.
+    Complete(Dialog),
+    /// A dialog whose inputs the selection still fills ([`Dialog::filled`]).
+    Unfilled(Dialog),
+}
+
 #[cfg(test)]
 thread_local! {
+    /// Dialogs [`Dialog::for_command`] built on this thread.
+    static BUILT_FOR_COMMAND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times a body was asked for edges' tangent chains on this thread ([`EdgeChains::of`]).
+    static CHAINS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The display quality another window in the process sets between this thread's window
     /// setting up its frame and adopting a result ([`other_window_draws_at`]).
     static OTHER_WINDOW_QUALITY: std::cell::Cell<Option<solidcraft_engine::doc::display_quality::DisplayQuality>> =
@@ -1892,22 +1913,39 @@ impl Dialog {
     /// its inputs take it; Plane, Axis and Point open as the method their picks call for
     /// (`dialogs_auto`). `None` for a command that has no dialog.
     pub fn for_command(app: &SolveApp, id: &str) -> Option<Dialog> {
+        #[cfg(test)]
+        BUILT_FOR_COMMAND.with(|n| n.set(n.get() + 1));
+        match Self::opening(app, id)? {
+            Opening::Construct => auto::start(app, id),
+            Opening::Complete(d) => Some(d),
+            Opening::Unfilled(d) => Some(Self::filled(app, id, d)),
+        }
+    }
+
+    /// Whether [`Dialog::for_command`] has a dialog for command `id` now. The selection is not put
+    /// into its inputs for that, which takes long with many edges (#46247).
+    pub(crate) fn opens_for(app: &SolveApp, id: &str) -> bool {
+        Self::opening(app, id).is_some()
+    }
+
+    /// The dialog command `id` opens, before the selection goes into it.
+    fn opening(app: &SolveApp, id: &str) -> Option<Opening> {
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
-        let mut d = match id {
+        let d = match id {
             crate::agent_chat::markup::COMMAND => {
-                return Some(crate::agent_chat::markup::dialog(crate::view_annotate::To::Assistant, Default::default()));
+                return Some(Opening::Complete(crate::agent_chat::markup::dialog(crate::view_annotate::To::Assistant, Default::default())));
             }
             crate::view_annotate::COMMAND => {
-                return Some(crate::agent_chat::markup::dialog(crate::view_annotate::To::Clipboard, Default::default()));
+                return Some(Opening::Complete(crate::agent_chat::markup::dialog(crate::view_annotate::To::Clipboard, Default::default())));
             }
             crate::brush_3d::EDIT => {
                 let edit = crate::brush_3d::EditStroke::selected(app)?;
-                return Some(Dialog::new(Kind::EditInk(edit), vec![]));
+                return Some(Opening::Complete(Dialog::new(Kind::EditInk(edit), vec![])));
             }
             crate::brush_3d::SCALE => {
                 let strokes = crate::brush_3d::selected_strokes(app)?;
-                return Some(Dialog::new(Kind::ScaleInk { strokes, factor: "2".into() }, vec![]));
+                return Some(Opening::Complete(Dialog::new(Kind::ScaleInk { strokes, factor: "2".into() }, vec![])));
             }
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::plane("Plane")]),
             "solid.parting_draft" => {
@@ -2104,7 +2142,7 @@ impl Dialog {
                 vec![SelInput::new("Mesh body", BODIES, false), SelInput::plane("Plane")],
             ),
             // Plane, Axis and Point open as the method their picks call for (`dialogs_auto`).
-            _ if solidcraft_engine::cmd::is_construct_tool(id) => return auto::start(app, id),
+            _ if solidcraft_engine::cmd::is_construct_tool(id) => return solidcraft_engine::find_command(id).map(|_| Opening::Construct),
             "construct.plane.midplane" => {
                 Dialog::new(Kind::Midplane { other_bisector: false }, vec![SelInput::plane("First plane"), SelInput::plane("Second plane")])
             }
@@ -2384,6 +2422,13 @@ impl Dialog {
                 Dialog::new(kind, inputs)
             }
         };
+        Some(Opening::Unfilled(d))
+    }
+
+    /// `d`, the dialog of command `id`, with its remembered options and the selection in the inputs
+    /// that take it.
+    fn filled(app: &SolveApp, id: &str, mut d: Dialog) -> Dialog {
+        let s = &app.session;
         recall(app, &mut d);
         if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
             set_thin(&mut d.inputs, true);
@@ -2457,6 +2502,7 @@ impl Dialog {
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
         let distinct_bodies = s.all_bodies_selected();
+        let chains = EdgeChains::of(s, &preselection, matches!(d.kind, Kind::Fillet { chain: true, .. }));
         for sel in &preselection {
             if !matches!(d.kind, Kind::Section { .. } | Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
                 continue;
@@ -2690,7 +2736,7 @@ impl Dialog {
                 }
                 // Fillets and chamfers take an edge with its tangent chain, as a pick does.
                 let picked = match (&d.kind, sel) {
-                    (Kind::Fillet { chain, .. }, _) => fillet_edges(s, sel, *chain),
+                    (Kind::Fillet { .. }, _) => chained_edges(s, sel, &chains),
                     // One item per edge: a click selects all the pieces of an edge a seam splits,
                     // the clicked one first, and Measure takes that one.
                     (Kind::Measure { .. }, Sel::Edge { .. })
@@ -2815,7 +2861,7 @@ impl Dialog {
         // Preselected items are already the dialog's inputs: the control reply and the first
         // viewport paint must see the same measurement, without waiting for the panel to draw.
         update_measure(app, &mut d);
-        Some(d)
+        d
     }
 
     fn sync_material(&mut self, s: &Session) {
@@ -3761,6 +3807,7 @@ impl Dialog {
         }
         (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
             .then_some(sel)
+            .filter(|sel| !matches!(self.kind, Kind::InertiaAbout) || crate::inertia_about_row::takes(s, sel))
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
 
@@ -4554,6 +4601,7 @@ impl Dialog {
         if add {
             self.group_thread_faces(s);
         }
+        let chains = EdgeChains::of(s, &sels, is_fillet && chain);
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
@@ -4596,7 +4644,7 @@ impl Dialog {
                 if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
                     self.picked_edges.push(x.clone());
                 }
-                for y in fillet_picks(s, &x, chain, self.sheet_corners) {
+                for y in fillet_picks(s, &x, &chains, self.sheet_corners) {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
                         inp.items.push(y);
                     }
@@ -4662,9 +4710,10 @@ impl Dialog {
     fn rebuild_fillet_picks(&mut self, s: &Session) {
         let Kind::Fillet { chain, .. } = &self.kind else { return };
         let Some(inp) = self.inputs.first_mut() else { return };
+        let chains = EdgeChains::of(s, &self.picked_edges, *chain);
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            for x in fillet_picks(s, pick, *chain, self.sheet_corners) {
+            for x in fillet_picks(s, pick, &chains, self.sheet_corners) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
                 }
@@ -4814,14 +4863,15 @@ impl Dialog {
         let mut gone = if shell_chain { Vec::new() } else { crate::viewport::grouped_selection(s, item) };
         gone.push(item.clone());
         if fillet_chain {
+            let chains = EdgeChains::of(s, &self.picked_edges, true);
             let seeds: Vec<Sel> = self
                 .picked_edges
                 .iter()
-                .filter(|seed| fillet_edges(s, seed, true).iter().any(|x| gone.iter().any(|g| selection::same_item(x, g))))
+                .filter(|seed| chained_edges(s, seed, &chains).iter().any(|x| gone.iter().any(|g| selection::same_item(x, g))))
                 .cloned()
                 .collect();
             for seed in &seeds {
-                gone.extend(fillet_edges(s, seed, true));
+                gone.extend(chained_edges(s, seed, &chains));
             }
             gone.extend(seeds);
         }
@@ -4895,11 +4945,11 @@ fn sheet_face_corners(_: &Session, _: &Sel) -> Option<Vec<Sel>> {
     None
 }
 
-fn fillet_picks(s: &Session, sel: &Sel, chain: bool, sheet_corners: bool) -> Vec<Sel> {
+fn fillet_picks(s: &Session, sel: &Sel, chains: &EdgeChains, sheet_corners: bool) -> Vec<Sel> {
     if sheet_corners && let Some(corners) = sheet_face_corners(s, sel) {
         return corners;
     }
-    fillet_edges(s, sel, chain)
+    chained_edges(s, sel, chains)
 }
 
 /// Keep a whole face pick reversible until one of its corners is removed. Then
@@ -4924,11 +4974,59 @@ fn remove_fillet_picks(s: &Session, picks: &mut Vec<Sel>, gone: &[Sel], sheet_co
     }
 }
 
+/// The tangent chains of the edges among some picks. A body is made ready once for all its edges,
+/// not for each: a part with many faces takes long to (#46247).
+struct EdgeChains {
+    /// Tangent Chain is on.
+    on: bool,
+    /// Each edge's chain by its body and index, as [`solidcraft_engine::doc::ModelBody::blend_chain`] gives it.
+    by_body: std::collections::BTreeMap<String, std::collections::BTreeMap<usize, Vec<usize>>>,
+}
+
+impl EdgeChains {
+    /// The chains of the edges in `picks`; none when Tangent Chain is not `on`.
+    fn of<'a>(s: &Session, picks: impl IntoIterator<Item = &'a Sel>, on: bool) -> EdgeChains {
+        let mut chains = EdgeChains { on, by_body: Default::default() };
+        if !on {
+            return chains;
+        }
+        let st = crate::open_meshing::session_world(s);
+        let mut asked: std::collections::BTreeMap<&str, std::collections::BTreeMap<usize, Vec3>> = Default::default();
+        for pick in picks {
+            if let Sel::Edge { body, index, point } = pick
+                && let Some(b) = st.body(body)
+            {
+                // Inside the edge, as `chained_edges` picks it.
+                let at = b.mesh().edges.get(*index).map_or(*point, |edge| polyline_mid(edge));
+                asked.entry(body.as_str()).or_default().entry(*index).or_insert(at);
+            }
+        }
+        for (name, edges) in asked {
+            let Some(b) = st.body(name) else { continue };
+            #[cfg(test)]
+            CHAINS_ASKED.with(|n| n.set(n.get() + 1));
+            let edges: Vec<(usize, Vec3)> = edges.into_iter().collect();
+            let found = edges.iter().map(|(index, _)| *index).zip(b.blend_chains(&edges)).collect();
+            chains.by_body.insert(name.to_string(), found);
+        }
+        chains
+    }
+
+    fn get(&self, body: &str, index: usize) -> Option<&Vec<usize>> {
+        self.by_body.get(body)?.get(&index)
+    }
+}
+
 /// The edges a Fillet or Chamfer pick stands for: its tangent chain when `chain` is on, else
 /// the picked edge (both halves of a split circular rim). The chain is the kernel's exact one,
 /// the edges the feature rounds: it ends where a concave edge runs on as a convex one, which
-/// the display mesh cannot tell.
+/// the display mesh cannot tell. For several picks, [`chained_edges`].
 fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
+    chained_edges(s, sel, &EdgeChains::of(s, [sel], chain))
+}
+
+/// [`fillet_edges`] of one of the picks `chains` were found for, or of an edge not among them.
+fn chained_edges(s: &Session, sel: &Sel, chains: &EdgeChains) -> Vec<Sel> {
     // A viewport click can land exactly at a shared vertex. Keep the selected edge's
     // identity, but give the command a point on its interior so the engine does not
     // interpret that point as an ambiguous request for every incident edge (#7661, #13155).
@@ -4940,12 +5038,20 @@ fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
     };
     let sel = interior_pick.as_ref().unwrap_or(sel);
     let mut picked = crate::viewport::picked_selection(s, sel);
-    if chain
-        && let Sel::Edge { body, index, point } = sel
+    if chains.on
+        && let Sel::Edge { body, index, .. } = sel
         && let Some(b) = crate::open_meshing::session_world(s).body(body)
     {
         let m = b.mesh();
-        for i in b.blend_chain(*index, *point) {
+        let alone;
+        let chain = match chains.get(body.as_str(), *index) {
+            Some(chain) => Some(chain),
+            None => {
+                alone = EdgeChains::of(s, [sel], true);
+                alone.get(body.as_str(), *index)
+            }
+        };
+        for i in chain.into_iter().flatten().copied() {
             if !picked.iter().any(|x| matches!(x, Sel::Edge { index: j, .. } if *j == i))
                 && let Some(e) = m.edges.get(i)
             {
@@ -6216,6 +6322,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Markup(k) if k.to == crate::view_annotate::To::Assistant => "ui.markup.title",
         Kind::Markup(_) => "ui.annotate.title",
         Kind::PluginPick { .. } => "PLUGIN",
+        Kind::InertiaAbout => "ui.properties.inertia",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
         Kind::Split { .. } => "SPLIT BODY",
         Kind::Thread { .. } => "THREAD",
@@ -9846,8 +9953,9 @@ pub(crate) fn bar_drop(
 /// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog;
 /// a deletion asks in a modal card of its own, which the corner must not answer.
 pub(crate) fn corner_confirms(d: &Dialog) -> bool {
-    // A plugin's picks are confirmed by Run in its own window.
-    !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
+    // A plugin's picks are confirmed by Run in its own window; the Properties window takes its
+    // pick at once.
+    !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. } | Kind::InertiaAbout)
 }
 
 /// Endplate Connector, Frame Member and Joint Plate start at the top of the view and take its
@@ -9904,6 +10012,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             app.dialog = Some(d);
         }
+        return;
+    }
+    // The Properties window draws the field of this pick.
+    if matches!(d.kind, Kind::InertiaAbout) {
+        crate::inertia_about_row::picking_frame(app, ctx, d, escape_pressed && !app.esc_handled && escape_routed_here);
         return;
     }
     // The T-spline cage editor shows no card: it works on the canvas and its menu, and closes
@@ -13890,6 +14003,17 @@ fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<
 }
 
 /// [`dialog_commands`] as each window builds them.
+/// Whether `text` is a least wall `solid.hole` takes: a length over nought, a formula read with the
+/// design's unit for its bare numbers, as the command reads it.
+pub(crate) fn least_wall_is_a_length(doc: &solidcraft_engine::doc::Document, text: &str) -> bool {
+    let wall = if solidcraft_engine::doc::expr::is_literal(text) {
+        doc.eval(text, ValueKind::Length)
+    } else {
+        solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), text, ValueKind::Length)
+    };
+    wall.is_ok_and(|w| w.is_finite() && w > 0.0)
+}
+
 fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
     let need = |i: usize, what: &str| -> Result<(), String> { if sels(d, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) } };
@@ -13910,6 +14034,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::ChatContext => return Err("the chat takes these picks; nothing runs".into()),
         Kind::Markup(_) => return Err("the clipboard or the chat takes the picture; nothing runs".into()),
         Kind::PluginPick { .. } => return Err("the plugin's dialog takes these picks; nothing runs here".into()),
+        Kind::InertiaAbout => return Err("the Properties window takes this pick; nothing runs here".into()),
         Kind::Extrude {
             distance,
             direction,
@@ -14874,7 +14999,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
-            let mut p = json!({"sketch": sketch, "curves": curves, "thickness": thickness, "flip": flip, "extend": *direction < 2 && *extend});
+            let mut p = json!({"sketch": sketch, "curves": curves, "thickness": thickness, "flip": flip, "extend": *direction == 0 && *extend});
             match direction {
                 1 => p["direction"] = json!("normal"),
                 2 => {
@@ -15566,6 +15691,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                     _ => {}
+                }
+                let min_wall = opts.min_wall.trim();
+                if !min_wall.is_empty() {
+                    if !least_wall_is_a_length(&app.session.doc, min_wall) {
+                        return Err("the least wall must be a length over 0, such as 1.6 mm, or empty for no check".into());
+                    }
+                    params["min_wall"] = json!(min_wall);
                 }
                 if let Some(targets_input) = d.inputs.iter().find(|i| i.label == targets::TARGETS) {
                     if !targets_input.items.is_empty() {
@@ -18624,6 +18756,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             far,
             // The bolt a clearance hole was sized for: it reopens as one (#17948).
             clearance,
+            min_wall,
             // The Allowance row's (#36051).
             allowance,
         } => {
@@ -18655,6 +18788,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     None => {}
                 }
                 opts.all = depth.is_none();
+                opts.min_wall = min_wall.as_ref().map(ToString::to_string).unwrap_or_default();
                 opts.angled = matches!(hole, HoleKind::Drilled { .. });
                 opts.multiple = points.as_ref().is_some_and(|sp| !sp.single);
                 if let Some(th) = thread {
@@ -18771,8 +18905,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 if let (Some(c), Some((_, text))) = (clearance, solidcraft_engine::doc::hole_recess_text(&f, false))
                     && (c.head_diameter.is_some() || allowance.is_some())
                 {
-                    opts.recess_record =
-                        Some((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), c.head_diameter.as_deref() == Some(text)));
+                    let sized = c.head_diameter.as_deref() == Some(text);
+                    opts.recess_record = Some(Box::new((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), sized)));
                 }
             }
             d.kind = k;
@@ -21904,6 +22038,78 @@ mod refused_ok_tests {
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["head_clearance"], "2 mm");
     }
 
+    /// The Hole window has the least wall to leave (#12378) for a plain hole too. Empty by default, it
+    /// is not sent; a length over nought is, as typed; anything else is refused before the command
+    /// runs. A hole opened again shows its own.
+    #[test]
+    fn the_least_wall_is_sent_as_typed_and_shown_again() {
+        let mut h = hole_dialog();
+        h.frames(2);
+        let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_min_wall").is_some());
+        assert!(commands(&h).unwrap()[0].1.get("min_wall").is_none(), "empty by default: no check");
+        let mut type_in = |text: &str| {
+            let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not the Hole window") };
+            opts.min_wall = text.into();
+            h.frames(2);
+            commands(&h)
+        };
+        assert_eq!(type_in("1.6 mm").unwrap()[0].1["min_wall"], "1.6 mm");
+        for bad in ["0 mm", "-1 mm", "abc", "30 deg"] {
+            assert!(type_in(bad).is_err_and(|why| why.to_string().contains("least wall")), "{bad:?}");
+        }
+        // A bare number beside a parameter is in the design's unit, as the command reads it: in an
+        // inch design 1 - w is 0.9 in, not 1 mm less 2.54 mm.
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "0.1 in"})).unwrap();
+        for (text, taken) in [("1 - w", true), ("1 in - w", true), ("0.05 - w", false)] {
+            assert_eq!(least_wall_is_a_length(&h.app.session.doc, text), taken, "{text}");
+        }
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 20, 20], "diameter": 6, "min_wall": "2.5 mm", "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(1);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!(opts.min_wall, "2.5 mm");
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["min_wall"], "2.5 mm");
+    }
+
+    /// The Hole window says that the wall is thinner than asked for before OK, for a new hole and
+    /// for one opened again (whose command replies with no warning), and stops saying it once the
+    /// wall is thick enough.
+    #[test]
+    fn the_hole_window_says_that_a_wall_is_too_thin() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20})).unwrap();
+        h.app.run("solid.hole", json!({"position": [5, 20, 20], "diameter": 6, "min_wall": "2.5 mm", "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        let said = |h: &mut Harness, wall: Option<&str>| {
+            if let (Some(wall), Some(Kind::Hole { opts, .. })) = (wall, h.app.dialog.as_mut().map(|d| &mut d.kind)) {
+                opts.min_wall = wall.into();
+            }
+            h.frames(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.preview.busy || !(h.app.preview.active || h.app.preview.error.is_some()) {
+                assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.frame();
+            }
+            h.frames(2);
+            assert_eq!(h.app.preview.error, None);
+            h.app.preview.hole_past_body.clone().unwrap_or_default()
+        };
+        assert_eq!(said(&mut h, None), "the wall beside the hole is 2 mm, and 2.5 mm was asked for", "opened again");
+        assert_eq!(said(&mut h, Some("1.5 mm")), "");
+        let mut h = hole_dialog();
+        assert!(said(&mut h, Some("100 mm")).contains("and 100 mm was asked for"), "a new hole");
+        assert_eq!(said(&mut h, Some("0.1 mm")), "");
+    }
+
     /// What the dialog shows in red once the live preview has finished: its own error, else the
     /// preview's.
     fn shown(h: &mut Harness) -> Option<String> {
@@ -23671,6 +23877,175 @@ mod fillet_chain_pick_tests {
             d.set_sheet_corners(&h.app.session, true);
             assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
         }
+    }
+
+    /// Two bodies: a box with two rounded corners, whose top edges run on into each other in part,
+    /// and a plate with three holes.
+    fn rounded_box_and_plate() -> Harness {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Round"})).unwrap();
+        h.app.run("solid.fillet", json!({"body": "Round", "edges": [[0, 0, 5], [40, 0, 5]], "radius": 5})).unwrap();
+        h.app
+            .run("solid.box", json!({"corner": [60, 0, 0], "length": 60, "width": 20, "height": 10, "operation": "new", "body_name": "Plate"}))
+            .unwrap();
+        for x in [70, 90, 110] {
+            h.app.run("solid.hole", json!({"body": "Plate", "position": [x, 10, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10})).unwrap();
+        }
+        h.app.session.selection.clear();
+        h
+    }
+
+    /// Every edge of `body`, picked at its first end: a vertex, which other edges share.
+    fn every_edge(h: &Harness, body: &str) -> Vec<Sel> {
+        let st = h.app.session.world_state().unwrap();
+        let mesh = st.body(body).unwrap().mesh();
+        mesh.edges.iter().enumerate().map(|(index, edge)| Sel::Edge { body: body.into(), index, point: edge[0] }).collect()
+    }
+
+    /// What `picks` bring in, each edge's chain asked for on its own.
+    fn one_by_one(h: &Harness, picks: &[Sel]) -> Vec<Sel> {
+        let s = &h.app.session;
+        let st = s.world_state().unwrap();
+        let mut out: Vec<Sel> = Vec::new();
+        for pick in picks {
+            let mut items = crate::viewport::picked_selection(s, pick);
+            if let Sel::Edge { body, index, .. } = pick {
+                let b = st.body(body).unwrap();
+                let mesh = b.mesh();
+                let middle = |i: usize| Sel::Edge { body: body.clone(), index: i, point: polyline_mid(&mesh.edges[i]) };
+                items = crate::viewport::picked_selection(s, &middle(*index));
+                for i in b.blend_chain(*index, polyline_mid(&mesh.edges[*index])) {
+                    if !items.iter().any(|x| matches!(x, Sel::Edge { index, .. } if *index == i)) {
+                        items.push(middle(i));
+                    }
+                }
+            }
+            for x in items {
+                if !out.iter().any(|y| selection::same_item(y, &x)) {
+                    out.push(x);
+                }
+            }
+        }
+        out
+    }
+
+    /// The edges of both bodies in turn, last first, some of them twice, and a face.
+    fn mixed_picks(h: &Harness) -> Vec<Sel> {
+        let (round, plate) = (every_edge(h, "Round"), every_edge(h, "Plate"));
+        let mut picks: Vec<Sel> = Vec::new();
+        for i in (0..round.len().max(plate.len())).rev() {
+            picks.extend(round.get(i).cloned());
+            picks.extend(plate.get(i).cloned());
+        }
+        let again: Vec<Sel> = picks.iter().step_by(3).cloned().collect();
+        picks.extend(again);
+        let point = Vec3::new(65., 10., 10.);
+        let index = h.app.session.model.state().body("Plate").unwrap().body.face_at(point, 1e-6).unwrap();
+        picks.insert(2, Sel::Face { body: "Plate".into(), index, point });
+        picks
+    }
+
+    /// #46247: the chains of many edges, found together, bring in the edges each pick brought in on
+    /// its own, in the same order: for a selection the window opens with, a box, and Tangent Chain
+    /// ticked.
+    #[test]
+    fn many_picked_edges_bring_in_what_each_brings_in_alone() {
+        let mut h = rounded_box_and_plate();
+        let picks = mixed_picks(&h);
+        let expected = one_by_one(&h, &picks);
+        let round = every_edge(&h, "Round");
+        let chain = |pick: &Sel| one_by_one(&h, std::slice::from_ref(pick)).len();
+        assert!(round.iter().any(|p| chain(p) == 1) && round.iter().any(|p| chain(p) > 2), "edges with and without a chain");
+        for command in ["solid.fillet", "solid.chamfer"] {
+            h.app.session.selection = picks.clone();
+            h.app.start(command);
+            let mut d = h.app.dialog.take().expect("the dialog opens");
+            assert_eq!(d.inputs[0].items, expected, "{command}: selected first");
+            assert_eq!(d.error, None);
+            d.take_box(&h.app.session, picks.clone(), false);
+            assert_eq!(d.inputs[0].items, expected, "{command}: box");
+            let set = |d: &mut Dialog, on: bool| {
+                if let Kind::Fillet { chain, .. } = &mut d.kind {
+                    *chain = on;
+                }
+                d.sync_fillet_chain(&h.app.session);
+            };
+            let one = vec![picks[0].clone()];
+            d.take_box(&h.app.session, one.clone(), false);
+            d.take_box(&h.app.session, picks[1..].to_vec(), true);
+            assert_eq!(d.inputs[0].items, expected, "{command}: box added to a pick");
+            set(&mut d, false);
+            assert!(d.inputs[0].items.len() <= expected.len());
+            set(&mut d, true);
+            assert_eq!(d.inputs[0].items, expected, "{command}: Tangent Chain ticked again");
+            // A row taken out goes with every pick whose chain holds it.
+            let row = d.inputs[0].items.iter().position(|x| matches!(x, Sel::Edge { body, .. } if body == "Round")).unwrap();
+            let item = d.inputs[0].items[row].clone();
+            let mut left: Vec<Sel> = expected.clone();
+            for pick in &picks {
+                let chain = one_by_one(&h, std::slice::from_ref(pick));
+                if matches!(pick, Sel::Edge { .. }) && chain.iter().any(|x| selection::same_item(x, &item)) {
+                    left.retain(|x| !chain.iter().any(|y| selection::same_item(x, y)));
+                }
+            }
+            d.remove_listed(&h.app.session, 0, row, &item);
+            assert_eq!(d.inputs[0].items, left, "{command}: row removed");
+        }
+    }
+
+    /// #46247: starting Fillet or Chamfer builds its window once and asks each body once for the
+    /// chains of all its picked edges, and so do a box and ticking Tangent Chain.
+    #[test]
+    fn many_picked_edges_are_looked_up_together_in_one_window() {
+        let mut h = rounded_box_and_plate();
+        let picks = mixed_picks(&h);
+        let built = || BUILT_FOR_COMMAND.with(|n| n.replace(0));
+        let asked = || CHAINS_ASKED.with(|n| n.replace(0));
+        for command in ["solid.fillet", "solid.chamfer"] {
+            h.app.session.selection = picks.clone();
+            built();
+            asked();
+            h.app.start(command);
+            assert_eq!((built(), asked()), (1, 2), "{command}: one window, two bodies");
+            let mut d = h.app.dialog.take().expect("the dialog opens");
+            d.take_box(&h.app.session, picks.clone(), false);
+            assert_eq!(asked(), 2, "{command}: box");
+            for (on, times) in [(false, 0), (true, 2)] {
+                if let Kind::Fillet { chain, .. } = &mut d.kind {
+                    *chain = on;
+                }
+                d.sync_fillet_chain(&h.app.session);
+                assert_eq!(asked(), times, "{command}: Tangent Chain {on}");
+            }
+        }
+    }
+
+    /// Whether a command has a dialog is answered without building it, and answered the same: with
+    /// nothing selected, a face, edges, a body or a sketch, in a design with and without bodies.
+    #[test]
+    fn a_command_has_a_dialog_when_one_is_built_for_it() {
+        let mut h = rounded_box_and_plate();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 60], "radius": 5})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.features.iter().find(|f| f.name == "S").unwrap().id;
+        let edges = every_edge(&h, "Plate");
+        let face = mixed_picks(&h)[2].clone();
+        let selections = [vec![], vec![face], edges[..2].to_vec(), vec![Sel::Body { name: "Plate".into() }], vec![Sel::Feature { id: sketch }]];
+        let mut with = 0;
+        let mut check = |app: &mut SolveApp, selection: &[Sel]| {
+            for c in solidcraft_engine::command_specs() {
+                app.session.selection = selection.to_vec();
+                let opens = Dialog::opens_for(app, c.id);
+                assert_eq!(opens, Dialog::for_command(app, c.id).is_some(), "{} with {selection:?}", c.id);
+                with += usize::from(opens);
+            }
+        };
+        for selection in &selections {
+            check(&mut h.app, selection);
+        }
+        check(&mut Harness::new().app, &[]);
+        assert!(with > 300, "{with} dialogs");
     }
 
     #[test]

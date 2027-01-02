@@ -1392,6 +1392,15 @@ pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
     app.tree.last_edited == Some((app.session.uid, id)) && editing_feature(app).is_none()
 }
 
+/// Whether a feature editor, opening, open or computing its OK, holds the design rolled back to its
+/// feature.
+pub(crate) fn holds_the_design(app: &SolveApp) -> bool {
+    app.pending_feature_edit.is_some()
+        || app.editing_state.is_some()
+        || app.applying.is_some()
+        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some())
+}
+
 /// A design that opened as another build's saved model is the user's at once, while this build
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
 /// the window has been idle a moment (no input, no file being read or saved, no feature editor
@@ -1408,10 +1417,7 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
     // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
     // then would change it (#29683). The window is not idle while one is open.
-    let editing = app.pending_feature_edit.is_some()
-        || app.editing_state.is_some()
-        || app.applying.is_some()
-        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
+    let editing = holds_the_design(app);
     let last = egui::Id::unique("sc_open_rebuild_last_activity");
     if busy || editing {
         ctx.data_mut(|d| d.insert_temp(last, now));

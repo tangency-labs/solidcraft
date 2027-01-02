@@ -56,6 +56,9 @@ impl MeshCell {
                 *failure = None;
                 Ok(self.ready.get_or_init(|| Arc::new(mesh)).clone())
             }
+            // Told to stop before it was made: nothing is wrong with the body, and the next read
+            // makes it.
+            Err(error @ kernel::KernelError::Stopped(_)) => Err(error),
             Err(error) => {
                 if failure.as_deref() != Some(&error) {
                     log::warn!("Display tessellation failed: {error}");
@@ -962,6 +965,21 @@ mod tests {
             failing: false.into(),
             calls: 0.into(),
         }))
+    }
+
+    /// Work that was told to stop, such as a measurement nobody waits for, keeps no failure: the
+    /// next display read makes the mesh (#46269). Another error is kept, as before.
+    #[test]
+    fn a_mesh_told_to_stop_is_made_by_the_next_read() {
+        let cell = MeshCell::default();
+        let stopped = kernel::KernelError::Stopped("mesh: cancelled".into());
+        assert_eq!(cell.make(MeshRead::Display, || Err(stopped.clone())).unwrap_err(), stopped);
+        assert!(cell.make(MeshRead::Display, || Ok(Mesh::default())).is_ok());
+
+        let cell = MeshCell::default();
+        let failed = kernel::KernelError::Failed("mesh".into());
+        assert_eq!(cell.make(MeshRead::Display, || Err(failed.clone())).unwrap_err(), failed);
+        assert_eq!(cell.make(MeshRead::Display, || panic!("kept")).unwrap_err(), failed);
     }
 
     #[test]
