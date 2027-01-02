@@ -3307,7 +3307,16 @@ mod tests {
         for case in cases {
             let mut s = block_with(case);
             let before = measured(&mut s);
-            assert!(before.len() == 1 && before["Block"][0] > 11_000.0, "{case}: {before:?}");
+            let round = |r: f64, h: f64| std::f64::consts::PI * r * r * h;
+            let volume = match case.split_once(", ").unwrap().1 {
+                "pocket" | "hole" => 12_000.0 - round(4.0, 6.0),
+                "side" => 12_000.0 + round(3.0, 6.0),
+                "two bosses" => 12_000.0 + round(4.0, 6.0) + round(2.0, 5.0),
+                "chamfer" => 12_000.0 - 240.0 + round(1.0, 3.0),
+                "shell" => 12_000.0 - 36.0 * 26.0 * 8.0 + round(4.0, 6.0),
+                _ => 12_000.0 + round(4.0, 6.0),
+            };
+            assert!(before.len() == 1 && (before["Block"][0] - volume).abs() < 1e-4, "{case}: {before:?}, not {volume} mm3");
             for (axis, angle) in [([0, 0, 1], 0), ([0, 0, 1], 90), ([1, 1, 1], 50)] {
                 let mut s = block_with(case);
                 let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
@@ -4010,8 +4019,9 @@ mod tests {
             let r = run(&mut s, "timeline.paste", json!({"translate": translate}));
             assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
             let there = feature_bounds(&s, r["pasted"][3]["id"].as_u64().unwrap());
-            // Boss is 5 mm high, and the pasted axis at z = 40.
-            let want = [20.0, -(thick + 13.0), 40.0, 20.0, 2.0, thick + 55.0];
+            // Boss is 5 mm high, and the pasted axis at z = 40. Its edge at x = 20 goes along x as the plate does.
+            let x = 20.0 + f64::from(translate[0]);
+            let want = [x, -(thick + 13.0), 40.0, x, 2.0, thick + 55.0];
             if there.iter().zip(want).any(|(got, want)| (got - want).abs() > 0.15) {
                 wrong.push(format!("parameter {parameter} by {translate:?}: {there:.2?}, not {want:?}"));
             }
