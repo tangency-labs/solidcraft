@@ -2992,7 +2992,7 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
         && let (Some(path), Some(name)) = (&link.beside, link.beside_name())
     {
         let mut item = act("ui.useFileBeside", "ui.link_use_beside", "update").with(json!({"component": id, "path": path}));
-        item.label = tr!("ui.link_use_beside", name = name).into();
+        item.label = tr!("ui.link_use_beside", name = name);
         own.push(item);
     }
     own.extend(own_design);
