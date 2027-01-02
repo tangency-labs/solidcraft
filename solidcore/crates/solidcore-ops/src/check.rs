@@ -346,6 +346,25 @@ impl Body {
         })
     }
 
+    /// A point where a face of the body passes through itself, in mm
+    /// ([`solidcore::topology::brep::validation::crossing::first_self_crossing`]), the body's
+    /// faces taken in turn. It is a search for one, not a proof that there is none: two parts of a
+    /// face that only touch, or cross where the intersection of the face's surface with itself
+    /// isn't found, give `None`.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body and of copying it.
+    pub fn first_self_crossing(&self) -> Result<Option<[f64; 3]>> {
+        read_body("a face through itself", self, |k, b| {
+            let found = solidcore::topology::brep::validation::crossing::first_self_crossing(
+                k,
+                b,
+                b.face_list(),
+            )?;
+            Ok(found.map(|c| [c.at.x, c.at.y, c.at.z]))
+        })
+    }
+
     /// Where each of the record faces `faces` passes through another face of the body, a sheet's
     /// included ([`solidcore::topology::brep::validation::crossing::faces_through_others`]): one
     /// for each curve in which two of them cross. Faces that share an edge, touch, or end on one

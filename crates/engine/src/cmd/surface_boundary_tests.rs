@@ -478,8 +478,9 @@ fn a_boundary_surface_and_a_loft_surface_on_one_curve_stitch() {
 }
 
 /// #35149: the issue's four sections and four long circles of a ring, 20 from the axis to the
-/// tube's middle and 5 to its wall. One sheet with no open edge; stitched, a solid; thickened by 1,
-/// a closed wall. Area and volume are those of the closed form solidcore's
+/// tube's middle and 5 to its wall. A surface body, though it has no open edge, also opened again,
+/// after Undo and Redo and after an edit; stitched, a solid; thickened by 1, a closed wall; as a Join
+/// it is refused. Area and volume are those of the closed form solidcore's
 /// `closed_curves_both_ways_build_the_ring_through_them` derives, by quadrature: 3947.429 mm² and
 /// 9867.539 mm³ (the torus has 3947.842 and 9869.604). The fit is within 1e-4 mm, so within that
 /// times 4π² · 20 = 789.6 mm of the area and times the area of the volume: 0.08 and 0.4. A wall
@@ -508,9 +509,33 @@ fn closed_curves_both_ways_make_a_ring_that_stitches_and_thickens() {
     ];
     let alone = s.execute("surface.boundary", &json!({"u": u.clone(), "v": [v[0].clone()]})).unwrap_err().to_string();
     assert!(alone.contains("V1 is the only curve in its direction"), "{alone}");
-    run(&mut s, "surface.boundary", json!({"u": u, "v": v, "body_name": "Ring"}));
+    run(&mut s, "surface.boundary", json!({"u": u.clone(), "v": v.clone(), "name": "Ring", "body_name": "Ring"}));
     let (face, total) = areas(&mut s, "Ring");
     assert!((face - 3947.429).abs() < 0.08 && (total - 3947.429).abs() < 0.08, "{face} {total}");
+    let a_surface = |s: &Session, when: &str| {
+        let st = s.world_state().unwrap();
+        let b = st.body("Ring").unwrap();
+        assert_eq!((b.is_surface(), b.is_closed(), b.body.open_edge_count().unwrap()), (true, false, 0), "{when}");
+    };
+    a_surface(&s, "made");
+    let mut opened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    opened.refresh();
+    a_surface(&opened, "opened again");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.world_state().unwrap().body("Ring").is_none());
+    run(&mut s, "edit.redo", json!({}));
+    a_surface(&s, "redone");
+    // The sections the other way round, and the directions exchanged: still a surface.
+    let turned: Vec<Value> = u.iter().rev().cloned().collect();
+    run(&mut s, "timeline.redefine", json!({"feature": "Ring", "command": "surface.boundary", "params": {"u": v.clone(), "v": turned}}));
+    a_surface(&s, "edited");
+    run(&mut s, "surface.extrude", json!({"sketch": "M1", "curves": u[0]["curves"].clone(), "distance": 3, "body_name": "Stub"}));
+    let rim = json!({"body": "Stub", "edges": [[25, 0, 0]]});
+    let on_rim = json!({"u": [rim, u[1].clone(), u[2].clone(), u[3].clone()], "v": v.clone(), "operation": "join"});
+    let joined = s.execute("surface.boundary", &on_rim).unwrap_err().to_string();
+    assert!(joined.contains("no open edge to join a body along"), "{joined}");
+    let pinched = s.execute("surface.boundary", &json!({"u": [u[0], u[2]], "v": [v[1], v[3]]})).unwrap_err().to_string();
+    assert!(pinched.contains("add a curve between U1 and U2"), "{pinched}");
     let volume = |s: &mut Session, body: &str| {
         let m = run(s, "inspect.measure", json!({}));
         let of = m["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == body).cloned().unwrap_or_default();

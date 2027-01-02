@@ -1217,11 +1217,17 @@ pub(super) fn eval(
             let us = network_sources(doc, vals, st, f, u, ("U", 0), &mut doubts)?;
             let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()), &mut doubts)?;
             doubts.say(warning);
-            let (made, notes) = kernel::boundary_surface_noted(&network_curves(&us), &network_curves(&vs))?;
+            let kernel::BoundaryMade { body: made, notes, closed_both_ways } =
+                kernel::boundary_surface_noted(&network_curves(&us), &network_curves(&vs))?;
             for note in &notes {
                 append_warning(warning, boundary_notice(note));
             }
             if *operation == crate::Operation::Join {
+                if closed_both_ways {
+                    return Err(DocError::Invalid(
+                        "a boundary surface closed both ways round has no open edge to join a body along: make it a new body".into(),
+                    ));
+                }
                 // Into the body of the first curve picked on a body's edges.
                 let target = u
                     .iter()
@@ -1245,6 +1251,9 @@ pub(super) fn eval(
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, made, f.id));
             }
+            // Closed both ways it has no open edge and is a surface all the same. None built before
+            // (#35149), so no saved design has one that was a solid.
+            stays_a_surface(st, closed_both_ways);
             Ok(())
         }
         FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces } => {

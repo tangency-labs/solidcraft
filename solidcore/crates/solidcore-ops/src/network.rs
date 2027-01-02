@@ -634,6 +634,7 @@ mod tests {
             open,
             NetworkSides {
                 closed: [false; 2],
+                widest: None,
                 u_ends: [u(0), u(1)],
                 v_ends: None
             }
@@ -655,6 +656,7 @@ mod tests {
             tube,
             NetworkSides {
                 closed: [true, false],
+                widest: None,
                 u_ends: [u(0), u(2)],
                 v_ends: None
             }
