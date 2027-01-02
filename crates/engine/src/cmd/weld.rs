@@ -88,7 +88,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given and changes no weld; weld.status and inspect.weld_check tell a weld whose ISO 5817 level is lower than it asks for"),
     CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
         .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
-        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, under AWS a fillet sized by its throat a taking the equal leg z = a·√2 (refused, naming the weld, when one has no symbol under it), a new weld takes it when it names none and is refused when it names another; clear?: true removes it, only in a design with no welds; neither: reads it → standard (null when none)"),
+        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020|jis_z_3021_2016|gb_t_324_2008|gost_2_312_72, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, under AWS a fillet sized by its throat a taking the equal leg that keeps that throat (refused, naming the weld, when one has no symbol under ISO or AWS; under JIS, GB/T or GOST the switch succeeds and `notes` names each weld the standard cannot draw), a new weld takes it when it names none and is refused when it names another; clear?: true removes it, only in a design with no welds; neither: reads it → standard (null when none), notes?"),
     CommandSpec::new("weld.sequence", "Weld Sequence", crate::checked!("weld.sequence", sequence))
         .icon("weld").contract(&SEQUENCE).output(output_schema_for::<WeldSequence>)
         .params("order?: weld identities, each once, first made first: the design's weld sequence (welds left out have no place in it; [] or clear: true removes it); neither: reads it → sequence: [{step, id, weld}] in order"),
@@ -1046,22 +1046,26 @@ pub(super) fn create_parsed_with(
         settings.picks.entry(group).or_default().push(pick);
     }
     // nor a weld its standard has no callout for, as weld.standard refuses to switch to it (#37634).
+    // JIS, GB/T and GOST accept the weld and tell of it in `notes` instead (`weld_standard_told`).
     // Lengths laid in a row are left out of the question: AWS has no callout with their number
     // here, and such a weld is taken all the same.
     if let Some(name) = s.doc.weld_standard.as_deref()
-        && let Some(why) = symbol.clone().or_else(|| settings.symbol().ok()).and_then(|mut symbol| {
+        && !solidcraft_feature_weld::symbol_drawing::Convention::named(name).is_ok_and(tells_not_refuses)
+    {
+        let check = WeldSettings { symbol_standard: name.to_owned(), ..settings.clone() };
+        if let Some(why) = symbol.clone().or_else(|| check.symbol().ok()).and_then(|mut symbol| {
             for side in [&mut symbol.arrow_side, &mut symbol.other_side].into_iter().flatten() {
                 side.intermittent = None;
             }
-            no_callout(&symbol, name)
-        })
-    {
-        return Err(bad(
-            CMD,
-            format!(
-                "the design's weld standard {name} has no symbol for this weld ({why}): give it a size, or a symbol with a shorter tail, that the standard can draw"
-            ),
-        ));
+            no_callout(&symbol, &check)
+        }) {
+            return Err(bad(
+                CMD,
+                format!(
+                    "the design's weld standard {name} has no symbol for this weld ({why}): give it a size, or a symbol with a shorter tail, that the standard can draw"
+                ),
+            ));
+        }
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
@@ -2504,10 +2508,11 @@ fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// The design's weld symbol standard (#24180 W42): set, cleared or read. One standard per design:
 /// setting or changing it rewrites every weld's `symbol_standard` to it, in the same undo step,
 /// because ISO 2553:2019 (4.7.2.1, Table 5) marks the side differently in system A and B, so a
-/// drawing that mixes them misreads. Every weld switches or none does: one whose symbol has no
-/// callout under the new standard refuses the switch, named. Clearing is allowed only in a
-/// design with no welds, so standards never mix. Setting the standard it already has, or reading
-/// it, changes nothing (no undo step).
+/// drawing that mixes them misreads. Under ISO or AWS every weld switches or none does: one whose
+/// symbol has no callout under the new standard refuses the switch, named. Under JIS, GB/T or GOST
+/// the switch succeeds and `notes` names each weld the standard cannot draw, as `weld.create` does.
+/// Clearing is allowed only in a design with no welds, so standards never mix. Setting the standard
+/// it already has, or reading it, changes nothing (no undo step).
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::weld::SYMBOL_STANDARDS;
     const CMD: &str = "weld.standard";
@@ -2515,10 +2520,14 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     let standard = match (params.standard, params.clear.unwrap_or(false)) {
         (Some(_), true) => return Err(bad(CMD, "give standard or clear, not both")),
         (Some(name), false) if SYMBOL_STANDARDS.contains(&name.as_str()) => Some(name),
-        (Some(_), false) => return Err(bad(CMD, "standard must be iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020")),
+        (Some(_), false) => {
+            let (last, rest) = SYMBOL_STANDARDS.split_last().unwrap_or((&"", &[]));
+            return Err(bad(CMD, format!("standard must be {} or {last}", rest.join(", "))));
+        }
         (None, true) => None,
         (None, false) => s.doc.weld_standard.clone(),
     };
+    let mut notes = Vec::new();
     if s.doc.weld_standard != standard {
         // Cleared with welds in it, new welds would take the preference while the old ones keep
         // theirs: the standards would mix.
@@ -2526,17 +2535,19 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "the weld standard is cleared only in a design with no welds: every weld follows it"));
         }
         // Every weld updates or none does, in this one undo step: under AWS a fillet sized by its
-        // throat takes the equal leg of that throat (AWS calls a fillet out by its leg), and one
-        // whose symbol still has no form under the new standard refuses the switch, named.
+        // throat takes the equal leg of that throat (AWS calls a fillet out by its leg), and under
+        // ISO or AWS one whose symbol still has no form under the new standard refuses the switch,
+        // named. Under JIS, GB/T or GOST the switch succeeds and `notes` names each weld the
+        // standard cannot draw.
         if let Some(name) = &standard {
             let mut welds = s.doc.welds.clone();
             // (the legs are worked out on each weld's own joint, with its own face)
             for weld in &mut welds {
+                // a symbol built from the settings follows them, as weld.edit's does; one the
+                // weld was given stays
+                let built = is_built(&weld.settings.as_known(), weld.symbol.as_ref());
                 weld.settings.symbol_standard = name.clone();
                 if name == AWS {
-                    // a symbol built from the settings follows them, as weld.edit's does; one the
-                    // weld was given stays
-                    let built = is_built(&weld.settings, weld.symbol.as_ref());
                     by_leg(s, &mut weld.settings).map_err(|why| {
                         bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
                     })?;
@@ -2544,16 +2555,26 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
                         let symbol = built_again(&weld.settings, weld.symbol.as_ref());
                         weld.symbol = Some(symbol.map_err(|why| bad(CMD, format!("{} has no symbol under {AWS}: {why}", weld.name())))?);
                     }
+                } else if built && let Ok(symbol) = built_again(&weld.settings, weld.symbol.as_ref()) {
+                    weld.symbol = Some(symbol);
                 }
             }
-            if let Some(why) = no_form_under(&welds, name) {
+            let convention = solidcraft_feature_weld::symbol_drawing::Convention::named(name).map_err(|e| bad(CMD, e.to_string()))?;
+            if tells_not_refuses(convention) {
+                // refresh out-of-date beads on the assembled model once (e.g. after an earlier
+                // standard switch, part edit, or while an exploded view is shown) so
+                // `undrawn_under` sees current builder notices before `s.doc` is updated and reuses
+                // the assembled world across every weld
+                let assembled = (!welds.is_empty()).then(|| s.world_state().ok()).flatten().map(|world| s.refresh_assembled_weld_beads(world));
+                notes = undrawn_under(s, &welds, name, assembled.as_deref());
+            } else if let Some(why) = no_form_under(&welds, name) {
                 return Err(bad(CMD, why));
             }
             s.doc_mut().welds = welds;
         }
         s.doc_mut().weld_standard = standard.clone();
     }
-    serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(WeldDesignStandard { standard, notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// A fillet sized by its throat `a` sized instead by the equal leg that keeps that throat on the
 /// model as it is now ([`solidcraft_doc::weld_build::size_by_leg`]), so its bead stays the same.
@@ -2596,25 +2617,60 @@ fn leg_expression(
         units.extend(unit.map(|unit| (format!("{prefix}size.z"), unit)));
     }
 }
+/// Whether `convention` accepts welds whose symbol it cannot draw, naming them in `notes`
+/// instead of refusing the command (JIS, GB/T and GOST). ISO and AWS refuse them.
+fn tells_not_refuses(convention: solidcraft_feature_weld::symbol_drawing::Convention) -> bool {
+    use solidcraft_feature_weld::symbol_drawing::Convention;
+    matches!(convention, Convention::JisZ3021_2016 | Convention::GbT324_2008 { .. } | Convention::Gost2_312_72 { .. })
+}
+/// The welds of `welds` whose symbol the standard `name` cannot draw (JIS, GB/T and GOST), each
+/// named with the drawing's reason. Checked against the symbol as the view builds it (including
+/// stake seams, shut holes and cut intermittent rows), before `s.doc` is updated so cached bead
+/// notices still match. Suppressed welds and welds with deleted symbols are skipped, matching
+/// `weld.create` and `weld.status`. Empty when every shown weld can be drawn under `name`.
+fn undrawn_under(s: &Session, welds: &[solidcraft_doc::weld::WeldRecord], name: &str, state: Option<&solidcraft_doc::ModelState>) -> Vec<String> {
+    welds
+        .iter()
+        .filter_map(|w| {
+            let (settings, built, notices, unit) = s.weld_symbol_as_drawn(w, true, state)?;
+            let symbol = settings.symbol_set_by_hand(built);
+            let why = no_drawn_callout(&settings, &symbol, notices.as_deref().unwrap_or_default(), unit)?;
+            Some(format!("{} has no symbol under {name}: {why}.", w.name()))
+        })
+        .collect()
+}
+/// Why `settings`'s standard cannot draw `symbol`, after applying the standard's display
+/// conversion (`shown`) and text designation (`written`); `None` when it can be drawn.
+fn no_drawn_callout(settings: &WeldSettings, symbol: &Symbol, notices: &[WeldNotice], unit: f64) -> Option<&'static str> {
+    use solidcraft_feature_weld::symbol_drawing::Style;
+    let check = || -> solidcraft_feature_weld::symbol_drawing::Result<()> {
+        let convention = settings.convention()?;
+        let shown = symbol.shown(convention, unit);
+        let written = settings.written(shown, notices, unit)?;
+        written.draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6)?;
+        Ok(())
+    };
+    check().err().map(|why| why.0)
+}
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
 /// its number and the drawing's reason. `None` when every weld can be drawn under it.
 fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Option<String> {
     welds.iter().find_map(|w| {
         let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
-        no_callout(&symbol, name).map(|why| {
-            let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
+        no_callout(&symbol, &w.settings).map(|why| {
+            let label = w.name();
             format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
         })
     })
 }
-/// Why the standard `name` has no callout for `symbol`, in the drawing's words; `None` when it can
-/// be drawn.
-fn no_callout(symbol: &Symbol, name: &str) -> Option<String> {
-    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Style};
-    let convention = match name {
-        "aws_a2_4_2020" => Convention::AwsA2_4_2020,
-        "iso2553_2019_b" => Convention::Iso2553_2019B,
-        _ => Convention::Iso2553_2019A { identification: IdentificationLine::Above },
+/// Why `settings`'s standard has no callout for `symbol`, in the drawing's words; `None` when it
+/// can be drawn. Used for ISO and AWS (raw record check, preserving AWS's refusal of deep
+/// penetration throats before `shown` would turn them into nominal legs).
+fn no_callout(symbol: &Symbol, settings: &WeldSettings) -> Option<String> {
+    use solidcraft_feature_weld::symbol_drawing::Style;
+    let convention = match settings.convention() {
+        Ok(convention) => convention,
+        Err(why) => return Some(why.to_string()),
     };
     symbol
         .draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6)

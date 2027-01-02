@@ -2459,19 +2459,45 @@ impl Session {
     /// Weld `id`'s settings, what is set on its symbol by hand read in its corners; its symbol as the view
     /// draws it before that; and the design's length unit in mm. None where it has no symbol.
     fn weld_symbol_built(&self, id: u64) -> Option<(WeldSettings, solidcraft_feature_weld::symbol_drawing::Weld, f64)> {
+        let weld = self.doc.welds.iter().find(|w| w.id == id)?;
+        let (s, built, _, unit) = self.weld_symbol_as_drawn(weld, false, None)?;
+        Some((s, built, unit))
+    }
+
+    /// `weld`'s settings (with any by-hand throats read in its corners), its symbol as the view
+    /// draws it before by-hand overrides, its cached builder notices, and the design's length unit
+    /// in mm. `None` when the weld is suppressed, its symbol is deleted, or it has no symbol.
+    /// `saved_symbol`: preserve a whole symbol saved otherwise than `weld.settings` give it.
+    /// `state`: an already-assembled world state to reuse across welds (avoiding rebuilding
+    /// `assembled()` per weld during an exploded view).
+    pub(crate) fn weld_symbol_as_drawn(
+        &self,
+        weld: &solidcraft_doc::weld::WeldRecord,
+        saved_symbol: bool,
+        state: Option<&ModelState>,
+    ) -> Option<(WeldSettings, solidcraft_feature_weld::symbol_drawing::Weld, Option<Arc<[WeldNotice]>>, f64)> {
         use solidcraft_doc::weld_build::{fillet_legs_per_throat, hole_shut, plug_hole, plug_parts, seam_is_stake, stake_size};
-        let weld = self.doc.welds.iter().find(|w| w.id == id && !w.suppressed && !w.symbol_deleted)?;
-        let told = self.weld_notices(id);
-        // (the parts, and the picks on them, where they are now: as the view draws the symbol)
-        let world = if self.shown_apart() { None } else { self.world_state().ok() };
-        let state = world.unwrap_or_else(|| self.model.state());
-        let on_sketches = solidcraft_doc::weld_follow::on_sketches(&weld.settings, &state);
+        if weld.suppressed || weld.symbol_deleted {
+            return None;
+        }
+        let told = self.weld_notices(weld.id);
+        // (the parts, and the picks on them, where the design has them: assembled even while an exploded view is shown)
+        let owned;
+        let state = match state {
+            Some(state) => state,
+            None => {
+                owned = self.world_state().ok().map(|w| self.assembled(w)).unwrap_or_else(|| self.model.state());
+                &owned
+            }
+        };
+        let on_sketches = solidcraft_doc::weld_follow::on_sketches(&weld.settings, state);
         let (s, _) = solidcraft_doc::weld_follow::picks_to_edit(&on_sketches, &state.bodies.iter().collect::<Vec<_>>());
         let s = &s;
         let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         let unit = solidcraft_doc::expr::unit_info(solidcraft_doc::expr::length_unit_or_mm(&self.doc.units)).map_or(1.0, |(_, mm)| mm);
+        let saved = saved_symbol.then_some(weld.symbol.as_ref()).flatten();
         // the symbol as the view draws it, before what is set by hand
-        let mut built = s.symbol_in_view(None, told.as_deref().unwrap_or_default(), || fillet_legs_per_throat(s, &parts), unit)?;
+        let mut built = s.symbol_in_view(saved, told.as_deref().unwrap_or_default(), || fillet_legs_per_throat(s, &parts), unit)?;
         if seam_is_stake(s, &parts) {
             built = built.as_stake(stake_size(s, &parts), unit);
         }
@@ -2482,7 +2508,7 @@ impl Session {
                 built = built.as_hole_shut();
             }
         }
-        Some((s.by_hand_in_corners(|| fillet_legs_per_throat(s, &parts), unit), built, unit))
+        Some((s.by_hand_in_corners(|| fillet_legs_per_throat(s, &parts), unit), built, told, unit))
     }
 
     /// What weld `id`'s builder told of it, where this session holds beads that built from its
@@ -3289,7 +3315,7 @@ impl Session {
             self.late_ties.want();
             return false;
         }
-        self.weld_beads_on(world, false, false);
+        self.weld_beads_on(world, false, false, false);
         true
     }
 
@@ -3414,7 +3440,7 @@ impl Session {
     pub(crate) fn tie_welds_to_model(&self) {
         if let Ok(world) = self.world_state() {
             // (nothing is cut for it: what a bead touches is read from the whole one)
-            self.weld_beads_on(world, false, false);
+            self.weld_beads_on(world, false, false, false);
         }
     }
 
@@ -3742,7 +3768,18 @@ impl Session {
     /// `world` with the beads of the shown welds added, weld blue, each named after its weld
     /// ("W1 fillet 1"). A weld that cannot be built adds nothing ([`Session::weld_problem`]).
     pub fn with_weld_beads(&self, world: Arc<ModelState>) -> Arc<ModelState> {
-        self.weld_beads_on(world, false, true)
+        self.weld_beads_on(world, false, true, false)
+    }
+
+    /// Refresh cached weld beads and notices on the assembled design ([`Session::assembled`]), even
+    /// while an exploded view shows parts apart, and return that assembled world state for reuse.
+    /// Leaves exploded display placements untouched so the exploded view continues hiding beads.
+    pub(crate) fn refresh_assembled_weld_beads(&self, world: Arc<ModelState>) -> Arc<ModelState> {
+        let assembled = self.assembled(world);
+        if !self.doc.welds.is_empty() {
+            let _ = self.weld_beads_on(assembled.clone(), false, true, true);
+        }
+        assembled
     }
 
     /// [`Session::with_weld_beads`] for the window thread: beads that have to be built again (the
@@ -3751,7 +3788,7 @@ impl Session {
     /// [`Session::weld_beads_building`] says when to look again. Where no thread can be started
     /// (the web build) they are built in place.
     pub fn with_weld_beads_soon(&self, world: Arc<ModelState>) -> Arc<ModelState> {
-        self.weld_beads_on(world, true, true)
+        self.weld_beads_on(world, true, true, false)
     }
 
     /// Whether command `id` has to wait for beads still to be built ([`Session::needs_weld_ties`]), for a window that
@@ -3835,9 +3872,11 @@ impl Session {
     }
 
     /// `parted`: each weld without the metal an earlier one lays there too ([`shared`]).
-    fn weld_beads_on(&self, world: Arc<ModelState>, soon: bool, parted: bool) -> Arc<ModelState> {
+    /// `assembled_only`: refresh cached beads/notices on an already-assembled `world` even while an
+    /// exploded view is active, clearing `held.shown` if rebuilt without composing a new display world.
+    fn weld_beads_on(&self, world: Arc<ModelState>, soon: bool, parted: bool, assembled_only: bool) -> Arc<ModelState> {
         // (an exploded view shows no welds, Q201: its parts are only drawn apart, no joint is broken)
-        if self.doc.welds.is_empty() || self.shown_apart() {
+        if self.doc.welds.is_empty() || (!assembled_only && self.shown_apart()) {
             return world;
         }
         let converted = self.converted_welds();
@@ -4081,6 +4120,12 @@ impl Session {
         }
         let flat = self.flat_sheets();
         self.share_touches(held);
+        if assembled_only {
+            if rebuilt {
+                held.shown = None;
+            }
+            return world;
+        }
         let live: Vec<u64> = self
             .doc
             .welds

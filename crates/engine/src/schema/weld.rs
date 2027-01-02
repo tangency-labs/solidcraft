@@ -614,6 +614,266 @@ mod tests {
         let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), round, |t, h| t.len() as f64 * h * 0.6).unwrap();
         assert!(drawn.text.iter().any(|t| t.text == "4.2"), "{:?}", drawn.text.iter().map(|t| &t.text).collect::<Vec<_>>());
     }
+    /// W42: switching to GB/T accepts the switch and names any weld the standard cannot draw
+    /// (unequal fillet legs) in `notes`, while a drawable throat (kept as throat) and valid
+    /// permanent or removable backing strips switch cleanly without false-positive notices.
+    #[test]
+    fn weld_standard_gb_notes_unequal_legs_and_accepts_drawable_throat_and_backing() {
+        let mut s = Session::default();
+        let schema = serde_json::to_value(output_schema_for::<WeldDesignStandard>()).unwrap();
+        let p1 = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"6 mm"}}));
+        s.execute("weld.create", &p1).unwrap();
+        let p2 = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z1":"6 mm","z2":"4 mm"}}));
+        s.execute("weld.create", &p2).unwrap();
+        let undo = s.undo.len();
+        let r = s.execute("weld.standard", &json!({"standard":"gb_t_324_2008"})).unwrap();
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(r["standard"], "gb_t_324_2008", "{r}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert_eq!(s.doc.weld_standard.as_deref(), Some("gb_t_324_2008"));
+        assert!(s.doc.welds.iter().all(|w| w.settings.symbol_standard == "gb_t_324_2008"));
+        let notes: Vec<&str> = r["notes"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(notes.len(), 1, "{r}");
+        assert!(notes[0].contains("W2") && notes[0].contains("two different legs") && !notes[0].contains("welding symbol:"), "{notes:?}");
+        // weld.create in a GB/T design also accepts unequal legs with a notice (not refused)
+        let p3 = crate::tests::tee_weld(&mut s, 2, json!({"size":{"z1":"6 mm","z2":"4 mm"}}));
+        let made = s.execute("weld.create", &p3).unwrap();
+        assert!(made["notes"].to_string().contains("GB/T 324"), "{made}");
+        // undo back past create, tee_weld's boxes and the switch restores ISO A cleanly
+        while s.undo.len() > undo {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(s.doc.weld_standard, None);
+        assert!(s.doc.welds.iter().all(|w| w.settings.symbol_standard == "iso2553_2019_a"));
+
+        // Drawable throat (a=5, preserved as throat) and backed grooves (permanent M, removable MR): clean switch
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"5 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        for (n, root) in [(2u32, "backing_permanent"), (3u32, "backing_removable")] {
+            let mut settings = solidcraft_doc::weld::WeldSettings {
+                weld_type: "butt".into(),
+                groove: "v".into(),
+                penetration: "full".into(),
+                root: root.into(),
+                size: std::collections::BTreeMap::from([("h".into(), 1.0)]),
+                ..Default::default()
+            };
+            settings.symbol_standard = "iso2553_2019_a".into();
+            settings.validate().unwrap();
+            let symbol = settings.symbol().unwrap();
+            let doc = s.doc_mut();
+            let id = doc.allocate_id().unwrap();
+            doc.welds.push(solidcraft_doc::weld::WeldRecord {
+                id,
+                number: n,
+                label: None,
+                settings,
+                symbol: Some(symbol),
+                symbol_place: None,
+                suppressed: false,
+                symbol_deleted: false,
+                review: None,
+                tests: Vec::new(),
+            });
+        }
+        let r = s.execute("weld.standard", &json!({"standard":"gb_t_324_2008"})).unwrap();
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(r["standard"], "gb_t_324_2008", "{r}");
+        assert!(r.get("notes").is_none(), "drawable throat and backed grooves produce no undrawn notice: {r}");
+        assert_eq!(s.doc.welds[0].settings.size.get("a"), Some(&5.0), "saved throat stays as throat");
+    }
+    /// W42: switching to JIS accepts the switch and names an uncounted intermittent fillet in
+    /// `notes`, while a counted intermittent fillet switches cleanly.
+    #[test]
+    fn weld_standard_jis_notes_uncounted_intermittent_and_accepts_counted() {
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"symbol":{"by_hand":{"arrow_side":{"length_mm":8,"pitch_mm":15}}}}));
+        s.execute("weld.create", &p).unwrap();
+        let r = s.execute("weld.standard", &json!({"standard":"jis_z_3021_2016"})).unwrap();
+        assert_eq!(r["standard"], "jis_z_3021_2016", "{r}");
+        assert_eq!(s.doc.weld_standard.as_deref(), Some("jis_z_3021_2016"));
+        assert_eq!(s.doc.welds[0].settings.symbol_standard, "jis_z_3021_2016");
+        let notes: Vec<&str> = r["notes"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(notes.len(), 1, "{r}");
+        assert!(notes[0].contains("W1") && notes[0].contains("count"), "{notes:?}");
+        // weld.create in a JIS design also accepts an uncounted intermittent symbol with a notice
+        let p2 = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z":"4 mm"},"symbol":{"by_hand":{"arrow_side":{"length_mm":8,"pitch_mm":15}}}}));
+        let made = s.execute("weld.create", &p2).unwrap();
+        assert!(made["notes"].to_string().contains("JIS Z 3021"), "{made}");
+
+        // With a count, JIS draws the symbol cleanly without notes
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"spans":{"count":3,"length_mm":8,"pitch_mm":15}}));
+        s.execute("weld.create", &p).unwrap();
+        let r = s.execute("weld.standard", &json!({"standard":"jis_z_3021_2016"})).unwrap();
+        assert_eq!(r["standard"], "jis_z_3021_2016", "{r}");
+        assert!(r.get("notes").is_none(), "counted intermittent fillet switches cleanly: {r}");
+    }
+    /// W42: switching to GOST accepts the switch and names welds missing `joint_standard` or
+    /// `weld_code` in `notes`, while a weld with both (including intermittent lengths) switches
+    /// cleanly and formats its GOST shelf text.
+    #[test]
+    fn weld_standard_gost_notes_missing_designation_and_accepts_complete() {
+        // Missing both (even with an unrelated process tail), missing weld_code alone, missing joint_standard alone
+        let mut s = Session::default();
+        let p1 = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"5 mm"},"process":"135"}));
+        s.execute("weld.create", &p1).unwrap();
+        let p2 = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z":"5 mm"},"details":{"joint_standard":"5264-80"}}));
+        s.execute("weld.create", &p2).unwrap();
+        let p3 = crate::tests::tee_weld(&mut s, 2, json!({"size":{"z":"5 mm"},"details":{"weld_code":"Т1"}}));
+        s.execute("weld.create", &p3).unwrap();
+        let r = s.execute("weld.standard", &json!({"standard":"gost_2_312_72"})).unwrap();
+        assert_eq!(r["standard"], "gost_2_312_72", "{r}");
+        assert_eq!(s.doc.weld_standard.as_deref(), Some("gost_2_312_72"));
+        assert!(s.doc.welds.iter().all(|w| w.settings.symbol_standard == "gost_2_312_72"));
+        let notes: Vec<&str> = r["notes"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(notes.len(), 3, "{r}");
+        assert!(notes[0].contains("W1") && notes[0].contains("joint standard") && notes[0].contains("weld code"), "{notes:?}");
+        assert!(notes[1].contains("W2") && notes[1].contains("weld code"), "{notes:?}");
+        assert!(notes[2].contains("W3") && notes[2].contains("joint standard"), "{notes:?}");
+        // weld.create in a GOST design also accepts a weld missing its designation with a notice
+        let p4 = crate::tests::tee_weld(&mut s, 3, json!({"size":{"z":"5 mm"}}));
+        let made = s.execute("weld.create", &p4).unwrap();
+        assert!(made["notes"].to_string().contains("GOST 2.312-72"), "{made}");
+
+        // With both joint_standard and weld_code (and intermittent spans), GOST switches cleanly
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(
+            &mut s,
+            0,
+            json!({"size":{"z":"5 mm"},"spans":{"count":3,"length_mm":8,"pitch_mm":15},"details":{"joint_standard":"5264-80","weld_code":"Т1"}}),
+        );
+        let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
+        let r = s.execute("weld.standard", &json!({"standard":"gost_2_312_72"})).unwrap();
+        assert_eq!(r["standard"], "gost_2_312_72", "{r}");
+        assert!(r.get("notes").is_none(), "complete GOST designation switches cleanly: {r}");
+        let _ = s.weld_beads();
+        assert_eq!(s.weld_symbol_text(id).as_deref(), Some("ГОСТ 5264-80-Т1-◺5-8/15"));
+    }
+    /// W42: an unknown standard name error lists all six canonical standards, and all six names
+    /// round-trip through save/reload and undo cleanly.
+    #[test]
+    fn weld_standard_six_names_round_trip_and_undo() {
+        use solidcraft_doc::weld::SYMBOL_STANDARDS;
+        let mut s = Session::default();
+        let err = s.execute("weld.standard", &json!({"standard":"not_a_standard"})).unwrap_err().to_string();
+        for name in SYMBOL_STANDARDS {
+            assert!(err.contains(name), "error must list {name}: {err}");
+        }
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"5 mm"},"details":{"joint_standard":"5264-80","weld_code":"Т1"}}));
+        s.execute("weld.create", &p).unwrap();
+        for &name in SYMBOL_STANDARDS {
+            let undo = s.undo.len();
+            let r = s.execute("weld.standard", &json!({"standard":name})).unwrap();
+            assert_eq!(r["standard"], name, "{r}");
+            assert!(r.get("notes").is_none(), "{name}: {r}");
+            assert_eq!(s.undo.len(), undo + 1, "{name}");
+            assert_eq!(s.doc.welds[0].settings.symbol_standard, name);
+            let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+            assert_eq!(back.weld_standard.as_deref(), Some(name), "round-trip {name}");
+            // setting the same standard again adds no undo step
+            s.execute("weld.standard", &json!({"standard":name})).unwrap();
+            assert_eq!(s.undo.len(), undo + 1, "no-op {name}");
+        }
+        // undoing walks back through every standard to unset
+        for expected in SYMBOL_STANDARDS.iter().rev().skip(1).map(|&n| Some(n)).chain(std::iter::once(None)) {
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc.weld_standard.as_deref(), expected);
+        }
+        assert_eq!(s.doc.welds[0].settings.symbol_standard, "iso2553_2019_a");
+    }
+    /// W42: `weld.standard` checks the built symbol as the view draws it (matching `weld.create`
+    /// and `weld.status`), catching intermittent rows cut down to a single length on a short joint
+    /// under GOST, while skipping suppressed welds and welds whose symbol was deleted.
+    #[test]
+    fn weld_standard_checks_built_symbol_and_skips_suppressed_or_deleted() {
+        let mut s = Session::default();
+        // 40 mm tee joint with 15 mm lengths at 50 mm pitch: only 1 length fits (no pitch to write under GOST)
+        let p1 = crate::tests::tee_weld(
+            &mut s,
+            0,
+            json!({"size":{"z":"5 mm"},"spans":{"count":3,"length_mm":15,"pitch_mm":50},"details":{"joint_standard":"5264-80","weld_code":"Т1"}}),
+        );
+        let id1 = s.execute("weld.create", &p1).unwrap()["id"].as_u64().unwrap();
+        let p2 = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z1":"6 mm","z2":"4 mm"}}));
+        let id2 = s.execute("weld.create", &p2).unwrap()["id"].as_u64().unwrap();
+        s.execute("weld.suppress", &json!({"ids":[id2],"suppressed":true})).unwrap();
+        let p3 = crate::tests::tee_weld(&mut s, 2, json!({"size":{"z1":"6 mm","z2":"4 mm"}}));
+        let id3 = s.execute("weld.create", &p3).unwrap()["id"].as_u64().unwrap();
+        s.execute("weld.symbol.delete", &json!({"ids":[id3]})).unwrap();
+
+        // Double switch (ISO → JIS → GOST) without calling weld_beads() in between: the second
+        // switch refreshes out-of-date beads so the cut-row single length is still caught under GOST.
+        let jis = s.execute("weld.standard", &json!({"standard":"jis_z_3021_2016"})).unwrap();
+        assert!(jis.get("notes").is_none(), "JIS draws the cut row cleanly: {jis}");
+        let r = s.execute("weld.standard", &json!({"standard":"gost_2_312_72"})).unwrap();
+        assert_eq!(r["standard"], "gost_2_312_72", "{r}");
+        let notes: Vec<&str> = r["notes"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(notes.len(), 1, "only W1 is named; suppressed W2 and deleted-symbol W3 are skipped: {r}");
+        assert!(notes[0].contains("W1") && notes[0].contains("no form") && !notes[0].contains("welding symbol:"), "{notes:?}");
+        let _ = s.weld_beads();
+        assert_eq!(s.weld_symbol_text(id1), None, "matches view/export: no GOST text for single-length cut row");
+    }
+    /// W42: switching ISO → JIS → AWS keeps a built symbol following its weld's settings rather
+    /// than treating JIS's generated tail text as hand-set when moving to AWS.
+    #[test]
+    fn weld_standard_iso_jis_aws_updates_built_symbol() {
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"weld_type":"tack","tack_mode":"count","size":{"l":"5 mm","n":4}}));
+        s.execute("weld.create", &p).unwrap();
+        let tail = |s: &Session| s.doc.welds[0].symbol.as_ref().and_then(|sym| sym.tail.clone()).unwrap_or_default();
+        assert!(tail(&s).contains("tack 4\u{d7}5"), "ISO tail: {}", tail(&s));
+
+        s.execute("weld.standard", &json!({"standard":"jis_z_3021_2016"})).unwrap();
+        assert!(tail(&s).contains("tack 5(4)"), "JIS tail: {}", tail(&s));
+
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        assert!(tail(&s).contains("tack 4\u{d7}5") && !tail(&s).contains("5(4)"), "AWS tail must not keep JIS text: {}", tail(&s));
+        assert_eq!(s.doc.welds[0].symbol, s.doc.welds[0].settings.symbol().ok());
+    }
+    /// W42: switching standards (`ISO → JIS → GOST`) while an exploded view is active refreshes
+    /// assembled weld notices so a cut-row intermittent fillet is still reported under GOST,
+    /// without disturbing the exploded view's display placements or showing beads there.
+    #[test]
+    fn weld_standard_exploded_view_refreshes_assembled_notices_without_disturbing_display() {
+        let mut s = Session::default();
+        for (name, size, corner) in [("Plate", [200, 60, 8], [-100, -30, -8]), ("Stem", [40, 8, 40], [-20, -4, 0])] {
+            s.execute("component.create", &json!({"name":name,"activate":true})).unwrap();
+            let p = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new"});
+            s.execute("solid.box", &p).unwrap();
+            s.execute("component.activate", &json!({"component":0})).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let stem = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().max.z > 30.0).unwrap();
+        let (edge, _) = stem.body.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        let picks = json!({"line":[{"body":stem.name,"index":edge,"edge":[0,-4,0]}]});
+        // 40 mm joint with 15 mm lengths at 50 mm pitch: only 1 length fits on the assembled joint
+        let id = s
+            .execute(
+                "weld.create",
+                &json!({"weld_type":"fillet","size":{"z":"5 mm"},"spans":{"count":3,"length_mm":15,"pitch_mm":50},"details":{"joint_standard":"5264-80","weld_code":"Т1"},"picks":picks}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let lifted = s.doc.occurrences.last().unwrap().id;
+        s.execute("explode.create", &json!({"name":"Apart","moves":[{"occurrence":lifted,"translate":[0,0,50]}]})).unwrap();
+        s.execute("explode.show", &json!({"view":"Apart"})).unwrap();
+        assert!(s.shown_apart() && s.weld_beads().is_empty(), "exploded view hides beads");
+        let exploded_moves = s.pending_moves.clone();
+
+        let jis = s.execute("weld.standard", &json!({"standard":"jis_z_3021_2016"})).unwrap();
+        assert!(jis.get("notes").is_none(), "JIS draws the cut row cleanly: {jis}");
+        let gost = s.execute("weld.standard", &json!({"standard":"gost_2_312_72"})).unwrap();
+        let notes: Vec<&str> = gost["notes"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(notes.len(), 1, "assembled cut-row notice still fires in exploded view: {gost}");
+        assert!(notes[0].contains("W1") && notes[0].contains("no form"), "{notes:?}");
+        let _ = s.refresh_assembled_weld_beads(s.world_state().unwrap());
+        assert!(s.shown_apart() && s.weld_beads().is_empty(), "exploded view still hides beads");
+        assert_eq!(s.pending_moves, exploded_moves, "exploded display placements untouched");
+        assert_eq!(s.weld_symbol_text(id), None);
+    }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
     /// repeated weld is refused.
@@ -3813,7 +4073,7 @@ pub struct WeldDeleted {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct WeldDesignStandardParams {
-    /// iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020: the standard to set.
+    /// iso2553_2019_a, iso2553_2019_b, aws_a2_4_2020, jis_z_3021_2016, gb_t_324_2008 or gost_2_312_72: the standard to set.
     #[serde(default)]
     pub standard: Option<String>,
     /// True: remove the design's standard. Without standard or clear it is only read.
@@ -3825,6 +4085,9 @@ pub struct WeldDesignStandardParams {
 pub struct WeldDesignStandard {
     /// The standard, or null when the design has none.
     pub standard: Option<String>,
+    /// Welds whose symbol the new standard cannot draw, each named with the reason (JIS, GB/T and GOST).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

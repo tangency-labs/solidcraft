@@ -3236,6 +3236,34 @@ impl SolveApp {
                         self.set_status(n.to_string(), false);
                     }
                 }
+                // Welds whose symbol the new standard cannot draw (JIS, GB/T or GOST): say each in
+                // the active locale, keeping the weld's name literal as typed, so every one is in
+                // Messages and the last is on the status line.
+                "weld.standard" => {
+                    let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    let code = v.get("standard").and_then(Value::as_str);
+                    let standard = match code {
+                        Some("iso2553_2019_a") => Some(tr!(language, "ui.weld.standard.iso_a")),
+                        Some("iso2553_2019_b") => Some(tr!(language, "ui.weld.standard.iso_b")),
+                        Some("aws_a2_4_2020") => Some(tr!(language, "ui.weld.standard.aws")),
+                        Some("jis_z_3021_2016") => Some(tr!(language, "ui.weld.standard.jis_z_3021")),
+                        Some("gb_t_324_2008") => Some(tr!(language, "ui.weld.standard.gb_t_324")),
+                        Some("gost_2_312_72") => Some(tr!(language, "ui.weld.standard.gost_2_312")),
+                        _ => None,
+                    };
+                    let sep = code.map(|code| format!(" has no symbol under {code}: "));
+                    for note in v.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        let text = match (sep.as_deref().and_then(|sep| note.split_once(sep)), standard) {
+                            (Some((name, rest)), Some(standard)) => {
+                                let reason = rest.strip_suffix('.').unwrap_or(rest);
+                                let reason = weld_standard_reason(reason, language);
+                                tr!(language, "ui.weld.standard.no_symbol", name = name, standard = standard, reason = &reason)
+                            }
+                            _ => note.to_owned(),
+                        };
+                        self.set_localized_status(text, false);
+                    }
+                }
                 "mesh.reduce" => {
                     if let (Some(original), Some(target), Some(achieved)) = (
                         v.get("original_triangles").and_then(Value::as_u64),
@@ -8650,6 +8678,42 @@ fn unground_joint_status(app: &mut SolveApp, language: solidcraft_ui_text::Local
         );
         app.session.echo(msg.clone());
         app.set_status(msg, false);
+    }
+}
+
+/// The drawing-refusal reason in a `weld.standard` notice, in `language` (falling back to any
+/// weld-command translation or the original English text for an unrecognized reason).
+fn weld_standard_reason(reason: &str, language: solidcraft_ui_text::Locale) -> String {
+    match reason {
+        "GB/T 324 has no sign for a stud weld" => tr!(language, "ui.weld.standard.reason.gb_stud").to_owned(),
+        "GB/T 324 has no sign for a stake weld" => tr!(language, "ui.weld.standard.reason.gb_stake").to_owned(),
+        "GB/T 324 has no sign for a root reinforcement (melt-through)" => tr!(language, "ui.weld.standard.reason.gb_melt_through").to_owned(),
+        "a backing strip has no sign without M or MR in this standard" => tr!(language, "ui.weld.standard.reason.backing_letters").to_owned(),
+        "a fillet with two different legs has no form in this standard" => tr!(language, "ui.weld.standard.reason.unequal_legs").to_owned(),
+        "lengths have no form without their count in this standard" => tr!(language, "ui.weld.standard.reason.needs_count").to_owned(),
+        "the joint standard's number and the weld code are not given" => tr!(language, "ui.weld.standard.reason.missing_joint_and_code").to_owned(),
+        "the joint standard's number is not given" => tr!(language, "ui.weld.standard.reason.missing_joint_standard").to_owned(),
+        "the weld code is not given" => tr!(language, "ui.weld.standard.reason.missing_weld_code").to_owned(),
+        "lengths that no one length and pitch say, and a single one, have no form in this standard" => {
+            tr!(language, "ui.weld.standard.reason.single_or_uneven_lengths").to_owned()
+        }
+        "stud and surfacing welds have no form in this standard; say them in the drawing's notes" => {
+            tr!(language, "ui.weld.standard.reason.stud_or_surfacing").to_owned()
+        }
+        "tack welds and a hole welded shut have no form in this standard; say them in the drawing's notes" => {
+            tr!(language, "ui.weld.standard.reason.tack_or_hole_shut").to_owned()
+        }
+        "two sides that differ have no form in this standard: make them two welds" => {
+            tr!(language, "ui.weld.standard.reason.different_sides").to_owned()
+        }
+        "two different fillets over one groove weld have no form in this standard: make them two welds" => {
+            tr!(language, "ui.weld.standard.reason.different_groove_fillets").to_owned()
+        }
+        "holes in a row have no form in this standard; give each a symbol" => tr!(language, "ui.weld.standard.reason.holes_in_row").to_owned(),
+        "a staggered resistance seam has no form in this standard" => tr!(language, "ui.weld.standard.reason.staggered_seam").to_owned(),
+        "the diameter of the spot is not given" => tr!(language, "ui.weld.standard.reason.missing_spot_diameter").to_owned(),
+        "the width of the seam is not given" => tr!(language, "ui.weld.standard.reason.missing_seam_width").to_owned(),
+        _ => dialogs_weld::by_command(reason, language).unwrap_or_else(|| reason.to_owned()),
     }
 }
 
