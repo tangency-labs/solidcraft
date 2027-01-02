@@ -442,6 +442,135 @@ impl RailRailSolvers<'_> {
         }
     }
 
+    /// Whether solver `i` is a variable round whose offsets stand at 0: nothing has put a
+    /// station's radius on them since the rolling ball's test.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FilletSolver::surface`].
+    fn has_no_radius_on(&mut self, i: usize, op: &'static str) -> Result<bool> {
+        for rail in 0..2 {
+            if solver_surface(self.at(i, op)?, rail, op)?.offset_distance() != 0.0 {
+                return Ok(false);
+            }
+        }
+        Ok(self.variable_radius(i).is_some())
+    }
+
+    /// Solver `i` where it is a live variable round.
+    fn variable_radius(
+        &mut self,
+        i: usize,
+    ) -> Option<&mut crate::blend::fillet_standard_solver::p1::VariableRadiusFs> {
+        match self {
+            Self::Indexed(_) => None,
+            Self::Live(solvers) => solvers.get_mut(i)?.1.variable_radius_mut(),
+        }
+    }
+
+    /// [`second_order_rail_guess`] with the offsets of each variable round at its law's radius
+    /// where its edge meets the vertex (`ends`), put back afterwards as they were: a round of no
+    /// radius has no side its centre lies on, and the rails then cross at the vertex itself.
+    /// `rounds`: the two solvers and their rails on `face`. With `reaching` it is
+    /// [`crossing_rail_guess`], and the rounds' domains are made to hold that crossing
+    /// ([`FilletSolver::reach_the_points`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`second_order_rail_guess`]; those of the laws' evaluation and of the reach.
+    #[allow(clippy::too_many_arguments)]
+    fn guess_at_the_laws_radii(
+        &mut self,
+        k: &Kernel,
+        target: &Brep,
+        face: Option<FaceId>,
+        rounds: [(usize, usize); 2],
+        ends: [Option<(EdgeId, f64, bool)>; 2],
+        closing: Option<usize>,
+        reaching: bool,
+    ) -> Result<Point2> {
+        const OP: &str = OP_RAIL_RAIL;
+        let mut before = [[0.0; 2]; 2];
+        for ((slot, (i, _)), end) in before.iter_mut().zip(rounds).zip(ends) {
+            for (rail, distance) in slot.iter_mut().enumerate() {
+                *distance = solver_surface(self.at(i, OP)?, rail, OP)?.offset_distance();
+            }
+            if let (Some((_, vertex_param, _)), Some(vr)) = (end, self.variable_radius(i)) {
+                let mut station = TsectPnt::new();
+                if let Some(t) = station.user_doubles.first_mut() {
+                    *t = vertex_param; // SetupOffsetValues() looks for this here.
+                }
+                vr.setup_offset_values(&station)?;
+            }
+        }
+        let [(i, rail1), (j, rail2)] = rounds;
+        let pairs = [(self.at(i, OP)?, rail1), (self.at(j, OP)?, rail2)];
+        let mut guess = if reaching {
+            crossing_rail_guess(k, target, face, pairs, ends, closing)
+        } else {
+            second_order_rail_guess(k, target, face, pairs, ends, closing)
+        };
+        if let (true, Ok(uv)) = (reaching, &guess) {
+            if let Err(e) = self.reach_the_crossing(k, target, face, rounds, *uv) {
+                guess = Err(e);
+            }
+        }
+        for (distances, (i, _)) in before.into_iter().zip(rounds) {
+            let Some(vr) = self.variable_radius(i) else {
+                continue;
+            };
+            for (rail, distance) in distances.into_iter().enumerate() {
+                if let Some(slot) = vr.solver_mut().surface_mut(rail)? {
+                    slot.surface.set_offset_distance(distance);
+                }
+            }
+        }
+        guess
+    }
+
+    /// Lets the variable rounds among `rounds` (the solvers and their rails on `face`) reach the
+    /// point `uv` of `face`, where their rails cross: its foot on each one's side face too.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations, the feet and [`FilletSolver::reach_the_points`].
+    fn reach_the_crossing(
+        &mut self,
+        k: &Kernel,
+        target: &Brep,
+        face: Option<FaceId>,
+        rounds: [(usize, usize); 2],
+        uv: Point2,
+    ) -> Result<()> {
+        const OP: &str = OP_RAIL_RAIL;
+        let at = face_surface(target, face, OP)?.evaluate_point(k, uv)?;
+        for (i, index) in rounds {
+            let Some(vr) = self.variable_radius(i) else {
+                continue;
+            };
+            let solver = vr.solver_mut();
+            let surfaces = [
+                solver_surface(solver, 0, OP)?.base_surface().clone(),
+                solver_surface(solver, 1, OP)?.base_surface().clone(),
+            ];
+            let mut point = [uv; 2];
+            let side = usize::from(index == 0);
+            if let (Some(slot), Some(surface)) = (point.get_mut(side), surfaces.get(side)) {
+                // the foot stops at the face's own domain: on from there along its tangents
+                let foot = foot_uv(k, surface, at, OP)?;
+                let (on, du, dv) = surface.evaluate_1st_derivatives(k, foot, true, true)?;
+                let off = at - on;
+                let share = |d: Vec3| match d.dot(d) {
+                    size if size > 0.0 => off.dot(d) / size,
+                    _ => 0.0,
+                };
+                *slot = Point2::new(foot.x + share(du), foot.y + share(dv));
+            }
+            solver.reach_the_points(k, &surfaces, &[point], false)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rail_rail_intersect(
         &mut self,
@@ -4267,6 +4396,34 @@ fn second_order_rail_guess(
     foot_uv(k, common, rails_crossing(rails, closing), OP)
 }
 
+/// [`second_order_rail_guess`], or where no crossing lies ahead of the vertex along both rails
+/// the one behind it ([`behind_rail_guess`]), as round the outside of a corner, not the midpoint
+/// of the rails' points at the vertex, which lies half as far from it.
+///
+/// # Errors
+///
+/// As [`second_order_rail_guess`].
+fn crossing_rail_guess(
+    k: &Kernel,
+    target: &Brep,
+    face: Option<FaceId>,
+    pairs: [(&FilletSolver, usize); 2],
+    ends: [Option<(EdgeId, f64, bool)>; 2],
+    closing: Option<usize>,
+) -> Result<Point2> {
+    const OP: &str = OP_RAIL_RAIL;
+    let common = face_surface(target, face, OP)?;
+    let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
+    let ahead = crossings_ahead(rails).is_some_and(|found| found.iter().any(Option::is_some));
+    let behind = if ahead || closing.is_some() {
+        None
+    } else {
+        rails_crossing_behind(rails)
+    };
+    let at = behind.unwrap_or_else(|| rails_crossing(rails, closing));
+    foot_uv(k, common, at, OP)
+}
+
 /// [`second_order_rail_guess`] round the outside of a corner ([`rails_crossing_behind`]).
 ///
 /// # Errors
@@ -4687,15 +4844,23 @@ impl FilletBrep {
             let mid_uv = (uv0 + uv1) * 0.5;
             Point2::new(mid_uv.x, mid_uv.y)
         };
+        // Not upstream (solidcraft#29651): whether a variable round stands with no radius on
+        let no_radius = solvers.has_no_radius_on(s1, OP)? || solvers.has_no_radius_on(s2, OP)?;
+        let rounds = [(s1, rail_index1), (s2, rail_index2)];
+        let (fs1, fs2) = (solvers.at(s1, OP)?, solvers.at(s2, OP)?);
         let uv_guess = if past_end {
-            second_order_rail_guess(
-                k,
-                target,
-                face,
-                [(fs1, rail_index1), (fs2, rail_index2)],
-                ends,
-                closing,
-            )?
+            if no_radius {
+                solvers.guess_at_the_laws_radii(k, target, face, rounds, ends, closing, false)?
+            } else {
+                second_order_rail_guess(
+                    k,
+                    target,
+                    face,
+                    [(fs1, rail_index1), (fs2, rail_index2)],
+                    ends,
+                    closing,
+                )?
+            }
         } else if near_tangent {
             ignored(second_order_rail_guess(
                 k,
@@ -4709,6 +4874,7 @@ impl FilletBrep {
         } else {
             mid_guess()
         };
+        let (fs1, fs2) = (solvers.at(s1, OP)?, solvers.at(s2, OP)?);
         // Not upstream (solidcore#3453): elsewhere the midpoint stays the guess, but where
         // the rails cross twice it can lie past halfway to their other crossing. A round
         // whose side face meets the common face at a shallow kink stands off its edge by
@@ -4826,6 +4992,44 @@ impl FilletBrep {
                 )
             }
             _ => found,
+        };
+        // Not upstream (solidcraft#29651): with no radius on, the first guess lay by the vertex
+        // itself, and where the edges leave the vertex into the common face's gap (a notch's side
+        // and its back) the rails cross past both edges' ends, which can lie outside the solvers'
+        // domains. Where the solve found no crossing it is solved again from the rails' crossing at
+        // the laws' radii, with domains that hold it.
+        let varies = solvers.variable_radius(s1).is_some() || solvers.variable_radius(s2).is_some();
+        let again = if varies && matches!(found, Ok(false)) {
+            ignore_status(
+                solvers.guess_at_the_laws_radii(k, target, face, rounds, ends, closing, true),
+            )?
+        } else {
+            None
+        };
+        let found = match again {
+            Some(guess) => {
+                let (mut again1, mut again2) = (start1.clone(), start2.clone());
+                let again = ignore_status(solvers.rail_rail_intersect(
+                    k,
+                    target,
+                    s1,
+                    guess,
+                    rail_index1,
+                    s2,
+                    rail_index2,
+                    &mut again1,
+                    &mut again2,
+                    hold_end_radii,
+                    OP,
+                ))?;
+                if again == Some(true) {
+                    (tsect1, tsect2) = (again1, again2);
+                    Ok(true)
+                } else {
+                    found
+                }
+            }
+            None => found,
         };
         // the second-order guess's crossing, where it is another one nearer the corner's vertex
         let found = match (second_guess, &found) {

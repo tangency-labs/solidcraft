@@ -200,6 +200,84 @@ impl FilletSolver {
         self.trace_along = along;
     }
 
+    /// Lets the trace run as far as `points`, the sections it has to pass through, each its
+    /// contacts with `surfaces`, the solver's base surfaces.
+    ///
+    /// A round's trace runs past its edge's ends by a share of its faces' size. Where the edge
+    /// ends at a corner another round leaves the other way (a notch's side and its back, both
+    /// cut into the face they round), the two rails cross past the edge's end, by about the
+    /// other round's radius, and on a face shorter than that the corner's section lies outside
+    /// the extended domain: the trace stops at the domain's boundary with the section still to
+    /// come. (A constant round on such faces is made from its sections, with no trace.) So
+    /// where a point lies on or past that boundary, the reach along the edge is what
+    /// `extend_trace_to_its_rails` takes for a side edge that leans back: twice the distance
+    /// of the farthest point past the face, and the round's radius more. A trace whose domains
+    /// hold its points is left as it is.
+    ///
+    /// `traced`: the domains are the trace's own ([`FilletSolver::setup_offset_extension`]), else
+    /// the smaller ones ([`FilletSolver::domain_extension`]) a corner's rails are solved in.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surfaces' evaluation and of [`FilletSolver::setup_offset_extension`].
+    pub(crate) fn reach_the_points(
+        &mut self,
+        k: &Kernel,
+        surfaces: &[Surface; 2],
+        points: &[[Point2; 2]],
+        traced: bool,
+    ) -> Result<()> {
+        // a point this near the boundary, by the domain's size, is on it
+        const ON: f64 = 1.0e-9;
+        let mut need = 0.0_f64;
+        let mut along = self.trace_along;
+        for (rail, (surface, flags)) in surfaces.iter().zip(along.iter_mut()).enumerate() {
+            let own = surface.natural_uv_domain_if_built();
+            let mut reached = own;
+            if traced {
+                self.setup_offset_extension(k, surface, &mut reached)?;
+            } else {
+                let size = self.domain_extension(k, Some(surface), &own)?;
+                reached.add_point(own.min() - size);
+                reached.add_point(own.max() + size);
+            }
+            let Some([u_min, u_max, v_min, v_max]) = domain_ends(k, surface, &own)? else {
+                continue;
+            };
+            let spans = [
+                [own.min().x, own.max().x, reached.min().x, reached.max().x],
+                [own.min().y, own.max().y, reached.min().y, reached.max().y],
+            ];
+            let lengths = [u_min.distance(u_max), v_min.distance(v_max)];
+            for uv in points.iter().filter_map(|point| point.get(rail)) {
+                for (((t, [lo, hi, from, to]), length), flag) in [uv.x, uv.y]
+                    .into_iter()
+                    .zip(spans)
+                    .zip(lengths)
+                    .zip(flags.iter_mut())
+                {
+                    let size = hi - lo;
+                    let on = ON * size;
+                    if size > 0.0 && (t < from + on || t > to - on) {
+                        need = smos_max(need, smos_max(lo - t, t - hi) * length / size);
+                        *flag = true;
+                    }
+                }
+            }
+        }
+        if need > 0.0 {
+            let mut radius = 0.0;
+            for slot in self.surfaces.iter().flatten() {
+                radius = smos_max(radius, slot.surface.offset_distance().abs());
+            }
+            let reach = 2.0 * need + radius;
+            if reach > self.trace_reach_along {
+                self.set_trace_reach_along(reach, along);
+            }
+        }
+        Ok(())
+    }
+
     /// Not the fork's: raises the reach along the filleted edge
     /// ([`FilletSolver::set_trace_reach_along`]) to `reach` at least, for a corner that
     /// finds its rails crossing farther past the edge's end than the reach set so far. The
@@ -377,6 +455,39 @@ mod tests {
         assert_eq!(size.x, 40.0 * domain.size().x / du);
         assert_eq!(size.y, 40.0 * domain.size().y / dv);
         assert!(size.x > factor.x && size.y > factor.y);
+    }
+
+    /// A section the domains hold leaves the reach as it is; one past them (by the factor, half
+    /// of the 10 by 4 plane's size, at each end) gets twice as far as it lies past the plane.
+    #[test]
+    fn a_reach_grows_to_a_section_past_the_domains() {
+        let k = Kernel::default();
+        let mut s = FilletSolver::new(1e-6, 1e-3, 1e-6);
+        let surfaces = [plane(&k), plane(&k)];
+        let domain = surfaces[0].natural_uv_domain_with_nurb(&k).unwrap();
+        // the point `x`, `y` of the plane, in its parameters
+        let at = |x: f64, y: f64| {
+            let size = domain.size();
+            Point2::new(
+                domain.min.x + size.x * x / 10.0,
+                domain.min.y + size.y * y / 4.0,
+            )
+        };
+        let held = [at(-4.9, 5.9), at(14.9, -1.9)];
+        s.reach_the_points(&k, &surfaces, &[held], false).unwrap();
+        assert_eq!(s.trace_reach_along, 0.0);
+        let past = [at(5.0, 2.0), at(-7.0, 2.0)];
+        s.reach_the_points(&k, &surfaces, &[held, past], false)
+            .unwrap();
+        assert!((s.trace_reach_along - 14.0).abs() < 1e-9);
+        assert_eq!(s.trace_along, [[false, false], [true, false]]);
+        // a farther one after it reaches farther, a nearer one no less (a surface that isn't the
+        // solver's, as here, takes the reach in both directions, so 14 past the plane is held)
+        for (y, reach) in [(-13.0, 14.0), (-17.0, 34.0), (-16.0, 34.0)] {
+            let past = [at(5.0, y), at(5.0, 2.0)];
+            s.reach_the_points(&k, &surfaces, &[past], false).unwrap();
+            assert!((s.trace_reach_along - reach).abs() < 1e-9, "{y}");
+        }
     }
 
     /// A cylinder of radius `radius` about the z axis from height 0 to 4: its arc of `turn`

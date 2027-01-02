@@ -6677,6 +6677,100 @@ fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
     assert_eq!(volume(&b), before);
 }
 
+/// A variable round of the three top edges of a square notch, 4.8 wide and 2.4 deep, builds
+/// where its radius is more than the notch's sides are long, or more than half of its back
+/// (solidcraft#29651). With one radius all along it is the constant round of the same edges, to
+/// its volume and faces; with a radius that grows halfway along them and comes back it cuts more
+/// than the constant round of its least radius and less than that of its largest. The rounds'
+/// lines on the top face cross past both edges' ends there, by the radius, where neither the
+/// corner's solve nor the trace looked: both kept to a share of the notch's own faces, so 2.4
+/// built and 2.5 was refused. The issue's own radii, 0.28 and 0.28 to 0.56 and back, too. With the notch's cutter level with the top face and standing out of
+/// it (the notch's walls then come from faces of other sizes), as built, far from the origin and
+/// turned, a hundredth and a thousand times the size, certified and not.
+#[test]
+fn a_variable_round_of_a_notch_smaller_than_itself_is_the_constant_round() {
+    use solidcore_ops::affine::{apply_point, rotation};
+    use solidcore_ops::session::certifying;
+    use solidcore_ops::{boolean::boolean, fillet_variable_chains_from, BooleanOp};
+    // (how far the cutter stands out of the top, the scale, the place, the radii along the
+    // edges, certified or not)
+    type Row<'a> = (f64, f64, Option<[[f64; 4]; 4]>, &'a [f64], bool);
+    all_fixes();
+    let mut far = rotation([0.0; 3], [0.0, 0.0, 1.0], 0.0).unwrap();
+    far[3] = [9000.0, -7000.0, 4000.0, 1.0];
+    let turned = rotation([3.0, 5.0, 7.0], [0.6, 0.0, 0.8], 0.7).unwrap();
+    let rows: [Row; 11] = [
+        (0.0, 1.0, None, &[0.28, 0.28], false),
+        (0.0, 1.0, None, &[0.28, 0.56, 0.28], false),
+        (0.0, 1.0, None, &[2.5, 2.5], false),
+        (0.0, 1.0, None, &[5.6, 5.6], true),
+        (5.0, 1.0, None, &[2.8, 2.8], false),
+        (0.0, 1.0, Some(far), &[2.8, 2.8], false),
+        (5.0, 1.0, Some(turned), &[2.8, 2.8], false),
+        (0.0, 1.0, Some(turned), &[4.0, 4.0], true),
+        (5.0, 0.01, Some(turned), &[2.8, 2.8], false),
+        (5.0, 1000.0, Some(turned), &[2.8, 2.8], false),
+        (5.0, 1.0, None, &[2.8, 3.2, 2.8], false),
+    ];
+    for (out, scale, place, radii, certified) in rows {
+        let what = format!("out {out}, scale {scale}, {place:?}, {radii:?}, {certified}");
+        let sized = |p: [f64; 3]| p.map(|c| c * scale);
+        let at = |p: [f64; 3]| place.map_or_else(|| sized(p), |map| apply_point(&map, sized(p)));
+        let picks = [[0.0, 17.6, 25.0], [-2.4, 18.8, 25.0], [2.4, 18.8, 25.0]];
+        let placed = || {
+            let block = make_box(sized([-30.0, -20.0, 0.0]), sized([60.0, 40.0, 25.0])).unwrap();
+            let cutter = make_box(sized([-2.4, 17.6, 12.5]), sized([4.8, 4.8, 12.5 + out]));
+            let b = boolean(block, cutter.unwrap(), BooleanOp::Subtract);
+            let b = b.unwrap().unwrap();
+            if let Some(map) = place {
+                b.transform(&map).unwrap();
+            }
+            let edges = picks.map(|p| edge_at(&b, at(p)));
+            (b, edges)
+        };
+        let constant = |r: f64| {
+            let (b, edges) = placed();
+            blend(
+                &b,
+                Blend::Round,
+                &edges,
+                &[r * scale; 3],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            (volume(&b), b.counts().unwrap()[0])
+        };
+        let (b, edges) = placed();
+        let knots = match radii.len() {
+            2 => vec![0.0, 0.0, 1.0, 1.0],
+            _ => vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        };
+        let radii: Vec<f64> = radii.iter().map(|r| r * scale).collect();
+        let start = at([-2.4, 20.0, 25.0]);
+        certifying(certified, || {
+            fillet_variable_chains_from(&b, &edges.map(|e| vec![e]), start, 1, &knots, &radii)
+        })
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let v = volume(&b);
+        let (least, faces) = constant(radii[0] / scale);
+        if radii.len() == 2 {
+            assert!(
+                (v / least - 1.0).abs() < 1e-9,
+                "{what}: {v} against {least}"
+            );
+            assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+        } else {
+            let (most, _) = constant(radii[1] / scale);
+            assert!(
+                most < v && v < least,
+                "{what}: {v} not between {most} and {least}"
+            );
+        }
+    }
+}
+
 /// A variable round of a rim that a slanted wedge cuts open, whose ends nearly meet, builds with
 /// "Certify geometry" off as with it on (#29650), to the volume it has always had: the top rim of
 /// a cone (12.8 to 8, 10 tall), 2 mm growing to 3 mm. The application's default is off, and

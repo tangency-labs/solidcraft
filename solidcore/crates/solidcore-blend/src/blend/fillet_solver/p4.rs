@@ -2478,6 +2478,18 @@ fn c3_trace_setup(
     let mut domain1 = st.base_surfaces[0].natural_uv_domain_if_built();
     let mut domain2 = st.base_surfaces[1].natural_uv_domain_if_built();
 
+    // Not upstream (solidcraft#29651): a variable round's trace reaches its corners
+    if ops.variable_radius_mut().is_some() {
+        use crate::intersect::surface_intersector::p1::SrfIndex;
+        let sections = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
+        let points: Vec<_> = sections
+            .iter()
+            .map(|p| [p.uv_pos(SrfIndex::First), p.uv_pos(SrfIndex::Second)])
+            .collect();
+        ops.solver_mut()
+            .reach_the_points(cx.k, &st.base_surfaces, &points, true)?;
+    }
+
     // extend baseSurface domains by m_dSurfaceExtensionFactor * rDomain.GetSize();
     // don't extend in periodic directions nor through singular boundaries
     ops.solver()
