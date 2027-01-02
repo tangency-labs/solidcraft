@@ -1,5 +1,6 @@
 //! Thin presentation adapter: persistent effects and activation order belong to the session.
 use crate::ui_intent::{Arg, MessageId, Node, Text};
+use crate::viewport_details::pick;
 use crate::{
     SolveApp,
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
@@ -133,8 +134,11 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
             return format!("−{axis}");
         }
     }
-    let [x, y, z] = value;
-    format!("({x:.2}, {y:.2}, {z:.2})")
+    let [x, y, z] = value.map(|component| {
+        let text = format!("{component:.2}");
+        if text == "-0.00" { "0.00".to_owned() } else { text }
+    });
+    format!("({x}, {y}, {z})")
 }
 
 pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem> {
@@ -219,6 +223,10 @@ pub(crate) fn escape(app: &mut SolveApp, repeat: bool) -> bool {
     if repeat {
         return owns_escape(app);
     }
+    if app.viewport.inspect_pick.take().is_some() {
+        app.viewport_status.picking = false;
+        return true;
+    }
     if let Some(open) = app.viewport_status.open_key.clone()
         && app.session.status_items().iter().any(|effect| presentation(app, effect).is_some_and(|item| item.has_key && item.id == open))
     {
@@ -287,6 +295,10 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
         || app.ui.palette_open
         || ctx.memory(|memory| memory.top_modal_layer().is_some());
     app.viewport_status.suspend_summary(ctx, higher_owner);
+    if higher_owner || !enabled(app) {
+        app.viewport.inspect_pick = None;
+    }
+    pick::reconcile(app);
 }
 
 type StatusControls = ui_kit::present::viewport_overlay::StatusControls;
@@ -412,9 +424,9 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         if let Some((_, description)) = descriptions.iter().find(|(owner, _)| owner == id) {
             // A list of findings or values can be long and scrolls in part of the view. Settings and a
             // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
-            // the room below the pill, less the card's lower margin and a gap.
-            let listed = !description.findings.is_empty() || !description.readout.is_empty();
-            let below = floor - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
+            // the room below the pill. The kit reserves the card margin and gap once.
+            let listed = !description.findings.is_empty() || description.readout.len() > 1;
+            let below = floor - ui.cursor().top();
             // (in a very low window some of the card shows, over the navigation bar if it must)
             let max_height = if listed { free.height() * 0.6 } else { below.max(free.height() * 0.3) };
             ui.push_id(session_uid, |ui| {
@@ -435,6 +447,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     for (owner, event) in edits {
         crate::viewport_details::dispatch(app, ctx, &owner, event);
     }
+    pick::reconcile(app);
 }
 
 /// Resolve requests against current represented effects, never a menu-open snapshot.

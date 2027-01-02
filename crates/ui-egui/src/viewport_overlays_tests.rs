@@ -4579,3 +4579,388 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
         along(&mut h, Sel::Edge { body: "Box".into(), index, point: a }, way);
     }
 }
+
+fn inspect_pick_event(h: &mut Harness, event: crate::ui_kit::DetailEvent) {
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, event);
+}
+
+fn inspect_pick_start(h: &mut Harness) {
+    h.app.preferences.viewport_status_details = true;
+    h.app.preferences.viewport_analysis_status = true;
+    h.app.viewport_status.open_key = Some(crate::viewport_status::identity(&h.app.session.status_items()[0]));
+    inspect_pick_event(h, crate::ui_kit::DetailEvent::Action("direction_pick".into()));
+    assert!(crate::viewport_details::pick::active(&h.app));
+}
+
+#[test]
+fn inspect_pick_distinguishes_a_rotated_axis_and_the_normal_at_the_clicked_point() {
+    use crate::ui_kit::{DetailEvent as E, DetailValue as V};
+    use crate::viewport_details::pick;
+    use solidcraft_engine::status_items::StatusSetting as S;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.cylinder", json!({"base":[0,0,0],"axis":[2,-1,2],"diameter":12,"height":30,"body_name":"Pin"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[60,40,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    // A quarter turn takes the local axis to (1,2,2)/3. Halfway along it is (65,50,10).
+    // The chosen radius (4,2,-4) is perpendicular to it and has length 6.
+    let axis = Vec3::new(1.0, 2.0, 2.0) / 3.0;
+    let normal = Vec3::new(2.0, 1.0, -2.0) / 3.0;
+    let point = Vec3::new(69.0, 52.0, 6.0);
+    let ray = (Vec3::new(85.0, 60.0, -10.0), -normal);
+    let state = h.app.session.world_state().unwrap();
+    let pin = state.bodies.iter().find(|b| b.name.contains("Pin")).unwrap();
+    let index = (0..pin.body.face_count()).find(|&i| crate::dialogs::planar_face(&h.app.session, &pin.name, i).is_none()).unwrap();
+    let hit = crate::viewport::Hit::Face { body: pin.name.clone(), index, point };
+    let choose = |h: &mut Harness, selected| inspect_pick_event(h, E::Change("pick_kind".into(), V::Choice { selected, options: Vec::new() }));
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    for (command, args) in [
+        ("inspect.draft", json!({"angle":3.5})),
+        ("inspect.accessibility", json!({})),
+        ("inspect.overhang", json!({"angle":40,"angle_tolerance_deg":0.05})),
+    ] {
+        h.app.run(command, args).unwrap();
+        let initial = h.app.session.analysis;
+        inspect_pick_start(&mut h);
+        assert!(pick::viewport_click(&mut h.app, Some(&hit), ray));
+        assert!(pick::preview(&h.app).is_none(), "a round wall needs a choice");
+        inspect_pick_event(&mut h, E::Action("pick_apply".into()));
+        assert_eq!(h.app.session.analysis, initial);
+        choose(&mut h, 2);
+        let (at, v) = pick::preview(&h.app).unwrap();
+        assert!((at - point).len() < 1e-7 && (v - normal).len() < 1e-7, "{at:?} {v:?}");
+        choose(&mut h, 1);
+        assert!((pick::preview(&h.app).unwrap().1 - axis).len() < 1e-7);
+        inspect_pick_event(&mut h, E::Change("pick_reverse".into(), V::Check(true)));
+        assert!((pick::preview(&h.app).unwrap().1 + axis).len() < 1e-7);
+        assert_eq!(h.app.session.analysis, initial);
+        inspect_pick_event(&mut h, E::Action("pick_apply".into()));
+        let direction = match h.app.session.status_items().remove(0).setting {
+            S::Draft { pull, angle_deg } => {
+                assert_eq!(angle_deg, 3.5);
+                pull
+            }
+            S::Accessibility { direction } => direction,
+            S::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+                assert_eq!((angle_deg, angle_tolerance_deg), (40.0, 0.05));
+                inspect_pick_event(&mut h, E::Action("overhang_report".into()));
+                let report: serde_json::Value = serde_json::from_str(h.app.clipboard_text.as_deref().unwrap()).unwrap();
+                assert_eq!(report["angle_deg"], 40.0);
+                assert_eq!(report["angle_tolerance_deg"], 0.05);
+                let build: [f64; 3] = serde_json::from_value(report["direction"].clone()).unwrap();
+                assert!((Vec3::from(build) + axis).len() < 1e-7);
+                direction
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!((Vec3::from(direction) + axis).len() < 1e-7);
+        assert!(pick::preview(&h.app).is_none());
+        inspect_pick_start(&mut h);
+        assert!(pick::viewport_click(&mut h.app, Some(&hit), ray));
+        choose(&mut h, 2);
+        inspect_pick_event(&mut h, E::Action("pick_apply".into()));
+        let direction = match h.app.session.status_items().remove(0).setting {
+            S::Draft { pull, .. } => pull,
+            S::Accessibility { direction } | S::Overhang { direction, .. } => direction,
+            other => panic!("{other:?}"),
+        };
+        assert!((Vec3::from(direction) - normal).len() < 1e-7);
+    }
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+}
+
+#[test]
+fn inspect_pick_rejects_misses_and_never_resurrects_a_previous_analysis() {
+    use crate::ui_kit::DetailEvent as E;
+    use crate::viewport_details::pick;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"base":[0,0,0],"axis":[0,0,1],"height":30,"diameter":10,"body_name":"Pin"})).unwrap();
+    h.app.run("inspect.draft", json!({"pull":[1,2,2],"angle":3})).unwrap();
+    let original = h.app.session.analysis;
+    let selection = h.app.session.selection.clone();
+    let axis = Sel::Axis { name: "Y".into(), feature: None };
+    inspect_pick_start(&mut h);
+    assert!(pick::browser_click(&mut h.app, Some(&axis), None));
+    assert_eq!(pick::preview(&h.app).unwrap().1, Vec3::Y);
+    let miss = crate::viewport::Hit::Face { body: "Pin".into(), index: 0, point: Vec3::ZERO };
+    assert!(pick::viewport_click(&mut h.app, Some(&miss), (Vec3::new(50.0, 50.0, 0.0), Vec3::Z)));
+    assert!(pick::preview(&h.app).is_none());
+    inspect_pick_event(&mut h, E::Action("pick_apply".into()));
+    assert_eq!(h.app.session.analysis, original);
+    assert!(pick::browser_click(&mut h.app, Some(&axis), None));
+    inspect_pick_event(&mut h, E::Action("pick_cancel".into()));
+    assert!(!pick::active(&h.app));
+    assert_eq!(h.app.session.analysis, original);
+    assert_eq!(h.app.session.selection, selection);
+    inspect_pick_start(&mut h);
+    assert!(pick::browser_click(&mut h.app, Some(&axis), None));
+    h.app.run("inspect.accessibility", json!({})).unwrap();
+    h.app.run("inspect.draft", json!({"pull":[1,2,2],"angle":3})).unwrap();
+    assert!(!pick::active(&h.app));
+    inspect_pick_event(&mut h, E::Action("pick_apply".into()));
+    assert_eq!(h.app.session.analysis, original);
+}
+
+fn click_inspect_control(h: &mut Harness, name: &str) {
+    use crate::scenario::rect_of;
+    let button = rect_of(name).unwrap();
+    let at = button.center();
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(rect_of(name), Some(button));
+    assert!(rect_of("viewport_status:card").unwrap().contains_rect(button));
+    let caption = rect_of("details:caption").unwrap();
+    h.frame_with(crate::test_support::pointer(at, true));
+    h.frame_with(crate::test_support::pointer(at, false));
+    assert!(!button.intersects(caption), "{name}: {button:?} overlaps {caption:?}");
+}
+
+fn open_inspect_card(h: &mut Harness, width: u32, height: u32, command: &str, params: serde_json::Value) {
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":width,"height":height}));
+    h.call("ui.prefs", json!({"viewport_status_details":true,"viewport_analysis_status":true}));
+    h.app.run(command, params).unwrap();
+    h.frames(3);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:key")}})).unwrap();
+    h.frames(4);
+    let footer = crate::scenario::rect_of("details:actions").unwrap();
+    for action in ["direction_selection", "direction_reverse"] {
+        assert!(footer.contains_rect(crate::scenario::rect_of(&format!("details:action:{action}")).unwrap()));
+    }
+}
+
+#[test]
+fn inspect_pick_card_preview_and_escape_keep_the_working_direction() {
+    use crate::viewport_details::pick;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        let mut h = Harness::new();
+        h.app.run("construct.plane.offset", json!({"base":"YZ","offset":5,"name":"Bed"})).unwrap();
+        open_inspect_card(&mut h, width, height, "inspect.draft", json!({"pull":[1,2,2],"angle":3}));
+        let original = h.app.session.analysis;
+        click_inspect_control(&mut h, "details:action:direction_pick");
+        h.frames(3);
+        assert!(pick::active(&h.app));
+        // A click in the model normally dismisses the card. While picking it must stay open.
+        let outside = h.app.viewport.layout.as_ref().unwrap().viewport.right_bottom() - vec2(60.0, 60.0);
+        h.call("ui.click", json!({"x":outside.x,"y":outside.y}));
+        h.frames(3);
+        assert!(pick::active(&h.app));
+        assert_eq!(h.app.session.analysis, original);
+        assert!(pick::browser_click(&mut h.app, Some(&Sel::Plane { name: "Bed".into(), feature: None }), None));
+        h.frames(3);
+        assert_eq!(pick::preview(&h.app).unwrap().1, Vec3::X);
+        click_inspect_control(&mut h, "details:field:pick_reverse");
+        h.frames(2);
+        assert_eq!(pick::preview(&h.app).unwrap().1, -Vec3::X);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!pick::active(&h.app));
+        assert_eq!(h.app.session.analysis, original);
+    }
+}
+
+#[test]
+fn inspect_pick_card_shows_the_complete_vector_and_applied_key() {
+    use crate::scenario::rect_of;
+    use crate::viewport_details::pick;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        let mut h = Harness::new();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[1,0.001,2]},"name":"Guide"})).unwrap();
+        open_inspect_card(&mut h, width, height, "inspect.draft", json!({"angle":3}));
+        click_inspect_control(&mut h, "details:action:direction_pick");
+        h.frames(3);
+        assert!(pick::browser_click(&mut h.app, Some(&Sel::Axis { name: "Guide".into(), feature: None }), None));
+        h.frames(4);
+        click_inspect_control(&mut h, "details:field:pick_reverse");
+        h.frames(3);
+        let preview = pick::preview(&h.app).unwrap().1;
+        assert!(preview.y < 0.0 && preview.y > -0.005);
+        // A truncated galley still carries its entire source string.
+        let body = rect_of("details:body").unwrap();
+        for expected in [tr!("ui.details_pull"), "(-0.45, 0.00, -0.89)"] {
+            let mut shown = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(text) = shape
+                        && text.galley.text() == expected
+                        && !text.galley.elided
+                    {
+                        let rect = text.visual_bounding_rect();
+                        shown |= body.contains_rect(rect) && clipped.clip_rect.contains_rect(rect);
+                    }
+                });
+            }
+            assert!(shown, "{width}: missing or clipped {expected}");
+        }
+        click_inspect_control(&mut h, "details:action:pick_apply");
+        h.frames(4);
+        assert!(!pick::active(&h.app));
+        let Some(solidcraft_engine::SurfaceAnalysis::Draft { pull, .. }) = h.app.session.analysis else { panic!("expected Draft") };
+        assert!((pull - preview).len() < 1e-12);
+        let body = rect_of("details:body").unwrap();
+        let last = || rect_of("details:key:2").unwrap();
+        if height == 600 && last().bottom() > body.bottom() + 1.0 {
+            h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":-1800}));
+            h.frames(6);
+        }
+        assert!(body.expand(1.0).contains_rect(last()), "{width}: {:?} outside {body:?}", last());
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert!(rect_of("viewport_status:card").unwrap().bottom() <= bar.top());
+    }
+}
+
+#[test]
+fn inspect_pick_card_accessibility_and_overhang_actions_accept_pointer_clicks() {
+    for command in ["inspect.accessibility", "inspect.overhang"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        open_inspect_card(&mut h, 900, 600, command, json!({}));
+        if command == "inspect.overhang" {
+            click_inspect_control(&mut h, "details:action:overhang_report");
+            assert!(h.output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text.contains("angle_deg"))));
+            h.frames(3);
+        }
+        click_inspect_control(&mut h, "details:action:direction_pick");
+        h.frames(3);
+        assert!(crate::viewport_details::pick::active(&h.app));
+    }
+}
+
+#[test]
+fn inspect_pick_places_browser_datums_on_the_selected_nested_copy() {
+    use crate::viewport_details::pick;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let parent = h.app.run("component.create", json!({"name":"Assembly","grounded":false})).unwrap();
+    let first = parent["occurrence"].as_u64().unwrap();
+    let child = h.app.run("component.create", json!({"name":"Child","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[10,0,0]},"name":"Rail"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"YZ","offset":5,"name":"Bed"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"component":parent["component"],"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":second,"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    h.app.run("inspect.draft", json!({"angle":3})).unwrap();
+    inspect_pick_start(&mut h);
+    for name in ["Rail", "Bed"] {
+        let row = solidcraft_engine::browser_find::construction_sel(h.app.session.doc.find_feature(name).unwrap());
+        for (root, expected) in [(first, Vec3::X), (second, Vec3::Y)] {
+            assert!(pick::browser_click(&mut h.app, Some(&row), Some(&[root, child])));
+            let (at, dir) = pick::preview(&h.app).unwrap();
+            assert!(dir.dist(expected) < 1e-8, "{name} {root}: {dir:?}");
+            let placement = h.app.session.shown_occurrence_placement(&[root, child]).unwrap();
+            let local = if name == "Rail" { Vec3::ZERO } else { Vec3::X * 5.0 };
+            assert!(at.dist(solidcraft_engine::doc::apply_point(&placement.world, local)) < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn inspect_pick_uses_the_displayed_crossing_of_a_sectioned_cylinder() {
+    use crate::ui_kit::{DetailEvent, DetailValue};
+    use crate::viewport_details::pick;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"base":[0,0,0],"height":20,"diameter":10,"axis":[0,0,1],"body_name":"Pin"})).unwrap();
+    h.app.run("inspect.draft", json!({"angle":3})).unwrap();
+    inspect_pick_start(&mut h);
+    let owner = h.app.viewport_status.open_key.clone().unwrap();
+    let pin = h.app.session.world_state().unwrap();
+    let shape = &pin.body("Pin").unwrap().body;
+    let index = (0..shape.face_count()).find(|&i| crate::dialogs::planar_face(&h.app.session, "Pin", i).is_none()).unwrap();
+    let ray = (Vec3::new(20., 3., 10.), -Vec3::X);
+    // The displayed mesh point is approximate. Both exact crossings are on the same face.
+    let hit = |x| Hit::Face { body: "Pin".into(), index, point: Vec3::new(x, 3., 10.) };
+    let normal_at = |h: &mut Harness, x| {
+        assert!(pick::viewport_click(&mut h.app, Some(&hit(x)), ray));
+        let event = DetailEvent::Change("pick_kind".into(), DetailValue::Choice { selected: 2, options: Vec::new() });
+        crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, event);
+        pick::preview(&h.app)
+    };
+    for cut in [false, true] {
+        if cut {
+            h.app.session.section.push(SectionPlane { id: 1, origin: Vec3::ZERO, normal: Vec3::X });
+        }
+        let (point, normal) = normal_at(&mut h, -3.99).unwrap();
+        assert!(point.dist(Vec3::new(-4., 3., 10.)) < 1e-7);
+        assert!(normal.dist(Vec3::new(-0.8, 0.6, 0.)) < 1e-7);
+    }
+    assert!(normal_at(&mut h, 3.99).is_none());
+    // A cut between the triangle and the exact surface must not redirect
+    // the pick to the distant crossing on the same cylindrical face.
+    h.app.session.section[0].origin = Vec3::new(3.995, 0., 0.);
+    assert!(normal_at(&mut h, 3.99).is_none());
+}
+
+#[test]
+fn inspect_pick_select_other_uses_popup_ray_and_invalidates_on_vertex() {
+    use crate::{select_other, viewport_details::pick};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.app.run("inspect.draft", json!({"angle":3})).unwrap();
+    let original = h.app.session.analysis;
+    let selected = vec![Sel::Body { name: "Block".into() }];
+    h.app.session.selection = selected.clone();
+    inspect_pick_start(&mut h);
+    for (world, vertex) in [(Vec3::new(3., 6., 10.), false), (Vec3::new(10., 10., 10.), true)] {
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let at = proj.to_screen(world).unwrap();
+        let rows = select_other::rows(&h.app, &proj, at);
+        let i = rows
+            .iter()
+            .position(|row| match &row.sel {
+                Sel::Vertex { .. } => vertex,
+                Sel::Face { point, .. } => !vertex && point.dist(world) < 1e-3,
+                _ => false,
+            })
+            .unwrap();
+        assert!(select_other::open(&mut h.app, at, Default::default()));
+        select_other::choose(&mut h.app, i, true, true).unwrap();
+        assert_eq!(h.app.session.selection, selected);
+        assert_eq!(h.app.session.analysis, original);
+        if vertex {
+            assert!(pick::preview(&h.app).is_none());
+        } else {
+            let (point, dir) = pick::preview(&h.app).unwrap();
+            assert!(point.dist(world) < 1e-3 && dir.dist(Vec3::Z) < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn inspect_pick_blocks_box_and_lasso_through_release() {
+    use crate::viewport_details::pick;
+    for lasso in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+        h.call("ui.set", json!({"lassoSelect":lasso}));
+        h.app.run("inspect.draft", json!({"angle":3})).unwrap();
+        h.settle();
+        let selected = vec![Sel::Body { name: "Block".into() }];
+        h.app.session.selection = selected.clone();
+        inspect_pick_start(&mut h);
+        h.frames(3);
+        let a = h.app.viewport.rect.unwrap().center() + vec2(80., 70.);
+        let b = a + vec2(50., 40.);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        assert!(h.app.viewport.boxsel.is_none() && h.app.viewport.boxsel_origin.is_none());
+        // A gesture begun before the picker took over cannot commit on release either.
+        h.app.viewport.boxsel_origin = Some(a);
+        h.app.viewport.boxsel = Some(if lasso { BoxSel::lasso(&[a, pos2(b.x, a.y), b]) } else { BoxSel::from_drag(a, b) });
+        h.frame_with(vec![button(b, false)]);
+        assert!(h.app.viewport.boxsel.is_none() && h.app.viewport.boxsel_origin.is_none());
+        assert!(pick::active(&h.app));
+        assert_eq!(h.app.session.selection, selected);
+    }
+}

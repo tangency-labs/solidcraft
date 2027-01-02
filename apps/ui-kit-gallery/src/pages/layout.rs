@@ -174,6 +174,7 @@ let events = ui_kit::details(ui, "draft", &ui_kit::Details {
                 enabled: true,
                 stacked: false,
             }],
+            setting_actions: vec![("direction_pick".into(), "Pick direction".into())],
             key: vec![
                 ui_kit::DetailKey {
                     colour: t.agent_ok,
