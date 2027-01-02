@@ -5157,11 +5157,7 @@ fn a_boss_foot_beside_a_slot_or_end_keeps_its_shape_with_its_seam_near_the_foot(
                 [20.0 * s + rim_x + 15.0 * s, 14.0 * s, h],
             )
             .unwrap();
-            let sl = make_box(
-                [rim_x, -3.5 * s, -1.0 * s],
-                [12.0 * s, 8.0 * s, h + 2.0 * s],
-            )
-            .unwrap();
+            let sl = make_box([rim_x, -3.5 * s, -s], [12.0 * s, 8.0 * s, h + 2.0 * s]).unwrap();
             boolean(blk, sl, BooleanOp::Subtract).unwrap().unwrap()
         };
         let boss = seamed_cylinder(([0.0, cy], rb), seam, 0.0, h);
