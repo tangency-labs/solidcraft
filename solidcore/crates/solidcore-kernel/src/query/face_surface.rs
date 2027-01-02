@@ -24,6 +24,7 @@ use crate::surface::implicit::AnalyticSupport;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceIntersection};
+use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::face;
 use crate::{Brep, FaceId, Kernel, Point2, Point3, Result, SolidError, Vec3};
@@ -149,7 +150,8 @@ pub fn face_line_hits(
 /// The foot of a point on a face's untrimmed surface ([`face_surface_feet`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceFoot {
-    /// The foot's (u, v) on the surface.
+    /// The foot's (u, v) on the untrimmed surface ([`untrimmed`]), whose parameters need not be
+    /// the face's.
     pub uv: Point2,
     /// The foot.
     pub point: Point3,
@@ -208,15 +210,22 @@ pub fn face_surface_feet(
 /// bit for bit), a side that closes, collapses or is unbounded left as it is and one toward an
 /// apex, pole or full turn taken up to it.
 ///
+/// A torus whose tube stays clear of its axis is made whole instead, both its turns closed: it is
+/// bounded, so no distance is asked of it. Continued by its own net, a tube's arc of angle `a`
+/// carries on less than `PI - a / 2` past an end (a quarter round of radius `r`, less than
+/// `3 PI / 4 r`), and any point further than that from a small round had its continuation
+/// refused. One whose tube reaches its axis crosses itself when whole, and is continued by
+/// `reach` as the others are.
+///
 /// `reach` is the largest distance from a point to `c`, the surface's point at the middle of
 /// its box, and it is enough: a point's foot on a plane, or its axial or generator coordinate
 /// on a cylinder or cone, is its projection there, which moves no further from `c` (or from
 /// `c` turned about the axis to the point's side, no further from the point than `c`) than
 /// the point is. So no foot is cut off by a side the continuation added.
 fn untrimmed(k: &Kernel, surface: Surface, points: &[Point3]) -> Result<Surface> {
-    if AnalyticSupport::of(&surface).is_none() {
+    let Some(support) = AnalyticSupport::of(&surface) else {
         return Ok(surface);
-    }
+    };
     let middle = surface
         .natural_uv_domain_with_nurb(k)?
         .evaluate(MIDDLE, MIDDLE);
@@ -225,6 +234,25 @@ fn untrimmed(k: &Kernel, surface: Surface, points: &[Point3]) -> Result<Surface>
     // every point at the middle: the box already holds each foot
     if reach <= 0.0 {
         return Ok(surface);
+    }
+    if let AnalyticSupport::Torus {
+        placement,
+        major_radius,
+        minor_radius,
+    } = support
+    {
+        // (a label its form does not prove is no torus: `Surface::extended_sides` drops it)
+        if major_radius > minor_radius && AnalyticSupport::label_stands(k, &surface)? {
+            let whole = Torus::create_canonical(
+                k,
+                &placement,
+                major_radius,
+                minor_radius,
+                TorusOptions::default(),
+                None,
+            )?;
+            return Ok(Surface::from(whole));
+        }
     }
     Ok(surface
         .extended_sides(k, &BoxSide::ALL, Continuity::Natural, reach)?
