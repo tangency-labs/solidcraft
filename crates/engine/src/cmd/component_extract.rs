@@ -4700,6 +4700,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A part with a pipe, a sweep, a surface sweep or a pattern along the top front edge of its own
+    /// block comes in with its history (#46525): the edge was taken for a sketch outside the part. The
+    /// part stands turned by 90 degrees about Z at x = 100 mm, beside another `Block` where its own was
+    /// drawn, so its edge runs along Y at x = 100, z = 10. What follows the edge follows it still once
+    /// the part's block is made 60 mm long, and the other block stays 40.
+    #[test]
+    fn break_link_keeps_the_history_of_a_path_along_the_parts_own_edge() {
+        let edge = |more: Value| {
+            let mut params = json!({"name": "Along", "path_body": "Block", "path_edges": [[5, 0, 10]]});
+            params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            params
+        };
+        let profile = ("sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+        let finish = ("sketch.finish", json!({}));
+        // What it makes lies between these corners, for a block of the length `l`.
+        type Span = fn(f64) -> [[f64; 3]; 2];
+        let cases: [(&str, Vec<(&str, Value)>, Span); 4] = [
+            ("pipe", vec![("solid.pipe", edge(json!({"diameter": 3, "operation": "new", "body_name": "Made"})))], |l| {
+                [[98.5, 0.0, 8.5], [101.5, l, 11.5]]
+            }),
+            (
+                "sweep",
+                vec![
+                    profile.clone(),
+                    ("sketch.circle.center", json!({"center": [0, 10], "radius": 2})),
+                    finish.clone(),
+                    ("solid.sweep", edge(json!({"sketch": "Prof", "operation": "new", "body_name": "Made"}))),
+                ],
+                |l| [[98.0, 0.0, 8.0], [102.0, l, 12.0]],
+            ),
+            (
+                "surface-sweep",
+                vec![
+                    profile,
+                    ("sketch.line", json!({"points": [[0, 10], [-5, 15]], "ids": ["wall"]})),
+                    finish,
+                    ("surface.sweep", edge(json!({"sketch": "Prof", "curves": ["wall"], "body_name": "Made"}))),
+                ],
+                |l| [[100.0, 0.0, 10.0], [105.0, l, 15.0]],
+            ),
+            (
+                "pattern",
+                vec![
+                    ("solid.box", json!({"corner": [0, -2, 10], "length": 2, "width": 2, "height": 2, "body_name": "Pin"})),
+                    ("solid.pattern.path", edge(json!({"bodies": ["Pin"], "count": 2, "spacing": "L / 2"}))),
+                ],
+                |l| [[100.0, l / 2.0, 10.0], [102.0, l / 2.0 + 2.0, 12.0]],
+            ),
+        ];
+        for (case, steps, span) in cases {
+            let dir = folder(&format!("break-edge-path-{case}"));
+            let file = dir.join("part.sc");
+            let mut part = Session::default();
+            run(&mut part, "parameters.add", json!({"name": "L", "expression": "40 mm"}));
+            run(&mut part, "solid.box", json!({"length": "L", "width": 30, "height": 10, "body_name": "Block"}));
+            for (command, params) in steps {
+                run(&mut part, command, params);
+            }
+            run(&mut part, "file.save", json!({"path": file}));
+
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+            let inserted = run(&mut s, "component.insert_design", json!({"path": file}));
+            let (comp, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].clone());
+            run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+            run(
+                &mut s,
+                "occurrence.move",
+                json!({"occurrence": occurrence, "translate": [100, 0, 0], "angle": "90 deg", "axis": [0, 0, 1], "capture": true}),
+            );
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!(out["history"], true, "{case}: {out}");
+            assert_eq!(out["warnings"], json!([]), "{case}: {out}");
+            let along = s.doc.features.iter().find(|f| f.component == comp && f.name == "Along").unwrap().id;
+            for (length, longer) in [(40.0, None), (60.0, Some("60 mm"))] {
+                if let Some(longer) = longer {
+                    run(&mut s, "parameters.change", json!({"name": "L", "expression": longer}));
+                }
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
+                let state = s.world_state().unwrap();
+                let made: Vec<_> = state.bodies.iter().filter(|b| b.feature == along).collect();
+                assert_eq!(made.len(), 1, "{case}");
+                let bounds = made[0].body.exact_bounds().unwrap();
+                let [min, max] = span(length);
+                for (found, wanted) in [(bounds.min, min), (bounds.max, max)] {
+                    let off = [found.x - wanted[0], found.y - wanted[1], found.z - wanted[2]];
+                    assert!(off.iter().all(|d| d.abs() < 1e-6), "{case}, {length} mm long: {found:?}, not {wanted:?}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A design that mirrors the box of a component in it together with a box of its own, across the
     /// first box's side, comes in with its history (#44259): the mirror names both by where they stood
     /// in the linked design. 10 x 20 x 5 and 10 x 10 x 5, each twice, are 3,000 mm3; the first made 30

@@ -374,11 +374,13 @@ impl FeatureKind {
     }
 
     /// Sketches the feature is built from (profiles, paths, points): deleting one of them
-    /// deletes the feature.
+    /// deletes the feature. A path or section along a body's edges has none ([`SketchId::NONE`]).
     pub fn input_sketches(&self) -> Vec<u64> {
         let mut v = Vec::new();
         self.walk_refs(&mut |r| {
-            if let Ref::Sketch(id) = r {
+            if let Ref::Sketch(id) = r
+                && *id != SketchId::NONE
+            {
                 v.push(id.0);
             }
         });
@@ -420,11 +422,12 @@ impl FeatureKind {
         v
     }
 
-    /// Sketches and features referenced by ID (`SketchId` / `FeatureId`).
+    /// Sketches and features referenced by ID (`SketchId` / `FeatureId`), the sketches as
+    /// [`FeatureKind::input_sketches`] lists them.
     pub fn referenced_features(&self) -> Vec<u64> {
         let mut v = Vec::new();
         self.walk_refs(&mut |r| match r {
-            Ref::Sketch(id) => v.push(id.0),
+            Ref::Sketch(id) if *id != SketchId::NONE => v.push(id.0),
             Ref::Feature(id) => v.push(id.0),
             _ => {}
         });

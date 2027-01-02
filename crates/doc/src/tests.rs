@@ -5650,6 +5650,24 @@ fn input_sketches_cover_points_and_patches() {
     assert_eq!(pipe.input_sketches(), vec![72]);
 }
 
+/// A path or a loft section along a body's edges is saved with sketch 0, which is no sketch: it is
+/// not listed as one the feature is built from, while the profile's sketch and the body are.
+#[test]
+fn a_path_along_a_bodys_edges_has_no_input_sketch() {
+    let edges = serde_json::json!([[20, 0, 10]]);
+    let pipe = serde_json::json!({"type": "pipe", "path_sketch": 0, "path": [], "path_body": "Block", "path_edges": edges, "diameter": "4"});
+    let sweep = serde_json::json!({"type": "sweep", "sketch": 5, "profiles": {"type": "all"}, "path_sketch": 0, "path": [],
+        "path_body": "Block", "path_edges": edges, "operation": "new_body"});
+    let loft = serde_json::json!({"type": "surface_loft", "sections": [
+        {"sketch": 0, "body": "Block", "edges": edges}, {"sketch": 6, "curves": ["c1"]}]});
+    for (definition, sketches) in [(pipe, vec![]), (sweep, vec![5]), (loft, vec![6])] {
+        let kind: FeatureKind = serde_json::from_value(definition).unwrap();
+        assert_eq!(kind.input_sketches(), sketches, "{}", kind.type_name());
+        assert_eq!(kind.referenced_features(), sketches, "{}", kind.type_name());
+        assert_eq!(kind.input_bodies(), ["Block"], "{}", kind.type_name());
+    }
+}
+
 #[test]
 fn timeline_clones_share_meshes_even_when_cloned_before_tessellation() {
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();

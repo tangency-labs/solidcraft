@@ -2476,6 +2476,16 @@ fn build_to(
                 notices.push(format!("{} retains an external sketch reference to {id}", feature.name));
             }
         }
+        // A path or a loft section along the edges of a body the copy does not take stays on that body.
+        let followed: Vec<&BodyName> = match &feature.kind {
+            FeatureKind::SurfaceLoft { sections, .. } => sections.iter().filter_map(|section| section.body.as_ref()).collect(),
+            kind => kind.edge_path().map(|(body, _)| body).into_iter().collect(),
+        };
+        for body in followed {
+            if !bodies.contains_key(body.as_ref()) {
+                notices.push(format!("{} retains external body {body}", feature.name));
+            }
+        }
         if let FeatureKind::Pattern { features: references, .. } | FeatureKind::Mirror { features: references, .. } = &feature.kind {
             for id in references {
                 if !features.contains_key(&id.0) {
