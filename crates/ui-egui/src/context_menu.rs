@@ -1869,15 +1869,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A locked body's face is not moved from here, as the body's own Move/Copy is off.
         let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
         let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
+        let of_one_body = sel.iter().all(|s| matches!(s, Sel::Face { body, .. } if *body == face));
         // The row moves the face itself when only faces of one non-mesh body are selected;
         // otherwise (and from the ring) Move/Copy moves the bodies.
-        let move_label = if sel.iter().all(|s| matches!(s, Sel::Face { body, .. } if body == &face)) && !sel.iter().any(on_mesh) {
-            tr!(app, "ui.menu.move_copy_face")
-        } else {
-            "Move/Copy"
-        };
+        let move_label = if of_one_body && !sel.iter().any(on_mesh) { tr!(app, "ui.menu.move_copy_face") } else { "Move/Copy" };
         v.push(cmd(app, "solid.move", move_label).with(json!({ "face": true })).on(!locked));
-        if matches!(sel, [Sel::Face { .. }]) {
+        if of_one_body {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
         // Convert to freeform, asked for: the face's control net opens in Form mode (Edit Face),
@@ -6454,7 +6451,7 @@ mod tests {
     }
 
     #[test]
-    fn transform_face_menu_accepts_a_single_curved_or_planar_face() {
+    fn transform_face_menu_accepts_curved_and_planar_faces_of_one_body() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.cylinder", json!({"diameter":30,"height":20})).unwrap();
         let state = crate::open_meshing::session_world(&h.app.session);
@@ -6467,6 +6464,10 @@ mod tests {
             h.app.session.selection = vec![sel];
             assert!(offered(&h.app));
         }
+        h.app.session.selection = all.clone();
+        assert!(offered(&h.app));
+        h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[50,0,0],"operation":"new","body_name":"Other"})).unwrap();
+        all.push(Sel::Face { body: "Other".into(), index: 0, point: cad_values::Vec3::new(50.0, 2.5, 2.5) });
         h.app.session.selection = all;
         assert!(!offered(&h.app));
     }

@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore_record::Vec3;
 use solidcore_record::brep::Surface;
 use solidcraft_smlib::history::Order;
-use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
+use solidcraft_smlib::{Brep, Error as SmError, MovedFaces, ShellRules};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
@@ -1221,6 +1221,44 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         moved = settled;
     }
     Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
+}
+
+/// The faces picked at `at`, a round wall in pieces whole ([`picked_faces`]), moved by `by` as one
+/// piece with the edges between them. The faces beside them have to run along the move: they get
+/// longer or shorter, and nothing else changes.
+///
+/// # Errors
+/// A point on no face; a face beside them that would have to change its shape; a move that takes them
+/// through another face or off the body.
+pub fn move_faces(b: &Body, at: &[Vec3], by: Vec3) -> Result<Body> {
+    const NAME: &str = "transform face";
+    let _span = solidcraft_profile::span("kernel", "move_faces");
+    b.require_brep(NAME)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let (r, came) = tagged.move_faces(&picked.smlib, by.into()).map_err(|e| refused(NAME, None, e))?;
+    match came {
+        MovedFaces::Moved => {
+            let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+            let moved = moved_faces(r, h, b, &picked.input);
+            Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
+        }
+        MovedFaces::Unchanged => {
+            solidcraft_smlib::trace::exported(&r, b.record());
+            Ok(b.unchanged_step())
+        }
+        MovedFaces::HeldBy(face) => {
+            let held = record_face(order.as_ref(), face, b.face_count()).and_then(|face| b.point_inside_face(face).ok());
+            let held = held.map(|p| format!(" at {p}")).unwrap_or_default();
+            Err(KernelError::Invalid(format!(
+                "{NAME}: the faces cannot move as one piece, because the face{held} beside them would have to change its shape; pick it too, or move along it"
+            )))
+        }
+        MovedFaces::InTheWay => Err(KernelError::Invalid(format!(
+            "{NAME}: the faces would pass through another face of the body, or past the end of one; try a smaller distance"
+        ))),
+    }
 }
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'

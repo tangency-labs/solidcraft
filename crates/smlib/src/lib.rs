@@ -206,7 +206,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::{ShellNotes, ShellRules, ThickWall};
+pub use solidcore_ops::offset::{MovedFaces, ShellNotes, ShellRules, ThickWall};
 
 impl Error {
     /// The error for a result `e` says is no solid, `None` for any other error: open (or solids

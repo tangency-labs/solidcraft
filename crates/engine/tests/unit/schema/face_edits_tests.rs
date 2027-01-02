@@ -160,7 +160,7 @@ const TRANSFORM_FACE: &str = "solid.transform_face";
 fn transform_face_schema_and_reply_cover_each_input_form() {
     assert_keys(
         input_schema_for::<TransformFaceParams>(),
-        &["angle", "axis", "body", "body_name", "body_names", "face", "name", "origin", "participants", "translate"],
+        &["angle", "axis", "body", "body_name", "body_names", "face", "faces", "name", "origin", "participants", "translate"],
     );
     let schema = input_schema_for::<TransformFaceParams>();
     let output = output_schema_for::<FeatureResult>();
@@ -195,7 +195,6 @@ fn transform_face_rejects_bad_shapes_and_dimensions_before_adding() {
         p
     };
     let shapes = [
-        json!({"angle":0}),
         json!({"face":[10,10,20]}),
         with("face", Value::Null),
         with("face", json!([[10, 10, 20], [5, 5, 0]])),
@@ -219,7 +218,6 @@ fn transform_face_rejects_bad_shapes_and_dimensions_before_adding() {
         with("matrix", json!([])),
         with("scale", json!(1)),
         with("bodies", json!(["Box"])),
-        with("faces", json!([[10, 10, 20]])),
         with("name", json!(10)),
         with("body_name", json!(false)),
         with("body_names", json!([0])),
@@ -228,6 +226,11 @@ fn transform_face_rejects_bad_shapes_and_dimensions_before_adding() {
     for p in &shapes {
         assert!(!conforms(schema.as_value(), schema.as_value(), p), "{p}");
         assert!(!crate::schema::issues(TRANSFORM_FACE, p).is_empty(), "{p}");
+    }
+    // no face, and `face` beside `faces` (`conforms` does not read `oneOf`)
+    assert_eq!(schema.as_value()["oneOf"], json!([{"required": ["face"]}, {"required": ["faces"]}]));
+    for p in [json!({"angle":0}), with("faces", json!([[10, 10, 20]]))] {
+        assert!(!crate::schema::issues(TRANSFORM_FACE, &p).is_empty(), "{p}");
     }
     let no_motion = json!({"face":[10,10,20],"origin":[0,0,0],"axis":"Z"});
     assert!(!conforms(schema.as_value(), schema.as_value(), &no_motion));

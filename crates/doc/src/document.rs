@@ -2959,8 +2959,11 @@ pub enum FeatureKind {
         body: Option<BodyName>,
     },
     /// Rotate one face's supporting surface about its pivot, then translate it and retrim its neighbours.
+    /// With `additional_faces` they all move as one piece, without a turn.
     TransformFace {
         face: FacePick,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_faces: Vec<FacePick>,
         body: BodyName,
         #[walk(length = ["X distance", "Y distance", "Z distance"])]
         translate: [Expr; 3],

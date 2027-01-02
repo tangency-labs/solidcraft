@@ -13,7 +13,7 @@
 use super::Body;
 use super::blend::{pick_miss, points_ok, tolerance_ok};
 use super::call::ops_as;
-use crate::{Error, Result, ShellRules};
+use crate::{Error, MovedFaces, Result, ShellRules};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
 /// their fields; other typed refusals keep the kernel diagnostic alongside them.
@@ -216,6 +216,22 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
         let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
         let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
+    })
+}
+
+/// The faces numbered `faces` moved by `by` as one piece
+/// ([`solidcore_ops::offset::move_faces_with`]), and what came of it.
+pub(crate) fn move_faces(body: &Body, faces: &[usize], by: [f64; 3]) -> Result<(Body, MovedFaces)> {
+    const CALL: &str = "smlib_move_faces";
+    if faces.len() > crate::MAX_POINTS {
+        return Err(Error::Argument);
+    }
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        let (w, order) = body.copy_with_order(&body.own_order())?;
+        // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+        let came = solidcore_ops::offset::move_faces_with(&w, &order, faces, by, solidcore_ops::Contract::Closed)?;
+        Ok((w, came))
     })
 }
 

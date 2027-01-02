@@ -543,6 +543,14 @@ pub fn transform_face(_b: &Body, _at: Vec3, _translate: Vec3, _origin: Vec3, _ax
     refused("transform face")
 }
 
+/// The faces near `at` moved by `by` as one piece.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn move_faces(_b: &Body, _at: &[Vec3], _by: Vec3) -> Result<Body> {
+    refused("transform face")
+}
+
 /// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
 /// a piece of (its history is over `[body]`).
 ///

@@ -79,7 +79,7 @@ use solidcore::topology::brep::local_operation::{
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::topology::brep::slid_face::slide_face;
+use solidcore::topology::brep::slid_face::{slide_face, slide_faces, Slid};
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -1729,6 +1729,67 @@ fn transform_face_once(
             Contract::Closed => replace_closed(k, b, moved, expect)?,
         }
         .map(|()| true))
+    })?
+}
+
+/// What a move of several faces as one piece came to ([`move_faces_with`]), faces by their record
+/// indices. All but `Moved` leave the body as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovedFaces {
+    /// The faces moved.
+    Moved,
+    /// The move takes each of them along itself only, or by less than the tolerance, so the body is
+    /// the same.
+    Unchanged,
+    /// The move doesn't run along this face beside them, or along an edge of it that ends on them:
+    /// it would have to change its shape.
+    HeldBy(usize),
+    /// One of them would run through another face, or past the end of one beside it.
+    InTheWay,
+}
+
+/// Moves the record faces `faces` of `body` by `by` as one rigid piece, the edges between them with
+/// them, where every face beside them is a plane or a cylinder the move runs along: those get longer
+/// or shorter ([`slide_faces`]). `contract` as [`transform_face_with`]'s.
+///
+/// # Errors
+/// [`Error::Argument`] for no face, an index past the faces, a move that is not finite or a body that
+/// is no solid; those of the edit, and the result's under `contract`.
+pub fn move_faces_with(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    by: [f64; 3],
+    contract: Contract,
+) -> Result<MovedFaces> {
+    let picked = faces
+        .iter()
+        .map(|&f| order::face(order, f))
+        .collect::<Result<Vec<_>>>()?;
+    if picked.is_empty() || !by.iter().all(|d| d.abs() <= MAX_DISTANCE) {
+        return Err(Error::Argument);
+    }
+    let by = Vec3::from_array(by);
+    with_body_proof("MoveFaces", body, |k, b, proof, kept| {
+        let expect = Expect::under(k, b, proof, contract)?;
+        if !expect.solid() || !picked.iter().all(|f| b.face_list().contains(f)) {
+            return Ok(Err(Error::Argument));
+        }
+        match slide_faces(k, b, &picked, by)? {
+            Slid::Moved => {}
+            Slid::Unchanged => return Ok(Ok(MovedFaces::Unchanged)),
+            Slid::InTheWay => return Ok(Ok(MovedFaces::InTheWay)),
+            Slid::HeldBy(f) => {
+                let held = order.faces.iter().position(|&g| g == f);
+                return Ok(held.map(MovedFaces::HeldBy).ok_or(Error::Argument));
+            }
+        }
+        let moved = std::mem::take(b);
+        Ok(match contract {
+            Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+            Contract::Closed => replace_closed(k, b, moved, expect)?,
+        }
+        .map(|()| MovedFaces::Moved))
     })?
 }
 

@@ -478,7 +478,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("move")
         .contract(&TRANSFORM_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("face: [x,y,z] or name from model.faces; body?; translate?: [dx,dy,dz]; axis?: X|Y|Z|[x,y,z]; origin?: [x,y,z]; angle?: expr", feature_common_doc!())),
+        .params(concat!("face: [x,y,z] or name from model.faces, or faces: a list of them that move as one piece (without an angle; the faces beside them must run along the move); body?; translate?: [dx,dy,dz]; axis?: X|Y|Z|[x,y,z]; origin?: [x,y,z]; angle?: expr", feature_common_doc!())),
     CommandSpec::new("solid.thread", "Thread", crate::checked!("solid.thread", thread)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("thread")
@@ -1975,15 +1975,19 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 return Err(EngineError::Other("selected cylinder face has no persistent identity".into()));
             }
             names
-        } else if let FeatureKind::TransformFace { body, face, .. } = &kind {
+        } else if let FeatureKind::TransformFace { body, .. } = &kind {
             // Never recapture a named pick from a point or borrow an unnamed face's identity
             // from a coincident neighbour. Store the name on the input body alone.
-            let name = str_(p, "face").map(str::to_owned).or_else(|| {
-                let owner = before.body(body)?;
-                let index = owner.body.face_at_point(face.0).ok().flatten()?;
-                owner.picked_face_name(index, face.0)
-            });
-            vec![name.ok_or_else(|| bad("solid.transform_face", "the picked face has no persistent name"))?]
+            let (first, more) = transform_face_picks(p)?;
+            let name = |(pick, at): (&Value, &Vec3)| {
+                let name = pick.as_str().map(str::to_owned).or_else(|| {
+                    let owner = before.body(body)?;
+                    let index = owner.body.face_at_point(*at).ok().flatten()?;
+                    owner.picked_face_name(index, *at)
+                });
+                name.ok_or_else(|| bad("solid.transform_face", "the picked face has no persistent name"))
+            };
+            std::iter::once(first).chain(more).zip(&pts).map(name).collect::<Result<_>>()?
         } else if pts.is_empty() {
             Vec::new()
         } else if matches!(kind, FeatureKind::Hole { .. }) {
@@ -12885,6 +12889,20 @@ pub(crate) fn transform_face_motion(s: &Session, p: &Value) -> Result<(PointExpr
     Ok((translate, axis, origin, angle))
 }
 
+/// The face a Transform Face picks, its `face` or the first of its `faces`, and the others.
+pub(crate) fn transform_face_picks(p: &Value) -> Result<(&Value, &[Value])> {
+    let cmd = "solid.transform_face";
+    match (p.get("face"), p.get("faces").map(Value::as_array)) {
+        (Some(face), None) => Ok((face, &[])),
+        (None, Some(Some(faces))) => match faces.split_first() {
+            Some(picks) if faces.len() <= crate::schema::MAX_FACE_PICKS => Ok(picks),
+            _ => Err(bad(cmd, crate::schema::face_count_message(faces.len()))),
+        },
+        (None, Some(None)) => Err(bad(cmd, "`faces` must be a list of points or face names")),
+        _ => Err(bad(cmd, "give `face`, or `faces` for several that move as one piece")),
+    }
+}
+
 fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.transform_face";
     // Unlike Move/Copy this command must not silently ignore a copy, matrix or multi-body
@@ -12896,14 +12914,18 @@ fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (translate, rotate_axis, origin, angle) = transform_face_motion(s, p)?;
     let input = s.model.state();
-    let pick = p.get("face").ok_or_else(|| bad(cmd, "`face` is required"))?;
-    let owner = super::face::transform_face_owner(&input, pick, str_(p, "body"))?;
+    let (first, more) = transform_face_picks(p)?;
+    let owner = super::face::transform_face_owner(&input, first, str_(p, "body"))?;
+    for pick in more {
+        super::face::transform_face_owner(&input, pick, Some(&owner.name))?;
+    }
     // A nested constructor also receives component-local picks. Look up a named face in this
     // input state even when the enclosing command has no coordinate mapping of its own.
     let _local = crate::frames::local_geometry();
-    let face = FacePick(super::face::face_ref(s, pick, Some(&owner.name), cmd)?);
+    let at = |pick: &Value| super::face::face_ref(s, pick, Some(&owner.name), cmd).map(FacePick);
+    let (face, additional_faces) = (at(first)?, more.iter().map(at).collect::<Result<_>>()?);
     let body = BodyName(owner.definition_name().to_owned());
-    add_feature_local(s, p, FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle })
+    add_feature_local(s, p, FeatureKind::TransformFace { face, additional_faces, body, translate, rotate_axis, origin, angle })
 }
 
 #[cfg(test)]

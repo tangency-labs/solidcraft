@@ -1,0 +1,17 @@
+[
+  {"note": "#29371: the end of a 40 x 30 x 20 block and the 4 mm chamfer beside it, picked with two clicks, move out by 10 mm as one piece: the chamfer keeps its size. 24000 - 240 + 6000 = 29760 mm³."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20, "body_name": "Block"}}},
+  {"call": "engine.execute", "params": {"command": "solid.chamfer", "params": {"edges": [[40, 15, 20]], "distance": 4, "body": "Block"}}},
+  {"start": "solid.transform_face"},
+  {"expect": {"dialog": "TransformFace"}},
+  {"click": {"world": [40, 15, 8]}},
+  {"until": {"shown_handles": ["dialog:Angle"]}},
+  {"click": {"world": [38, 15, 18]}},
+  {"click": {"handle": "dialog:X Distance"}},
+  {"key": "A", "cmd": true},
+  {"text": "10"},
+  {"shot": "transform_face_end_with_chamfer"},
+  {"widget": "OK"},
+  {"expect": {"errors": 0, "volume": 29760, "bbox": {"body": "Block", "min": [0, null, null], "max": [50, null, null]}}}
+]

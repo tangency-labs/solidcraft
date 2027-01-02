@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::json;
 
 use crate::trace::{self, PickKind};
-use crate::{Brep, Error, Result, core};
+use crate::{Brep, Error, MovedFaces, Result, core};
 
 /// How [`Brep::boolean`] combines two bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1111,6 +1111,14 @@ impl Brep {
                 "translate": translate, "origin": origin, "axis": axis, "angle": angle})
             },
         );
+        r
+    }
+
+    /// The faces, by index in this body's face order, moved by `by` as one piece, where the faces
+    /// beside them run along the move. Unless the answer is [`MovedFaces::Moved`], the body is this one.
+    pub fn move_faces(&self, faces: &[usize], by: [f64; 3]) -> Result<(Brep, MovedFaces)> {
+        let r = core::offset::move_faces(self.core(), faces, by).map(|(b, came)| (Brep::made_core(b), came));
+        trace::call("move_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "translate": by}));
         r
     }
 

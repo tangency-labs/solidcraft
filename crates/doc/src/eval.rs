@@ -38213,10 +38213,11 @@ fn moved_blend(src: &Feature, m: &Mat) -> Feature {
     copy
 }
 
-/// One face's evaluated motion, in the frame of its owning body.
-#[derive(Clone, Copy)]
+/// The evaluated motion of a face, or of several as one piece, in the frame of their body.
+#[derive(Clone)]
 struct FaceMotion {
-    at: Vec3,
+    /// A point on each face. Without a pivot of its own a turn is about the first.
+    at: Vec<Vec3>,
     translate: Vec3,
     origin: Vec3,
     axis: Vec3,
@@ -38226,25 +38227,26 @@ struct FaceMotion {
 impl FaceMotion {
     fn resolve(
         vals: &BTreeMap<String, Value>,
-        at: Vec3,
+        at: Vec<Vec3>,
         translate: &[expr::Expr; 3],
         axis: Vec3,
         origin: Option<&crate::PointExpr>,
         angle: Option<&expr::Expr>,
     ) -> Result<Self> {
         let [x, y, z] = translate;
+        let first = at.first().copied().unwrap_or(Vec3::ZERO);
         Ok(Self {
             at,
             translate: Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?),
-            origin: origin.map(|p| point(vals, p)).transpose()?.unwrap_or(at),
+            origin: origin.map(|p| point(vals, p)).transpose()?.unwrap_or(first),
             axis,
             angle: angle.map(|a| val(vals, a, Kind::Angle)).transpose()?.unwrap_or(0.0),
         })
     }
 
-    fn copied(self, m: &Mat) -> Self {
+    fn copied(&self, m: &Mat) -> Self {
         Self {
-            at: crate::apply_point(m, self.at),
+            at: self.at.iter().map(|&at| crate::apply_point(m, at)).collect(),
             translate: crate::apply_vector(m, self.translate),
             origin: crate::apply_point(m, self.origin),
             axis: crate::apply_vector(m, self.axis),
@@ -38254,10 +38256,16 @@ impl FaceMotion {
     }
 
     /// `before` is [`before_this`] of `owner`.
-    fn apply(self, by: MovedBy<'_>, owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
-        let motion = (self.translate, self.origin, self.axis, self.angle);
-        refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], Some(motion))?;
-        let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
+    fn apply(&self, by: MovedBy<'_>, owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
+        let result = if let [at] = *self.at.as_slice() {
+            let motion = (self.translate, self.origin, self.axis, self.angle);
+            refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[at], Some(motion))?;
+            kernel::transform_face(&owner.body, at, self.translate, self.origin, self.axis, self.angle)?
+        } else if self.angle != 0.0 {
+            return Err(DocError::Invalid("Transform Face: several faces move as one piece and can't turn yet; set the angle to 0".into()));
+        } else {
+            kernel::move_faces(&owner.body, &self.at, self.translate)?
+        };
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
         }
@@ -41466,16 +41474,16 @@ fn replay_planned(
             }
             continue;
         }
-        if let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } = &src.kind {
+        if let FeatureKind::TransformFace { body, translate, rotate_axis, origin, angle, .. } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            // Use the pick as resolved *before* this edit changed its supporting surface.
-            let at = match st.named_faces.get(&src.id).and_then(|p| p.first()) {
-                Some(at) => *at,
+            // Use the picks as resolved *before* this edit changed their supporting surfaces.
+            let at = match st.named_faces.get(&src.id).filter(|picks| !picks.is_empty()) {
+                Some(picks) => picks.clone(),
                 None => match with_named_face_points(doc, vals, named_from.as_ref().unwrap_or(st), src)? {
-                    Some((Feature { kind: FeatureKind::TransformFace { face, .. }, .. }, _)) => face.0,
-                    _ => face.0,
+                    Some((found, _)) => found.kind.face_points(),
+                    None => src.kind.face_points(),
                 },
             };
             let motion = FaceMotion::resolve(vals, at, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?;
@@ -41502,7 +41510,7 @@ fn replay_planned(
             let in_tool = if whole_body { frame } else { maker_feature.and_then(|g| body_in(doc, g.component, owner)) };
             let tool_frame = maker_feature.and_then(|g| tools_component(doc, g)).and_then(|c| component_in(doc, own, c));
             let new_body_at = maker_feature.and_then(|g| new_body_frame(doc, own, g));
-            let tool_motion = in_tool.as_ref().map_or(motion, |at| motion.copied(at));
+            let tool_motion = in_tool.as_ref().map_or_else(|| motion.clone(), |at| motion.copied(at));
             let new_body = whole_body || maker_feature.and_then(feature_operation) == Some(Operation::NewBody);
             for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
                 let m = &placement.transform;
@@ -41530,7 +41538,7 @@ fn replay_planned(
                             (None, Some(at)) => moved_in(m, &at)?,
                             (None, None) => *m,
                         });
-                        (replayed_face_owner(st, candidates, moved.at)?, moved)
+                        (replayed_face_owner(st, candidates, moved.at.first().copied().unwrap_or(Vec3::ZERO))?, moved)
                     }
                 };
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -48873,16 +48881,17 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } => {
+        FeatureKind::TransformFace { body, translate, rotate_axis, origin, angle, .. } => {
+            let picks = f.kind.face_points();
             let owner = st.bodies.find_mut(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply(
+            FaceMotion::resolve(vals, picks.clone(), translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply(
                 MovedBy { doc, f, history },
                 owner,
                 None,
             )?;
             // Also record point-only picks from documents without a stored name: a copied
             // body can already carry this completed edit when its creator is replayed.
-            st.named_faces.entry(f.id).or_insert_with(|| vec![face.0]);
+            st.named_faces.entry(f.id).or_insert(picks);
             Ok(())
         }
         FeatureKind::DeleteFace { faces, body, heal, grow } => {
@@ -50921,12 +50930,15 @@ fn each_sheet_pick(
 /// A side made from several sketch lines is named by the one under the point
 /// ([`crate::merged_side_names::named_by_line_at`], #35622).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
-    if let FeatureKind::TransformFace { body, face, .. } = kind {
-        let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-        let name = owner.body.face_at_point(face.0)?.and_then(|i| owner.picked_face_name(i, face.0));
-        return Ok(vec![name.ok_or_else(|| DocError::Invalid(format!("no named face of `{body}` at {}", face.0)))?]);
-    }
     let pts = kind.face_points();
+    if let FeatureKind::TransformFace { body, .. } = kind {
+        let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+        let name = |&at: &Vec3| {
+            let name = owner.body.face_at_point(at)?.and_then(|i| owner.picked_face_name(i, at));
+            name.ok_or_else(|| DocError::Invalid(format!("no named face of `{body}` at {at}")))
+        };
+        return pts.iter().map(name).collect();
+    }
     if let FeatureKind::Form { definition, .. } = kind {
         // Support picks are stored in the feature frame, as in Form recomputation.
         // A flush unrelated body must never acquire the retained support's name.
@@ -54187,6 +54199,7 @@ mod named_face_lookup_tests {
             .add_feature(
                 FeatureKind::TransformFace {
                     face: p.into(),
+                    additional_faces: vec![],
                     body: "Part0".into(),
                     translate: crate::point_expr(Vec3::Z),
                     rotate_axis: Vec3::Z.into(),

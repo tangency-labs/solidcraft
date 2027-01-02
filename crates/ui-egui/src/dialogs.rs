@@ -4418,6 +4418,7 @@ impl Dialog {
         {
             self.active = 1;
         }
+        transform_face::after_pick(self);
         crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.error = None;
         self.sync_thread(s);
@@ -4657,9 +4658,7 @@ impl Dialog {
         if accepted {
             self.awaiting_pick = false;
             self.pick_refused = None;
-            if self.active == 0 && transform_face::pivot_input(self).is_some() {
-                self.advance();
-            }
+            transform_face::after_pick(self);
         }
         if accepted
             && self.active == 0
@@ -12506,6 +12505,17 @@ fn single_body(picks: &[Sel]) -> Option<String> {
     bodies.next().filter(|first| bodies.all(|b| b == *first)).cloned()
 }
 
+/// An error that names the bodies where the picked faces lie on more than one.
+fn on_one_body(picks: &[Sel]) -> Result<(), String> {
+    let mut bodies: Vec<&str> = picks.iter().filter_map(|sel| if let Sel::Face { body, .. } = sel { Some(body.as_str()) } else { None }).collect();
+    bodies.sort_unstable();
+    bodies.dedup();
+    if bodies.len() > 1 {
+        return Err(tr!("ui.offset_face_several_bodies", bodies = &bodies.join(", ")));
+    }
+    Ok(())
+}
+
 /// `p` with the picked faces' or edges' body named ([`single_body`]).
 fn with_single_body(mut p: Value, picks: &[Sel]) -> Value {
     if let Some(body) = single_body(picks) {
@@ -15263,30 +15273,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 })
                 .collect();
             let faces = faces.ok_or("select faces first")?;
-            let mut bodies: Vec<&str> =
-                sels(d, 0).iter().filter_map(|sel| if let Sel::Face { body, .. } = sel { Some(body.as_str()) } else { None }).collect();
-            bodies.sort_unstable();
-            bodies.dedup();
-            if bodies.len() > 1 {
-                return Err(tr!("ui.offset_face_several_bodies", bodies = &bodies.join(", ")));
-            }
+            on_one_body(sels(d, 0))?;
             ("solid.offset_face", with_single_body(json!({"faces": faces}), sels(d, 0)))
         }
-        Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
-            let [pick @ Sel::Face { body, .. }] = sels(d, 0) else { return Err("select a face first".into()) };
-            if let Some(input) = transform_face::pivot_input(d) {
-                return Err(pick_first(input));
-            }
-            if is_mesh_body(s, body) {
-                return Err(tr!("ui.transform_face.mesh_body", body = body));
-            }
-            let at = transform_face::pick_point(s, pick).ok_or_else(|| tr!("ui.transform_face.pick_interior").to_owned())?;
-            let pivot = explicit_pivot.then_some(origin);
-            let mut p = transform_face::motion(s, translate, *axis, custom_axis, angle, pivot)?;
-            p["face"] = pt(at);
-            p["body"] = json!(body);
-            ("solid.transform_face", p)
-        }
+        Kind::TransformFace { .. } => ("solid.transform_face", transform_face::params(s, d)?),
         Kind::Thread { designation, length, suggested, options, .. } => {
             need(0, "a cylindrical face")?;
             // A custom thread's row that is no length or angle makes no designation to apply.
