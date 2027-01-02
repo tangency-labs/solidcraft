@@ -121,7 +121,11 @@
 //! that has three without it. The foot's round got one contact of its section from the corner
 //! and the other from the ball there, and no face closed. No piece is cut off, so none is
 //! joined: the seam is only moved away, as above, and only for a blend refused with it left
-//! ([`with_band_seams`]) whose chain has no seam inside its band.
+//! ([`with_band_seams`]) whose chain has no seam inside its band. Another part may touch the
+//! cylinder along that seam's ruling and share the seam's edge there (the lower end of a mug's
+//! ear, solidcraft#14549, whose upper end's tips are such a corner): with the seam moved away
+//! for good, that edge is a loop of the cylinder's face that bounds nothing, and is taken off
+//! the face as [`crate::blend::chain_seams::turn_seams_for_good`] takes it off.
 //!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
@@ -223,6 +227,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, BIG_DOUBLE};
 use crate::query::api_queries::{edge_plane_crossings, PlaneCrossing};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p3;
 use crate::topology::brep::seam_turn::{
     angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
     sphere_placed, sphere_seam_split, swept_ruling_split, turn_seam, turned_by,
@@ -283,6 +288,7 @@ pub fn chain_off_short_seam_pieces(
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
+        corners,
         splits,
         run_on,
         through,
@@ -367,6 +373,7 @@ pub fn chain_off_short_seam_pieces(
         }
     }
     for f in faces {
+        let at_corner = corners.contains(&f);
         let f = joined_into(&joined, f);
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
@@ -401,6 +408,13 @@ pub fn chain_off_short_seam_pieces(
         };
         turn_seam(k, b, f, turned)?;
         moved = true;
+        // the whole seam left its ruling for good: an edge another part shared with it there
+        // now bounds nothing on this face (module docs, "A seam at a corner of the chain")
+        if at_corner {
+            p3::edit_brep(k, b, |k, b, scope| {
+                p3::remove_slit_loops_where_solids_touch(k, b, scope.env).map(|_| ())
+            })?;
+        }
     }
     for (f, placed) in poles {
         turn_seam(k, b, joined_into(&joined, f), placed)?;
@@ -669,6 +683,8 @@ struct Pieces {
     /// Each face whose seam edge (both its sides on the face) cuts off a short piece, or whose
     /// seam touches the chain ([`seam_touch`]) or stands on a corner of it ([`seam_at_corner`]).
     faces: Vec<FaceId>,
+    /// Those of `faces` taken for a seam that stands on a corner of the chain.
+    corners: Vec<FaceId>,
     /// Each seam split ([`seam_split`]) whose edge cuts off a short piece.
     splits: Vec<SeamSplit>,
     /// Each next piece past a touching seam that is not picked, one the session runs a picked
@@ -1015,6 +1031,7 @@ fn pieces(
         for f in at_corners {
             if !out.faces.contains(&f) {
                 out.faces.push(f);
+                out.corners.push(f);
             }
         }
     }
