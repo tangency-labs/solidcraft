@@ -1,0 +1,14 @@
+{
+  "en": { "report.unreachable": "The server couldn't be reached." },
+  "ar": { "report.unreachable": "تعذّر الوصول إلى الخادم." },
+  "de": { "report.unreachable": "Der Server war nicht erreichbar." },
+  "es": { "report.unreachable": "No se ha podido conectar con el servidor." },
+  "eu": { "report.unreachable": "Ezin izan da zerbitzarira konektatu." },
+  "fr": { "report.unreachable": "Impossible de joindre le serveur." },
+  "he": { "report.unreachable": "לא ניתן היה להגיע לשרת." },
+  "ja": { "report.unreachable": "サーバーに接続できませんでした。" },
+  "ko": { "report.unreachable": "서버에 연결할 수 없습니다." },
+  "pl": { "report.unreachable": "Nie można połączyć się z serwerem." },
+  "vi": { "report.unreachable": "Không thể kết nối tới máy chủ." },
+  "zh": { "report.unreachable": "无法连接到服务器。" }
+}
