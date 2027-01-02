@@ -11091,14 +11091,14 @@ mod tests {
             let (built, gone) = fillet_removing(&body, &[pick], 2.5, FilletTurn::Mitre).unwrap();
             assert!(gone.is_empty());
             assert!(built.validity().is_empty(), "slot_top={slot_top}: circular round invalid");
-            let [largest, asked] = take_cut_off_round().expect(&format!("slot_top={slot_top}: expected cut-off note"));
+            let [largest, asked] = take_cut_off_round().unwrap_or_else(|| panic!("slot_top={slot_top}: expected cut-off note"));
             assert!((asked - 2.5).abs() < 1e-9 && largest > 0.9 && largest <= 1.0 + 1e-6, "slot_top={slot_top}: [{largest}, {asked}]");
 
             // Curvature (G2) round also builds and notes the cut-off.
             let _ = take_cut_off_round();
             let g2 = fillet_g2(&body, &[pick], 2.5).unwrap();
             assert!(g2.validity().is_empty(), "slot_top={slot_top}: G2 round invalid");
-            let [largest_g2, asked_g2] = take_cut_off_round().expect(&format!("slot_top={slot_top}: expected G2 cut-off note"));
+            let [largest_g2, asked_g2] = take_cut_off_round().unwrap_or_else(|| panic!("slot_top={slot_top}: expected G2 cut-off note"));
             assert!(
                 (asked_g2 - 2.5).abs() < 1e-9 && largest_g2 > 0.9 && largest_g2 <= 1.0 + 1e-6,
                 "slot_top={slot_top}: G2 [{largest_g2}, {asked_g2}]"
