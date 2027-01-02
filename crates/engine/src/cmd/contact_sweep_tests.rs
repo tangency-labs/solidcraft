@@ -327,6 +327,212 @@ fn contact_depth_at_the_threshold_falls_back_to_the_shared_volume() {
     assert!((0.0..=0.125 + 1e-9).contains(depth), "{hits:?}");
 }
 
+// ---- Interference: a short depth search first ----
+
+/// The plate with two holes of #45062 and a paddle with two of its own, `gap` below it, on a hinge at
+/// the end of the plate; contact sets are off, so a drive goes where it is told.
+fn holed_paddle_under_a_holed_cover(gap: f64) -> Session {
+    let mut s = Session::default();
+    let hole =
+        |x: f64, y: f64, z: f64| ("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 1, 0], "radius": 1.5, "height": 5, "operation": "cut"}));
+    let top = -gap;
+    part(&mut s, "Cover", &[block([5.0, 0.0, 0.0], [65.0, 3.0, 30.0], "new"), hole(33.0, -1.0, 8.0), hole(33.0, -1.0, 22.0)]);
+    let paddle = [block([-3.0, top - 3.0, 0.0], [65.0, top, 30.0], "new"), hole(33.4, top - 4.0, 8.0), hole(33.4, top - 4.0, 22.0)];
+    part(&mut s, "Paddle", &paddle);
+    let at = json!({"occurrence": 0, "point": [0, top - 1.5, 0], "z": [0, 0, -1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Paddle", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Cover", "Paddle"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    s
+}
+
+/// #45062: a paddle turned off the cover it rested on, or lay just under, shares no volume with it, and
+/// is found clear without halving the faces until their depth is enclosed. Standing still, it costs no
+/// search at all.
+#[test]
+fn a_paddle_turned_off_its_cover_is_found_clear_with_a_short_search() {
+    use crate::cmd::motion::contact_sweep::counts;
+
+    for gap in [0.0, 0.01] {
+        let mut s = holed_paddle_under_a_holed_cover(gap);
+        let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+        for degrees in [0.5, 1.0, 3.0, 8.0, 17.0] {
+            drive(&mut s, json!(degrees));
+            counts::take_depth_work();
+            let mut work = 0;
+            let (hits, complete) = g.hits(&s, &mut work, usize::MAX, true).unwrap();
+            assert!(hits.is_empty() && complete, "{gap}, {degrees}: {hits:?}");
+            let searched = counts::take_depth_work();
+            assert!(searched > 0 && searched <= super::QUICK_DEPTH_WORK + 1, "{gap}, {degrees}: searched {searched}");
+            let mut again = 0;
+            assert!(g.hits(&s, &mut again, usize::MAX, true).unwrap().0.is_empty());
+            assert_eq!((again, counts::take_depth_work()), (work, 0), "{gap}, {degrees}: a still pair");
+        }
+    }
+}
+
+/// A paddle passing into its cover is intersected with it once at each position: the volume asked after the
+/// short search is the one reported. The answers do not depend on the order the positions are asked in.
+#[test]
+fn a_paddle_in_its_cover_is_intersected_once_at_each_position() {
+    use crate::cmd::motion::contact_sweep::counts;
+
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    let (cover, paddle) = (occurrence(&s, "Cover"), occurrence(&s, "Paddle"));
+    let (a, b) = (MemberKey::Occurrence(cover), MemberKey::Occurrence(paddle));
+    let g = ContactGeometry::of_sets(&s, &[vec![cover, paddle]]).unwrap();
+    let mut asked = |g: &ContactGeometry, degrees: f64| {
+        drive(&mut s, json!(degrees));
+        counts::take_intersected();
+        let mut work = 0;
+        let hits = hit_bits(g.hits(&s, &mut work, usize::MAX, true)).unwrap();
+        let mut booleans = 8;
+        let volume = g.shared_volume(&s.doc, &a, &b, &mut booleans, 8).unwrap();
+        ((hits, work, volume.to_bits(), booleans), counts::take_intersected())
+    };
+    let positions = [-0.5, -0.3, 0.0, 0.5, 8.0];
+    let alone = positions.map(|at| uncached(&g, |fresh| asked(fresh, at)));
+    for (at, (answer, intersected)) in positions.iter().zip(&alone) {
+        assert_eq!((answer.0.0.len(), *intersected), (usize::from(*at < 0.0), 1), "{at}");
+    }
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [3, 0, 4, 1, 2]] {
+        for i in order {
+            assert_eq!(asked(&g, positions[i]).0, alone[i].0, "{order:?}, {}", positions[i]);
+        }
+    }
+    // Asked again where it stands, a pair takes as much of the volumes a position may ask for.
+    for at in [-0.3, 0.5] {
+        drive(&mut s, json!(at));
+        let frames = g.frames(&s).unwrap();
+        for left in [2, 1, 0] {
+            let of = |g: &ContactGeometry| {
+                let (mut work, mut booleans) = (0, left);
+                let depth = g.depth_unless_clear(0, &s.doc, &frames, &mut work, usize::MAX, &mut booleans).unwrap();
+                (depth.map(|d| (d.lower.to_bits(), d.upper.to_bits())), work, booleans)
+            };
+            let first = uncached(&g, of);
+            assert_eq!((of(&g), of(&g)), (first, first), "{at}, {left} left");
+        }
+    }
+}
+
+/// A clear pair is searched in full where the volumes a position may ask for have run out. Back at that
+/// place with volumes left, it counts the short search alone, as if it had never been there.
+#[test]
+fn a_clear_pair_back_where_it_was_searched_in_full_counts_the_short_search() {
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+    let mut asked = |g: &ContactGeometry, degrees: f64, mut left: usize| {
+        drive(&mut s, json!(degrees));
+        let mut work = 0;
+        let depth = g.depth_unless_clear(0, &s.doc, &g.frames(&s).unwrap(), &mut work, usize::MAX, &mut left).unwrap();
+        (depth.map(|d| (d.lower.to_bits(), d.upper.to_bits())), work)
+    };
+    let alone = uncached(&g, |fresh| asked(fresh, 0.5, 1));
+    assert_eq!(alone, (None, super::QUICK_DEPTH_WORK));
+    let (_, in_full) = asked(&g, 0.5, 0);
+    assert!(in_full > super::QUICK_DEPTH_WORK, "{in_full}");
+    assert_eq!(asked(&g, 8.0, 1).0, None);
+    assert_eq!(asked(&g, 0.5, 1), alone);
+}
+
+/// The hits of `g` in `s` with every pair searched in full, and what that costs.
+fn hits_searched_in_full(g: &ContactGeometry, s: &Session) -> (Vec<Hit>, bool) {
+    let frames = g.frames(s).unwrap();
+    let (mut out, mut complete, mut booleans) = (Vec::new(), true, super::MAX_INTERSECTIONS);
+    for (i, (_, _, a, b)) in g.pairs.iter().enumerate() {
+        let depth = g.depth(i, &frames, &mut 0, usize::MAX, None).unwrap();
+        let hit = if depth.lower > depth.tolerance {
+            true
+        } else if depth.upper <= depth.tolerance {
+            false
+        } else {
+            let volume = g.pair_volume(i, &s.doc, &mut booleans).ok().filter(|v| v.is_finite());
+            complete &= volume.is_some();
+            volume.is_some_and(|v| v > 0.0)
+        };
+        if hit {
+            out.push((Member::clone(a), Member::clone(b), depth.lower.to_bits()));
+        }
+    }
+    (out, complete)
+}
+
+/// A block resting on a plate beside its wall, a hair off it, a sliver into it or well into it, flat or
+/// turned; a rod lying on the plate along a line and a ball over the rim of its hole: each is found
+/// passing into the plate, or not, as a full search finds it, with the same depth to the bit.
+#[test]
+fn a_short_depth_search_finds_what_a_full_one_does() {
+    // The plate's top is at z = 0, the wall's face at x = 40.
+    let plate = [
+        block([0.0, 0.0, -10.0], [50.0, 40.0, 0.0], "new"),
+        block([40.0, 0.0, 0.0], [50.0, 40.0, 10.0], "join"),
+        ("solid.cylinder", json!({"base": [20, 20, -11], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"})),
+    ];
+    let resting = |z: f64| block([10.0, 10.0, z], [30.0, 30.0, z + 5.0], "new");
+    let rod = ("solid.cylinder", json!({"base": [10, 30, 4], "axis": [1, 0, 0], "radius": 4, "height": 20, "operation": "new"}));
+    // Its centre is 4 above a hole of radius 3.
+    let ball = ("solid.sphere", json!({"center": [20, 20, 4], "radius": 5, "operation": "new"}));
+    // The moving part, the angles it is turned to, and how many of them have it in the plate; one
+    // of them shares less than the contact tolerance of depth (1e-4 of the plate's size).
+    let cases = [
+        (resting(1e-5), vec![0.0, -0.3], 0),
+        (resting(0.0), vec![0.0, -0.3, 0.3], 1),
+        (resting(-0.02), vec![0.0], 1),
+        (resting(-1e-3), vec![0.0], 1),
+        (rod, vec![0.0], 0),
+        (ball, vec![0.0], 0),
+    ];
+    for (k, (moving, angles, want)) in cases.into_iter().enumerate() {
+        let mut s = Session::default();
+        part(&mut s, "Plate", &plate);
+        part(&mut s, "Part", &[moving]);
+        // Turned to an angle below 0, the block lifts off the plate about its edge at x = 10.
+        let at = json!({"occurrence": 0, "point": [10, 20, 0], "z": [0, 1, 0]});
+        run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "at": at, "name": "Joint"}));
+        run(&mut s, "contact.create", json!({"occurrences": ["Plate", "Part"]}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Plate"), occurrence(&s, "Part")]]).unwrap();
+        let mut found = 0;
+        for degrees in angles {
+            drive(&mut s, json!(degrees));
+            let short = hit_bits(g.hits(&s, &mut 0, usize::MAX, true)).unwrap();
+            let full = uncached(&g, |fresh| hits_searched_in_full(fresh, &s));
+            assert_eq!(short, full, "case {k} at {degrees}");
+            found += short.0.len();
+        }
+        assert_eq!(found, want, "case {k}");
+    }
+}
+
+/// Carried 10,000 km off together, the paddle and its cover can't be intersected: a pair the short search
+/// leaves open is then searched in full, whether the paddle is clear of the cover or in it.
+#[test]
+fn a_pair_whose_intersection_fails_is_searched_in_full() {
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    for (degrees, want) in [(8.0, 0), (-0.3, 1)] {
+        drive(&mut s, json!(degrees));
+        let near = s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>();
+        for occurrence in &mut s.doc_mut().occurrences {
+            occurrence.transform[3][0] += 1e10;
+        }
+        let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+        assert!(g.pair_volume(0, &s.doc, &mut 1).is_err(), "{degrees}: the intersection fails there");
+        let (mut work, mut full_work) = (0, 0);
+        let short = hit_bits(g.hits(&s, &mut work, usize::MAX, true)).unwrap();
+        let full = uncached(&g, |fresh| {
+            fresh.depth(0, &fresh.frames(&s).unwrap(), &mut full_work, usize::MAX, None).unwrap();
+            hits_searched_in_full(fresh, &s)
+        });
+        assert_eq!(short, full, "{degrees}");
+        assert_eq!((short.0.len(), work), (want, full_work), "{degrees}");
+        assert!(work > super::QUICK_DEPTH_WORK, "{degrees}: {work}");
+        for (occurrence, transform) in s.doc_mut().occurrences.iter_mut().zip(near) {
+            occurrence.transform = transform;
+        }
+    }
+}
+
 fn rail_value(s: &Session) -> f64 {
     s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0]
 }
