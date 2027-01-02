@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-use super::{SelectedConfiguration, component_key};
+use super::{DesignLink, SelectedConfiguration, component_key, component_name, file_sha256_against, link_refused, resolve};
 use crate::params::bad;
 use crate::{EngineError, Result, Session};
 
@@ -96,6 +96,26 @@ pub(super) fn link_parameters(p: &Value, default: &BTreeMap<String, String>, cmd
     }
 }
 
+/// Refuses when the file of `link` holds another design than the one the link read: building the
+/// part again would take that design's other changes, or a different part saved under the same
+/// name, along with the new values. Update Links is the step that takes them. A link saved
+/// without a digest can't be compared and goes on; a file that can't be read is the update's to
+/// report.
+fn refuse_changed_file(s: &Session, component: u64, link: &DesignLink) -> Result<()> {
+    let Some(kept) = link.file_sha256.as_deref() else { return Ok(()) };
+    let own = s.path.as_deref();
+    link_refused(own, &link.path)?;
+    let file = resolve(own, &link.path);
+    if file_sha256_against(&file, own, false, kept).is_none_or(|now| now == kept) {
+        return Ok(());
+    }
+    Err(EngineError::Other(format!(
+        "{}: {} changed since this design last read it, so new values would also bring in those changes; nothing was changed. Run Update Links on it first, then set the values",
+        component_name(s, component),
+        file.display()
+    )))
+}
+
 /// `component.set_link_parameters`: replace a linked component's parameters and build its part again.
 pub(super) fn set_link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.set_link_parameters";
@@ -113,6 +133,7 @@ pub(super) fn set_link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         merged.extend(values);
         values = merged;
     }
+    refuse_changed_file(s, component, &link)?;
     if let Some(stored) = s.doc_mut().links.get_mut(&component) {
         stored.parameters = values.clone();
     }

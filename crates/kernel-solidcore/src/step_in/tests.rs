@@ -1845,21 +1845,18 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         ("one blind hole along -z", origin, vec![([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(6.0))], 3, exact(blind(6.0))),
     ];
     let mut failed = Vec::new();
-    let mut check = |case: &str, text: String, faces: usize, completed: bool, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text)
-    {
+    let mut check = |case: &str, text: String, faces: usize, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text) {
         Err(e) => failed.push(format!("{case}: {e}")),
         Ok(imp) => {
             let body = imp.bodies.first();
             let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
             let m = body.and_then(|b| measure(&b.body).ok());
             let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
-            // The sphere's face is given its seam where its bounds are the pole and patches, and
-            // nothing is left for a repair.
-            let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
-            let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
-            if !closed || !fits || noted != completed || !sound {
+            // The file says all there is to know of the sphere's face: its seam is no repair, and
+            // nothing is left to tell of.
+            if !closed || !fits || !imp.warnings.is_empty() {
                 failed.push(format!(
-                    "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                    "{case}: closed {closed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
                     m.map(|m| (m.faces, m.volume, m.area)),
                     imp.warnings
                 ));
@@ -1871,14 +1868,14 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         for (d, x, floor) in bores {
             file.bore(d, x, r, floor);
         }
-        check(case, file.file(), faces, !case.starts_with("one blind"), bounds);
+        check(case, file.file(), faces, bounds);
     }
     let s = (radius * radius - 8.0).sqrt();
     let mut file = PoleLoopBall::new(origin, radius);
     file.square_pocket(2.0, 6.0);
     let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
-    check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    check("a square pocket along -y", file.file(), 6, (volume, area));
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -2736,6 +2733,38 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     }
 }
 
+/// The worker that reads a part measures its exact box too, and the body keeps it: the reading
+/// thread, which asks every part's box, measured them one after another (#46028). The box is the
+/// one the body gives when it is measured afresh.
+#[test]
+fn a_part_comes_from_its_worker_with_its_box_measured() {
+    let bodies: Vec<_> = (0..4).map(|i| cylinder(Vec3::new(f64::from(i) * 20.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap()).collect();
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "boxes").unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let mut items: Vec<_> = ex.entities.iter().filter(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
+    items.sort_unstable();
+    let units = Units::default();
+    for placement in [IDENTITY, translation([10.0, 20.0, 30.0])] {
+        let jobs: Vec<_> = items
+            .iter()
+            .map(|&item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
+            .collect();
+        for workers in [1, 4] {
+            for made in parallel::bodies(&ex, &jobs, workers) {
+                let Ok(made) = made else { panic!("a part was not read") };
+                assert!(made.body.has_cached_exact_bounds(), "{workers} workers");
+                let kept = made.body.exact_bounds().unwrap();
+                let afresh = Body::from_record(made.body.record().clone()).unwrap().exact_bounds().unwrap();
+                // (a moved part's box is its part's box moved: the last digit can differ)
+                assert!(kept.min.dist(afresh.min) < 1e-9 && kept.max.dist(afresh.max) < 1e-9, "{kept:?} {afresh:?}");
+            }
+        }
+    }
+    let serial = step_import_with_workers(&text, 1).unwrap();
+    assert!(serial.bodies.iter().all(|b| b.body.has_cached_exact_bounds()));
+    assert_same_import(&serial, &step_import_with_workers(&text, 4).unwrap());
+}
+
 #[test]
 fn parallel_curved_import_keeps_face_colours_and_exact_display_meshes() {
     let bodies: Vec<_> = (0..8)
@@ -3498,6 +3527,18 @@ fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
     assert!((measure(&rounded).unwrap().volume - want).abs() < 600.0 * 2e-4, "{want}");
 }
 
+/// #42020: after Delete Face takes the bottom away, the faces at the loose edge are still the
+/// file's, so a fillet refused there still names that edge.
+#[test]
+fn a_blend_refused_after_delete_face_still_names_the_loose_imported_edge() {
+    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
+    let bottom = crate::surfaces::nearest_face(&part, Vec3::new(10.0, 15.0, 0.0)).unwrap();
+    let open = crate::remove_faces(&part, &[bottom]).unwrap();
+    assert!(open.is_surface() && open.face_count() == 5);
+    let said = fillet(&open, &[Vec3::new(10.0, 0.0, 10.0)], 1.0).unwrap_err().to_string();
+    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
+}
+
 /// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
 /// check of the feature's result refuses it for the edges' tolerances: that refusal names the edge
 /// too, whether the check runs at the feature's end or with the step. The part is as an import first
@@ -3520,6 +3561,31 @@ fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
     let (kept, _) = validating(Validation::EachFeature, || fillet(&made_here, &edge, 1.0));
     let said = check_kept(&kept.unwrap()).unwrap_err().to_string();
     assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
+}
+
+/// The note on a loose edge from a file stands where a step chooses among results
+/// (`crate::validation::Candidate`), however often one is judged, and where the part is an open sheet.
+#[test]
+fn a_loose_edge_is_named_when_a_choice_is_refused_and_on_an_imported_sheet() {
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let note = "the edge at (10.000, 0.000, 10.000) meets its faces only to within ";
+    let made = crate::validation::Candidate::of(|| fillet(&part, &edge, 1.0)).unwrap();
+    for _ in 0..2 {
+        let said = made.passes().unwrap_err().to_string();
+        assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
+        assert_eq!(said.matches(note).count(), 1, "{said}");
+    }
+    // The block without its floor, its faces still the file's: that fillet does not build.
+    let rec = part.record();
+    let low = |e: &solidcore_record::brep::Edge| e.vertices.iter().all(|&v| rec.vertices[v as usize].point[2] < 1.0);
+    let floor = (0..rec.faces.len()).find(|&f| rec.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == f)).all(low)).unwrap();
+    let mut sources = part.face_sources().unwrap().to_vec();
+    sources.remove(floor);
+    let sheet = crate::remove_faces(&part, &[floor]).unwrap().with_face_sources(Some(std::sync::Arc::new(sources)));
+    assert!(sheet.is_surface());
+    let said = fillet(&sheet, &edge, 1.0).unwrap_err().to_string();
+    assert_eq!(said.matches(note).count(), 1, "{said}");
 }
 
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides
@@ -6091,6 +6157,87 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
+/// Each instance has a copy of its names, so a very long one is cut, after a thousand letters, not
+/// bytes, and the import says so; a name of just a thousand letters stays whole.
+#[test]
+fn a_very_long_component_name_is_cut_and_said() {
+    let usual = two_instance_assembly();
+    let named = |usage: &str, product: &str| {
+        let text = usual
+            .replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('0','Block:0'", &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('0','{usage}'"))
+            .replace("PRODUCT('Block','Block'", &format!("PRODUCT('Block','{product}'"));
+        assert_ne!(text, usual);
+        step_import(&text).unwrap()
+    };
+    let (whole, longer) = ("\u{e9}".repeat(1_000), "\u{e9}".repeat(1_001));
+    let kept = named(&whole, &whole);
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    let first = &kept.tree[0].children[0];
+    assert_eq!((first.occurrence.as_deref(), first.name.as_str()), (Some(whole.as_str()), whole.as_str()));
+    let cut = named(&longer, &longer);
+    let first = &cut.tree[0].children[0];
+    let expected = format!("{whole}\u{2026}");
+    assert_eq!((first.occurrence.as_deref(), first.name.as_str()), (Some(expected.as_str()), expected.as_str()));
+    assert_eq!(cut.bodies[0].instance.as_deref(), Some(expected.as_str()));
+    let said = |import: &StepImport| import.warnings.iter().any(|w| w.contains("more than 1000 letters"));
+    assert!(said(&cut), "{:?}", cut.warnings);
+    // An id that is no name of anything is neither cut nor said to be.
+    let id = step_import(&usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{longer}','Block'"))).unwrap();
+    assert_eq!(id.tree[0].children[0].name, "Block");
+    assert!(!said(&id), "{:?}", id.warnings);
+    // The solid's own name and its layer's, which each instance has too.
+    let solid = usual.replace("#101=MANIFOLD_SOLID_BREP('", &format!("#101=MANIFOLD_SOLID_BREP('{longer}"));
+    assert_ne!(solid, usual);
+    let solid = step_import(&solid.replace(TAIL, &format!("#990=PRESENTATION_LAYER_ASSIGNMENT('{longer}','',(#101));\n{TAIL}"))).unwrap();
+    assert_eq!(solid.bodies.len(), 2);
+    for body in &solid.bodies {
+        assert!(body.name.starts_with(&whole) && body.name.chars().count() == 1_001, "{}", body.name);
+        assert_eq!(body.layer.as_deref(), Some(expected.as_str()));
+    }
+    assert!(said(&solid), "{:?}", solid.warnings);
+    // The name all of a solid's faces have.
+    let faces = |name: &str| {
+        let text = usual.replace("ADVANCED_FACE(''", &format!("ADVANCED_FACE('{name}'"));
+        assert_ne!(text, usual);
+        step_import(&text).unwrap()
+    };
+    let (kept, cut) = (faces(&whole), faces(&longer));
+    assert!(kept.bodies.iter().all(|b| b.common_face_name.as_deref() == Some(whole.as_str())) && !said(&kept), "{:?}", kept.warnings);
+    assert!(cut.bodies.iter().all(|b| b.common_face_name.as_deref() == Some(expected.as_str())) && said(&cut), "{:?}", cut.warnings);
+    assert_eq!((kept.bodies.len(), cut.bodies.len()), (2, 2));
+}
+
+/// The names of the products each body lies in and each component's properties are kept up to a
+/// limit for the whole import. What comes past it comes in without them, and the import says so once.
+#[test]
+fn bodies_past_the_limit_of_kept_text_come_in_without_their_path() {
+    let ex = Arc::new(p21::parse(&two_instance_assembly()).unwrap());
+    // The walk of the assembly's tree with `left` bytes left: whether each part has properties, how
+    // many names each body's path has, how often the limit is said, and the bytes asked for.
+    let walk = |left: usize| {
+        let mut reader = Reader::new(ex.clone(), 1);
+        reader.index();
+        let start = MAX_INSTANCE_TEXT - left;
+        reader.instance_text = start;
+        let tree = reader.node(70, IDENTITY, IDENTITY, &[], None, 0, &mut Vec::new());
+        while reader.convert_next(true) {}
+        assert_eq!((tree.children.len(), reader.bodies.len()), (2, 2));
+        // The shapes themselves come in whole, however little is left.
+        assert!(reader.bodies.iter().all(|b| b.body.face_count() == 6));
+        let given: Vec<bool> = tree.children.iter().map(|part| !part.metadata.is_empty()).collect();
+        let paths: Vec<usize> = reader.bodies.iter().map(|b| b.path.len()).collect();
+        let said: usize = reader.warnings.iter().filter(|(w, _)| w.contains("too much memory")).map(|(_, n)| n.times).sum();
+        (given, paths, said, reader.instance_text - start)
+    };
+    let (given, paths, said, asked) = walk(MAX_INSTANCE_TEXT);
+    assert_eq!((given.as_slice(), paths.as_slice(), said), (&[true, true][..], &[2, 2][..], 0));
+    assert_eq!(walk(asked), (vec![true, true], vec![2, 2], 0, asked));
+    // The last text asked for is the second body's path.
+    assert_eq!(walk(asked - 1), (vec![true, true], vec![2, 0], 1, asked));
+    let (given, paths, said, _) = walk(0);
+    assert_eq!((given.as_slice(), paths.as_slice(), said), (&[false, false][..], &[0, 0][..], 1));
+}
+
 /// A product named by a bare number (Onshape names every product `'0'` and writes the part's
 /// own name on its shape representation) takes its shape representation's name, written as a
 /// simple or a complex instance. A product's own name stays, another placeholder such as
@@ -7228,6 +7375,69 @@ fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
     // Sewing coincident edges changes no geometry: the unit cube has volume 1 mm³.
     assert!(rel(m.volume, 1.0) < 1e-9, "volume {}", m.volume);
     assert!(m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")), "{:?}", m.notes);
+}
+
+/// The entities of a box `size` as some writers put it: each face with points, vertices, lines and
+/// edges of its own, so no two faces share an edge in the file. The solid is #101, 'Box'.
+fn box_of_faces_written_apart(size: [f64; 3]) -> String {
+    let corners = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let corner = |i: usize| [0, 1, 2].map(|k| corners[i][k] * size[k]);
+    // Along an edge of the unit box: 1 long as it is.
+    let along = |a: usize, b: usize| [0, 1, 2].map(|k| corners[b][k] - corners[a][k]);
+    let triple = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
+    // Each face's corners and its normal.
+    let faces = [
+        ([0, 3, 2, 1], [0., 0., -1.]),
+        ([4, 5, 6, 7], [0., 0., 1.]),
+        ([0, 1, 5, 4], [0., -1., 0.]),
+        ([1, 2, 6, 5], [1., 0., 0.]),
+        ([2, 3, 7, 6], [0., 1., 0.]),
+        ([3, 0, 4, 7], [-1., 0., 0.]),
+    ];
+    let mut t = String::new();
+    for (f, (quad, normal)) in faces.into_iter().enumerate() {
+        let id = 1000 + 100 * f;
+        for k in 0..4 {
+            let (a, b) = (quad[k], quad[(k + 1) % 4]);
+            let (n, e) = (id + 10 * k, id + 50 + k);
+            t += &format!("#{n}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{n});\n", triple(corner(a)), n + 1);
+            t += &format!(
+                "#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n#{}=LINE('',#{n},#{});\n",
+                n + 2,
+                triple(along(a, b)),
+                n + 3,
+                n + 2,
+                n + 4,
+                n + 3
+            );
+            t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 5, n + 1, id + 10 * ((k + 1) % 4) + 1, n + 4);
+            t += &format!("#{e}=ORIENTED_EDGE('',*,*,#{},.T.);\n", n + 5);
+        }
+        t += &format!("#{}=DIRECTION('',{});\n#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n", id + 60, triple(normal), id + 61, id + 60, id + 2);
+        t += &format!("#{}=PLANE('',#{});\n#{}=EDGE_LOOP('',(#{},#{},#{},#{}));\n", id + 62, id + 61, id + 63, id + 50, id + 51, id + 52, id + 53);
+        t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 64, id + 63, id + 65, id + 64, id + 62);
+    }
+    t + "#100=CLOSED_SHELL('',(#1065,#1165,#1265,#1365,#1465,#1565));\n#101=MANIFOLD_SOLID_BREP('Box',#100);\n"
+}
+
+/// #17730: a closed solid whose file writes each face with edges of its own comes in whole once its
+/// faces are sewn. It was reported as surfaces, left out of the count of solids and not checked.
+#[test]
+fn a_solid_whose_faces_share_no_edges_is_reported_as_the_solid_it_is() {
+    let mut t = String::from(HEAD) + &box_of_faces_written_apart([4.0, 3.0, 2.0]);
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Box',(#101),#10);\n";
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface() && body.refused.is_none(), "{:?} {:?}", body.refused, imp.warnings);
+    assert_eq!((body.file_faces, body.body.face_count()), (6, 6));
+    assert!(rel(measure(&body.body).unwrap().volume, 24.0) < 1e-9);
+    assert_eq!((imp.report.parts, imp.report.solids), (1, 1), "{:?}", imp.warnings);
+    let kinds: Vec<IssueKind> = imp.report.issues.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds, [IssueKind::Repaired], "{:?}", imp.warnings);
+    assert!(imp.warnings[0].contains("6 faces sewn into a closed solid"), "{:?}", imp.warnings);
 }
 
 /// A solid whose shell the file leaves open (a unit cube written without its top face, as a
@@ -8370,8 +8580,9 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
 
 /// `tiny_rounds_stepped_bar` (tests/step-regressions): a stepped bar 1 mm deep with two of its
 /// edges rounded 0.008 mm through 45 degrees, in a file stating 0.01 mm. The round's arcs are
-/// 0.0061 mm long, and at the stated tolerance a round's loop encloses no (u, v) area, so the bar
-/// came in as open surfaces. It is read again at a quarter of that arc, as one closed solid with
+/// 0.0061 mm long, shorter than the stated tolerance, which put both ends of a round on one quarter
+/// line of its cylinder, where its loop encloses no (u, v) area, so the bar came in as open
+/// surfaces. It is read again at a quarter of that arc, as one closed solid with
 /// all 11 faces and the profile's area times the depth: 8 + 3.5 u - u^2 with sharp corners, where
 /// u = r (sqrt 2 - 1) is the height of the middle step, less r^2 (tan(pi / 8) - pi / 8) for each
 /// round.
@@ -8382,7 +8593,7 @@ fn a_round_with_no_area_at_the_stated_tolerance_is_read_finer() {
     let body = &imp.bodies[0];
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 11);
-    let note = "the file states a tolerance of 0.01 mm, but at it a face with edges as short as 6.123e-3 mm encloses no area: read at 1.531e-3 mm";
+    let note = "the file states a tolerance of 0.01 mm, but the part has edges as short as 6.123e-3 mm: read at 1.531e-3 mm";
     assert!(imp.warnings.iter().any(|w| w.ends_with(note)), "{:?}", imp.warnings);
     assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     let r = 0.008;
@@ -8546,6 +8757,23 @@ fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
     assert_eq!(m.faces, 3);
     let volume = 1000.0 / 3.0 * 10.01;
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// `strip_past_its_patch` (tests/step-regressions): a planar degree-1 spline patch 1 mm wide
+/// and 0.4 µm long, in a file stating 10 nm, under a rectangular face that starts 0.12 µm before
+/// the patch does: 30 % of its span, past what a patch is continued by. Asking whether the face's
+/// corners there are at a pole was refused ("OffRangeBeyondReach"), by the pcurve builder and
+/// then by the record check, and the face was left out (#43650). They are no pole, and the face
+/// reads with its area, 1 mm × (0.4 µm + 0.12 µm).
+#[test]
+fn a_strip_that_starts_past_its_patch_keeps_its_face() {
+    let text = include_str!("../../../../tests/step-regressions/strip_past_its_patch.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 1);
+    assert!(rel(m.area, 5.2e-4) < 1e-6, "area {}", m.area);
 }
 
 /// `block_bore_rim_edge_without_curve` (tests/step-regressions): a 30 x 30 x 10 block with a bore
@@ -9187,7 +9415,13 @@ fn edges_written_off_their_spline_face_carry_their_gap_as_their_tolerance() {
 /// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
 /// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
 /// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
-/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
+/// 1.122e-5, and it is joined. The part 0.0067 off keeps its 1e-5, fails its own check and says
+/// what to do.
+///
+/// #38224: a boolean allows its result the edges a part brought, up to twice as wide as they came,
+/// where the part's edge is under twice the check's limit, 0.02. At 0.0067 it is 0.01005, or
+/// 0.0134 with its trims built, so that part is joined too. At 0.02 it is 0.03, past 0.02 either
+/// way, and the join is refused.
 ///
 /// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
 /// its area times the gap, `400 x gap`.
@@ -9196,7 +9430,12 @@ fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
     let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
     assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
     let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
-    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
+    for (height, gap, sound, joins) in [
+        ("10.0000000000", 0.0, true, true),
+        ("10.0055000000", 0.0055, true, true),
+        ("10.0067000000", 0.0067, false, true),
+        ("10.0200000000", 0.02, false, false),
+    ] {
         let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
         let part = &imp.bodies[0].body;
@@ -9209,7 +9448,7 @@ fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
             let made = made.expect("two solids that overlap");
             crate::validation::check_kept(&made).map(|()| made)
         });
-        if !sound {
+        if !joins {
             let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
             continue;
@@ -9683,6 +9922,70 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     kept.sort_unstable();
     assert_eq!(kept[..2], [15, 20], "{kept:?}");
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
+}
+
+/// A ball whose holes lie across the line where the sphere's angle starts is written with a point
+/// at a pole and a bound for each hole, and no edge along that line. Written as one loop out and
+/// back along it, Open CASCADE read the first ball as the drill's core, 1219 mm³ of 57,560
+/// (#38427), one with a corner cut off as more than twice itself (#38628), and one with a second
+/// ball cut out of it a tenth too large (#38729). Read back, each has the volume it had. With the
+/// holes' rims alone for bounds, the two holes straight across from each other came back refused.
+#[test]
+fn a_ball_with_holes_across_its_seam_is_written_with_a_pole_and_a_bound_for_each() {
+    let ball = |c: [f64; 3], r: f64| crate::sphere(Vec3::from(c), r).unwrap();
+    let drill = |b: [f64; 3], a: [f64; 3], r: f64, h: f64| cylinder(Vec3::from(b), Vec3::from(a), r, h).unwrap();
+    let through = |r: f64, [x, y]: [f64; 2], tilt: f64, hole: f64| (r, vec![drill([x, y, -2.0 * r], [tilt, 0.0, 1.0], hole, 4.0 * r)]);
+    let along_x = |z: f64| drill([-20.0, 0.0, z], [1.0, 0.0, 0.0], 2.0, 40.0);
+    // Each ball's radius and what is cut from it, and the bounds of each of its sphere faces.
+    let cases: Vec<((f64, Vec<Body>), &[usize])> = vec![
+        (through(24.12, [6.03, 2.1708], 0.0, 2.8944), &[3]),
+        (through(9.81, [0.8829, -0.3924], 0.16, 1.4715), &[3]),
+        (through(12.8, [2.816, -2.176], 0.04, 3.328), &[3]),
+        (through(20.51, [2.051, 5.9479], 0.07, 5.9479), &[3]),
+        ((10.0, vec![along_x(4.0), along_x(-4.0)]), &[5]),
+        (
+            (
+                6.4992,
+                vec![ball([3.0511, -4.0263, -1.1059], 2.0823), drill([11.11392, 1.20084, 3.93766], [-0.93184, -0.09398, -0.35048], 1.2504, 20.7974)],
+            ),
+            &[2, 4],
+        ),
+    ];
+    for (k, ((r, cuts), bounds)) in cases.into_iter().enumerate() {
+        let part = cuts.iter().fold(ball([0.0; 3], r), |b, cut| boolean(&b, cut, BoolOp::Cut).unwrap().unwrap());
+        let text =
+            crate::step_export_bodies(&[crate::ExportBody { name: "Ball".into(), body: &part, color: None }], &crate::StepHeader::default()).unwrap();
+        let entity = |id: &str| {
+            let start = text.find(&format!("\n#{id}=")).unwrap() + id.len() + 3;
+            text[start..].split(';').next().unwrap()
+        };
+        let refs = |e: &str| -> Vec<String> { e.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect()).collect() };
+        // The sphere faces' bounds: one of them a point, and no edge of the others run both ways.
+        let mut found = Vec::new();
+        for face in text.split(";\n").filter(|e| e.contains("=ADVANCED_FACE(")).map(|e| refs(e.split_once('=').unwrap().1)) {
+            let (surface, of_face) = face.split_last().unwrap();
+            if !entity(surface).starts_with("SPHERICAL_SURFACE") {
+                continue;
+            }
+            let loops: Vec<&str> = of_face.iter().map(|b| entity(&refs(entity(b))[0])).collect();
+            assert_eq!(loops.iter().filter(|l| l.starts_with("VERTEX_LOOP")).count(), 1, "ball {k}: {loops:?}");
+            let mut edges: Vec<String> =
+                loops.iter().filter(|l| l.starts_with("EDGE_LOOP")).flat_map(|l| refs(l)).flat_map(|o| refs(entity(&o))).collect();
+            let count = edges.len();
+            edges.sort();
+            edges.dedup();
+            assert_eq!(edges.len(), count, "ball {k}: an edge along the sphere's seam");
+            found.push(loops.len());
+        }
+        found.sort_unstable();
+        assert_eq!(found, bounds, "ball {k}");
+
+        let back = step_import(&text).unwrap();
+        assert_eq!(back.bodies.len(), 1, "ball {k}: {:?}", back.warnings);
+        assert!(back.bodies[0].closed && back.warnings.is_empty(), "ball {k}: {:?}", back.warnings);
+        let (was, now) = (measure(&part).unwrap().volume, measure(&back.bodies[0].body).unwrap().volume);
+        assert!(rel(now, was) < 1e-6, "ball {k}: {now} vs {was}");
+    }
 }
 
 /// A ring of an elliptic tube (half-axes 1 and 0.6 mm, 3 mm from the axis) as two half-turn
@@ -11366,7 +11669,7 @@ fn a_hair_step_file_imports_clean_and_a_real_gap_still_needs_repair() {
 }
 
 /// The hair-step box as a body (no gap, every tolerance `tol`).
-fn hair_step_body(step: f64, tol: f64) -> Body {
+pub(crate) fn hair_step_body(step: f64, tol: f64) -> Body {
     let h = 10.0 + step;
     let corners = [
         [0.0, 0.0, 0.0],
@@ -16992,6 +17295,317 @@ fn a_part_whose_gap_is_too_wide_for_a_tolerance_still_needs_repair() {
     }
 }
 
+/// #43478: a tilted 9-face STEP block with three sides 0.001 to 0.003 mm wide is healed down to
+/// 6 faces; the first ray of `find_infinite_region` grazes one face and crosses its plane just
+/// outside its domain (`ray_tol + face_tol`), where clamping `uv` onto the boundary edge used to
+/// still classify against the single face and fail `SmBrep::Test #8 Bad Infinite Region`. Snapping
+/// a clamped-UV face hit onto its boundary edge keeps the repair, passes the full check, and lets
+/// a 0.6 x 0.6 mm cut succeed.
+#[test]
+fn a_repaired_tiny_edge_step_part_keeps_its_heal_and_accepts_a_cut() {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('p','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#3=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01),#1,'distance_accuracy_value','');
+#5=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('',''));
+#101=CARTESIAN_POINT('',(-0.5194026820232664,-0.7155897694900274,-0.16339060234751346));
+#102=VERTEX_POINT('',#101);
+#103=CARTESIAN_POINT('',(-0.05112470975024702,-0.02305347981730989,-1.0232908008711972));
+#104=VERTEX_POINT('',#103);
+#105=CARTESIAN_POINT('',(-0.05013283775694749,-0.020255408244078794,-1.0225629411431798));
+#106=VERTEX_POINT('',#105);
+#107=CARTESIAN_POINT('',(0.5000312044001697,0.6905257294081651,0.14716609800645222));
+#108=VERTEX_POINT('',#107);
+#109=CARTESIAN_POINT('',(0.49825833148037785,0.688255264310095,0.14752707172386328));
+#110=VERTEX_POINT('',#109);
+#111=CARTESIAN_POINT('',(-0.22720651979899972,-0.3560541841472171,0.815890696265282));
+#112=VERTEX_POINT('',#111);
+#113=CARTESIAN_POINT('',(-0.2272838261836388,-0.35668788058966444,0.8170159405474152));
+#114=VERTEX_POINT('',#113);
+#115=CARTESIAN_POINT('',(-0.2786655047924644,-0.8920193279836133,-0.1726691022074956));
+#116=VERTEX_POINT('',#115);
+#117=CARTESIAN_POINT('',(0.1930351083709508,-0.1970762477920923,-1.030366433720046));
+#118=VERTEX_POINT('',#117);
+#119=CARTESIAN_POINT('',(0.1952533943916597,-0.19591058543330095,-1.0276317192704398));
+#120=VERTEX_POINT('',#119);
+#121=CARTESIAN_POINT('',(0.7447043281269861,0.5138471268101814,0.1406496976380633));
+#122=VERTEX_POINT('',#121);
+#123=CARTESIAN_POINT('',(0.7437911185036695,0.5149553868080758,0.13912333686102826));
+#124=VERTEX_POINT('',#123);
+#125=CARTESIAN_POINT('',(0.014063346509922373,-0.5291261264902531,0.8104641871223176));
+#126=VERTEX_POINT('',#125);
+#127=CARTESIAN_POINT('',(0.01306557210332937,-0.529757027858142,0.8095186566696713));
+#128=VERTEX_POINT('',#127);
+#129=CARTESIAN_POINT('',(-0.5210381903346969,-0.716649953760594,-0.1629421362109047));
+#130=DIRECTION('',(0.3921149610272677,0.5778145998127454,-0.7158045442589902));
+#131=DIRECTION('',(0.3921149610272677,0.5778145998127454,-0.7158045442589902));
+#132=VECTOR('',#131,1.);
+#133=LINE('',#129,#132);
+#134=EDGE_CURVE('',#102,#104,#133,.T.);
+#135=CARTESIAN_POINT('',(-0.050766979704578566,-0.023665501798300764,-1.0214206515966175));
+#136=DIRECTION('',(0.584323925562288,0.8093784756716104,0.058923960618562726));
+#137=DIRECTION('',(0.584323925562288,0.8093784756716104,0.058923960618562726));
+#138=VECTOR('',#137,1.);
+#139=LINE('',#135,#138);
+#140=EDGE_CURVE('',#104,#106,#139,.T.);
+#141=CARTESIAN_POINT('',(-0.04910512483867485,-0.02136357730178412,-1.0212530680588086));
+#142=DIRECTION('',(0.37289923529909885,0.4818476816759708,0.7929495393635334));
+#143=DIRECTION('',(0.37289923529909885,0.4818476816759708,0.7929495393635334));
+#144=VECTOR('',#143,1.);
+#145=LINE('',#141,#144);
+#146=EDGE_CURVE('',#106,#108,#145,.T.);
+#147=CARTESIAN_POINT('',(0.50029225764189,0.6885489942667061,0.1470099910382925));
+#148=DIRECTION('',(-0.10390218105300718,-0.1892253058025352,0.9764210774130008));
+#149=DIRECTION('',(-0.10390218105300718,-0.1892253058025352,0.9764210774130008));
+#150=VECTOR('',#149,1.);
+#151=LINE('',#147,#150);
+#152=EDGE_CURVE('',#108,#110,#151,.T.);
+#153=CARTESIAN_POINT('',(0.5001783709142374,0.6883415852340129,0.14808024192417968));
+#154=DIRECTION('',(-0.5067937835240983,-0.7256946979406581,0.4653249040854638));
+#155=DIRECTION('',(-0.5067937835240983,-0.7256946979406581,0.4653249040854638));
+#156=VECTOR('',#155,1.);
+#157=LINE('',#153,#156);
+#158=EDGE_CURVE('',#110,#112,#157,.T.);
+#159=CARTESIAN_POINT('',(-0.22839589454508308,-0.3549278839044091,0.8170382307860828));
+#160=DIRECTION('',(-0.5608521645099385,-0.7649212939824347,-0.3167653130896034));
+#161=DIRECTION('',(-0.5608521645099385,-0.7649212939824347,-0.3167653130896034));
+#162=VECTOR('',#161,1.);
+#163=LINE('',#159,#162);
+#164=EDGE_CURVE('',#112,#114,#163,.T.);
+#165=CARTESIAN_POINT('',(-0.2290543828786532,-0.3558259668219047,0.8166663212592088));
+#166=DIRECTION('',(-0.2693548650357379,-0.3328598840816158,-0.9036881399303371));
+#167=DIRECTION('',(-0.2693548650357379,-0.3328598840816158,-0.9036881399303371));
+#168=VECTOR('',#167,1.);
+#169=LINE('',#165,#168);
+#170=EDGE_CURVE('',#114,#102,#169,.T.);
+#171=CARTESIAN_POINT('',(-0.27761189387390645,-0.8918041310385049,-0.17098280617562236));
+#172=DIRECTION('',(0.3921149610272677,0.5778145998127454,-0.7158045442589902));
+#173=DIRECTION('',(0.3921149610272677,0.5778145998127454,-0.7158045442589902));
+#174=VECTOR('',#173,1.);
+#175=LINE('',#171,#174);
+#176=EDGE_CURVE('',#116,#118,#175,.T.);
+#177=CARTESIAN_POINT('',(0.1926593167562119,-0.1988196790762116,-1.0294613215613353));
+#178=DIRECTION('',(0.584323925562288,0.8093784756716104,0.058923960618562726));
+#179=DIRECTION('',(0.584323925562288,0.8093784756716104,0.058923960618562726));
+#180=VECTOR('',#179,1.);
+#181=LINE('',#177,#180);
+#182=EDGE_CURVE('',#118,#120,#181,.T.);
+#183=CARTESIAN_POINT('',(0.1943211716221156,-0.19651775457969495,-1.029293738023526));
+#184=DIRECTION('',(0.37289923529909885,0.4818476816759708,0.7929495393635334));
+#185=DIRECTION('',(0.37289923529909885,0.4818476816759708,0.7929495393635334));
+#186=VECTOR('',#185,1.);
+#187=LINE('',#183,#186);
+#188=EDGE_CURVE('',#120,#122,#187,.T.);
+#189=CARTESIAN_POINT('',(0.7437185541026805,0.5133948169887953,0.1389693210735748));
+#190=DIRECTION('',(-0.10390218105300718,-0.1892253058025352,0.9764210774130008));
+#191=DIRECTION('',(-0.10390218105300718,-0.1892253058025352,0.9764210774130008));
+#192=VECTOR('',#191,1.);
+#193=LINE('',#189,#192);
+#194=EDGE_CURVE('',#122,#124,#193,.T.);
+#195=CARTESIAN_POINT('',(0.7436046673750278,0.5131874079561021,0.140039571959462));
+#196=DIRECTION('',(-0.5067937835240983,-0.7256946979406581,0.4653249040854638));
+#197=DIRECTION('',(-0.5067937835240983,-0.7256946979406581,0.4653249040854638));
+#198=VECTOR('',#197,1.);
+#199=LINE('',#195,#198);
+#200=EDGE_CURVE('',#124,#126,#199,.T.);
+#201=CARTESIAN_POINT('',(0.015030401915707384,-0.5300820611823199,0.8089975608213652));
+#202=DIRECTION('',(-0.5608521645099385,-0.7649212939824347,-0.3167653130896034));
+#203=DIRECTION('',(-0.5608521645099385,-0.7649212939824347,-0.3167653130896034));
+#204=VECTOR('',#203,1.);
+#205=LINE('',#201,#204);
+#206=EDGE_CURVE('',#126,#128,#205,.T.);
+#207=CARTESIAN_POINT('',(0.014371913582137255,-0.5309801440998155,0.8086256512944912));
+#208=DIRECTION('',(-0.2693548650357379,-0.3328598840816158,-0.9036881399303371));
+#209=DIRECTION('',(-0.2693548650357379,-0.3328598840816158,-0.9036881399303371));
+#210=VECTOR('',#209,1.);
+#211=LINE('',#207,#210);
+#212=EDGE_CURVE('',#128,#116,#211,.T.);
+#213=CARTESIAN_POINT('',(-0.5210381903346969,-0.716649953760594,-0.1629421362109047));
+#214=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#215=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#216=VECTOR('',#215,1.);
+#217=LINE('',#213,#216);
+#218=EDGE_CURVE('',#102,#116,#900005,.T.);
+#219=CARTESIAN_POINT('',(-0.050766979704578566,-0.023665501798300764,-1.0214206515966175));
+#220=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#221=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#222=VECTOR('',#221,1.);
+#223=LINE('',#219,#222);
+#224=EDGE_CURVE('',#104,#118,#223,.T.);
+#225=CARTESIAN_POINT('',(-0.04910512483867485,-0.02136357730178412,-1.0212530680588086));
+#226=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#227=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#228=VECTOR('',#227,1.);
+#229=LINE('',#225,#228);
+#230=EDGE_CURVE('',#106,#120,#229,.T.);
+#231=CARTESIAN_POINT('',(0.50029225764189,0.6885489942667061,0.1470099910382925));
+#232=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#233=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#234=VECTOR('',#233,1.);
+#235=LINE('',#231,#234);
+#236=EDGE_CURVE('',#108,#122,#235,.T.);
+#237=CARTESIAN_POINT('',(0.5001783709142374,0.6883415852340129,0.14808024192417968));
+#238=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#239=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#240=VECTOR('',#239,1.);
+#241=LINE('',#237,#240);
+#242=EDGE_CURVE('',#110,#124,#241,.T.);
+#243=CARTESIAN_POINT('',(-0.22839589454508308,-0.3549278839044091,0.8170382307860828));
+#244=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#245=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#246=VECTOR('',#245,1.);
+#247=LINE('',#243,#246);
+#248=EDGE_CURVE('',#112,#126,#247,.T.);
+#249=CARTESIAN_POINT('',(-0.2290543828786532,-0.3558259668219047,0.8166663212592088));
+#250=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#251=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#252=VECTOR('',#251,1.);
+#253=LINE('',#249,#252);
+#254=EDGE_CURVE('',#114,#128,#253,.T.);
+#255=CARTESIAN_POINT('',(-0.5210381903346969,-0.716649953760594,-0.1629421362109047));
+#256=DIRECTION('',(-0.8114209882026349,0.5838472575930361,0.026802233215725613));
+#257=DIRECTION('',(-0.11490219882520503,-0.20431632420852633,0.9721380171390528));
+#258=AXIS2_PLACEMENT_3D('',#255,#256,#257);
+#259=PLANE('',#258);
+#260=ORIENTED_EDGE('',*,*,#170,.F.);
+#261=ORIENTED_EDGE('',*,*,#164,.F.);
+#262=ORIENTED_EDGE('',*,*,#158,.F.);
+#263=ORIENTED_EDGE('',*,*,#152,.F.);
+#264=ORIENTED_EDGE('',*,*,#146,.F.);
+#265=ORIENTED_EDGE('',*,*,#140,.F.);
+#266=ORIENTED_EDGE('',*,*,#134,.F.);
+#267=EDGE_LOOP('',(#260,#261,#262,#263,#264,#265,#266));
+#268=FACE_OUTER_BOUND('',#267,.T.);
+#269=ADVANCED_FACE('',(#268),#259,.T.);
+#270=CARTESIAN_POINT('',(-0.27761189387390645,-0.8918041310385049,-0.17098280617562236));
+#271=DIRECTION('',(0.8114209882026349,-0.5838472575930361,-0.026802233215725613));
+#272=DIRECTION('',(-0.11490219882520503,-0.20431632420852633,0.9721380171390528));
+#273=AXIS2_PLACEMENT_3D('',#270,#271,#272);
+#274=PLANE('',#273);
+#275=ORIENTED_EDGE('',*,*,#176,.T.);
+#276=ORIENTED_EDGE('',*,*,#182,.T.);
+#277=ORIENTED_EDGE('',*,*,#188,.T.);
+#278=ORIENTED_EDGE('',*,*,#194,.T.);
+#279=ORIENTED_EDGE('',*,*,#200,.T.);
+#280=ORIENTED_EDGE('',*,*,#206,.T.);
+#281=ORIENTED_EDGE('',*,*,#212,.T.);
+#282=EDGE_LOOP('',(#275,#276,#277,#278,#279,#280,#281));
+#283=FACE_OUTER_BOUND('',#282,.T.);
+#284=ADVANCED_FACE('',(#283),#274,.T.);
+#285=CARTESIAN_POINT('',(-0.5210381903346969,-0.716649953760594,-0.1629421362109047));
+#286=DIRECTION('',(-0.4334072417978771,-0.5703092740297384,-0.6977861382349386));
+#287=DIRECTION('',(0.3921149610272677,0.5778145998127454,-0.7158045442589902));
+#288=AXIS2_PLACEMENT_3D('',#285,#286,#287);
+#289=PLANE('',#288);
+#290=ORIENTED_EDGE('',*,*,#134,.T.);
+#291=ORIENTED_EDGE('',*,*,#224,.T.);
+#292=ORIENTED_EDGE('',*,*,#176,.F.);
+#293=ORIENTED_EDGE('',*,*,#218,.F.);
+#294=EDGE_LOOP('',(#290,#291,#292,#293));
+#295=FACE_OUTER_BOUND('',#294,.T.);
+#296=ADVANCED_FACE('',(#295),#289,.T.);
+#297=CARTESIAN_POINT('',(-0.050766979704578566,-0.023665501798300764,-1.0214206515966175));
+#298=DIRECTION('',(0.01270944214892862,0.06347332448037621,-0.9979026040449398));
+#299=DIRECTION('',(0.584323925562288,0.8093784756716104,0.058923960618562726));
+#300=AXIS2_PLACEMENT_3D('',#297,#298,#299);
+#301=PLANE('',#300);
+#302=ORIENTED_EDGE('',*,*,#140,.T.);
+#303=ORIENTED_EDGE('',*,*,#230,.T.);
+#304=ORIENTED_EDGE('',*,*,#182,.F.);
+#305=ORIENTED_EDGE('',*,*,#224,.F.);
+#306=EDGE_LOOP('',(#302,#303,#304,#305));
+#307=FACE_OUTER_BOUND('',#306,.T.);
+#308=ADVANCED_FACE('',(#307),#301,.T.);
+#309=CARTESIAN_POINT('',(-0.04910512483867485,-0.02136357730178412,-1.0212530680588086));
+#310=DIRECTION('',(0.4500468200283239,0.6534104310956347,-0.6086975179165841));
+#311=DIRECTION('',(0.37289923529909885,0.4818476816759708,0.7929495393635334));
+#312=AXIS2_PLACEMENT_3D('',#309,#310,#311);
+#313=PLANE('',#312);
+#314=ORIENTED_EDGE('',*,*,#146,.T.);
+#315=ORIENTED_EDGE('',*,*,#236,.T.);
+#316=ORIENTED_EDGE('',*,*,#188,.F.);
+#317=ORIENTED_EDGE('',*,*,#230,.F.);
+#318=EDGE_LOOP('',(#314,#315,#316,#317));
+#319=FACE_OUTER_BOUND('',#318,.T.);
+#320=ADVANCED_FACE('',(#319),#313,.T.);
+#321=CARTESIAN_POINT('',(0.50029225764189,0.6885489942667061,0.1470099910382925));
+#322=DIRECTION('',(0.5751524290800547,0.7895037450481331,0.21420438809297235));
+#323=DIRECTION('',(-0.10390218105300718,-0.1892253058025352,0.9764210774130008));
+#324=AXIS2_PLACEMENT_3D('',#321,#322,#323);
+#325=PLANE('',#324);
+#326=ORIENTED_EDGE('',*,*,#152,.T.);
+#327=ORIENTED_EDGE('',*,*,#242,.T.);
+#328=ORIENTED_EDGE('',*,*,#194,.F.);
+#329=ORIENTED_EDGE('',*,*,#236,.F.);
+#330=EDGE_LOOP('',(#326,#327,#328,#329));
+#331=FACE_OUTER_BOUND('',#330,.T.);
+#332=ADVANCED_FACE('',(#331),#325,.T.);
+#333=CARTESIAN_POINT('',(0.5001783709142374,0.6883415852340129,0.14808024192417968));
+#334=DIRECTION('',(0.29112890767766186,0.3639911883300303,0.8847340696121653));
+#335=DIRECTION('',(-0.5067937835240983,-0.7256946979406581,0.4653249040854638));
+#336=AXIS2_PLACEMENT_3D('',#333,#334,#335);
+#337=PLANE('',#336);
+#338=ORIENTED_EDGE('',*,*,#158,.T.);
+#339=ORIENTED_EDGE('',*,*,#248,.T.);
+#340=ORIENTED_EDGE('',*,*,#200,.F.);
+#341=ORIENTED_EDGE('',*,*,#242,.F.);
+#342=EDGE_LOOP('',(#338,#339,#340,#341));
+#343=FACE_OUTER_BOUND('',#342,.T.);
+#344=ADVANCED_FACE('',(#343),#337,.T.);
+#345=CARTESIAN_POINT('',(-0.22839589454508308,-0.3549278839044091,0.8170382307860828));
+#346=DIRECTION('',(-0.1644409604349723,-0.272062113888223,0.9481251904247116));
+#347=DIRECTION('',(-0.5608521645099385,-0.7649212939824347,-0.3167653130896034));
+#348=AXIS2_PLACEMENT_3D('',#345,#346,#347);
+#349=PLANE('',#348);
+#350=ORIENTED_EDGE('',*,*,#164,.T.);
+#351=ORIENTED_EDGE('',*,*,#254,.T.);
+#352=ORIENTED_EDGE('',*,*,#206,.F.);
+#353=ORIENTED_EDGE('',*,*,#248,.F.);
+#354=EDGE_LOOP('',(#350,#351,#352,#353));
+#355=FACE_OUTER_BOUND('',#354,.T.);
+#356=ADVANCED_FACE('',(#355),#349,.T.);
+#357=CARTESIAN_POINT('',(-0.2290543828786532,-0.3558259668219047,0.8166663212592088));
+#358=DIRECTION('',(-0.5186944539763643,-0.7404908354397534,0.4273515953449773));
+#359=DIRECTION('',(-0.2693548650357379,-0.3328598840816158,-0.9036881399303371));
+#360=AXIS2_PLACEMENT_3D('',#357,#358,#359);
+#361=PLANE('',#360);
+#362=ORIENTED_EDGE('',*,*,#170,.T.);
+#363=ORIENTED_EDGE('',*,*,#218,.T.);
+#364=ORIENTED_EDGE('',*,*,#212,.F.);
+#365=ORIENTED_EDGE('',*,*,#254,.F.);
+#366=EDGE_LOOP('',(#362,#363,#364,#365));
+#367=FACE_OUTER_BOUND('',#366,.T.);
+#368=ADVANCED_FACE('',(#367),#361,.T.);
+#369=CLOSED_SHELL('',(#269,#284,#296,#308,#320,#332,#344,#356,#368));
+#370=MANIFOLD_SOLID_BREP('Block',#369);
+#50=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#370),#5);
+#900001=CARTESIAN_POINT('',(-0.5210381903346969,-0.716649953760594,-0.1629421362109047));
+#900002=CARTESIAN_POINT('',(-0.4387334783493045,-0.7734318151170086,-0.16534101217737998));
+#900003=CARTESIAN_POINT('',(-0.357591379529041,-0.8318165408763123,-0.16802123549895254));
+#900004=CARTESIAN_POINT('',(-0.27761189387390645,-0.8918041310385049,-0.17098280617562236));
+#900005=B_SPLINE_CURVE_WITH_KNOTS('',3,(#900001,#900002,#900003,#900004),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+ENDSEC;
+END-ISO-10303-21;"#;
+    let (bodies, issues) = healed_import(text);
+    assert_eq!(bodies.len(), 1, "{issues:?}");
+    assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{issues:?}");
+    let body = &bodies[0].body;
+    assert_eq!(body.face_count(), 6, "{issues:?}");
+    assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
+    let before = measure(body).unwrap().volume;
+    let tool = box_solid(Vec3::new(-0.3, -0.3, -2.0), Vec3::new(0.3, 0.3, 2.0)).unwrap();
+    let cut = boolean(body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+    let after = measure(&cut).unwrap().volume;
+    assert!(after > 0.0 && after < before, "cut volume {after} not in (0, {before})");
+}
+
 /// A narrow side whose edges lie on their faces, or off them by less than half its width, passes the
 /// check and stays.
 #[test]
@@ -17380,6 +17994,138 @@ fn conical_pin(r: f64, degrees: f64, h: f64, accuracy: f64) -> (String, f64) {
     )
 }
 
+/// [`step_import`]'s pipe with the seam of its spline bore taken out of the record: the bore is one
+/// closed face with a rim loop at each end and nothing between, as a design saved before the
+/// import put seams in holds it.
+fn without_the_bore_seam(pipe: &Body) -> Body {
+    use solidcore_record::brep::{Loop, Surface};
+    let mut rec = pipe.record().clone();
+    let bore = rec.faces.iter().position(|f| matches!(f.surface, Surface::Spline { .. })).unwrap();
+    let Loop::Edges { edges } = rec.faces[bore].loops[0].clone() else { panic!("a vertex loop") };
+    let seam = edges.iter().find(|a| edges.iter().filter(|b| b.edge == a.edge).count() == 2).unwrap().edge;
+    rec.faces[bore].loops = edges.into_iter().filter(|e| e.edge != seam).map(|e| Loop::Edges { edges: vec![e] }).collect();
+    assert_eq!(rec.faces[bore].loops.len(), 2);
+    rec.edges.remove(seam as usize);
+    for l in rec.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { continue };
+        edges.iter_mut().filter(|e| e.edge > seam).for_each(|e| e.edge -= 1);
+    }
+    let loops = rec.faces[bore].loops.clone();
+    for (i, e) in rec.edges.iter_mut().enumerate() {
+        for u in e.uses.iter_mut().filter(|u| u.face as usize == bore) {
+            let rim = |l: &Loop| matches!(l, Loop::Edges { edges } if edges[0].edge as usize == i);
+            (u.r#loop, u.position) = (loops.iter().position(rim).unwrap() as u32, 0);
+        }
+    }
+    Body::from_record(rec).unwrap()
+}
+
+/// A closed spline bore that reaches a boolean or a split without its seam gets the seam first:
+/// every result has the volume the pipe with its seam gives, checked at once or left for later,
+/// and each face and edge of a result is traced to the body the caller gave. (Without the seam the
+/// kernel takes the bore for the wrong region: the common part of the pipe and a pin through its
+/// wall came out as one closed, passing body of the wrong volume.)
+#[test]
+fn a_spline_bore_that_lost_its_seam_never_gives_a_wrong_volume() {
+    use crate::Validation::{EachFeature, EachStep};
+    use crate::history::{BodyHistory as _, EdgeOrigin};
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let seamed = &imported.bodies[0].body;
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let whole = volume(seamed);
+    assert!((whole - pipe_with_a_spline_bore_volume()).abs() < 1e-6, "{whole}");
+    let bare = without_the_bore_seam(seamed);
+    let c = |x: f64, y: f64| Vec3::new(20.0 + x, 20.0 + y, 20.0);
+    let tools = [(Vec3::X, 0.0, 18.0), (Vec3::Y, 0.0, 18.0), (Vec3::X, 8.0, 10.0)]
+        .map(|(dir, from, long)| (cylinder(c(from * dir.x, from * dir.y), dir, 2.0, long).unwrap(), 4.0 * std::f64::consts::PI * long));
+    let plane = |z: f64, x: Vec3, y: Vec3| Plane { origin: Vec3::new(20.0, 20.0, z), x, y };
+    let planes = [plane(15.0, Vec3::X, Vec3::Y), plane(0.0, Vec3::Y, Vec3::Z), plane(0.0, Vec3::X, Vec3::Z)];
+    // Every way a feature reaches these, with the operands its history is over.
+    let (mut wrong, mut left_wrong) = (Vec::new(), Vec::new());
+    let mut judge = |what: String, made: Result<Vec<Body>>, over: &[&Body], right: &[f64]| {
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => return wrong.push(format!("{what}: {e}")),
+        };
+        let got: Vec<f64> = made.iter().map(volume).collect();
+        if got.len() != right.len() || got.iter().zip(right).any(|(g, r)| (g - r).abs() > 1e-6) {
+            wrong.push(format!("{what}: {got:?}, not {right:?}"));
+        }
+        for body in &made {
+            match body.history() {
+                None => wrong.push(format!("{what}: no history")),
+                Some(h) => {
+                    h.check(body, over).unwrap();
+                    let (k, rims) = (over.iter().position(|b| b.edge_count() == bare.edge_count()).unwrap(), bare.edge_count());
+                    let traced = |o: &EdgeOrigin| matches!(o, EdgeOrigin::Edge { operand, edge } if *operand == k && *edge < rims);
+                    if !h.edges.iter().any(|e| e.origins.iter().any(traced)) && right.iter().sum::<f64>() > whole / 2.0 {
+                        wrong.push(format!("{what}: no edge traced to the pipe's own"));
+                    }
+                }
+            }
+        }
+    };
+    for mode in [EachFeature, EachStep] {
+        for (i, (tool, own)) in tools.iter().enumerate() {
+            let common = volume(&boolean(seamed, tool, BoolOp::Intersect).unwrap().unwrap());
+            for (op, right) in [(BoolOp::Intersect, common), (BoolOp::Cut, whole - common), (BoolOp::Union, whole + own - common)] {
+                let made = kept_under(mode, || Ok(boolean(&bare, tool, op)?.into_iter().collect()));
+                judge(format!("{mode:?} tool {i} {op:?}"), made, &[&bare, tool], &[right]);
+            }
+            let made = kept_under(mode, || Ok(boolean(tool, &bare, BoolOp::Cut)?.into_iter().collect()));
+            let made = made.map(|m| vec![m.iter().map(volume).sum::<f64>()]);
+            if !made.as_ref().is_ok_and(|m| (m[0] - (own - common)).abs() < 1e-6) {
+                left_wrong.push(format!("{mode:?} tool {i} cut by the pipe: {made:?}, not {}", own - common));
+            }
+            let made = kept_under(mode, || Ok(vec![crate::union_all(&[tool, &bare])?]));
+            judge(format!("{mode:?} tool {i} union of all"), made, &[tool, &bare], &[whole + own - common]);
+        }
+        for (i, plane) in planes.iter().enumerate() {
+            let split = |b: &Body| kept_under(mode, || crate::split_body(b, &crate::SplitTool::Plane(*plane)));
+            let right: Vec<f64> = split(seamed).unwrap().iter().map(volume).collect();
+            assert!((right.iter().sum::<f64>() - whole).abs() < 1e-6, "{right:?}");
+            judge(format!("{mode:?} plane {i}"), split(&bare), &[&bare], &right);
+        }
+    }
+    wrong.extend(left_wrong);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A bore that winds round a spline whose two ends do not meet has no seam to be given: a boolean
+/// or a split of it is refused, and says why, whichever operand it is. A body
+/// with a fault elsewhere (a corner off its edges) still gets the seam it can have.
+#[test]
+fn a_spline_bore_that_cannot_have_a_seam_is_refused() {
+    use solidcore_record::brep::Surface;
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let seamed = &imported.bodies[0].body;
+    let bare = without_the_bore_seam(seamed);
+    let pin = cylinder(Vec3::new(20.0, 20.0, 20.0), Vec3::X, 2.0, 18.0).unwrap();
+
+    let mut rec = bare.record().clone();
+    let bore = rec.faces.iter_mut().find(|f| matches!(f.surface, Surface::Spline { .. })).unwrap();
+    let Surface::Spline { points, .. } = &mut bore.surface else { panic!("not a spline") };
+    points.last_mut().unwrap().iter_mut().for_each(|p| p[0] -= 0.5);
+    let open = Body::from_record(rec).unwrap();
+    let refused = |what: &str, made: Result<Vec<Body>>| {
+        let why = made.expect_err(what).to_string();
+        assert!(why.contains("a closed spline face of the body has no seam edge"), "{what}: {why}");
+    };
+    for op in [BoolOp::Intersect, BoolOp::Cut, BoolOp::Union] {
+        refused("the pipe first", boolean(&open, &pin, op).map(|b| b.into_iter().collect()));
+        refused("the pipe second", boolean(&pin, &open, op).map(|b| b.into_iter().collect()));
+    }
+    refused("the union of all", crate::union_all(&[&pin, &open]).map(|b| vec![b]));
+    let level = Plane { origin: Vec3::new(15.0, 15.0, 15.0), x: Vec3::X, y: Vec3::Y };
+    refused("the split", crate::split_body(&open, &crate::SplitTool::Plane(level)));
+
+    let mut rec = bare.record().clone();
+    rec.vertices[0].point[2] += 0.05;
+    let faulty = Body::from_record(rec).unwrap();
+    let common = |b: &Body| measure(&boolean(b, &pin, BoolOp::Intersect).unwrap().unwrap()).unwrap().volume;
+    assert!((common(&faulty) - common(seamed)).abs() < 1e-6);
+}
+
 /// #42542: a cone stays a cone however coarse the accuracy its file states, and so does it through
 /// our own export, which goes on stating that accuracy: read as the cylinder within it,
 /// the pin lost 3.6 % of its volume, and its export stated five times the accuracy.
@@ -17410,4 +18156,257 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
             }
         }
     }
+}
+
+/// The volume of `pipe_spline_bore_without_a_seam.step`: a wall of radius 12 and length 40 around
+/// a bore whose rows are circles of four cubic pieces, of radius r(t) = 6 - 3t + 3t² at z = 40t.
+/// (A cubic piece with its middle points k off its ends covers (1 + 1.2k - 0.3k²)/2 of r².)
+fn pipe_with_a_spline_bore_volume() -> f64 {
+    let k = 0.552_284_749_830_793_6;
+    let of_unit = 2.0 * (1.0 + 1.2 * k - 0.3 * k * k);
+    40.0 * (144.0 * std::f64::consts::PI - of_unit * 30.3)
+}
+
+/// What came of `op`, kept as a design keeps it under `mode`.
+fn kept_under(mode: crate::Validation, op: impl FnOnce() -> Result<Vec<Body>>) -> Result<Vec<Body>> {
+    let (made, deferred) = crate::validating(mode, op);
+    let made = made?;
+    if deferred {
+        made.iter().try_for_each(crate::check_kept)?;
+    }
+    Ok(made)
+}
+
+/// A pipe whose bore is one closed, non-periodic B-spline face written with two loops and no seam
+/// comes in with the seam put in, and is cut through that face, joined on both sides of it and
+/// split across and along it, with the volumes these leave.
+#[test]
+fn a_pipe_with_a_spline_bore_without_a_seam_is_cut_joined_and_split() {
+    use crate::Validation::{EachFeature, EachStep};
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let [came] = imported.bodies.as_slice() else { panic!("{} bodies: {:?}", imported.bodies.len(), imported.warnings) };
+    assert!(came.closed && came.refused.is_none(), "{:?} {:?}", came.refused, imported.warnings);
+    let pipe = &came.body;
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let whole = volume(pipe);
+    assert!((whole - pipe_with_a_spline_bore_volume()).abs() < 1e-6, "{whole}");
+    assert!(crate::validation::failing_check(pipe).unwrap().into_failure().is_none());
+    let c = |x: f64, y: f64| Vec3::new(20.0 + x, 20.0 + y, 20.0);
+    // Through the wall and the bore's face, over its seam and a quarter turn from it, and into the
+    // wall alone.
+    let tools = [(Vec3::X, 0.0, 18.0), (Vec3::Y, 0.0, 18.0), (Vec3::X, 8.0, 10.0)]
+        .map(|(dir, from, long)| (cylinder(c(from * dir.x, from * dir.y), dir, 2.0, long).unwrap(), 4.0 * std::f64::consts::PI * long));
+    let plane = |z: f64, x: Vec3, y: Vec3| Plane { origin: Vec3::new(20.0, 20.0, z), x, y };
+    let planes = [plane(15.0, Vec3::X, Vec3::Y), plane(0.0, Vec3::Y, Vec3::Z), plane(0.0, Vec3::X, Vec3::Z)];
+    for mode in [EachFeature, EachStep] {
+        for (i, (tool, own)) in tools.iter().enumerate() {
+            let made = |op| {
+                let made = kept_under(mode, || Ok(boolean(pipe, tool, op)?.into_iter().collect()));
+                volume(&made.unwrap_or_else(|e| panic!("{mode:?} tool {i} {op:?}: {e}"))[0])
+            };
+            let common = made(BoolOp::Intersect);
+            assert!(common > 40.0 && common < own - 60.0, "{mode:?} tool {i}: {common} of {own}");
+            assert!((made(BoolOp::Cut) - (whole - common)).abs() < 1e-6, "{mode:?} tool {i}");
+            assert!((made(BoolOp::Union) - (whole + own - common)).abs() < 1e-6, "{mode:?} tool {i}");
+        }
+        for (i, plane) in planes.iter().enumerate() {
+            let pieces = kept_under(mode, || crate::split_body(pipe, &crate::SplitTool::Plane(*plane)));
+            let volumes: Vec<f64> = pieces.unwrap_or_else(|e| panic!("{mode:?} plane {i}: {e}")).iter().map(volume).collect();
+            assert_eq!(volumes.len(), 2, "{mode:?} plane {i}");
+            assert!((volumes.iter().sum::<f64>() - whole).abs() < 1e-6, "{mode:?} plane {i}: {volumes:?} of {whole}");
+            assert!(i == 0 || (volumes[0] - volumes[1]).abs() < 1e-6, "{mode:?} plane {i}: {volumes:?}");
+        }
+    }
+}
+
+/// A torus (major radius 10, minor 2) written as one rational B-spline surface closed on
+/// itself both ways, as Open CASCADE writes one (periodic knots, three spans a circle, twelve
+/// decimals): its
+/// only face either without bounds (as SolidWorks writes it) or between its two seams used
+/// both ways.
+fn bspline_torus_step(bounded: bool) -> String {
+    let s = 3.0_f64.sqrt();
+    let circle = [(1., 0.), (1., s), (-0.5, s / 2.), (-2., 0.), (-0.5, -s / 2.), (1., -s), (1., 0.)];
+    let weight = |k: usize| if k.is_multiple_of(2) { 1. } else { 0.5 };
+    let (mut entities, mut points, mut weights) = (String::new(), Vec::new(), Vec::new());
+    for (i, (x, y)) in circle.iter().enumerate() {
+        let (mut row, mut row_weights) = (Vec::new(), Vec::new());
+        for (j, (a, b)) in circle.iter().enumerate() {
+            let id = 100 + 7 * i + j;
+            let r = 10. + 2. * a;
+            entities += &format!("#{id}=CARTESIAN_POINT('',({:.12},{:.12},{:.12}));\n", r * x, r * y, 2. * b);
+            row.push(format!("#{id}"));
+            row_weights.push(format!("{:.16}", weight(i) * weight(j)));
+        }
+        points.push(format!("({})", row.join(",")));
+        weights.push(format!("({})", row_weights.join(",")));
+    }
+    let t = std::f64::consts::TAU / 3.;
+    let knots = format!("({:.12},0.,{t:.12},{:.12},{:.12},{:.12})", -t, 2. * t, 3. * t, 4. * t);
+    entities += &format!(
+        "#1=(BOUNDED_SURFACE() B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.T.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((1,2,2,2,2,1),(1,2,2,2,2,1),{knots},{knots},.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({})) REPRESENTATION_ITEM('') SURFACE());\n",
+        points.join(","),
+        weights.join(","),
+    );
+    let bounds = if bounded {
+        // The two seams are the net's first column (round the axis) and first row (round the tube).
+        for (id, step) in [(2, 7), (3, 1)] {
+            let ids = (0..7).map(|k| format!("#{}", 100 + step * k)).collect::<Vec<_>>().join(",");
+            entities += &format!(
+                "#{id}=(BOUNDED_CURVE() B_SPLINE_CURVE(2,({ids}),.UNSPECIFIED.,.T.,.F.) B_SPLINE_CURVE_WITH_KNOTS((1,2,2,2,2,1),{knots},.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,0.5,1.,0.5,1.,0.5,1.)) REPRESENTATION_ITEM(''));\n"
+            );
+        }
+        entities += "#4=VERTEX_POINT('',#100);\n#5=EDGE_CURVE('',#4,#4,#2,.T.);\n#6=EDGE_CURVE('',#4,#4,#3,.T.);\n\
+            #7=ORIENTED_EDGE('',*,*,#5,.F.);\n#8=ORIENTED_EDGE('',*,*,#6,.F.);\n#9=ORIENTED_EDGE('',*,*,#5,.T.);\n\
+            #10=ORIENTED_EDGE('',*,*,#6,.T.);\n#11=EDGE_LOOP('',(#7,#8,#9,#10));\n#12=FACE_BOUND('',#11,.T.);\n";
+        "#12"
+    } else {
+        ""
+    };
+    format!(
+        "{HEAD}{entities}#13=ADVANCED_FACE('',({bounds}),#1,.T.);\n#14=CLOSED_SHELL('',(#13));\n#15=MANIFOLD_SOLID_BREP('Ring',#14);\n#16=SHAPE_REPRESENTATION('',(#15),$);\n{TAIL}"
+    )
+}
+
+fn assert_whole_torus(text: &str) {
+    let imp = step_import(text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed);
+    let m = measure(&body.body).unwrap();
+    let pi = std::f64::consts::PI;
+    let (volume, area) = (2. * pi * pi * 10. * 4., 4. * pi * pi * 10. * 2.);
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+    assert!(rel(m.area, area) < 1e-6, "area {} vs {area}", m.area);
+    let mesh = body.body.mesh(&crate::MeshTolerance::chord(2e-3)).unwrap();
+    assert!(!mesh.positions.is_empty() && !mesh.triangles.is_empty());
+}
+
+#[test]
+fn a_spline_torus_without_face_bounds_imports_as_a_whole_ring() {
+    assert_whole_torus(&bspline_torus_step(false));
+}
+
+#[test]
+fn a_spline_torus_bounded_by_its_seams_imports_as_a_whole_ring() {
+    assert_whole_torus(&bspline_torus_step(true));
+}
+
+/// #38224, `issue_38224.step`: a 45 x 58.504805 x 41.5471 mm block whose twelve edges bow
+/// 0.0363 mm off one of their faces, in a file of 0.0001 mm accuracy, and a box of
+/// 35.603 x 39.547 x 38.625 mm with a corner at (29.204, 19.425, 20.171), which holds one corner of
+/// the block and parts of three of its edges. Each edge is read just wide enough to cover its gap.
+/// The trim built on it raised it to twice the gap, past what the box's tolerance allows, and the
+/// check refused the cut, the join and the intersection. Now they build, valid, with the body's
+/// tolerance made to allow that edge.
+///
+/// An edge is read as wide as `2 x 0.0363 = 0.0726` and a little (a record's tolerance is twice the
+/// kernel's, which covers the gap), and a trim raises it to twice the gap, 0.1452 in a record,
+/// once: the next trim finds that wide enough. So no edge is over twice as wide as read, whichever
+/// body comes first.
+///
+/// By hand, the two share `15.796 x 39.079805 x 21.3761 = 13195.564855`. A bow moves a face's
+/// outline by 0.0363 at most, so the areas of the faces across one axis by 0.0363 times the length
+/// of the edges round them, and the volume by that times the body's length on the axis. The
+/// result's edges on the block are at most its own, `4 x 145.051905`, and a second set as long for
+/// the crossing: under `0.0363 x 1160.5 = 42.13 mm²`, times 58.505: 2465 mm³ for a join of 150570.
+/// For the shared corner, `4 x 76.252 = 305.01 mm` of edges and its longest side of 39.08: 433 mm³.
+/// The cut keeps the same corner's outline, and the box is straight: 39.547 for 39.08, 438 mm³.
+#[test]
+fn a_block_with_edges_bowed_off_its_faces_is_cut_joined_and_intersected() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/issue_38224.step")).unwrap();
+    let part = &imp.bodies[0].body;
+    let widest = |b: &solidcore_record::brep::Brep| b.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let read = widest(part.record());
+    assert!(read > 2.0 * 0.0363 && read < 2.1 * 0.0363, "read just over twice the gap, as a record holds it: {read}");
+    let far = Vec3::new(29.204 + 35.603, 19.425 + 39.547, 20.171 + 38.625);
+    let block = box_solid(Vec3::new(29.204, 19.425, 20.171), far).unwrap();
+    let (boxed, whole) = (35.603 * 39.547 * 38.625, 45.0 * 58.504805 * 41.5471);
+    let shared = (45.0 - 29.204) * (58.504805 - 19.425) * (41.5471 - 20.171);
+    for (what, a, b, op, volume, within) in [
+        ("box - part", &block, part, BoolOp::Cut, boxed - shared, 438.0),
+        ("part - box", part, &block, BoolOp::Cut, whole - shared, 2465.0),
+        ("box + part", &block, part, BoolOp::Union, boxed + whole - shared, 2465.0),
+        ("part + box", part, &block, BoolOp::Union, boxed + whole - shared, 2465.0),
+        ("box & part", &block, part, BoolOp::Intersect, shared, 433.0),
+        ("part & box", part, &block, BoolOp::Intersect, shared, 433.0),
+    ] {
+        let made = boolean(a, b, op).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        let v = measure(&made).unwrap().volume;
+        assert!((v - volume).abs() < within, "{what}: {v} against {volume}");
+        assert!(widest(made.record()) <= 2.0 * read, "{what}: {} against {read}", widest(made.record()));
+        assert_valid_record(what, &made);
+    }
+}
+
+/// The full check of `made`'s record accepts it, as the app asks after a Boolean (a kernel test runs
+/// without that step).
+fn assert_valid_record(what: &str, made: &Body) {
+    match crate::validation::check_decoded(what, made.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(why) => panic!("{what}: {why}"),
+    }
+}
+
+/// `issue_38224.step` with the block `sides` instead, in a file of 0.00002 mm accuracy, its edges
+/// straight but for those whose middle control point is one of `bowed`.
+fn block_with_bowed_edges(sides: [f64; 3], bowed: &[[f64; 3]]) -> String {
+    let read = include_str!("../../../../tests/step-regressions/issue_38224.step");
+    let was = [45.0, 58.504805, 41.5471];
+    let mut out = String::new();
+    for line in read.lines() {
+        let point = line.split_once("=CARTESIAN_POINT('',(").and_then(|(id, rest)| Some((id, rest.strip_suffix("));")?)));
+        if let Some((id, at)) = point {
+            let mut at: Vec<f64> = at.split(',').map(|x| x.parse().unwrap()).collect();
+            for ((x, was), side) in at.iter_mut().zip(was).zip(sides) {
+                // a corner's coordinate, or a middle's, 0.0726 out at most
+                *x = (2.0 * *x / was).round() / 2.0 * side;
+            }
+            let near = |b: &&[f64; 3]| b.iter().zip(&at).all(|(b, x)| (b - x).abs() < 0.1);
+            if let Some(b) = bowed.iter().find(near) {
+                at = b.to_vec();
+            }
+            out += &format!("{id}=CARTESIAN_POINT('',({:.10},{:.10},{:.10}));\n", at[0], at[1], at[2]);
+        } else {
+            out += &line.replace("LENGTH_MEASURE(0.0001)", "LENGTH_MEASURE(0.00002)");
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// #38294: five edges of a 54.5038 x 25.9084 x 52.6325 mm block bow 0.006 mm off a face, in a file
+/// of 0.00002 mm accuracy, and it is cut from a cylinder of radius 11.2688 and height 69.1667 about
+/// (3.4206, 27.0605). Every edge of the result is within what the cylinder's tolerance allows, so
+/// the cut is made as it was before #38224 and its edges are as wide as before.
+///
+/// By hand: the block's side at y = 25.9084 is `h = 1.1521` before the axis and meets the cylinder
+/// at `x = 3.4206 + sqrt(11.2688² - h²) = 14.630351`; its side at x = 0 is 3.4206 before the axis.
+/// With `F(u) = (u sqrt(r² - u²) + r² asin(u / r)) / 2` the disc has
+/// `F(11.209751) - F(-3.4206) - 14.630351 h = 120.779105 mm²` in the block. Both of the block's ends
+/// are within the cylinder's height, so 52.6325 mm of it is cut:
+/// `pi r² 69.1667 - 52.6325 x 120.779105 = 21236.306566 mm³`.
+///
+/// Two bowed edges are in the result, 52.6325 and 14.630351 long: a face's outline moves by 0.006
+/// along them at most, 0.404 mm², and the volume by that times the cylinder's 69.1667 mm: 28 mm³.
+///
+/// No edge is wider than the shorter one. Its bow is `4 x 0.006 t (1 - t)` at the part `t` of its
+/// 54.5038 mm, so at its cut end, `t = 14.630351 / 54.5038 = 0.268428`, it is 0.004713 off its face.
+/// The boolean makes it twice that wide, 0.018852 in a record, and the arc it meets there with it.
+#[test]
+fn a_cut_whose_bowed_edges_the_result_allows_is_made_as_before() {
+    let sides = [54.5038, 25.9084, 52.6325];
+    let [x, y, z] = sides;
+    let bow = 0.012; // a parabola's middle control point is twice as far out as its middle
+    let bowed = [[bow, 0.0, z / 2.0], [-bow, y, z / 2.0], [x - bow, y, z / 2.0], [x + bow, y / 2.0, z], [x / 2.0, y + bow, 0.0]];
+    let imp = step_import(&block_with_bowed_edges(sides, &bowed)).unwrap();
+    let part = &imp.bodies[0].body;
+    let rod = cylinder(Vec3::new(3.4206, 27.0605, -2.3721), Vec3::Z, 11.2688, 69.1667).unwrap();
+    let made = boolean(&rod, part, BoolOp::Cut).unwrap().unwrap();
+    assert_valid_record("rod - block", &made);
+    let v = measure(&made).unwrap().volume;
+    assert!((v - 21236.306566).abs() < 28.0, "{v}");
+    let widest = made.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!((widest - 0.018852).abs() < 1e-4, "{widest}");
 }

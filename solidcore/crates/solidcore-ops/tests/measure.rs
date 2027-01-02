@@ -470,6 +470,46 @@ fn a_box_edge_largest_gap_is_its_largest_sample() {
     assert!(b.edge_face_largest_gap(&order, 99, 0).is_err());
 }
 
+/// The sample of an edge furthest from a face is given where it is past the limit, with the point
+/// of the edge it stands for: none for the two faces of a box the edge bounds. Its furthest point
+/// from the other four is one of the box's sizes away: from the two parallel to it all along, from
+/// the two at its ends at the other end.
+#[test]
+fn an_edges_farthest_sample_is_given_past_the_limit() {
+    all_fixes();
+    let size = [1.0, 2.0, 3.0];
+    let b = make_box([0.0; 3], size).unwrap();
+    let order = b.own_order();
+    let mut off = Vec::new();
+    for face in 0..order.faces.len() {
+        let largest = b.edge_face_largest_gap(&order, 0, face).unwrap();
+        let Some(far) = b.edge_face_farthest_sample(&order, 0, face, 0.01).unwrap() else {
+            assert!(largest <= 0.01, "face {face}: {largest}");
+            continue;
+        };
+        assert!((far.distance.value - largest).abs() <= 1e-12, "{far:?}");
+        let on = |x: f64, side: f64| x.abs() <= 1e-12 || (x - side).abs() <= 1e-12;
+        let on_sides = far
+            .edge_point
+            .iter()
+            .zip(size)
+            .filter(|(x, side)| on(**x, *side))
+            .count();
+        assert!(on_sides >= 2, "a point of the edge: {far:?}");
+        let past = b.edge_face_farthest_sample(&order, 0, face, largest + 1e-9);
+        assert_eq!(past.unwrap(), None);
+        off.push(largest);
+    }
+    assert_eq!(off.len(), 4, "the edge lies on the two faces it bounds");
+    for gap in off {
+        assert!(size.iter().any(|s| (gap - s).abs() <= 1e-9), "{gap}");
+    }
+    assert_eq!(
+        b.edge_face_farthest_sample(&order, 0, 0, f64::NAN),
+        Err(Error::Argument)
+    );
+}
+
 /// A check scoped to the whole body is the plain check; a valid box is valid in either scope.
 #[test]
 fn a_box_checks_the_same_in_either_scope() {
@@ -1827,6 +1867,211 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
     assert!(matches!(hit.entity, RayEntity::Face(_)), "{hit:?}");
     assert!(
         near(20.0 - hit.distance, 3.0 + 1.732_050_807_568_877_2, 1e-9),
+        "{hit:?}"
+    );
+}
+
+/// #44192: a ray that starts on a flat face and runs along it meets the edge where the face ends,
+/// not the face at its start, and the edge, which does not tell which side the ray comes from, is
+/// the answer all the same. On the top of a 10 mm box, from its middle: the edge x = 10
+/// at 5, and along (0.6, 0.8) the edge y = 10 at 5 / 0.8 = 6.25, before x = 10 at 5 / 0.6. On the
+/// top of a cylinder of radius 5: its rim at 5 from the middle, and from (1, 2) along +y at
+/// sqrt(25 - 1) - 2.
+#[test]
+fn a_ray_along_a_flat_face_meets_the_edge_where_the_face_ends() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let bx = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    for (body, origin, direction, distance) in [
+        (&bx, [5.0, 5.0, 10.0], [1.0, 0.0, 0.0], 5.0),
+        (&bx, [5.0, 4.0, 10.0], [-1.0, 0.0, 0.0], 5.0),
+        (&bx, [5.0, 5.0, 10.0], [0.6, 0.8, 0.0], 6.25),
+        // from the edge where the face begins, across it
+        (&bx, [0.0, 5.0, 10.0], [1.0, 0.0, 0.0], 10.0),
+        (&rod, [0.0, 0.0, 10.0], [-1.0, 0.0, 0.0], 5.0),
+        (&rod, [1.0, 2.0, 10.0], [0.0, 1.0, 0.0], root(24.0) - 2.0),
+    ] {
+        let hit = body
+            .fire_ray(&body.own_order(), origin, direction)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(hit.entity, RayEntity::Edge(_)) && near(hit.distance, distance, 1e-9),
+            "{origin:?} {direction:?}: {hit:?}, not an edge at {distance}"
+        );
+    }
+    // the rim begins and ends at the vertex (5, 0, 10), which is named rather than the rim
+    let hit = rod
+        .fire_ray(&rod.own_order(), [0.0, 0.0, 10.0], [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hit.entity, RayEntity::Vertex(_)) && near(hit.distance, 5.0, 1e-6),
+        "{hit:?}"
+    );
+}
+
+/// The flat sheet at z = 0 bounded by the lines through `corners`.
+fn flat_sheet(corners: &[[f64; 2]]) -> Body {
+    let ends = corners.iter().cycle().skip(1);
+    let sides: Vec<SweepCurve> = corners
+        .iter()
+        .zip(ends)
+        .map(|(&[x0, y0], &[x1, y1])| SweepCurve::Line {
+            start: [x0, y0, 0.0],
+            end: [x1, y1, 0.0],
+        })
+        .collect();
+    planar_faces(&sides).unwrap()
+}
+
+/// #44192: a ray along an open sheet meets the free edge where the sheet ends, though no other face
+/// is there to cross; it was answered with nothing. On the square [0, 10]^2 from its middle: the
+/// edge x = 10 at 10 - 5 = 5, along (0.6, 0.8) the edge y = 10 at 5 / 0.8 = 6.25, and along the
+/// diagonal the corner (10, 10) at 5 sqrt(2). On a sheet with a notch from x = 10 to 20 above
+/// y = 5, along y = 8 from x = 4: the notch's near side at 10 - 4 = 6, not its far side at 16 nor
+/// the sheet's end at 26. From the middle of the edge x = 10 away from the sheet there is nothing.
+#[test]
+fn a_ray_along_an_open_sheet_meets_the_free_edge_where_it_ends() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let square = flat_sheet(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+    let notched = flat_sheet(&[
+        [0.0, 0.0],
+        [30.0, 0.0],
+        [30.0, 10.0],
+        [20.0, 10.0],
+        [20.0, 5.0],
+        [10.0, 5.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ]);
+    for (body, origin, direction, distance) in [
+        (&square, [5.0, 5.0, 0.0], [1.0, 0.0, 0.0], 5.0),
+        (&square, [5.0, 5.0, 0.0], [0.6, 0.8, 0.0], 6.25),
+        (&notched, [4.0, 8.0, 0.0], [1.0, 0.0, 0.0], 6.0),
+    ] {
+        let hit = body
+            .fire_ray(&body.own_order(), origin, direction)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{origin:?} {direction:?}: nothing"));
+        assert!(
+            matches!(hit.entity, RayEntity::Edge(_)) && near(hit.distance, distance, 1e-9),
+            "{origin:?} {direction:?}: {hit:?}, not an edge at {distance}"
+        );
+    }
+    let hit = square
+        .fire_ray(&square.own_order(), [5.0, 5.0, 0.0], [1.0, 1.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hit.entity, RayEntity::Vertex(_)) && near(hit.distance, 5.0 * root(2.0), 1e-6),
+        "{hit:?}"
+    );
+    let hit = square.fire_ray(&square.own_order(), [10.0, 5.0, 0.0], [1.0, 0.0, 0.0]);
+    assert!(matches!(hit, Ok(None)), "{hit:?}");
+}
+
+/// #44192: a ray along a box's top towards its rounded edge meets the edge where the flat top ends.
+/// The round touches the ray there and does not cross it. A 10 mm box with the edge x = 10, z = 10
+/// rounded at 2: the round's axis lies at x = 8, z = 8, so the top ends at x = 8, 8 - 5 = 3 from
+/// its middle line. The round falls from the ray by `d^2 / (2 r)` at `d` past that edge, so a
+/// touch found to the default tolerance 1e-5 lies within `sqrt(2 * 1e-5 * 2)`, under 0.01, of it.
+#[test]
+fn a_ray_along_a_flat_face_meets_the_edge_of_a_round_that_touches_it() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let bx = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let edge = solidcore_ops::pick::edges(&bx, &[[10.0, 5.0, 10.0]], 1e-3)
+        .unwrap()
+        .unwrap();
+    solidcore_ops::blend(
+        &bx,
+        solidcore_ops::Blend::Round,
+        &edge,
+        &[2.0],
+        &[],
+        solidcore_ops::Corners::Filled,
+    )
+    .unwrap();
+    for y in [2.0, 5.0] {
+        let hit = bx
+            .fire_ray(&bx.own_order(), [5.0, y, 10.0], [1.0, 0.0, 0.0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(hit.entity, RayEntity::Edge(_)) && (hit.distance - 3.0).abs() <= 0.01,
+            "y {y}: {hit:?}"
+        );
+    }
+}
+
+/// #44192: only a ray that runs along the face it starts on is answered with what comes next. From the
+/// middle of a box's top, a ray into the box and one away from it are refused as before, also at a
+/// shallow slope of 1 in 1000. A ray that leaves a cylinder's wall along its tangent meets nothing.
+#[test]
+fn a_ray_that_leaves_the_face_it_starts_on_is_refused() {
+    all_fixes();
+    let bx = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for direction in [
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, -1e-3],
+        [1.0, 0.0, 1e-3],
+    ] {
+        let hit = bx.fire_ray(&bx.own_order(), [5.0, 5.0, 10.0], direction);
+        assert!(hit.is_err(), "{direction:?}: {hit:?}");
+    }
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let hit = rod.fire_ray(&rod.own_order(), [5.0, 0.0, 5.0], [0.0, 1.0, 0.0]);
+    assert!(matches!(hit, Ok(None)), "{hit:?}");
+}
+
+/// #44192: the case it was found in. A box joined to a cylinder of radius 12 whose top is level with
+/// the box's bottom: along that bottom, from its far edge y = 20 and from just past it, the ray
+/// meets the cylinder's rim, at y = sqrt(144 - x^2).
+#[test]
+fn a_ray_along_a_flat_face_meets_the_round_it_ends_at() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let body = boolean(
+        make_box([-10.0, 10.0, 0.0], [20.0, 10.0, 5.0]).unwrap(),
+        make_cylinder([0.0, 0.0, -5.0], 12.0, 5.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    for x in [-4.0, 0.0, 1.3, 4.0] {
+        for y in [20.0, 20.0 - 1e-3, 15.0] {
+            let hit = body
+                .fire_ray(&body.own_order(), [x, y, 0.0], [0.0, -1.0, 0.0])
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(hit.entity, RayEntity::Edge(_))
+                    && near(hit.distance, y - root(144.0 - x * x), 1e-6),
+                "x {x}, y {y}: {hit:?}"
+            );
+        }
+    }
+}
+
+/// #44192: a ray tangent to a cylinder's rim meets the rim where it touches it: at (0, -5, 10), 20 from
+/// the start. The touch is found to the ray's tolerance `t` across the rim, so along the ray to
+/// `sqrt(2 t r)`: for r = 5 and t up to the default 1e-5, 0.01.
+#[test]
+fn a_ray_tangent_to_a_round_edge_meets_the_edge() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let hit = rod
+        .fire_ray(&rod.own_order(), [-20.0, -5.0, 10.0], [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hit.entity, RayEntity::Edge(_)) && (hit.distance - 20.0).abs() <= 0.01,
         "{hit:?}"
     );
 }

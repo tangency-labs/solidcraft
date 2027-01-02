@@ -452,6 +452,10 @@ pub(super) fn dragging(d: &Dialog) -> bool {
     d.extra.contains_key(DRAG)
 }
 
+pub(super) fn end_drag(d: &mut Dialog) {
+    d.extra.remove(DRAG);
+}
+
 pub(super) fn waiting(d: &Dialog) -> bool {
     active(d) && d.extra.contains_key(WAIT)
 }
@@ -524,6 +528,6 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         show_delta(app, d, &origin, &inv, &next);
     }
     if g.done {
-        d.extra.remove(DRAG);
+        end_drag(d);
     }
 }

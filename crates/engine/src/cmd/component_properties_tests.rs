@@ -756,6 +756,34 @@ fn open_bodies_have_no_inertia_and_leave_the_closed_ones_alone() {
 }
 
 #[test]
+fn occurrence_properties_resolve_a_unique_part_beside_an_oversized_branch() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name":"Bracket","grounded":false}))["occurrence"].as_u64().unwrap();
+    let pin = run(&mut s, "component.create", json!({"name":"Pin","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.move", json!({"occurrence":bracket,"translate":[2,3,8]}));
+    let mut parent = 0;
+    for _ in 0..20 {
+        let group = s.doc_mut().add_component(None, parent).unwrap();
+        s.doc_mut().add_occurrence(group, parent, solidcraft_doc::IDENTITY).unwrap();
+        parent = group;
+    }
+    let cmd = "occurrence.properties";
+    for (id, path) in [(bracket, vec![bracket]), (pin, vec![bracket, pin])] {
+        let expected = run(&mut s, cmd, json!({"occurrence":id,"path":path}));
+        assert!((expected["total"]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+        assert_eq!(run(&mut s, cmd, json!({"occurrence":id})), expected);
+    }
+    // A change of the parent can make the same child ambiguous. Never pick a copy silently.
+    let owner = s.doc.occurrences.iter().find(|o| o.id == bracket).unwrap().component;
+    s.doc_mut().add_occurrence(owner, 0, solidcraft_doc::IDENTITY).unwrap();
+    assert!(s.execute(cmd, &json!({"occurrence":pin})).is_err());
+    assert!(s.execute(cmd, &json!({"occurrence":pin,"path":[bracket,pin]})).is_ok());
+    assert!(s.execute("component.properties", &json!({"component":0})).is_err());
+}
+
+#[test]
 fn compact_exponentially_instanced_assembly_refuses_partial_totals() {
     let mut s = Session::default();
     let mut last_occurrence = 0;
@@ -2300,6 +2328,56 @@ fn a_saved_pick_is_not_the_copys_that_got_its_placements_number() {
         assert!(["Block", "Pin"].iter().all(|body| world.body(&format!("{body}{label}")).is_some()), "the copy has the number");
         refused_as_gone(&mut s, &picks, "its placement deleted and the part copied again");
     }
+}
+
+/// #10998: a pick with its placement's `path` is that placement's whatever its bodies are called: it follows
+/// a change of the part's size also once the first placement is deleted, which passes the part's own names
+/// on, and is not found on a copy made after its own placement was deleted.
+#[test]
+fn a_saved_pick_with_its_placements_path_stays_on_that_placement() {
+    for (components, inner, label) in [(&["Part"][..], None, " (Part:2)"), (&["Assembly", "Part"][..], Some("Part:1"), " (Assembly:2/Part:1)")] {
+        let mut s = Session::default();
+        let placed = block_and_pin(&mut s, components);
+        let copy = |s: &mut Session, x: f64| {
+            let params = json!({"component": placed["component"], "translate": [x, 0, 0]});
+            run(s, "occurrence.copy", params)["occurrence"].as_u64().unwrap()
+        };
+        let second = copy(&mut s, 100.0);
+        let path: Vec<u64> =
+            std::iter::once(second).chain(s.doc.occurrences.iter().filter(|o| Some(o.name.as_str()) == inner).map(|o| o.id)).collect();
+        let named = saved_on_placement(&s, 100.0, label);
+        let with_path = |picks: &[(&'static str, Value)]| -> Vec<(&'static str, Value)> {
+            let mut picks = picks.to_vec();
+            for (what, pick) in &mut picks {
+                pick[if *what == "vertex" { "point" } else { "axis" }]["path"] = json!(path);
+            }
+            picks
+        };
+        let known = with_path(&named);
+        found_at(&mut s, &known, 140.0, 120.0, "as they were saved");
+        run(&mut s, "selection.delete", json!({"occurrences": [placed["occurrence"]]}));
+        assert!(s.world_state().unwrap().body("Pin").is_some(), "the second placement has the part's own names");
+        resize_block_and_pin(&mut s, "60 mm", "8 mm");
+        found_at(&mut s, &known, 160.0, 120.0, "20 mm longer, with the names it was saved with");
+        // As the Properties window asks, with the names the bodies have now. Without the path nothing tells
+        // that they weren't the first placement's when the pick was made.
+        let mut now = named.clone();
+        for (what, pick) in &mut now {
+            pick[if *what == "vertex" { "point" } else { "axis" }]["body"] = json!(if *what == "face" { "Pin" } else { "Block" });
+        }
+        found_at(&mut s, &with_path(&now), 160.0, 120.0, "20 mm longer, with the names it has now");
+        refused_as_gone(&mut s, &now, "20 mm longer, without the path");
+
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [50, 0, 0], "capture": false}));
+        found_at(&mut s, &known, 210.0, 170.0, "moved");
+        copy(&mut s, 300.0);
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        refused_as_gone(&mut s, &known, "its placement deleted");
+    }
+    let mut s = Session::default();
+    inertia_block(&mut s);
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": {"edge": [20, 0, 0], "path": "1"}}}));
+    assert!(error.unwrap_err().to_string().contains("`path` must list"));
 }
 
 /// #10998: a sketch line and a construction axis of a part placed twice are those of the placement

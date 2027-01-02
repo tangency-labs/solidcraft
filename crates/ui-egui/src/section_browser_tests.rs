@@ -327,7 +327,37 @@ fn cancelling_a_new_section_keeps_the_earlier_cut() {
     ok(&mut h);
     assert_eq!(h.app.session.section.len(), 2, "Save adds the section to the one on show");
     let names: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| (x.name.clone(), x.planes.len())).collect();
-    assert_eq!(names, [("Section 1".to_string(), 1)], "kept in the design, one plane");
+    assert_eq!(names, [("Section 2".to_string(), 1)], "kept in the design, one plane, and not called as the row of the earlier cut");
+}
+
+/// #45043: a saved cut gets a name no other row of the Analysis folder shows, from the row's menu
+/// too, and keeps it. A cut saved from its own row may take the number the row showed.
+#[test]
+fn a_saved_cut_is_not_called_as_the_row_of_an_unsaved_one() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    for (plane, offset) in [("XY", 22), ("YZ", 20), ("XZ", 10)] {
+        h.app.run("inspect.section", json!({"plane": plane, "offset": offset, "add": true})).unwrap();
+    }
+    h.frames(3);
+    let names = |h: &Harness| h.app.session.doc.saved_sections.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    let rows = |of: [bool; 4]| {
+        let listed = |n: usize| crate::scenario::handle_at(&format!("row:Section {n}")).is_some();
+        assert_eq!([listed(1), listed(2), listed(3), listed(4)], of);
+    };
+    rows([true, true, true, false]);
+    menu(&mut h, 2, "Save");
+    assert_eq!(names(&h), ["Section 2"], "numbers 1 and 3 are other rows");
+    rows([true, true, true, false]);
+    // A hidden cut keeps its row, so its number stays taken.
+    click(&mut h, "eye:Section 1");
+    menu(&mut h, 3, "Save");
+    assert_eq!(names(&h), ["Section 2", "Section 3"]);
+    h.app.run("inspect.section", json!({"remove": 1})).unwrap();
+    h.frames(3);
+    assert_eq!(names(&h), ["Section 2", "Section 3"], "a saved name stays when another cut goes");
+    rows([false, true, true, false]);
 }
 
 /// The open dialog works its cut out once for each change, not once for each part of the window
@@ -472,6 +502,52 @@ fn the_dialog_keeps_a_slice_and_opens_on_it() {
     assert!(matches!(&kind, Some(crate::dialogs::Kind::Section { slice: true, thickness, .. }) if thickness == "3 mm"), "{kind:?}");
 }
 
+/// In an inch design the fields the dialog fills in for a section made elsewhere read in inches,
+/// not in millimetres.
+#[test]
+fn the_dialog_opens_on_a_slice_in_the_designs_unit() {
+    let mut h = harness();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length":2,"width":1,"height":1})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":0.5,"slice":0.125})).unwrap();
+    crate::dialogs::edit_section_plane(&mut h.app, Some(1));
+    let kind = h.app.dialog.as_ref().map(|d| d.kind.clone());
+    let Some(crate::dialogs::Kind::Section { offset, thickness, .. }) = kind else { panic!("{kind:?}") };
+    assert_eq!(thickness, "0.125 in");
+    assert!(offset.ends_with("0.5 in"), "{offset}");
+}
+
+/// Dragging a slice's thickness writes it in the design's unit.
+#[test]
+fn dragging_a_slice_thickness_writes_the_designs_unit() {
+    let mut h = box_in_view();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.frames(2);
+    menu_at(&mut h, [20.0, 15.0, 20.0]);
+    pick(&mut h, "Section View");
+    if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*slice, *thickness) = (true, "0.5 in".into());
+    }
+    h.frames(3);
+    // The thickness arrow runs from wall to wall, 22 points beside the Distance arrow.
+    let mut at = |z: f64| h.at(&json!({"world": [20, 15, z]})).unwrap();
+    let (centre, wall, to) = (at(20.0), at(20.0 + 6.35), at(20.0 + 9.0));
+    let along = [wall[0] - centre[0], wall[1] - centre[1]];
+    let len = cad_geom::det::hypot(along[0], along[1]);
+    let mut side = [-along[1] / len * 22.0, along[0] / len * 22.0];
+    if side[1] > 0.0 {
+        side = [-side[0], -side[1]];
+    }
+    let beside = |p: [f64; 2]| json!([p[0] + side[0], p[1] + side[1]]);
+    h.step(&json!({"drag": [beside(wall), beside(to)]})).unwrap();
+    h.frames(2);
+    let kind = h.app.dialog.as_ref().map(|d| d.kind.clone());
+    let Some(crate::dialogs::Kind::Section { thickness, .. }) = kind else { panic!("{kind:?}") };
+    assert!(thickness.ends_with(" in"), "{thickness}");
+    let t = crate::length_input::eval(&h.app.session.doc, &thickness, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((t - 18.0).abs() < 3.0, "dragged out to 18 mm thick: {thickness}");
+}
+
 /// Apply keeps a new section, as Save does, and leaves the dialog open with no plane picked for
 /// the next one, which Save then keeps beside it.
 #[test]
@@ -497,6 +573,174 @@ fn apply_keeps_the_section_and_the_dialog_open_for_the_next() {
     let names: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| x.name.clone()).collect();
     assert_eq!(names, ["Section 1", "Section 2"]);
     assert_eq!(h.app.session.section.len(), 2, "both cut");
+}
+
+#[test]
+fn section_shift_click_applies_once_and_cancel_discards_only_the_new_preview() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"corner":[25,25,25],"length":20,"width":20,"height":10})).unwrap();
+    // Centre the view on the box so the preview's rotation rings leave the origin planes clear.
+    h.app.cam.target = cad_values::Vec3::new(35., 35., 30.);
+    h.app.session.selection.clear();
+    let before = h.app.session.undo.len();
+    h.app.start("inspect.section");
+    h.settle();
+    assert!(crate::scenario::rect_of("dialog:hint:section_apply").is_some());
+    h.step(&json!({"click":{"plane":"XY"},"shift":true})).unwrap();
+    assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, .. }] if name == "XY"));
+    assert!(h.app.session.section.is_empty());
+    // With a plane picked, a plain click picks again only while Plane is the active field (#44065).
+    click_plane(&mut h);
+    h.step(&json!({"click":{"plane":"XZ"}})).unwrap();
+    assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, feature: None }] if name == "XZ"));
+    assert!(h.app.session.section.is_empty(), "a plain click replaces");
+    set_offset(&mut h, "4 mm");
+    h.step(&json!({"click":{"plane":"YZ"},"shift":true})).unwrap();
+    assert_eq!(h.app.session.undo.len(), before + 1);
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+    let (origin, normal) = only_cut(&h);
+    assert!(normal.y.abs() > 0.99 && (origin.y.abs() - 4.0).abs() < 1e-9);
+    assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, .. }] if name == "YZ"));
+    set_offset(&mut h, "7 mm");
+    h.settle();
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 2);
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.section.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.saved_sections.is_empty());
+}
+
+#[test]
+fn section_shift_click_starts_a_flat_face_but_never_saves_an_edit_or_a_repeated_pick() {
+    use crate::dialogs;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let face = dialogs::face_sel(&h.app.session, cad_values::Vec3::new(60., 18., 15.)).unwrap();
+    let shift = Held { shift: true, ..Default::default() };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    assert!(!dialogs::section::shift_click(&mut h.app, &face, Held { primary: true, ..shift }));
+    assert!(!dialogs::section::shift_click(&mut h.app, &section_point(1., 2., 3.), shift));
+    assert!(dialogs::section::shift_click(&mut h.app, &xy, shift));
+    h.settle();
+    assert!(h.app.session.section.is_empty());
+    assert!(dialogs::section::shift_click(&mut h.app, &face, shift));
+    h.settle();
+    assert_eq!(section_dialog(&h).2.as_slice(), std::slice::from_ref(&face));
+    assert_eq!(h.app.session.section.len(), 1);
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.saved_sections.len(), 2);
+    click(&mut h, "eye:Section 1");
+    assert_eq!(ids(&h.app.session.section), [2]);
+    click(&mut h, "eye:Section 1");
+    assert_eq!(ids(&h.app.session.section), [1, 2]);
+    dialogs::edit_section_plane(&mut h.app, Some(1));
+    h.settle();
+    assert!(crate::scenario::rect_of("dialog:hint:section_apply").is_none());
+    assert!(!dialogs::section::shift_click(&mut h.app, &face, shift));
+    assert_eq!(h.app.session.doc.saved_sections.len(), 2);
+}
+
+#[test]
+fn section_shift_click_after_a_refused_pick_keeps_the_last_valid_support() {
+    use crate::dialogs::section;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let xz = Sel::Plane { name: "XZ".into(), feature: None };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    h.settle();
+    let undo = h.app.session.undo.len();
+
+    // The Z axis projects to a point on XY, so it cannot set the X direction.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Axis { name: "Z".into(), feature: None });
+    assert_eq!(d.error.as_deref(), Some(tr!("section.refs_direction")));
+    assert_eq!(section_dialog(&h).2, [xy]);
+    assert!(section::shift_click(&mut h.app, &xz, Held { shift: true, ..Default::default() }));
+    h.settle();
+    assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(only_cut(&h).1.z.abs() > 0.99);
+    assert_eq!(section_dialog(&h).2, [xz]);
+}
+
+#[test]
+fn section_shift_click_in_clean_view_never_applies_on_return() {
+    use crate::dialogs::section;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let xz = Sel::Plane { name: "XZ".into(), feature: None };
+    let shift = Held { shift: true, ..Default::default() };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.app.run("tab.window.clean", json!({"on":true})).unwrap();
+    h.frames(3);
+    assert!(crate::view_windows::is_clean(&h.app));
+    assert!(section::shift_click(&mut h.app, &xz, shift), "do not fall through to a plain pick");
+    h.frames(3);
+    h.app.run("tab.window.clean", json!({"on":false})).unwrap();
+    h.settle();
+    assert_eq!(section_dialog(&h).2, [xy]);
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.saved_sections.is_empty());
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    assert!(section::shift_click(&mut h.app, &xz, shift));
+    h.settle();
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+    assert_eq!(section_dialog(&h).2, [xz]);
+}
+
+#[test]
+fn section_shift_click_checks_both_planes_before_saving() {
+    use crate::dialogs::section;
+    use crate::tool_modifiers::Held;
+    use solidcraft_engine::Sel;
+    for case in ["bad distance", "duplicate", "hidden folder", "limit", "slice limit"] {
+        let mut h = harness();
+        h.app.preferences.viewport_section_status = false;
+        let count = match case {
+            "limit" => solidcraft_engine::view::MAX_SECTION_PLANES - 1,
+            "slice limit" => solidcraft_engine::view::MAX_SECTION_PLANES - 2,
+            _ => 1,
+        };
+        for i in 0..count {
+            let mut params = json!({"plane":"YZ","offset":i,"add":true});
+            if case == "slice limit" && i == 0 {
+                params["slice"] = json!(2);
+            }
+            h.app.run("inspect.section", params).unwrap();
+        }
+        if case == "hidden folder" {
+            h.app.run("inspect.section", json!({"folder":false})).unwrap();
+        }
+        let before = h.app.session.section_state();
+        let undo = h.app.session.undo.len();
+        let xy = Sel::Plane { name: "XY".into(), feature: None };
+        h.app.session.selection = vec![xy.clone()];
+        h.app.start("inspect.section");
+        if case == "bad distance" {
+            set_offset(&mut h, "1 / 0");
+        }
+        let name = if matches!(case, "duplicate" | "hidden folder") { "YZ" } else { "XZ" };
+        let next = Sel::Plane { name: name.into(), feature: None };
+        assert!(section::shift_click(&mut h.app, &next, Held { shift: true, ..Default::default() }));
+        h.settle();
+        assert_eq!(section_dialog(&h).2, [xy], "{case}");
+        assert_eq!(h.app.session.section_state(), before, "{case}");
+        assert!(h.app.session.doc.saved_sections.is_empty(), "{case}");
+        assert_eq!(h.app.session.undo.len(), undo, "{case}");
+    }
 }
 
 #[test]
@@ -563,6 +807,40 @@ fn the_section_status_keeps_clear_of_a_navigation_bar_at_the_top() {
     let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
     assert!(!pill.x_range().intersects(bar.x_range()), "the bar is off to the side: {pill:?} {bar:?}");
     assert!(pill.top() < bar.bottom(), "the status stays at the top: {pill:?} {bar:?}");
+}
+
+/// In a small window the Section status stands beside the Browser, not over the button that collapses it
+/// (#44905). Where there is room it stays where it is without the Browser.
+#[test]
+fn the_section_status_keeps_clear_of_the_browser() {
+    let pill_and_browser = |width: u32, height: u32, browser: bool| {
+        let mut h = box_in_view();
+        h.app.ui.show_browser = browser;
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.app.run("inspect.section", json!({"plane": "XZ", "offset": -20})).unwrap();
+        h.frames(4);
+        (crate::scenario::rect_of("viewport_status:row").unwrap(), crate::shell::side_panels(&h.app))
+    };
+    let (pill, browser) = pill_and_browser(800, 600, true);
+    let [browser] = browser[..] else { panic!("the Browser stands beside the view: {browser:?}") };
+    assert!(pill.left() > browser.right() && pill.right() <= 800.0, "status {pill:?}, Browser {browser:?}");
+    let (with, browser) = pill_and_browser(1600, 900, true);
+    assert_eq!(browser.len(), 1);
+    assert_eq!(with, pill_and_browser(1600, 900, false).0, "with room for both it stays in the middle");
+}
+
+/// Statuses that leave a panel on the left move towards one on the right: they end up between both, and
+/// a window with no room between them keeps them where they were (#44905).
+#[test]
+fn statuses_stand_between_the_panels_of_both_sides() {
+    let rect = |x0: f32, x1: f32| egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x1, 500.0));
+    let (free, left, right) = (rect(0.0, 800.0), rect(0.0, 330.0), rect(600.0, 800.0));
+    for panels in [[left, right], [right, left]] {
+        let room = crate::viewport_status::beside_panels(free, 100.0, &panels);
+        assert!(room.left() > left.right() && room.right() < right.left(), "{room:?}");
+    }
+    assert_eq!(crate::viewport_status::beside_panels(free, 60.0, &[rect(0.0, 300.0), rect(500.0, 800.0)]), free, "nothing is covered");
+    assert_eq!(crate::viewport_status::beside_panels(free, 100.0, &[rect(0.0, 400.0), rect(405.0, 800.0)]), free, "no room between");
 }
 
 #[test]
@@ -1238,7 +1516,7 @@ fn saved_sections_live_in_the_analysis_folder() {
 
     h.app.run("inspect.section", json!({"plane": "XY", "offset": 2, "add": true})).unwrap();
     h.frames(3);
-    let id = h.app.session.section.iter().map(|c| c.id).max().unwrap();
+    let id = h.app.session.section.iter().find(|c| c.normal.z.abs() > 0.5).unwrap().id;
     menu(&mut h, id, "Save");
     assert!(h.app.session.doc.saved_sections.iter().any(|x| x.name == "Section 1"), "kept as the next Section N");
 }
@@ -1570,6 +1848,569 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert!(h.app.dialog.is_none(), "Done goes through: {:?}", h.app.status);
     assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
+}
+
+/// A block with the saved section "Pair" of two planes, XY at 10 and XZ at 10 (one plane: XY only),
+/// on show or not, open in the dialog.
+fn saved_section_open(planes: usize, shown: bool) -> Harness {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    if planes == 2 {
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+    }
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    if !shown {
+        h.app.run("inspect.section", json!({"clear":true})).unwrap();
+    }
+    crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+    h.frames(3);
+    h
+}
+
+fn rename_in_browser(h: &mut Harness, old: &str, new: &str) {
+    context_menu::start_rename(&mut h.app, context_menu::RenameWhat::SavedSection(old.into()), pos2(0.0, 0.0));
+    let mut rename = h.app.menu.rename.take().unwrap();
+    rename.text = new.into();
+    context_menu::commit_rename(&mut h.app, &rename).unwrap();
+    h.frames(3);
+}
+
+/// The names of the saved sections with the number of their planes.
+fn saved_names(h: &Harness) -> Vec<(String, usize)> {
+    h.app.session.doc.saved_sections.iter().map(|x| (x.name.clone(), x.planes.len())).collect()
+}
+
+/// #46082: a saved section of two planes, not on show, opened and then deleted in the dialog's list
+/// or in the browser. Save asked for a plane of the section that was gone, and was refused each time.
+/// It makes the dialog's plane, saved as "Section 1"; so it does with the section on show.
+#[test]
+fn a_dialog_on_a_deleted_section_of_two_planes_saves_a_new_one() {
+    for (browser, shown) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = saved_section_open(2, shown);
+        if browser {
+            crate::browser::delete_saved_section(&mut h.app, "Pair");
+            h.frames(3);
+        } else {
+            click(&mut h, "section:delete:Pair");
+        }
+        assert!(h.app.session.doc.saved_sections.is_empty(), "browser {browser}, shown {shown}");
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Section 1".to_string(), 1)], "browser {browser}, shown {shown}");
+        assert!((only_cut(&h).0.z - 10.0).abs() < 1e-9, "browser {browser}, shown {shown}");
+    }
+}
+
+/// The same with the section renamed there: Save keeps it under its new name, with the other plane.
+/// One of two planes was refused, and one of a single plane came back under its old name too. After
+/// Undo it is the old name again.
+#[test]
+fn a_dialog_on_a_renamed_section_saves_it_under_the_new_name() {
+    for (planes, browser, shown, undo) in [
+        (1, false, false, false),
+        (1, true, false, false),
+        (2, false, false, false),
+        (2, true, false, false),
+        (2, false, true, false),
+        (1, false, false, true),
+        (2, false, false, true),
+    ] {
+        let case = format!("planes {planes}, browser {browser}, shown {shown}, undo {undo}");
+        let mut h = saved_section_open(planes, shown);
+        let before = h.app.session.doc.saved_sections[0].planes.clone();
+        if browser {
+            rename_in_browser(&mut h, "Pair", " Both ");
+        } else {
+            click(&mut h, "section:rename:Pair");
+            type_into(&mut h, "Name", " Both ");
+            click(&mut h, "dialog:action:save_section");
+        }
+        assert_eq!(saved_names(&h), [("Both".to_string(), planes)], "{case}");
+        let name = if undo { "Pair" } else { "Both" };
+        if undo {
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(3);
+        }
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [(name.to_string(), planes)], "{case}");
+        assert_eq!(h.app.session.doc.saved_sections[0].planes, before, "{case}");
+    }
+}
+
+/// A section of an older design has no id until it is saved again. Renamed in the dialog's list, it is
+/// still the one Save keeps, and so it is under the name that Undo or Redo brings back, and when
+/// that one is renamed again.
+#[test]
+fn a_dialog_keeps_a_renamed_section_that_has_no_id() {
+    let cases: [(&[&str], &str); 4] =
+        [(&[], "Newer"), (&["edit.undo"], "New"), (&["edit.undo", "edit.undo"], "Old"), (&["edit.undo", "edit.undo", "edit.redo"], "New")];
+    for ((steps, name), again) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        let mut h = harness();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Old"})).unwrap();
+        h.app.session.doc_mut().saved_sections[0].id = 0;
+        crate::dialogs::edit_saved_section(&mut h.app, "Old");
+        h.frames(3);
+        let rename = |h: &mut Harness, old: &str, new: &str| {
+            click(h, &format!("section:rename:{old}"));
+            type_into(h, "Name", new);
+            click(h, "dialog:action:save_section");
+        };
+        rename(&mut h, "Old", "New");
+        rename(&mut h, "New", "Newer");
+        for step in steps {
+            h.app.run(step, json!({})).unwrap();
+            h.frames(3);
+        }
+        assert_eq!(saved_names(&h), [(name.to_string(), 1)], "{steps:?}");
+        if again {
+            rename(&mut h, name, "Again");
+        }
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [(if again { "Again" } else { name }.to_string(), 1)], "{steps:?}, again {again}");
+    }
+}
+
+/// The saved section `name`'s planes.
+fn planes_of(h: &Harness, name: &str) -> Vec<solidcraft_engine::doc::SavedSectionPlane> {
+    h.app.session.doc.saved_sections.iter().find(|x| x.name == name).unwrap_or_else(|| panic!("no section {name}")).planes.clone()
+}
+
+/// The section "Pair" taken off show under the dialog opened on it, and another cut shown, which takes
+/// the place its plane had. Save put the dialog's one plane in place of both of Pair's, without a word
+/// (#46082). Now they stay, the other cut too, and the dialog's plane is a section of its own.
+#[test]
+fn a_dialog_whose_plane_gave_way_to_another_cut_keeps_the_saved_planes() {
+    for renamed in [false, true] {
+        let mut h = saved_section_open(2, true);
+        let before = planes_of(&h, "Pair");
+        if renamed {
+            rename_in_browser(&mut h, "Pair", "Both");
+        }
+        let name = if renamed { "Both" } else { "Pair" };
+        crate::browser::set_saved_section_shown(&mut h.app, name, false);
+        h.app.run("inspect.section", json!({"plane":"YZ","at":15})).unwrap();
+        h.frames(3);
+        let other = only_cut(&h);
+        set_offset(&mut h, "4 mm");
+        ok(&mut h);
+        // The other cut, which isn't saved, is the row "Section 1".
+        assert_eq!(saved_names(&h), [(name.to_string(), 2), ("Section 2".to_string(), 1)], "renamed {renamed}");
+        assert_eq!(planes_of(&h, name), before, "renamed {renamed}");
+        assert!(h.app.session.section.iter().any(|c| (c.origin, c.normal) == other), "the other cut stays, renamed {renamed}");
+    }
+}
+
+/// The same with the section shown again beside the other cut: its planes come back under other numbers,
+/// and the one the dialog had is now the section's other plane. Save took that one out. It moves the plane
+/// the dialog was opened on, under its new number; where that one is taken off show, the saved section
+/// stays as it is and the dialog's plane is a section of its own.
+#[test]
+fn a_dialog_whose_plane_came_back_under_another_number_keeps_the_saved_planes() {
+    for removed in [false, true] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Other"})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+        h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+        let (before, other) = (planes_of(&h, "Pair"), planes_of(&h, "Other"));
+        crate::dialogs::edit_section_plane(&mut h.app, Some(2));
+        h.frames(3);
+        for (name, shown) in [("Pair", false), ("Other", true), ("Pair", true)] {
+            crate::browser::set_saved_section_shown(&mut h.app, name, shown);
+            h.frames(3);
+        }
+        let cut = |h: &Harness, id: u64| h.app.session.section.iter().find(|c| c.id == id).map(|c| (c.origin, c.normal));
+        assert_eq!(cut(&h, 2), Some((before[0].origin, before[0].normal)), "number 2 is Pair's first plane now");
+        assert_eq!(cut(&h, 3), Some((before[1].origin, before[1].normal)), "and number 3 the one in the dialog");
+        if removed {
+            h.app.run("inspect.section", json!({"remove":3})).unwrap();
+            h.frames(3);
+        }
+        set_offset(&mut h, "4 mm");
+        h.frames(2);
+        // The arrow and the rings stand on the dialog's plane, 4 mm from XZ, not on the other.
+        let (at, normal) = crate::dialogs::section_shown(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!((at.y.abs() - 4.0).abs() < 1e-9 && normal.y.abs() > 0.999, "removed {removed}: {at:?} {normal:?}");
+        ok(&mut h);
+        let after = planes_of(&h, "Pair");
+        assert_eq!(planes_of(&h, "Other"), other, "removed {removed}");
+        if removed {
+            assert_eq!(after, before);
+            assert_eq!(saved_names(&h), [("Other".to_string(), 1), ("Pair".to_string(), 2), ("Section 1".to_string(), 1)]);
+        } else {
+            assert_eq!(after[0], before[0], "the other plane stays");
+            assert!((after[1].origin.y.abs() - 4.0).abs() < 1e-9 && (after[1].normal - before[1].normal).len() < 1e-9, "{after:?}");
+            assert_eq!(saved_names(&h), [("Other".to_string(), 1), ("Pair".to_string(), 2)]);
+        }
+        assert_eq!(h.app.session.section.len(), 3, "nothing else left the view, removed {removed}");
+    }
+}
+
+/// A section saved again under the dialog opened on it, with another cut on show that it takes in, and such
+/// a save undone: its planes get other numbers. Save moves the plane the dialog was opened on, and the
+/// others stay. Opened while it was off show, it put that plane in place of the one taken in.
+#[test]
+fn a_dialog_on_a_section_saved_again_keeps_its_other_planes() {
+    for case in ["saved again", "opened off show, saved again", "save undone"] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+        h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+        h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":15})).unwrap();
+        let show = |h: &mut Harness| crate::browser::set_saved_section_shown(&mut h.app, "Pair", true);
+        let save = |h: &mut Harness| drop(h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap());
+        match case {
+            "saved again" => {
+                show(&mut h);
+                crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+                h.frames(3);
+                save(&mut h);
+            }
+            "opened off show, saved again" => {
+                crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+                h.frames(3);
+                show(&mut h);
+                save(&mut h);
+            }
+            _ => {
+                show(&mut h);
+                save(&mut h);
+                crate::dialogs::edit_section_plane(&mut h.app, Some(2));
+                h.frames(3);
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+        h.frames(3);
+        let before = planes_of(&h, "Pair");
+        assert_eq!(before.len(), if case == "save undone" { 2 } else { 3 }, "{case}");
+        set_offset(&mut h, "4 mm");
+        ok(&mut h);
+        let after = planes_of(&h, "Pair");
+        assert_eq!(after.len(), before.len(), "{case}");
+        for (was, is) in before.iter().zip(&after) {
+            if was.normal.z.abs() > 0.999 {
+                assert!((is.origin.z.abs() - 4.0).abs() < 1e-9 && is.normal.z.abs() > 0.999, "{case}: {is:?}");
+            } else {
+                assert_eq!(was, is, "{case}");
+            }
+        }
+        assert_eq!(saved_names(&h), [("Pair".to_string(), before.len())], "{case}");
+    }
+}
+
+/// The dialog's plane gone from view and its number another cut's, where six cuts are on show, as many as
+/// a section takes: Save says so, and nothing is saved or lost. With one cut less it saves.
+#[test]
+fn a_dialog_whose_plane_gave_way_says_when_there_is_no_room_for_it() {
+    let mut h = saved_section_open(2, true);
+    let before = planes_of(&h, "Pair");
+    crate::browser::set_saved_section_shown(&mut h.app, "Pair", false);
+    for at in [5, 10, 15, 20, 25, 30] {
+        h.app.run("inspect.section", json!({"plane":"YZ","at":at,"add":true})).unwrap();
+    }
+    h.frames(3);
+    let cuts = h.app.session.section.clone();
+    assert_eq!(cuts.len(), 6);
+    set_offset(&mut h, "4 mm");
+    h.frames(2);
+    h.step(&json!({"widget":"Save"})).unwrap();
+    h.frames(3);
+    let said = h.app.dialog.as_ref().expect("the dialog stays open").error.clone().unwrap_or_default();
+    assert!(said.contains("at most 6 planes") && said.contains("remove one first"), "{said:?}");
+    assert_eq!((planes_of(&h, "Pair"), h.app.session.doc.saved_sections.len()), (before.clone(), 1));
+    assert_eq!(h.app.session.section, cuts);
+    h.app.run("inspect.section", json!({"remove":6})).unwrap();
+    ok(&mut h);
+    assert_eq!(planes_of(&h, "Pair"), before);
+    // The five cuts that aren't saved are the rows "Section 1" to "Section 5".
+    assert_eq!(saved_names(&h), [("Pair".to_string(), 2), ("Section 6".to_string(), 1)]);
+}
+
+/// A section with a hidden plane picked in the dialog's list, and saved as it is: the plane stays hidden.
+#[test]
+fn a_section_picked_in_the_dialogs_list_keeps_its_hidden_plane_hidden() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+    h.app.run("inspect.section", json!({"hide":2})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Hidden"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Plain"})).unwrap();
+    let (before, plain) = (planes_of(&h, "Hidden"), planes_of(&h, "Plain"));
+    let hidden = |planes: &[solidcraft_engine::doc::SavedSectionPlane]| planes.iter().map(|p| p.hidden).collect::<Vec<_>>();
+    assert_eq!(hidden(&before), [false, true]);
+    crate::dialogs::edit_saved_section(&mut h.app, "Plain");
+    h.frames(3);
+    h.step(&json!({"widget":"Hidden"})).unwrap();
+    h.frames(5);
+    ok(&mut h);
+    let after = planes_of(&h, "Hidden");
+    assert_eq!(hidden(&after), [false, true]);
+    assert!(before.iter().zip(&after).all(|(a, b)| (a.origin - b.origin).len() < 1e-9 && (a.normal - b.normal).len() < 1e-9), "{after:?}");
+    assert_eq!(planes_of(&h, "Plain"), plain);
+}
+
+/// Another saved section picked in the dialog's list: the dialog shows its plane, and Save moves that
+/// plane of that section. It put the plane in place of the planes of the section it was opened on.
+#[test]
+fn a_section_picked_in_the_dialogs_list_is_the_one_save_keeps() {
+    for (planes, renamed) in [(1, false), (2, false), (2, true)] {
+        let case = format!("planes {planes}, renamed {renamed}");
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":15})).unwrap();
+        if planes == 2 {
+            h.app.run("inspect.section", json!({"plane":"XY","at":3,"add":true})).unwrap();
+        }
+        h.app.run("inspect.section.save", json!({"name":"Other"})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+        h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(3);
+        if renamed {
+            rename_in_browser(&mut h, "Pair", "Both");
+        }
+        let name = if renamed { "Both" } else { "Pair" };
+        let (pair, other) = (planes_of(&h, name), planes_of(&h, "Other"));
+        h.step(&json!({"widget":"Other"})).unwrap();
+        h.frames(5);
+        set_offset(&mut h, "4 mm");
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Other".to_string(), planes), (name.to_string(), 2)], "{case}");
+        assert_eq!(planes_of(&h, name), pair, "{case}");
+        let moved = planes_of(&h, "Other").iter().filter(|p| !other.iter().any(|o| (o.origin, o.normal) == (p.origin, p.normal))).count();
+        assert_eq!(moved, 1, "{case}: one plane of Other moved");
+        assert_eq!(h.app.session.section.len(), planes, "{case}: no cut beside it");
+    }
+}
+
+/// A section that follows a construction plane, or is a slice, picked in the dialog's list: saved again
+/// with another distance it still follows that plane, and is as thick.
+#[test]
+fn a_section_picked_in_the_dialogs_list_keeps_what_it_follows_and_its_slice() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Mid","offset":12})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Mid","follow":true,"offset":"2 mm","save":"Follows"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"slice":"3 mm","save":"Slice"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Plain"})).unwrap();
+    for name in ["Follows", "Slice"] {
+        let before = planes_of(&h, name);
+        crate::dialogs::edit_saved_section(&mut h.app, "Plain");
+        h.frames(3);
+        h.step(&json!({"widget":name})).unwrap();
+        h.frames(5);
+        set_offset(&mut h, "4 mm");
+        ok(&mut h);
+        let after = planes_of(&h, name);
+        let support = |p: &solidcraft_engine::doc::SavedSectionPlane| p.attachment.as_ref().map(|a| a.support.clone());
+        assert!(after.len() == 1 && (after[0].origin - before[0].origin).len() > 0.1, "{name}: {before:?} became {after:?}");
+        assert_eq!((support(&after[0]), after[0].slice), (support(&before[0]), before[0].slice), "{name}");
+        assert_eq!((support(&after[0]).is_some(), after[0].slice.is_some()), (name == "Follows", name == "Slice"));
+    }
+    assert_eq!(saved_names(&h), ["Follows", "Slice", "Plain"].map(|name| (name.to_string(), 1)));
+}
+
+/// A section of an older design goes by its name, as it has no id. Renamed in the browser, and its old
+/// name given to another section: Save leaves that one alone.
+#[test]
+fn a_dialog_on_a_section_that_has_no_id_spares_another_of_its_old_name() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Spare"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Old"})).unwrap();
+    h.app.session.doc_mut().saved_sections[1].id = 0;
+    crate::dialogs::edit_saved_section(&mut h.app, "Old");
+    h.frames(3);
+    rename_in_browser(&mut h, "Old", "New");
+    rename_in_browser(&mut h, "Spare", "Old");
+    let (spare, new) = (planes_of(&h, "Old"), planes_of(&h, "New"));
+    set_offset(&mut h, "4 mm");
+    ok(&mut h);
+    assert_eq!((planes_of(&h, "Old"), planes_of(&h, "New")), (spare, new));
+
+    // Neither has an id, both are renamed in the dialog's list, and the dialog's own is deleted there.
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Spare"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Old"})).unwrap();
+    for saved in &mut h.app.session.doc_mut().saved_sections {
+        saved.id = 0;
+    }
+    let spare = planes_of(&h, "Spare");
+    crate::dialogs::edit_saved_section(&mut h.app, "Old");
+    h.frames(3);
+    for (old, new) in [("Old", "New"), ("Spare", "Old")] {
+        click(&mut h, &format!("section:rename:{old}"));
+        type_into(&mut h, "Name", new);
+        click(&mut h, "dialog:action:save_section");
+    }
+    click(&mut h, "section:delete:New");
+    set_offset(&mut h, "4 mm");
+    ok(&mut h);
+    assert_eq!(planes_of(&h, "Old"), spare);
+}
+
+/// The saved section is no longer what the dialog was opened on: Undo put a box, or one other plane, back
+/// in its place, or it has no id and another just like it got its name. Save put the dialog's plane or box
+/// over it. It says that the section changed, and saves nothing (#46082).
+#[test]
+fn a_dialog_whose_saved_section_changed_says_so_and_leaves_it() {
+    for case in ["a box back", "a plane back for a box", "another plane back", "another plane back, off show", "its plane gone", "a twin's name"] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        let cut_box = json!({"box":{"min":[5,5,5],"max":[25,20,15]},"save":"Cut"});
+        let mut name = "Cut";
+        match case {
+            "a box back" => {
+                h.app.run("inspect.section", cut_box).unwrap();
+                h.app.run("inspect.section", json!({"plane":"XY","at":4,"save":"Cut"})).unwrap();
+            }
+            "a plane back for a box" => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":4,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section", cut_box).unwrap();
+            }
+            "another plane back" | "another plane back, off show" => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":4,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Cut"})).unwrap();
+                if case.ends_with("off show") {
+                    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+                }
+            }
+            "its plane gone" => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+                h.app.run("inspect.section.save", json!({"name":"Cut"})).unwrap();
+            }
+            _ => {
+                h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Cut"})).unwrap();
+                h.app.run("inspect.section.save", json!({"name":"Twin"})).unwrap();
+                for saved in &mut h.app.session.doc_mut().saved_sections {
+                    saved.id = 0;
+                }
+            }
+        }
+        if case == "its plane gone" {
+            crate::dialogs::edit_section_plane(&mut h.app, Some(2));
+        } else {
+            crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        }
+        h.frames(3);
+        if case == "a twin's name" {
+            rename_in_browser(&mut h, "Cut", "Mine");
+            rename_in_browser(&mut h, "Twin", "Cut");
+            name = "Mine";
+        } else {
+            // Taken off show is a step of its own, undone first.
+            for _ in 0..if case.ends_with("off show") { 2 } else { 1 } {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            h.frames(3);
+        }
+        let before = h.app.session.doc.saved_sections.clone();
+        assert!(before.iter().any(|x| x.name == name), "{case}: {before:?}");
+        if case != "a plane back for a box" {
+            set_offset(&mut h, "6 mm");
+        }
+        h.step(&json!({"widget":"Save"})).unwrap();
+        h.frames(3);
+        let said = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{case}: the dialog stays open")).error.clone().unwrap_or_default();
+        assert!(said.contains("“Cut” was changed"), "{case}: {said:?}");
+        assert_eq!(h.app.session.doc.saved_sections, before, "{case}");
+    }
+}
+
+/// Two sections of an older design just like each other, neither with an id, and the other one deleted
+/// while the dialog is open: the dialog's own is still known by its name, and Save moves it.
+#[test]
+fn a_dialog_on_a_section_that_has_no_id_outlives_its_twin() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Cut"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Twin"})).unwrap();
+    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+    for saved in &mut h.app.session.doc_mut().saved_sections {
+        saved.id = 0;
+    }
+    crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+    h.frames(3);
+    crate::browser::delete_saved_section(&mut h.app, "Twin");
+    h.frames(3);
+    set_offset(&mut h, "6 mm");
+    ok(&mut h);
+    assert_eq!(saved_names(&h), [("Cut".to_string(), 1)]);
+    assert!((planes_of(&h, "Cut")[0].origin.z.abs() - 6.0).abs() < 1e-9);
+}
+
+/// Undo brings a section deleted in the browser back, under the dialog opened on it: Save is that
+/// section's again, not a second one's.
+#[test]
+fn a_dialog_on_a_section_deleted_and_brought_back_saves_that_one() {
+    for (planes, shown) in [(1, true), (2, true), (2, false)] {
+        let mut h = saved_section_open(planes, shown);
+        let before = h.app.session.doc.saved_sections[0].planes.clone();
+        crate::browser::delete_saved_section(&mut h.app, "Pair");
+        h.frames(3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Pair".to_string(), planes)], "planes {planes}, shown {shown}");
+        assert_eq!(h.app.session.doc.saved_sections[0].planes, before, "planes {planes}, shown {shown}");
+    }
+}
+
+/// Its planes only taken off show, the saved section is still there with both: Save, which has no
+/// plane on show to move, leaves it as it is. Shown again, it is saved as before.
+#[test]
+fn a_dialog_on_a_section_taken_off_show_never_saves_one_plane_over_two() {
+    let mut h = saved_section_open(2, true);
+    let before = h.app.session.doc.saved_sections.clone();
+    crate::browser::set_saved_section_shown(&mut h.app, "Pair", false);
+    h.frames(3);
+    assert!(h.app.session.section.is_empty() && h.app.session.section_hidden.is_empty(), "off show");
+    h.step(&json!({"widget":"Save"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.saved_sections, before, "both planes stay");
+    assert!(h.app.dialog.is_some(), "Save says that the plane is not there");
+    crate::browser::set_saved_section_shown(&mut h.app, "Pair", true);
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.saved_sections, before);
+}
+
+/// A deleted section that followed a construction plane or a face: the dialog kept that reference by
+/// the saved section, so Save refused it as lost. It follows the plane or the face itself.
+#[test]
+fn a_dialog_on_a_deleted_section_still_follows_its_support() {
+    for (face, shown) in [(false, false), (false, true), (true, false)] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","name":"Mid","offset":12})).unwrap();
+        if face {
+            let top = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::new(30.0, 18.0, 30.0)).unwrap();
+            let solidcraft_engine::Sel::Face { body, index, .. } = top else { panic!("the top face") };
+            h.app.run("inspect.section", json!({"follow":{"body":body,"face":index},"offset":"5 mm","save":"Cut"})).unwrap();
+        } else {
+            h.app.run("inspect.section", json!({"plane":"Mid","follow":true,"offset":"2 mm","save":"Cut"})).unwrap();
+        }
+        let before = h.app.session.doc.saved_sections[0].planes[0].clone();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        click(&mut h, "section:delete:Cut");
+        assert!(h.app.session.doc.saved_sections.is_empty(), "face {face}, shown {shown}");
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Section 1".to_string(), 1)], "face {face}, shown {shown}");
+        let after = &h.app.session.doc.saved_sections[0].planes[0];
+        assert!((after.origin - before.origin).len() < 1e-9, "face {face}, shown {shown}: {after:?}");
+        let support = |p: &solidcraft_engine::doc::SavedSectionPlane| p.attachment.as_ref().map(|a| (a.support.clone(), a.offset.clone()));
+        assert!(support(after).is_some(), "face {face}, shown {shown}: it follows");
+        assert_eq!(support(after), support(&before), "face {face}, shown {shown}");
+    }
 }
 
 /// A 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20), cut through the hole's axis at
@@ -2731,6 +3572,36 @@ fn editing_one_saved_slice_of_a_shown_box_keeps_only_that_slice() {
     assert_eq!(sizes, cad_values::Vec3::new(12.0, 30.0, 20.0));
 }
 
+/// A saved box opened and saved by a plane instead is saved as the view then shows it: with the box
+/// on show its other two slices stay, in the view and in the saved section; else the plane is alone.
+#[test]
+fn a_saved_box_saved_by_a_plane_is_what_the_view_shows() {
+    for (shown, count) in [(true, 3), (false, 1)] {
+        let mut h = box_in_view();
+        h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,30,20]},"save":"Cut"})).unwrap();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        assert!(box_form(&h).0, "shown {shown}: it opens as a box");
+        h.step(&json!({"widget":"Plane"})).unwrap();
+        h.frames(3);
+        assert!(!box_form(&h).0, "shown {shown}: by a plane");
+        ok(&mut h);
+        let (view, saved) = (&h.app.session.section, &h.app.session.doc.saved_sections);
+        assert_eq!(saved.len(), 1, "shown {shown}");
+        let planes = &saved[0].planes;
+        assert_eq!((planes.len(), view.len()), (count, count), "shown {shown}: {planes:?} saved, {view:?} on show");
+        for p in planes {
+            assert!(
+                view.iter().any(|c| (c.origin - p.origin).len() < 1e-9 && (c.normal - p.normal).len() < 1e-9),
+                "shown {shown}: {p:?} of {view:?}"
+            );
+        }
+    }
+}
+
 /// The box goes around the parts selected before, keeps to their exact size, and the space moves
 /// every side while a side changed by itself keeps its own place.
 #[test]
@@ -3056,6 +3927,40 @@ fn section_reattach_previews_local_settings_cancels_and_can_keep_world_position(
     assert!(h.app.session.doc.saved_sections[0].planes[0].attachment.is_none());
 }
 
+/// In an inch design an offset saved without a unit is in mm (0.76.0 kept `1/4` so). Edit shows it
+/// with the unit, and Save leaves the cut where it was. One typed there is in inches, and is refused
+/// where its unit has no place.
+#[test]
+fn a_followed_offset_saved_without_a_unit_stays_where_it_was_through_edit() {
+    use crate::dialogs;
+    let mut h = harness();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"p","expression":"1/8"})).unwrap();
+    h.app.run("solid.box", json!({"length":"4","width":"2","height":"1"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Mid","offset":"0.5"})).unwrap();
+    for (offset, below) in [("1/4", 0.25), ("p + 1/8", 3.3), ("max(p, 21/4)", 5.25)] {
+        h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"Mid","follow":true,"save":"Inside","offset":"0 mm"})).unwrap();
+        h.app.session.doc_mut().saved_sections[0].planes[0].attachment.as_mut().unwrap().offset = offset.into();
+        // Another change reads it again.
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":"1"})).unwrap();
+        assert!((only_cut(&h).0.z - (12.7 - below)).abs() < 1e-9, "{offset}: {:?}", only_cut(&h));
+        dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        assert!(section_dialog(&h).0.contains("mm"), "{offset}: {}", section_dialog(&h).0);
+        ok(&mut h);
+        assert!((only_cut(&h).0.z - (12.7 - below)).abs() < 1e-9, "{offset} saved again: {:?}", only_cut(&h));
+        dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        set_offset(&mut h, "max(p, 1/4)");
+        let e = dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert!(e.contains("write the unit of each length in `max(p, 1/4)`"), "{e}");
+        set_offset(&mut h, "p + 1/8");
+        ok(&mut h);
+        assert!((only_cut(&h).0.z - 6.35).abs() < 1e-9, "typed in the window: {:?}", only_cut(&h));
+    }
+}
+
 /// An exploded view shows the part, and the cut that follows it, elsewhere. Edit works on the cut
 /// as shown, on show already or not, and the design keeps it where it places the part.
 #[test]
@@ -3222,6 +4127,36 @@ fn section_plane_stays_while_a_value_is_the_active_field() {
     h.step(&json!({"click":{"world":FACE}})).unwrap();
     h.frames(5);
     assert!(matches!(&section_dialog(&h).2[..], [Sel::Face { .. }]), "{:?}", section_dialog(&h).2);
+}
+
+/// With Shift held the view offers another flat face also while Distance has the keyboard, and the
+/// click keeps the cut and starts the next one there. It offers no points, and once Shift is up
+/// a click leaves the plane as it is again (#33461, #44065).
+#[test]
+fn section_shift_offers_the_next_plane_while_a_value_is_the_active_field() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block_cut_at(15.);
+    h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+    h.frames(3);
+    let before = section_dialog(&h);
+    point_at(&mut h, FACE);
+    assert!(h.app.viewport.hover.is_none(), "nothing is offered without Shift: {:?}", h.app.viewport.hover);
+    h.step(&json!({"move":{"world":FACE},"shift":true})).unwrap();
+    assert!(matches!(h.app.viewport.hover, Some(crate::viewport::Hit::Face { .. })), "the face lights up: {:?}", h.app.viewport.hover);
+    assert_eq!(offered(&h), (vec![], false), "no points, and no plane as if the click replaced this one");
+    point_at(&mut h, FACE);
+    assert!(h.app.viewport.hover.is_none(), "off again once Shift is up: {:?}", h.app.viewport.hover);
+    h.step(&json!({"click":{"world":FACE}})).unwrap();
+    h.frames(5);
+    assert_eq!(section_dialog(&h), before, "a plain click leaves the plane");
+    assert!(h.app.session.doc.saved_sections.is_empty());
+
+    h.step(&json!({"click":{"world":FACE},"shift":true})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1, "the first cut is kept");
+    let (origin, normal) = only_cut(&h);
+    assert!((origin.z - 15.).abs() < 1e-9 && normal.z.abs() > 0.99, "as it was: {origin:?} {normal:?}");
+    assert!(matches!(&section_dialog(&h).2[..], [Sel::Face { .. }]), "the next one stands on the face: {:?}", section_dialog(&h).2);
 }
 
 /// With Plane active, only what the section leaves is offered: a partly cut rim's centre and a

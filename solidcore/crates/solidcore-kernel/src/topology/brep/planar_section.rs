@@ -54,7 +54,8 @@
 //! - **Not ported here.** The `SM_DEBUG_CODE` drawing blocks and
 //!   `SM_VALIDATE_INTERSECTORS`.
 
-use crate::curve::curve::Curve;
+use crate::blend::fillet_section::interval::Ivl;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
@@ -69,12 +70,13 @@ use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::kernel::Kernel;
 use crate::math::{max2, max4, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::offset::construction::bernstein::Binomials;
 use crate::query::brep::BrepFaceServices;
 use crate::query::face::p3::{surface_bounding_box, surface_is_planar};
 use crate::surface::plane::Plane;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as brep1;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
@@ -374,6 +376,761 @@ pub struct PlanarSection {
     pub faces: Option<Vec<FaceId>>,
 }
 
+struct ProfileSpan {
+    face: FaceId,
+    heights: [f64; 2],
+    stations: [usize; 2],
+    radius_upper: f64,
+    screw_radius_upper: Option<f64>,
+    coaxial_radius: Option<f64>,
+    parallel: bool,
+    patches: Vec<ProfilePatch>,
+}
+
+struct ProfilePatch {
+    domain: Extent2d,
+    bounds: Extent3d,
+    radius_upper: f64,
+}
+
+/// Sample the outer radius of `b` at `intervals` equally spaced heights about `axis`.
+/// Each radius is the greatest distance on the trimmed curves in that section, or on
+/// the contacts when a plane only touches the end. Axial face ranges add stations
+/// at shoulders. At a shared station only the faces that continue into the adjoining
+/// interval contribute to that interval's endpoint.
+///
+/// Returns runs of `[height, radius]` separated by empty sections. A jump in radius at
+/// one height has its own two-point run. Returns `None` if a tilted body exceeds the
+/// section budget for Spun Profile. The body's frame may change, so the caller supplies
+/// a disposable copy.
+///
+/// # Errors
+/// A bad axis, or a failure of the transform, bounds, section or distance query.
+pub fn radial_profile(
+    k: &mut Kernel,
+    b: &mut Brep,
+    axis: crate::geom::datum::Line,
+    intervals: u16,
+    tolerance: f64,
+) -> Result<Option<Vec<Vec<[f64; 2]>>>> {
+    const OP: &str = "topology::brep::planar_section::radial_profile";
+    if intervals == 0 {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the profile needs at least one interval",
+        ));
+    }
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the section tolerance must be finite and positive",
+        ));
+    }
+    if axis.direction != Vec3::Z || axis.origin != Vec3::ZERO {
+        let frame = crate::geom::datum::Plane::from_normal(axis.origin, axis.direction)?;
+        let into_frame =
+            crate::Transform::into_plane_frame(frame.origin, frame.x, frame.normal.cross(frame.x))?;
+        super::mirror::transform_matrix(k, b, &into_frame.m, true)?;
+    }
+
+    let faces = brep1::faces(b, None)?;
+    if profile_exceeds_section_budget(k, b, &faces, tolerance)? {
+        return Ok(None);
+    }
+
+    let mut spans = Vec::new();
+    let mut flats = Vec::new();
+    let mut levels = Vec::new();
+    for face in faces {
+        k.check_cancelled(OP)?;
+        let bounds = crate::query::api_queries::face_bounding_box(k, b, face, true)?;
+        let (lo, hi) = (bounds.min().z, bounds.max().z);
+        if !lo.is_finite() || !hi.is_finite() {
+            continue;
+        }
+        if lo < hi {
+            spans.push((face, [lo, hi]));
+            levels.extend([lo, hi]);
+        } else if lo == hi {
+            flats.push((face, lo));
+            levels.push(lo);
+        }
+    }
+    levels.sort_by(f64::total_cmp);
+    let (Some(&first), Some(&last)) = (levels.first(), levels.last()) else {
+        return Ok(Some(Vec::new()));
+    };
+    // A cap, the outside wall and the holes can write slightly different heights
+    // for the same rim. Compare with the first height of each group so a chain of
+    // small gaps cannot merge levels more than a modelling tolerance apart.
+    levels.dedup_by(|other, start| *other - *start <= tolerance);
+    if levels.len() == 1 && first < last {
+        levels.push(last);
+    }
+    let station = |z| {
+        levels
+            .partition_point(|&level| level <= z)
+            .saturating_sub(1)
+    };
+    let mut profile_spans = Vec::new();
+    let mut scratch = None;
+    for (face, heights) in spans {
+        let stations = heights.map(station);
+        if stations[0] == stations[1] {
+            flats.push((face, heights[0]));
+            continue;
+        }
+        let radius_upper = crate::query::face::p1::proved_face_box(k, b, face, &mut scratch)?
+            .map_or(f64::INFINITY, |bounds| profile_box_radius(&bounds));
+        let (parallel, coaxial_radius) = parallel_profile_span(b, face, heights, tolerance)?;
+        let screw_radius_upper = coaxial_screw_radius_upper(k, b, face)?;
+        let patches = profile_sweep_patches(k, b, face, tolerance)?;
+        profile_spans.push(ProfileSpan {
+            face,
+            heights,
+            stations,
+            radius_upper: coaxial_radius.unwrap_or(radius_upper),
+            screw_radius_upper,
+            coaxial_radius,
+            parallel,
+            patches,
+        });
+    }
+    profile_spans.sort_by(|a, b| b.radius_upper.total_cmp(&a.radius_upper));
+    let flats: Vec<_> = flats
+        .into_iter()
+        .map(|(face, z)| (face, station(z)))
+        .collect();
+    if let Some(end) = levels.last_mut() {
+        *end = last;
+    }
+    let grid: Vec<f64> = (1..intervals)
+        .map(|i| first + (last - first) * (f64::from(i) / f64::from(intervals)))
+        .collect();
+
+    let mut runs = Vec::new();
+    let mut run: Vec<[f64; 2]> = Vec::new();
+    let bi = Binomials::default();
+    for (i, window) in levels.windows(2).enumerate() {
+        k.check_cancelled(OP)?;
+        let &[lo, hi] = window else { continue };
+        let faces = profile_spans
+            .iter()
+            .filter(|span| span.stations[0] <= i && i < span.stations[1])
+            .collect::<Vec<_>>();
+        if faces.is_empty() {
+            if !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+            continue;
+        }
+        let mut constant: Option<f64> = None;
+        let mut cylinder: Option<f64> = None;
+        let mut varying = Vec::new();
+        for &span in &faces {
+            if constant.is_some_and(|r| r > span.radius_upper + tolerance) {
+                break;
+            }
+            if span.parallel {
+                let opts = radial_section_options(vec![span.face], tolerance);
+                if let Some(r) = radius_of_section(k, b, lo.midpoint(hi), &opts, &bi, None)? {
+                    let r = if let Some(exact) = span.coaxial_radius {
+                        cylinder = Some(cylinder.map_or(exact, |previous| previous.max(exact)));
+                        exact
+                    } else {
+                        r
+                    };
+                    constant = Some(constant.map_or(r, |previous| previous.max(r)));
+                    continue;
+                }
+            }
+            varying.push(span);
+        }
+        varying.retain(|span| {
+            constant.is_none_or(|r| r <= span.radius_upper + tolerance)
+                && !cylinder
+                    .zip(span.screw_radius_upper)
+                    .is_some_and(|(r, upper)| {
+                        // The exact cylinder already reaches this radius at every height.
+                        // The screw cannot enlarge the envelope by the modeling tolerance.
+                        (Ivl::from(upper) - Ivl::from(r)).hi <= tolerance
+                    })
+        });
+        let between = grid
+            .iter()
+            .copied()
+            .filter(|&z| !varying.is_empty() && z - lo > tolerance && hi - z > tolerance);
+        for z in std::iter::once(lo)
+            .chain(between)
+            .chain(std::iter::once(hi))
+        {
+            k.check_cancelled(OP)?;
+            // At a shared station, cut each ending or starting face at its own rim.
+            // Cutting all at the representative height can miss one by roundoff.
+            let cuts = varying.iter().map(|span| {
+                let [start, end] = span.stations;
+                let (cut, at_rim) = if z == lo && start == i {
+                    (span.heights[0], true)
+                } else if z == hi && end == i + 1 {
+                    (span.heights[1], true)
+                } else {
+                    (z, false)
+                };
+                (*span, cut, at_rim)
+            });
+            if let Some(radius) = profile_section_radius(k, b, cuts, tolerance, &bi, constant)? {
+                let point = [z, radius];
+                if let Some(&[height, last_radius]) = run.last().filter(|p| p[0] == z) {
+                    if (last_radius - radius).abs() <= tolerance {
+                        continue;
+                    }
+                    runs.push(std::mem::take(&mut run));
+                    runs.push(vec![[height, last_radius], point]);
+                }
+                run.push(point);
+            } else if z < hi && !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    // A flat flange can extend beyond the end of the longitudinal profile.
+    // Its outer radius is attained on its boundary.
+    let mut flanges = std::collections::BTreeMap::new();
+    for (face, level) in flats {
+        k.check_cancelled(OP)?;
+        let Some(&z) = levels.get(level) else {
+            continue;
+        };
+        let Some(from) = runs
+            .iter()
+            .flatten()
+            .filter(|p| p[0] == z)
+            .map(|p| p[1])
+            .reduce(f64::max)
+        else {
+            continue;
+        };
+        let mut to = from;
+        for id in face4::edges(b, face, None, false, None)? {
+            let Some(curve) = edge::curve(b, id)? else {
+                continue;
+            };
+            let interval = edge::interval(b, id)?;
+            let radius = crate::query::farthest_point::farthest_radius_on_section(
+                k, curve, &interval, face, &bi,
+            )?;
+            to = to.max(radius);
+        }
+        flanges
+            .entry(level)
+            .and_modify(|run: &mut [f64; 3]| run[2] = run[2].max(to))
+            .or_insert([z, from, to]);
+    }
+    for [z, from, to] in flanges.into_values() {
+        if to - from > tolerance {
+            runs.push(vec![[z, from], [z, to]]);
+        }
+    }
+    Ok(Some(runs))
+}
+
+/// Estimate the work from the faces in the spin frame before boxing or cutting them.
+fn profile_exceeds_section_budget(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::math::det;
+
+    // At 20° and 65°, the review measured up to 2.0 s for a 242-face wheel,
+    // 7.9 s for a 406-face plate and 25.4 s for an 802-face wheel. The 12-turn
+    // spring took 4.5 s, the 40-turn spring 10.2 s, and the 30-turn thread 10.8 s.
+    const MAX_VARYING_FACES: usize = 350;
+    const MAX_TURNS: f64 = 15.0;
+
+    let along_z = |v: Vec3| det::hypot(v.x, v.y) <= EFF_ZERO;
+    let on_z = |p: Point3| det::hypot(p.x, p.y) <= tolerance;
+    let mut varying_faces = 0;
+    for &face in faces {
+        k.check_cancelled(OP_SECTION)?;
+        let Some(surface) = face2::surface(b, face)? else {
+            continue;
+        };
+        let screw = surface
+            .kept_sweep()
+            .and_then(|sweep| sweep.screw().map(|screw| (sweep, screw)));
+        if let Some((sweep, screw)) = screw {
+            if !along_z(screw.axis()) {
+                let domain = face2::uv_domain(b, face)?;
+                let [start, end] = [domain.min(), domain.max()]
+                    .map(|uv| sweep.turn_at(sweep.definition_parameters(uv).y).0);
+                if (end - start).abs() > MAX_TURNS * std::f64::consts::TAU {
+                    return Ok(true);
+                }
+            } else if on_z(screw.origin()) && screw.has_zero_radial_displacement() {
+                continue;
+            }
+        }
+        let varies = match surface.kind() {
+            SurfaceKind::Plane(plane) => {
+                let normal = plane.position().z_axis();
+                !along_z(normal) && normal.z.abs() > EFF_ZERO
+            }
+            SurfaceKind::Cone(cone) => {
+                let frame = &cone.rev.position;
+                !along_z(frame.z_axis()) || (cone.semi_angle_deg != 0.0 && !on_z(frame.origin()))
+            }
+            SurfaceKind::SurfOfExtrusion(extrusion) => !along_z(extrusion.extrusion_vec),
+            SurfaceKind::SurfOfRevolution(round) => {
+                let frame = round.position();
+                !along_z(frame.z_axis()) || !on_z(frame.origin())
+            }
+            SurfaceKind::Torus(torus) => {
+                let frame = torus.base().position();
+                !along_z(frame.z_axis()) || !on_z(frame.origin())
+            }
+            SurfaceKind::Sphere(sphere) => !on_z(sphere.base().position().origin()),
+            _ => true,
+        };
+        varying_faces += usize::from(varies);
+        if varying_faces > MAX_VARYING_FACES {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A ruled surface with trim at the two ends and along its rulings can reuse
+/// one section. For a cylinder with small lateral drift, adjacent axial caps
+/// must establish that its rims are end cuts.
+fn parallel_profile_span(
+    b: &Brep,
+    face: FaceId,
+    [lo, hi]: [f64; 2],
+    tolerance: f64,
+) -> Result<(bool, Option<f64>)> {
+    let Some(surface) = face2::surface(b, face)? else {
+        return Ok((false, None));
+    };
+    let along_z = |v: Vec3| v.x == 0.0 && v.y == 0.0;
+    let span = Ivl::from(hi) - Ivl::from(lo);
+    let drift = |v: Vec3| {
+        if v.z == 0.0 {
+            return Ivl::whole();
+        }
+        let lateral = crate::geom::interval_vector::norm([v.x, v.y, 0.0].map(Into::into));
+        span * lateral / Ivl::from(v.z.abs())
+    };
+    let (exact_rulings, ruling_drift) = match surface.kind() {
+        SurfaceKind::Plane(plane) if plane.position().z_axis().z == 0.0 => (true, Ivl::from(0.0)),
+        SurfaceKind::Cone(cone) if cone.semi_angle_deg == 0.0 => {
+            let axis = cone.rev.position.z_axis();
+            if along_z(axis)
+                && along_z(cone.rev.position.origin())
+                && face2::outer_loops(b, face)?.len() == 1
+            {
+                // A connected coaxial cylinder meets every height in its span at
+                // the same radius, including when a helical trim changes the arc.
+                return Ok((true, Some(cone.base_radius().abs())));
+            }
+            (along_z(axis), drift(axis))
+        }
+        SurfaceKind::SurfOfExtrusion(surface) if along_z(surface.extrusion_vec) => {
+            (true, Ivl::from(0.0))
+        }
+        _ => return Ok((false, None)),
+    };
+    if ruling_drift.hi > tolerance {
+        return Ok((false, None));
+    }
+    let at_level = |heights: Ivl, level: f64| {
+        let offset = heights - Ivl::from(level);
+        offset.lo >= -tolerance && offset.hi <= tolerance
+    };
+    let at_end = |heights: Ivl| [lo, hi].into_iter().any(|end| at_level(heights, end));
+    let ids = face4::edges(b, face, None, false, None)?;
+    for id in &ids {
+        let Some(curve) = edge::curve(b, *id)? else {
+            return Ok((false, None));
+        };
+        let proved = match curve.kind() {
+            CurveKind::Line(line) => {
+                let direction = line.line_vector();
+                (ruling_drift + drift(direction)).hi <= tolerance
+                    || (direction.z == 0.0 && at_end(Ivl::from(line.line_point().z)))
+            }
+            CurveKind::Ellipse(ellipse) => {
+                let frame = &ellipse.position;
+                if exact_rulings && frame.x_axis().z == 0.0 && frame.y_axis().z == 0.0 {
+                    at_end(Ivl::from(frame.origin().z))
+                } else {
+                    // Bound the whole conic. A tilted cap can touch the band's
+                    // extreme in just one point, however small its tilt.
+                    let excursion = crate::geom::interval_vector::norm([
+                        Ivl::from(ellipse.x_radius()).mul_f64(frame.x_axis().z),
+                        Ivl::from(ellipse.y_radius()).mul_f64(frame.y_axis().z),
+                        Ivl::from(0.0),
+                    ])
+                    .hi;
+                    let heights = Ivl::from(frame.origin().z) + Ivl::checked(-excursion, excursion);
+                    let mut capped = false;
+                    for adjacent in edge::faces(b, *id, None)? {
+                        let Some(surface) = face2::surface(b, adjacent)? else {
+                            continue;
+                        };
+                        if let SurfaceKind::Plane(plane) = surface.kind() {
+                            let at = plane.position().origin().z;
+                            let normal = plane.position().z_axis();
+                            let lateral = crate::geom::interval_vector::norm(
+                                [normal.x, normal.y, 0.0].map(Into::into),
+                            );
+                            // Allow one floating-point step at unit length in
+                            // the cap normal, independent of the model scale.
+                            let rounding = Ivl::from(normal.z.abs()).mul_f64(f64::EPSILON);
+                            capped |= lateral.hi <= rounding.lo
+                                && at_end(Ivl::from(at))
+                                && at_level(heights, at);
+                        }
+                    }
+                    capped
+                }
+            }
+            _ => false,
+        };
+        if !proved {
+            return Ok((false, None));
+        }
+    }
+    Ok((!ids.is_empty(), None))
+}
+
+/// A rigid screw about the spin axis keeps the generating profile's radius.
+/// Bound the relevant part of that profile in Cartesian coordinates before it
+/// turns. A box around the whole screw would include corners far outside it.
+fn coaxial_screw_radius_upper(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<f64>> {
+    let Some(surface) = face2::surface(b, face)? else {
+        return Ok(None);
+    };
+    let Some(definition) = surface.kept_sweep() else {
+        return Ok(None);
+    };
+    let Some(screw) = definition.screw() else {
+        return Ok(None);
+    };
+    let axis = screw.axis();
+    let origin = screw.origin();
+    if (axis != Vec3::Z && axis != -Vec3::Z)
+        || origin.x != 0.0
+        || origin.y != 0.0
+        || !screw.has_zero_radial_displacement()
+        || definition.normal_offset_source().is_some()
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, face)?;
+    if definition.is_label() {
+        let SurfaceKind::BSpline(net) = surface.kind() else {
+            return Ok(None);
+        };
+        return Ok(crate::query::face::p1::probe(
+            crate::surface::procedural_sweep::cylinder_section::net_radius_upper(
+                k, net, definition, &domain,
+            ),
+        )?
+        .flatten());
+    }
+    let (shift, scale, swapped) = definition.definition_map();
+    let across = if swapped {
+        domain.v_interval()
+    } else {
+        domain.u_interval()
+    };
+    let profile = definition.profile();
+    let mapped =
+        Ivl::from(shift[0]) + Ivl::from(scale[0]) * Ivl::checked(across.min(), across.max());
+    let natural = profile.natural_interval();
+    // At a natural end the kernel evaluates the generating curve at its end.
+    // Clamp only the outward rounding around a parameter inside that domain.
+    let ends = [domain.min(), domain.max()].map(|uv| definition.definition_parameters(uv).x);
+    if !mapped.is_finite()
+        || ends
+            .into_iter()
+            .any(|w| w < natural.min() || w > natural.max())
+    {
+        return Ok(None);
+    }
+    let interval =
+        Extent1d::from_min_max(mapped.lo.max(natural.min()), mapped.hi.min(natural.max()));
+    let profile = Curve::from(profile.copy());
+    let Some(Some(bounds)) =
+        crate::query::face::p1::probe(profile.certified_bounding_box(k, &interval))?
+    else {
+        return Ok(None);
+    };
+    let [lo, hi] = [bounds.min(), bounds.max()];
+    let x = lo.x.abs().max(hi.x.abs());
+    let y = lo.y.abs().max(hi.y.abs());
+    Ok(Some(
+        crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi,
+    ))
+}
+
+fn profile_box_radius(bounds: &Extent3d) -> f64 {
+    let [lo, hi] = [bounds.min(), bounds.max()];
+    let x = lo.x.abs().max(hi.x.abs());
+    let y = lo.y.abs().max(hi.y.abs());
+    crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi
+}
+
+/// A long screw face can cross one section plane many times. Partition its
+/// turn parameter into short bands and enclose each in world coordinates of
+/// the spin frame. The face's original UV trims remain in force.
+fn profile_sweep_patches(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    tolerance: f64,
+) -> Result<Vec<ProfilePatch>> {
+    let Some(surface) = face2::surface(b, face)? else {
+        return Ok(Vec::new());
+    };
+    let Some(sweep) = surface.kept_sweep() else {
+        return Ok(Vec::new());
+    };
+    let Some(screw) = sweep.screw() else {
+        return Ok(Vec::new());
+    };
+    if screw.axis().z.abs() == 1.0 {
+        return Ok(Vec::new());
+    }
+    let domain = face2::uv_domain(b, face)?;
+    let (shift, scale, swapped) = sweep.definition_map();
+    let along = if swapped {
+        domain.u_interval()
+    } else {
+        domain.v_interval()
+    };
+    let mut breaks = vec![along.min(), along.max()];
+    let mut previous = f64::NEG_INFINITY;
+    for &angle in sweep.stations() {
+        let parameter = (angle - shift[1]) / scale[1];
+        if along.min() < parameter
+            && parameter < along.max()
+            && angle - previous >= std::f64::consts::FRAC_PI_2
+        {
+            breaks.push(parameter);
+            previous = angle;
+        }
+    }
+    if breaks.len() < 3 {
+        return Ok(Vec::new());
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    let gap = if sweep.is_label() { 0.0 } else { sweep.bound() };
+    let padding = (Ivl::from(gap) + Ivl::from(tolerance.max(face2::tolerance(b, face)?))).hi;
+    if !padding.is_finite() {
+        return Ok(Vec::new());
+    }
+
+    let mut patches = Vec::new();
+    for band in breaks.windows(2) {
+        k.check_cancelled(OP_SECTION)?;
+        let &[lo, hi] = band else { continue };
+        let mut piece = domain;
+        let interval = Extent1d::from_min_max(lo, hi);
+        if swapped {
+            piece.set_u_interval(&interval);
+        } else {
+            piece.set_v_interval(&interval);
+        }
+        let Some(Some(mut bounds)) =
+            crate::query::face::p1::probe(surface.certified_bounding_box(k, &piece))?
+        else {
+            return Ok(Vec::new());
+        };
+        bounds.expand_absolute(padding);
+        patches.push(ProfilePatch {
+            domain: piece,
+            radius_upper: profile_box_radius(&bounds),
+            bounds,
+        });
+    }
+    patches.sort_by(|a, b| b.radius_upper.total_cmp(&a.radius_upper));
+    Ok(patches)
+}
+
+fn profile_section_radius<'a>(
+    k: &Kernel,
+    b: &mut Brep,
+    cuts: impl Iterator<Item = (&'a ProfileSpan, f64, bool)>,
+    tolerance: f64,
+    bi: &Binomials,
+    mut radius: Option<f64>,
+) -> Result<Option<f64>> {
+    for (span, height, at_rim) in cuts {
+        // Faces are in decreasing order of their certified upper bound. Allow the
+        // section tracing tolerance on the witness before excluding an entire face.
+        if radius.is_some_and(|r| r > span.radius_upper + tolerance) {
+            break;
+        }
+        k.check_cancelled(OP_SECTION)?;
+        if at_rim {
+            if let Some(r) = sphere_pole_radius(k, b, span, height, tolerance)? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+                continue;
+            }
+            if let Some(r) = radius_of_end_contact(k, b, span, height, tolerance, bi)? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
+        }
+        let opts = radial_section_options(vec![span.face], tolerance);
+        if span.patches.is_empty() {
+            if let Some(r) = radius_of_section(k, b, height, &opts, bi, None)? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
+            continue;
+        }
+        for patch in &span.patches {
+            if radius.is_some_and(|r| r > patch.radius_upper + tolerance) {
+                break;
+            }
+            if height < patch.bounds.min().z || height > patch.bounds.max().z {
+                continue;
+            }
+            if let Some(r) = radius_of_section(k, b, height, &opts, bi, Some(patch))? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
+        }
+    }
+    Ok(radius)
+}
+
+fn radial_section_options(faces: Vec<FaceId>, tolerance: f64) -> PlanarSectionOptions {
+    PlanarSectionOptions {
+        subset_faces: Some(faces),
+        shared_for_each_face: true,
+        approx_tol_3d: Some(tolerance),
+        outputs: SectionOutputs {
+            curves_3d: true,
+            faces: true,
+            ..SectionOutputs::default()
+        },
+        ..PlanarSectionOptions::default()
+    }
+}
+
+/// A sphere at its axial pole meets the plane in one point. Use that point
+/// when it lies in the face. A nearby solver witness within the plane tolerance
+/// can have a much larger radius because the sphere is tangent there.
+fn sphere_pole_radius(
+    k: &Kernel,
+    b: &mut Brep,
+    span: &ProfileSpan,
+    z: f64,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let Some(surface) = face2::surface(b, span.face)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let dir = if z == span.heights[0] {
+        -Vec3::Z
+    } else {
+        Vec3::Z
+    };
+    let pole = sphere.base().position().origin() + dir * sphere.radius();
+    if (pole.z - z).abs() > tolerance {
+        return Ok(None);
+    }
+    let Some(class) =
+        crate::query::face::p1::probe(face3::point_3d_classify(k, b, span.face, pole, tolerance))?
+    else {
+        return Ok(None);
+    };
+    Ok(matches!(
+        class,
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    )
+    .then(|| crate::math::det::hypot(pole.x, pole.y)))
+}
+
+/// A supporting plane may touch a face in one point with no intersection
+/// curve. Find contacts on the trim edges and in the interior at that height.
+fn radius_of_end_contact(
+    k: &Kernel,
+    b: &mut Brep,
+    span: &ProfileSpan,
+    z: f64,
+    tolerance: f64,
+    bi: &Binomials,
+) -> Result<Option<f64>> {
+    let face = span.face;
+    let mut radius: Option<f64> = None;
+    for id in face4::edges(b, face, None, false, None)? {
+        k.check_cancelled(OP_SECTION)?;
+        let Some(curve) = edge::curve(b, id)? else {
+            continue;
+        };
+        let interval = edge::interval(b, id)?;
+        let [low, high] = curve.directional_ends(k, &interval, Vec3::Z)?;
+        let on = |p: Point3| (p.z - z).abs() <= tolerance;
+        if on(low) && on(high) {
+            let r = crate::query::farthest_point::farthest_radius_on_section(
+                k, curve, &interval, face, bi,
+            )?;
+            radius = Some(radius.map_or(r, |previous| previous.max(r)));
+        } else {
+            for p in [low, high].into_iter().filter(|&p| on(p)) {
+                let r = crate::math::det::hypot(p.x, p.y);
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
+        }
+    }
+    let dir = if z == span.heights[0] {
+        -Vec3::Z
+    } else {
+        Vec3::Z
+    };
+    let inside = crate::query::face::p3::axial_support_radius(k, b, face, z, dir, tolerance)?;
+    Ok(radius.into_iter().chain(inside).reduce(f64::max))
+}
+
+fn radius_of_section(
+    k: &Kernel,
+    b: &mut Brep,
+    z: f64,
+    opts: &PlanarSectionOptions,
+    bi: &Binomials,
+    patch: Option<&ProfilePatch>,
+) -> Result<Option<f64>> {
+    let p = Point3::new(0.0, 0.0, z);
+    let section = planar_section_curves(k, b, p, Vec3::Z, opts, true, patch)?;
+    let mut radius = None;
+    for (curve, face) in section
+        .curves_3d
+        .into_iter()
+        .flatten()
+        .zip(section.faces.into_iter().flatten())
+    {
+        let r = crate::query::farthest_point::farthest_radius_on_section(
+            k,
+            &curve,
+            &curve.natural_interval(),
+            face,
+            bi,
+        )?;
+        radius = Some(radius.map_or(r, |previous: f64| previous.max(r)));
+    }
+    Ok(radius)
+}
+
 /// `SmBrep::CreatePlanarSectionCurves`: the section of `b` by the infinite plane
 /// through `plane_point` with normal `plane_normal`. Every face's surface is
 /// sectioned over the face's UV domain ([`surface_planar_section_curves`]); section
@@ -403,6 +1160,18 @@ pub fn create_planar_section_curves(
     plane_normal: Vec3,
     opts: &PlanarSectionOptions,
 ) -> Result<PlanarSection> {
+    planar_section_curves(k, b, plane_point, plane_normal, opts, false, None)
+}
+
+fn planar_section_curves(
+    k: &Kernel,
+    b: &mut Brep,
+    plane_point: Point3,
+    plane_normal: Vec3,
+    opts: &PlanarSectionOptions,
+    require_complete: bool,
+    patch: Option<&ProfilePatch>,
+) -> Result<PlanarSection> {
     // init outputs
     let mut out_uv: Vec<Option<Curve>> = Vec::new();
     let mut out_faces: Vec<FaceId> = Vec::new();
@@ -417,7 +1186,16 @@ pub fn create_planar_section_curves(
     let mut touches: Vec<(Curve, Option<Curve>, FaceId, f64)> = Vec::new();
 
     // get all faces
-    let faces = brep1::faces(b, None)?;
+    let faces = if require_complete {
+        // Radial sections need the greatest distance only, so their caller can supply
+        // a single face without visiting all the faces of the body.
+        match &opts.subset_faces {
+            Some(faces) => faces.clone(),
+            None => brep1::faces(b, None)?,
+        }
+    } else {
+        brep1::faces(b, None)?
+    };
 
     // the faces asked for, sorted once so each face's check is a binary search, keeping a
     // whole-body section linear in the number of faces
@@ -445,23 +1223,40 @@ pub fn create_planar_section_curves(
 
         let tol = opts.approx_tol_3d.unwrap_or(face_tol);
 
-        let is_planar = status_free(surface_is_planar(k, b, f, &surface, tol), false)?;
+        // A maximum can include repeated curves and curves on embedded edges.
+        let is_planar =
+            !require_complete && status_free(surface_is_planar(k, b, f, &surface, tol), false)?;
 
         // create surface planar sections - put output curves into s3DCurves and sUVCurves
-        let section = face_planar_section_curves(
-            k,
-            b,
-            f,
-            &surface,
-            &uv_domain,
-            plane_point,
-            plane_normal,
-            opts.approx_tol_3d,
-            opts.ang_tol_rad,
-        );
+        let section = if let Some(patch) = patch {
+            let mut services = BrepFaceServices::new(&mut *b);
+            surface_planar_section_curves(
+                k,
+                &surface,
+                &patch.domain,
+                &patch.bounds,
+                plane_point,
+                plane_normal,
+                Some(tol),
+                opts.ang_tol_rad,
+                Some((&mut services, Some(CacheObject::Surface(f)))),
+            )
+        } else {
+            face_planar_section_curves(
+                k,
+                b,
+                f,
+                &surface,
+                &uv_domain,
+                plane_point,
+                plane_normal,
+                opts.approx_tol_3d,
+                opts.ang_tol_rad,
+            )
+        };
         let (mut curves_3d, mut uv_curves) = match section {
             Ok(s) => (s.curves_3d, s.uv_curves),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) if require_complete || e.is_unported_or_cancelled() => return Err(e),
             Err(_) => continue,
         };
         // (one UV entry per 3D curve, as upstream indexes them)
@@ -621,14 +1416,14 @@ pub fn create_planar_section_curves(
             true,
         ) {
             Ok(t) => t,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) if require_complete || e.is_unported_or_cancelled() => return Err(e),
             Err(_) => continue,
         };
         let trim_3d = trimmed.curves_3d.unwrap_or_default();
         let trim_uv = trimmed.uv_curves.unwrap_or_default();
         // Trimmed in 3D, a section curve that covers itself gives each of its covers of the
         // face's pieces (see [`distinct_pieces`]): keep one of each.
-        let trim_3d = if opts.outputs.uv_curves {
+        let trim_3d = if opts.outputs.uv_curves || require_complete {
             trim_3d
         } else {
             distinct_pieces(k, trim_3d, tol)?
@@ -938,6 +1733,122 @@ mod tests {
 
     fn box_10(k: &mut Kernel) -> Brep {
         crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap()
+    }
+
+    #[test]
+    fn a_cylindrical_band_with_tilted_caps_keeps_its_end_sections() {
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let tolerance = 2e-5;
+        for (angle, parallel) in [(1e-16, true), (1e-7, false)] {
+            let (s, c) = det::sin_cos(angle);
+            // Tilt about X so the reconstructed upper cap retains its intended
+            // normal at 1e-16 rad. Tilting about Y adds 1.14e-15 of lateral drift
+            // in the planar fit of that cap, beyond the rounding bound.
+            let frame = Axis2Placement::new(Point3::X, Vec3::X, Vec3::new(0.0, c, s));
+            let mut k = Kernel::default();
+            let body =
+                crate::primitive::api_primitives::create_cylinder_on(&mut k, &frame, 1.0, 10.0)
+                    .unwrap();
+            let wall = brep1::faces(&body, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    matches!(
+                        face2::surface(&body, f).unwrap().unwrap().kind(),
+                        SurfaceKind::Cone(_)
+                    )
+                })
+                .unwrap();
+            let bounds =
+                crate::query::api_queries::face_bounding_box(&k, &body, wall, true).unwrap();
+            // Both bands fit the drift tolerance. The first cap is axial to
+            // rounding. The second meets its end station at just one point.
+            assert_eq!(
+                parallel_profile_span(&body, wall, [bounds.min().z, bounds.max().z], tolerance)
+                    .unwrap(),
+                (parallel, None),
+                "tilt {angle} rad"
+            );
+        }
+    }
+
+    #[test]
+    fn radial_profile_reaches_both_tips_of_tilted_rounds() {
+        let origin = Point3::new(3.0, 0.0, 2.0);
+        let mut errors = Vec::new();
+        for (x, y, base_radius, top_radius, degrees) in [
+            (-1.818, -2.475, 8.986, 8.986, 4.1_f64),
+            (4.77, 0.767, 7.515, 7.515, -51.03),
+            (3.599, -1.941, 8.486, 11.151, -9.04),
+        ] {
+            let mut k = Kernel::default();
+            let base = Point3::new(x, y, -12.0);
+            let mut body = crate::primitive::api_primitives::create_cone(
+                &mut k,
+                base,
+                base_radius,
+                top_radius,
+                50.0,
+            )
+            .unwrap();
+            let angle = degrees.to_radians();
+            let axis = Vec3::new(det::sin(angle), 0.0, det::cos(angle));
+            let line = crate::geom::datum::Line {
+                origin,
+                direction: axis,
+            };
+            let runs = radial_profile(&mut k, &mut body, line, 240, 1e-6)
+                .unwrap()
+                .unwrap();
+            let points: Vec<_> = runs.into_iter().flatten().collect();
+
+            // Height is linear on the round's rulings. The extrema are on its two rims,
+            // at their +/- X tips since the axis has no Y component.
+            let side = axis.x.signum();
+            let lower = base - side * base_radius * Vec3::X;
+            let upper = base + side * top_radius * Vec3::X + 50.0 * Vec3::Z;
+            let station = |point: Point3| {
+                let p = point - origin;
+                [p.dot(axis), det::hypot(axis.z * p.x - axis.x * p.z, p.y)]
+            };
+            for (p, want) in [
+                (points.first(), station(lower)),
+                (points.last(), station(upper)),
+            ] {
+                if p.is_none_or(|p| (p[0] - want[0]).abs() > 1e-5 || (p[1] - want[1]).abs() > 1e-5)
+                {
+                    errors.push(format!("{degrees} degrees: {p:?}, expected {want:?}"));
+                }
+            }
+
+            // On an interior station solve for z at each x. The rim equation then gives
+            // both possible y values; the farther uses the sign of the rim centre's y.
+            let [height, radius] = points[points.len() / 2];
+            let expected = (0..=4096)
+                .filter_map(|i| {
+                    let xmax = base_radius.max(top_radius);
+                    let xx = x + xmax * (f64::from(i) / 2048.0 - 1.0);
+                    let zz = origin.z + (height - axis.x * (xx - origin.x)) / axis.z;
+                    let t = (zz - base.z) / 50.0;
+                    let rr = base_radius + t * (top_radius - base_radius);
+                    let dx = xx - x;
+                    let dy2 = rr * rr - dx * dx;
+                    ((0.0..=1.0).contains(&t) && dy2 >= 0.0).then(|| {
+                        det::hypot(
+                            axis.z * (xx - origin.x) - axis.x * (zz - origin.z),
+                            y.abs() + det::sqrt(dy2),
+                        )
+                    })
+                })
+                .reduce(f64::max)
+                .unwrap();
+            assert!(
+                (radius - expected).abs() < 0.02,
+                "{degrees} degrees at {height}: {radius} vs {expected}"
+            );
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     #[test]

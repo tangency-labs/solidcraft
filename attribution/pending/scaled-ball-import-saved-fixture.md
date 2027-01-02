@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/import-scaled-ball-without-corner-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a ball of radius 19.387 without one corner, scaled 1.05 times along Y, imported from a STEP file that SolidCraft 0.76.0 wrote, saved by SolidCraft 0.76.0 | MIT OR Apache-2.0 |
