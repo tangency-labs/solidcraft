@@ -20,8 +20,9 @@
 //! the wedge between the cone and a second one with the same apex and axis that passes outside
 //! the edge, turned from one contact to the other. The rest of the wedge lies behind the walls,
 //! in the material (concave) or in the air (convex). Nothing else of the part may be in the
-//! wedge: joining or cutting it would fill or cut that away. [`RunOut::reaches_no_other_face`]
-//! looks for a face there, and [`RunOut::leaves_only_the_corner`] checks the volume too.
+//! wedge: joining or cutting it would fill or cut that away. [`RunOut::faces_in_its_box`] gives
+//! the faces that may be there, [`RunOut::is_clear_of`] says from their distance to the wedge
+//! that none is, and [`RunOut::leaves_only_the_corner`] checks the volume too.
 //!
 //! Deviations: none. No recursion.
 //!
@@ -38,7 +39,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, FaceId};
-use crate::Result;
+use crate::{Result, SolidError};
 
 /// The most two unit directions may be off square or parallel by for the plan to take them as so.
 const SAME_DIRECTION: f64 = 1e-9;
@@ -97,15 +98,17 @@ impl RunOut {
         self.apex + out * (0.5 * r) + self.axis * (0.5 * z)
     }
 
-    /// Whether no face of `b`, the drafted body the wedge is to join or cut, reaches into the
-    /// wedge, its walls and its flat end apart (the faces on their planes). A face is taken to
-    /// reach in where its box meets the box of the wedge, so this can say no of a face that
-    /// only passes near, and never yes of one inside.
+    /// The faces of `b`, the drafted body the wedge is to join or cut, whose boxes meet the box
+    /// of the wedge, its walls and its flat end apart (the faces on their planes): no other face
+    /// reaches into the wedge. The boxes lie along the coordinates, so which faces these are
+    /// depends on how the part is turned, and a face that stands at an angle to them may be far
+    /// from the wedge: [`RunOut::is_clear_of`] tells.
     ///
     /// # Errors
     ///
-    /// Those of the surfaces' kinds and of the faces' boxes.
-    pub fn reaches_no_other_face(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+    /// [`SolidError::InvalidInput`] for a face without a surface; those of the surfaces' kinds
+    /// and of the faces' boxes.
+    pub fn faces_in_its_box(&self, k: &Kernel, b: &Brep) -> Result<Vec<FaceId>> {
         let [_, [r, z], _] = self.section;
         let v = self.axis.cross(self.radial);
         let other = self.radial * det::cos(self.turn) + v * det::sin(self.turn);
@@ -118,10 +121,14 @@ impl RunOut {
             (end, self.axis),
         ];
         let wedge = self.bounds();
+        let mut met = Vec::new();
         for &f in b.face_list() {
-            let Some(surface) = b.face(f)?.surface.as_ref() else {
-                return Ok(false);
-            };
+            let surface = b.face(f)?.surface.as_ref().ok_or_else(|| {
+                SolidError::invalid_input(
+                    "offset::draft::run_out::faces_in_its_box",
+                    "a face without a surface",
+                )
+            })?;
             if let SurfaceKind::Plane(plane) = surface.kind_with_nurb(k)? {
                 let n = plane.position().z_axis();
                 let origin = plane.position().origin();
@@ -141,10 +148,52 @@ impl RunOut {
                 && face.min.z <= wedge.max.z
                 && wedge.min.z <= face.max.z
             {
+                met.push(f);
+            }
+        }
+        Ok(met)
+    }
+
+    /// Whether none of the faces `faces` of `b` reaches into the wedge, `distance` the least one
+    /// between them and the wedge's own faces. A face further from those than it reaches past
+    /// itself crosses none of them, so it is all inside the wedge or all outside, as its
+    /// vertices are. Distances and sides turn with the part, so the answer is the same however
+    /// it stands. A face with no vertex to tell by is taken to reach in.
+    ///
+    /// # Errors
+    ///
+    /// Those of the faces' tolerances and vertices.
+    pub fn is_clear_of(&self, b: &Brep, faces: &[FaceId], distance: f64) -> Result<bool> {
+        for &f in faces {
+            if distance <= self.tolerance.max(face_reach_tolerance(b, f)?) {
                 return Ok(false);
+            }
+            let vertices = face4::vertices(b, f, None, false, None)?;
+            if vertices.is_empty() {
+                return Ok(false);
+            }
+            for v in vertices {
+                if self.holds(vertex::point(b, v)?) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
+    }
+
+    /// Whether `p` lies in the wedge: between the apex and the wide end, between the two cones,
+    /// and between the two contacts about the axis.
+    fn holds(&self, p: Point3) -> bool {
+        let [_, [r, wide], [outer, _]] = self.section;
+        let from = p - self.apex;
+        let z = from.dot(self.axis);
+        let out = from - self.axis * z;
+        let rho = out.length();
+        let v = self.axis.cross(self.radial);
+        let angle = det::atan2(out.dot(v), out.dot(self.radial));
+        (0.0..=wide).contains(&z)
+            && (r * z..=outer * z).contains(&(rho * wide))
+            && (0.0..=self.turn).contains(&angle)
     }
 
     /// A box that holds the wedge: its apex, and at the wide end the axis and the outer arc,

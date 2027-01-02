@@ -120,13 +120,11 @@ fn drafted(
     )?;
     let mut made = body;
     for (out, carried) in outs {
+        let wedge = wedge(&out, carried)?;
         // nothing of the part may be in the wedge's way, however small
-        if !read_body("draft_past_apexes", &made, |k, b| {
-            out.reaches_no_other_face(k, b)
-        })? {
+        if !clear(&out, &wedge, &made)? {
             return Ok(None);
         }
-        let wedge = wedge(&out, carried)?;
         // the wedge behind the walls: in the material, or in the air
         let behind = if out.adds {
             boolean(wedge.copy()?, made.copy()?, BooleanOp::Intersect)?
@@ -150,6 +148,38 @@ fn drafted(
         made = next;
     }
     Ok(Some(made))
+}
+
+/// Whether no face of `made`, the drafted body, reaches into `wedge`, the wedge of `out`, its
+/// walls and its flat end apart: the faces whose boxes meet the wedge's, by their distance from
+/// its faces on the exact geometry ([`Body::closest_faces`]) and the side they lie on
+/// ([`RunOut::is_clear_of`]).
+///
+/// # Errors
+/// The kernel's errors from the faces' boxes, distance and vertices.
+fn clear(out: &RunOut, wedge: &Body, made: &Body) -> Result<bool> {
+    let near = read_body("draft_past_apexes", made, |k, b| {
+        Ok(Ok::<_, Error>(out.faces_in_its_box(k, b)?))
+    })??;
+    if near.is_empty() {
+        return Ok(true);
+    }
+    let sides = read_body("draft_past_apexes", wedge, |_, b| {
+        Ok(Ok::<_, Error>(b.face_list().to_vec()))
+    })??;
+    let every = |n: usize| (0..n).collect::<Vec<usize>>();
+    let (met, bounding) = (every(near.len()), every(sides.len()));
+    let of = |faces: Vec<FaceId>| Order {
+        faces,
+        ..Order::default()
+    };
+    let (near, sides) = (of(near), of(sides));
+    let distance = made
+        .closest_faces(&near, &met, wedge, &sides, &bounding)?
+        .distance;
+    read_body("draft_past_apexes", made, |_, b| {
+        out.is_clear_of(b, &near.faces, distance)
+    })
 }
 
 /// The wedge of `out` ([`RunOut`]), its face on the drafted cone given `carried`.
